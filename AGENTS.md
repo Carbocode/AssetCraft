@@ -6,6 +6,7 @@ Use the [Craft repository agent rules](https://github.com/storytold/craft-contri
 
 ## This repository
 
+- Agree every technical or visual choice with the user before implementing it; never follow an unapproved idea. Prefer reuse of existing components and visual consistency.
 - `src/lib.rs` owns catalog behavior shared by the CLI in `src/main.rs` and the Linux desktop in `src/desktop.rs`. Desktop-only settings and previews live in sibling modules.
 - `src/schema.sql` is the public version 6 catalog baseline. Keep original files in place and test future migrations with a copy of the prior public format.
 - Run `cargo fmt --all -- --check`, `cargo clippy --locked --features desktop --all-targets -- -D warnings`, and `cargo test --locked --features desktop`. Keep integration cases in `tests/it/main.rs`.

@@ -34,8 +34,8 @@
 ### Library and browsing
 
 - **Keep originals in place.** Add files or drop them into a local SQLite library. The catalog stores references to the source files and keeps entries searchable if an original is offline.
-- **Organize references.** Assign an asset to multiple nested folders, add multiple tags in one action, and record ratings, favorites, and notes. Move catalog entries to Trash and restore them when needed.
-- **Browse folder trees in one view.** Open a parent folder to see its files and its descendants in ordered sections. Click a section to collapse or expand its branch, or hide all subfolders from the toolbar. Select a folder in the sidebar to leave the asset viewer and open that folder.
+- **Organize references.** Assign an asset to multiple nested categories, add multiple tags in one action, and record ratings, favorites, and notes. Move catalog entries to Trash and restore them when needed.
+- **Browse category trees in one view.** Open a parent category to see its files and its descendants in ordered sections. Click a section to collapse or expand its branch, or hide all subcategories from the toolbar. Select a category in the sidebar to leave the asset viewer and open that category.
 - **Find and compare assets.** Search by filename or tag, use file type and availability filters, and switch between grid and justified layouts. Zoom the thumbnails and toggle their captions. The inspector shows file properties and catalog metadata.
 
 ### Asset previews
@@ -60,7 +60,7 @@ These captures show the Linux desktop preview with a selection from the format t
 
 | Creative library | Interactive 3D | Media and fonts |
 | --- | --- | --- |
-| [![A grid of assets and color-coded folders](docs/screenshots/creative-library.webp)](docs/screenshots/creative-library.webp) | [![Flight Helmet in the HDR-lit viewport and wireframe view](docs/screenshots/model-viewer.webp)](docs/screenshots/model-viewer.webp) | [![The video player, audio waveform, and editable font specimen](docs/screenshots/media-and-fonts.webp)](docs/screenshots/media-and-fonts.webp) |
+| [![A grid of assets and color-coded categories](docs/screenshots/creative-library.webp)](docs/screenshots/creative-library.webp) | [![Flight Helmet in the HDR-lit viewport and wireframe view](docs/screenshots/model-viewer.webp)](docs/screenshots/model-viewer.webp) | [![The video player, audio waveform, and editable font specimen](docs/screenshots/media-and-fonts.webp)](docs/screenshots/media-and-fonts.webp) |
 
 [See the full preview gallery](docs/screenshots/README.md) · [Sample credits](ATTRIBUTION.md#preview-gallery)
 
@@ -74,7 +74,11 @@ To build from source, install Rust 1.95 or newer and the platform C toolchain. O
 cargo run --locked --features desktop --bin assetcraft-desktop
 ```
 
-Create or open a library, then use **Add files** or drop files into the workspace. Select a folder first to add imported assets to that folder. Double-click an asset to open its preview or use the inspector’s preview button. Use the sidebar to switch folders while a preview is open.
+AssetCraft opens the workspace at your home folder. The top bar holds the folder navigation, the path, the details/thumbnails switch, the folder filter and **File actions**. The center shows the file listing or the same viewer AssetCraft uses in libraries. Details rows and tiles show the file preview, falling back to an icon for the file type when no preview is available; folders keep the folder icon. In details view, click a column header to sort, drag a header to reorder the columns, and drag its edge to resize it; the grid follows the same order. Select an item to see its information and preview on the right. For formats without a preview, use **File actions → Open with default app** or the button in the viewer (via `gio` on Linux).
+
+Use **File actions**, or right-click a file, folder or empty space, to create a folder, rename, open externally, or act on the selection. With a library active, use **Add to active library** to catalog the selected file. On Linux, the menu's copy, cut, paste and trash actions use `gio` and GNU coreutils with `mv --update=none-fail` support. Atomic rename is available on Linux and macOS. **Extract here** requires Linux, Bubblewrap and the corresponding decoder (`tar`, `unzip` or `7z`).
+
+The sidebar keeps places and the filesystem at the top. Below them, the library dropdown imports or creates libraries, and registered libraries stay visible as a list; an imported library adds its views and categories under the filesystem. In a library, use the top bar to switch between **Justified**, **Grid** and **List**; the list shows name, format, size and modified date. Use **Add files** or drop files into the workspace. Select a category first to add imported assets to that category. Double-click an asset to open its preview or use the inspector’s preview button. Use the sidebar to switch categories while a preview is open.
 
 ## CLI
 

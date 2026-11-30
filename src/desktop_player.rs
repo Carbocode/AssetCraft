@@ -4,7 +4,7 @@ use std::{
     time::Instant,
 };
 
-use assetcraft::{Asset, Format, local_file};
+use assetcraft::{Format, local_file};
 use craft::behavior::EditPolicy;
 use craft::browse::thumbs::ThumbError;
 use craft::egui::{
@@ -18,9 +18,9 @@ use craft::theme::{
     ControlSize, Srgba, TypeRole,
     variant::{Tone, Variant},
 };
-use craft::ui::contract::{Bind, Props, Show, Sizing};
+use craft::ui::contract::{Bind, Props, Show, ShowContainer, Sizing, Trigger};
 use craft::ui::display::{Elide, Shade, Text};
-use craft::ui::notices::Notice;
+use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::runtime::{
     env::{Env, in_room},
     focus,
@@ -112,11 +112,9 @@ impl Player {
         self.key
     }
 
-    pub fn open(&mut self, asset: &Asset) {
+    pub fn open(&mut self, path: PathBuf, format: Format) {
         self.close();
         let key = self.next_key();
-        let path = asset.path.clone();
-        let format = asset.format;
         self.source = Some((path.clone(), format));
         self.jobs.submit(key, Priority::VISIBLE, move |cancel| {
             let opened = (|| {
@@ -279,103 +277,46 @@ impl Player {
             .source
             .as_ref()
             .is_some_and(|(_, format)| format.is_audio());
-        if audio {
-            return self.show_audio(ui, name);
-        }
-        if !self.started {
-            Text::new(Word::plain("Opening media…")).show(ui);
-            return None;
-        }
-        let (real, mut slider) = (!craft::ui::runtime::measure::active(ui.ctx()), None);
-        if let Some(clip) = &self.clip {
-            let duration = clip.duration;
-            let marks = Arc::clone(&clip.marks);
-            let was_playing = self.transport.playing();
-            let wrapped = real && self.transport.advance_at_frames(ui, duration, &marks);
-            if wrapped {
-                self.seek = true;
-                self.stop_decode();
-            }
-            let (input, id) = self.transport.controls(ui, duration, &marks);
-            slider = Some(id);
-            if real && let Some(time) = input.seek {
-                self.transport.pause();
-                self.transport.seek(time);
-                self.seek = true;
-                self.error = None;
-                self.stop_decode();
-            } else if real && input.toggle {
-                self.error = None;
-                if self.transport.playing() {
-                    self.transport.pause();
-                    self.stop_decode();
-                    self.last_request = None;
-                } else {
-                    self.seek |= self.transport.position >= duration;
-                    self.transport.play(duration);
-                    ui.ctx().request_repaint();
-                }
-            }
-            if real && (was_playing != self.transport.playing() || wrapped) {
-                self.sound_toggle();
-            }
-            let point = marks
-                .partition_point(|&ns| ns <= self.transport.position)
-                .saturating_sub(1);
-            let quality = if self.transport.playing() {
-                Quality::Playback
-            } else {
-                Quality::Still
-            };
-            if real
-                && self.pending.is_none()
-                && let Some(&timestamp) = marks.get(point)
-                && (self.seek || self.last_request != Some((timestamp, quality)))
-                && let Some(session) = self.clip.as_ref().and_then(|clip| clip.session.clone())
-            {
-                let seek = std::mem::take(&mut self.seek);
-                self.last_request = Some((timestamp, quality));
-                let key = self.next_key();
-                self.jobs.submit(key, Priority::VISIBLE, move |cancel| {
-                    Update::Frame(
-                        session
-                            .lock()
-                            .map_err(|_| ThumbError::Failed("Video decoder is unavailable".into()))
-                            .and_then(|mut video| video.frame(timestamp, seek, quality, cancel)),
-                    )
-                });
-            }
+        self.show_media(ui, name, audio)
+    }
 
-            if self
+    pub fn control_focused(&self, ctx: &Context) -> bool {
+        self.volume_control.is_some_and(|id| focus::has(ctx, id))
+    }
+
+    fn show_media(&mut self, ui: &mut Ui, name: &str, audio: bool) -> Option<Id> {
+        let real = !craft::ui::runtime::measure::active(ui.ctx());
+        let duration = self.clip.as_ref().map_or(0, |clip| clip.duration);
+        let available = Sound::available();
+        let has_audio = audio
+            || self
                 .clip
                 .as_ref()
-                .is_some_and(|clip| clip.audio_offset.is_some())
-            {
-                if Sound::available() {
-                    let volume_label = format!("{:.0}%", self.volume * 100.0);
-                    let output = Slider::new(Bind::bound(&mut self.volume), 0.0..=1.0)
-                        .label(Word::plain("Volume"))
-                        .value_text(volume_label)
-                        .short(true)
-                        .show(ui);
-                    if real {
-                        self.volume_control = Some(output.response.id);
-                        self.sound.set_volume(self.volume);
-                    }
-                } else {
-                    Text::new(Word::plain("Audio output is unavailable on this platform")).show(ui);
-                }
+                .is_some_and(|clip| clip.audio_offset.is_some());
+        let playing = self.transport.playing();
+        let marks = self
+            .clip
+            .as_ref()
+            .map_or_else(|| Arc::from([]), |clip| Arc::clone(&clip.marks));
+        let wrapped = if audio {
+            real && self.transport.advance(ui, duration)
+        } else {
+            real && self.transport.advance_at_frames(ui, duration, &marks)
+        };
+        if wrapped && !audio {
+            self.seek = true;
+            self.stop_decode();
+        }
+
+        let env = Env::of(ui);
+        let colors = &env.tokens.color;
+        let color = |value| Color32::from(Srgba::from(value));
+        let room = ui.available_rect_before_wrap();
+        if room.width() < 80.0 || room.height() < 120.0 {
+            if real && (wrapped || playing != self.transport.playing()) {
+                self.sound_toggle();
             }
-        }
-        if let Some(error) = &self.error {
-            Notice::new(Tone::Bad, Word::plain("Playback"))
-                .lines([error.clone()])
-                .show(ui);
-        }
-        if let Some(error) = &self.audio_error {
-            Notice::new(Tone::Bad, Word::plain("Audio playback"))
-                .lines([error.clone()])
-                .show(ui);
+            return None;
         }
         if real && let Some(pixels) = self.pixels.take() {
             if let Some(texture) = &mut self.texture {
@@ -388,48 +329,20 @@ impl Player {
                 ));
             }
         }
-        let room = ui.available_rect_before_wrap();
-        if let Some(texture) = &self.texture {
-            let response = ui.allocate_rect(room, Sense::hover());
-            response.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::Image, true, format!("Video frame: {name}"))
-            });
-            let size = texture.size_vec2();
-            let scale = (room.width() / size.x).min(room.height() / size.y).max(0.0);
-            let image = Rect::from_center_size(room.center(), size * scale);
-            ui.painter().image(
-                texture.id(),
-                image,
-                Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
-                Color32::WHITE,
-            );
-        }
-        slider
-    }
 
-    pub fn control_focused(&self, ctx: &Context) -> bool {
-        self.volume_control.is_some_and(|id| focus::has(ctx, id))
-    }
-
-    fn show_audio(&mut self, ui: &mut Ui, name: &str) -> Option<Id> {
-        let real = !craft::ui::runtime::measure::active(ui.ctx());
-        let duration = self.clip.as_ref().map_or(0, |clip| clip.duration);
-        let available = Sound::available();
-        let playing = self.transport.playing();
-        let wrapped = real && self.transport.advance(ui, duration);
-        let env = Env::of(ui);
-        let colors = &env.tokens.color;
-        let color = |value| Color32::from(Srgba::from(value));
-        let room = ui.available_rect_before_wrap();
-        if room.width() < 80.0 || room.height() < 120.0 {
-            if real && (wrapped || playing != self.transport.playing()) {
-                self.sound_toggle();
-            }
-            return None;
-        }
         let pad = env.tokens.space.pad.regular;
-        let width = (room.width() - 2.0 * pad).clamp(80.0, 760.0);
-        let height = (room.height() - 2.0 * pad).clamp(120.0, 320.0);
+        let max_width = if audio {
+            760.0
+        } else {
+            (room.width() - 2.0 * pad).max(80.0)
+        };
+        let max_height = if audio {
+            320.0
+        } else {
+            (room.height() - 2.0 * pad).max(120.0)
+        };
+        let width = (room.width() - 2.0 * pad).clamp(80.0, max_width);
+        let height = (room.height() - 2.0 * pad).clamp(120.0, max_height);
         let panel = Rect::from_center_size(room.center(), egui::vec2(width, height));
         let radius = crate::UiTokens::corner(env.tokens.shape.radius.panel);
         ui.painter().rect(
@@ -458,7 +371,7 @@ impl Player {
                     .tone(Tone::Bad)
                     .elide(Elide::End)
                     .show(ui);
-            } else if !available && self.started {
+            } else if has_audio && !available && self.started {
                 Text::new(Word::plain("Audio output requires PipeWire"))
                     .role(TypeRole::Caption)
                     .shade(Shade::Muted)
@@ -477,7 +390,7 @@ impl Player {
                 0.0..=(duration.max(1) as f64 / 1e9),
             )
             .label(Word::plain("Playback position"))
-            .value_text(audio_timestamp(self.transport.position, duration))
+            .value_text(media_timestamp(self.transport.position, duration, audio))
             .sizing(Sizing::FillWidth)
             .enabled(duration > 0)
             .show(ui)
@@ -495,44 +408,77 @@ impl Player {
             ui.painter().text(
                 egui::pos2(x, timeline.center().y),
                 align,
-                audio_timestamp(value, duration),
+                media_timestamp(value, duration, audio),
                 time_font.clone(),
                 color(colors.text.muted),
             );
         }
 
-        let waveform = band(header.bottom() + 4.0, timeline.top() - 4.0);
+        let media = band(header.bottom() + 4.0, timeline.top() - 4.0);
+        let mut toggle = false;
         let mut waveform_seek = None;
-        if waveform.height() > 10.0 {
+        if media.height() > 10.0 {
             ui.painter()
-                .rect_filled(waveform, radius, color(colors.surface.sunken));
-            let plot = waveform.shrink2(egui::vec2(8.0, 6.0));
-            let hit = ui.interact(plot, ui.scope_id().with("audio-waveform"), Sense::click());
-            let peaks = self.clip.as_ref().and_then(|clip| clip.waveform.as_deref());
-            if let Some(peaks) = peaks {
-                let progress = (shown as f64 / duration.max(1) as f64).clamp(0.0, 1.0) as f32;
-                paint_waveform(
-                    ui,
-                    plot,
-                    peaks,
-                    progress,
-                    color(colors.accent.strong),
-                    color(colors.text.faint),
-                );
-                if hit.clicked()
-                    && let Some(pointer) = hit.interact_pointer_pos()
-                {
-                    let part = ((pointer.x - plot.left()) / plot.width()).clamp(0.0, 1.0);
-                    waveform_seek = Some((f64::from(part) * duration as f64) as i64);
-                }
-            } else {
-                let message = if self.started {
-                    "Waveform unavailable"
+                .rect_filled(media, radius, color(colors.surface.sunken));
+            if audio {
+                let plot = media.shrink2(egui::vec2(8.0, 6.0));
+                let hit = ui.interact(plot, ui.scope_id().with("audio-waveform"), Sense::click());
+                let peaks = self.clip.as_ref().and_then(|clip| clip.waveform.as_deref());
+                if let Some(peaks) = peaks {
+                    let progress = (shown as f64 / duration.max(1) as f64).clamp(0.0, 1.0) as f32;
+                    paint_waveform(
+                        ui,
+                        plot,
+                        peaks,
+                        progress,
+                        color(colors.accent.strong),
+                        color(colors.text.faint),
+                    );
+                    if hit.clicked()
+                        && let Some(pointer) = hit.interact_pointer_pos()
+                    {
+                        let part = ((pointer.x - plot.left()) / plot.width()).clamp(0.0, 1.0);
+                        waveform_seek = Some((f64::from(part) * duration as f64) as i64);
+                    }
                 } else {
-                    "Loading waveform…"
+                    let message = if self.started {
+                        "Waveform unavailable"
+                    } else {
+                        "Loading waveform…"
+                    };
+                    ui.painter().text(
+                        plot.center(),
+                        egui::Align2::CENTER_CENTER,
+                        message,
+                        egui::FontId::proportional(12.0),
+                        color(colors.text.muted),
+                    );
+                }
+            } else if let Some(texture) = &self.texture {
+                let inner = media.shrink(4.0);
+                let size = texture.size_vec2();
+                let scale = (inner.width() / size.x)
+                    .min(inner.height() / size.y)
+                    .max(0.0);
+                let image = Rect::from_center_size(inner.center(), size * scale);
+                ui.painter().image(
+                    texture.id(),
+                    image,
+                    Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                    Color32::WHITE,
+                );
+                let hit = ui.interact(media, ui.scope_id().with("video-surface"), Sense::click());
+                toggle = hit.clicked();
+            } else {
+                let message = if !self.started {
+                    "Opening video…"
+                } else if self.error.is_some() {
+                    "Playback unavailable"
+                } else {
+                    "Loading video…"
                 };
                 ui.painter().text(
-                    plot.center(),
+                    media.center(),
                     egui::Align2::CENTER_CENTER,
                     message,
                     egui::FontId::proportional(12.0),
@@ -541,19 +487,56 @@ impl Player {
             }
         }
 
-        let mut toggle = false;
         let mut restart = false;
+        let mut frame_seek = None;
         let (icon, label) = if self.transport.playing() {
             ("pause", "Pause")
         } else {
             ("play", "Play")
         };
+        let next = marks.partition_point(|&ns| ns <= self.transport.position);
         let actions = Rect::from_min_size(
             controls.left_top(),
             egui::vec2((controls.width() * 0.5 - 24.0).max(28.0), controls.height()),
         );
         in_room(ui, actions, |ui| {
             ui.horizontal(|ui| {
+                if !audio && marks.len() > 1 && actions.width() < 140.0 {
+                    let opener = chrome_icon("chevron_down", "Playback actions")
+                        .size(ControlSize::Sm)
+                        .show(ui);
+                    Menu::new(Word::plain("Playback actions"))
+                        .opened_by(&opener, Trigger::Click)
+                        .show(ui, |ui, _| {
+                            restart = MenuItem::new(Word::plain("Restart"))
+                                .enabled(duration > 0)
+                                .show(ui)
+                                .ran;
+                            if MenuItem::new(Word::plain("Loop"))
+                                .check(self.transport.looping)
+                                .enabled(duration > 0)
+                                .show(ui)
+                                .ran
+                            {
+                                self.transport.looping = !self.transport.looping;
+                            }
+                            if MenuItem::new(Word::plain("Previous frame"))
+                                .enabled(duration > 0)
+                                .show(ui)
+                                .ran
+                            {
+                                frame_seek = Some(marks[next.saturating_sub(2)]);
+                            }
+                            if MenuItem::new(Word::plain("Next frame"))
+                                .enabled(duration > 0)
+                                .show(ui)
+                                .ran
+                            {
+                                frame_seek = marks.get(next).or_else(|| marks.last()).copied();
+                            }
+                        });
+                    return;
+                }
                 if actions.width() >= 59.0 {
                     restart = chrome_icon("arrow_left_fixed", "Restart")
                         .size(ControlSize::Sm)
@@ -570,16 +553,35 @@ impl Player {
                 {
                     self.transport.looping = !self.transport.looping;
                 }
-            })
+                if !audio && marks.len() > 1 && actions.width() >= 140.0 {
+                    if chrome_icon("step_back", "Previous frame")
+                        .size(ControlSize::Sm)
+                        .enabled(duration > 0)
+                        .show(ui)
+                        .clicked()
+                    {
+                        frame_seek = Some(marks[next.saturating_sub(2)]);
+                    }
+                    if chrome_icon("step_forward", "Next frame")
+                        .size(ControlSize::Sm)
+                        .enabled(duration > 0)
+                        .show(ui)
+                        .clicked()
+                    {
+                        frame_seek = marks.get(next).copied().or_else(|| marks.last().copied());
+                    }
+                }
+            });
         });
+        let can_play = duration > 0 && (!audio || available);
         let play = Rect::from_center_size(controls.center(), egui::Vec2::splat(32.0));
         ui.painter()
             .circle_filled(play.center(), 16.0, color(colors.state.selected));
         in_room(ui, play, |ui| {
-            toggle = chrome_icon(icon, label)
+            toggle |= chrome_icon(icon, label)
                 .id(ui.scope_id().with("play-pause"))
                 .variant(Variant::PRIMARY)
-                .enabled(available && duration > 0)
+                .enabled(can_play)
                 .show_at(ui, play.shrink(4.0))
                 .clicked();
         });
@@ -588,66 +590,123 @@ impl Player {
             egui::pos2(controls.right() - control_width, controls.top()),
             controls.right_bottom(),
         );
-        in_room(ui, volume, |ui| {
-            ui.horizontal(|ui| {
-                let label = if self.muted { "Unmute" } else { "Mute" };
-                if chrome_icon("track_mute", label)
-                    .id(ui.scope_id().with("mute"))
-                    .size(ControlSize::Sm)
-                    .selected(self.muted)
-                    .enabled(available)
-                    .show(ui)
-                    .clicked()
-                {
-                    self.muted = !self.muted;
-                }
-                if control_width >= 66.0 {
-                    let volume_text = format!("{:.0}%", self.volume * 100.0);
-                    let output = Slider::new(Bind::bound(&mut self.volume), 0.0..=1.0)
-                        .label(Word::plain("Volume"))
-                        .value_text(volume_text)
-                        .short(true)
-                        .sizing(Sizing::FillWidth)
+        if has_audio {
+            in_room(ui, volume, |ui| {
+                ui.horizontal(|ui| {
+                    let label = if self.muted { "Unmute" } else { "Mute" };
+                    if chrome_icon("track_mute", label)
+                        .id(ui.scope_id().with("mute"))
                         .size(ControlSize::Sm)
-                        .enabled(available && !self.muted)
-                        .show(ui);
-                    self.volume_control = Some(output.response.id);
-                } else {
-                    self.volume_control = None;
-                }
-            })
-        });
+                        .selected(self.muted)
+                        .enabled(available)
+                        .show(ui)
+                        .clicked()
+                    {
+                        self.muted = !self.muted;
+                    }
+                    if control_width >= 66.0 {
+                        let volume_text = format!("{:.0}%", self.volume * 100.0);
+                        let output = Slider::new(Bind::bound(&mut self.volume), 0.0..=1.0)
+                            .label(Word::plain("Volume"))
+                            .value_text(volume_text)
+                            .short(true)
+                            .sizing(Sizing::FillWidth)
+                            .size(ControlSize::Sm)
+                            .enabled(available && !self.muted)
+                            .show(ui);
+                        self.volume_control = Some(output.response.id);
+                    } else {
+                        self.volume_control = None;
+                    }
+                })
+            });
+        } else {
+            self.volume_control = None;
+        }
+
         if real {
             let seek = scrub
                 .events
                 .committed()
                 .map(|time| (*time * 1e9) as i64)
                 .or(waveform_seek)
+                .or(frame_seek)
                 .or(restart.then_some(0));
             if let Some(next) = seek {
+                if !audio {
+                    self.transport.pause();
+                }
                 self.transport.seek(next.clamp(0, duration));
+                if !audio {
+                    self.seek = true;
+                    self.error = None;
+                    self.stop_decode();
+                }
             }
             if toggle {
                 if self.transport.playing() {
                     self.transport.pause();
+                    if !audio {
+                        self.stop_decode();
+                        self.last_request = None;
+                    }
                 } else {
+                    if !audio {
+                        self.seek |= self.transport.position >= duration;
+                    }
                     self.transport.play(duration);
+                    ui.ctx().request_repaint();
                 }
             }
-            self.sound
-                .set_volume(if self.muted { 0.0 } else { self.volume });
+            if has_audio {
+                self.sound
+                    .set_volume(if self.muted { 0.0 } else { self.volume });
+            }
             if playing != self.transport.playing() || wrapped || seek.is_some() {
                 self.sound_toggle();
                 ui.ctx().request_repaint();
             }
         }
+
+        if !audio
+            && real
+            && self.pending.is_none()
+            && let Some(&timestamp) = marks.get(
+                marks
+                    .partition_point(|&ns| ns <= self.transport.position)
+                    .saturating_sub(1),
+            )
+            && (self.seek || self.last_request != Some((timestamp, self.quality())))
+            && let Some(session) = self.clip.as_ref().and_then(|clip| clip.session.clone())
+        {
+            let seek = std::mem::take(&mut self.seek);
+            self.last_request = Some((timestamp, self.quality()));
+            let key = self.next_key();
+            let quality = self.quality();
+            self.jobs.submit(key, Priority::VISIBLE, move |cancel| {
+                Update::Frame(
+                    session
+                        .lock()
+                        .map_err(|_| ThumbError::Failed("Video decoder is unavailable".into()))
+                        .and_then(|mut video| video.frame(timestamp, seek, quality, cancel)),
+                )
+            });
+        }
         Some(scrub.response.id)
+    }
+
+    fn quality(&self) -> Quality {
+        if self.transport.playing() {
+            Quality::Playback
+        } else {
+            Quality::Still
+        }
     }
 }
 
-fn audio_timestamp(ns: i64, duration: i64) -> String {
+fn media_timestamp(ns: i64, duration: i64, audio: bool) -> String {
     let seconds = ns.max(0) / 1_000_000_000;
-    if duration >= 3_600_000_000_000 {
+    let mut text = if duration >= 3_600_000_000_000 {
         format!(
             "{:02}:{:02}:{:02}",
             seconds / 3600,
@@ -656,7 +715,12 @@ fn audio_timestamp(ns: i64, duration: i64) -> String {
         )
     } else {
         format!("{:02}:{:02}", seconds / 60, seconds % 60)
+    };
+    if !audio {
+        use std::fmt::Write;
+        let _ = write!(text, ".{:03}", ns.max(0) / 1_000_000 % 1000);
     }
+    text
 }
 
 fn paint_waveform(

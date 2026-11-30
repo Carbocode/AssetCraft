@@ -44,9 +44,9 @@ pub enum Error {
     Io(io::Error),
     Database(sqlx::Error),
     EmptyName,
-    EmptyFolderName,
-    FolderNameExists,
-    FolderMissing,
+    EmptyCategoryName,
+    CategoryNameExists,
+    CategoryMissing,
     InvalidRating,
     InvalidCommentPoint,
     InvalidCommentText,
@@ -69,8 +69,10 @@ impl fmt::Display for Error {
             Self::Io(error) => write!(out, "{error}"),
             Self::Database(error) => write!(out, "{error}"),
             Self::EmptyName => out.write_str("The library name is empty"),
-            Self::EmptyFolderName => out.write_str("Enter a folder name"),
-            Self::FolderNameExists => out.write_str("A folder with that name already exists here"),
+            Self::EmptyCategoryName => out.write_str("Enter a category name"),
+            Self::CategoryNameExists => {
+                out.write_str("A category with that name already exists here")
+            }
             Self::EmptyTagName => out.write_str("Enter a tag name"),
             Self::TagExists => out.write_str("That tag already exists"),
             Self::UnknownTag => out.write_str("Create the tag in the library before assigning it"),
@@ -80,7 +82,7 @@ impl fmt::Display for Error {
             Self::InvalidCommentText => {
                 out.write_str("Enter a comment of 1 to 4096 characters without null characters")
             }
-            Self::FolderMissing => out.write_str("This folder no longer exists"),
+            Self::CategoryMissing => out.write_str("This category no longer exists"),
             Self::UnrecognizedCatalog => out.write_str("This file is not an AssetCraft catalog"),
             Self::UnsupportedSchema(version) => {
                 write!(out, "AssetCraft catalog version {version} is unsupported")
@@ -143,16 +145,16 @@ pub enum AssetView {
     Favorites,
     Untagged,
     Trash,
-    Folder(Uuid),
+    Category(Uuid),
     Tag(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Folder {
+pub struct Category {
     pub id: Uuid,
     pub parent: Option<Uuid>,
     pub name: String,
-    pub appearance: FolderAppearance,
+    pub appearance: CategoryAppearance,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,7 +164,7 @@ pub struct Appearance {
     pub color: Option<String>,
 }
 
-pub type FolderAppearance = Appearance;
+pub type CategoryAppearance = Appearance;
 
 impl Default for Appearance {
     fn default() -> Self {
@@ -184,7 +186,7 @@ pub struct AssetDetails {
     pub rating: u8,
     pub notes: String,
     pub tags: Vec<String>,
-    pub folders: Vec<Uuid>,
+    pub categories: Vec<Uuid>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -208,7 +210,7 @@ pub enum MetadataEdit {
         add: Vec<String>,
         remove: Vec<String>,
     },
-    Folder {
+    Category {
         id: Uuid,
         linked: bool,
     },
@@ -501,13 +503,13 @@ impl Catalog {
 
     /// Reads originals with blocking file I/O. A graphical caller should run this off its UI thread.
     pub async fn add(&mut self, paths: &[PathBuf]) -> Result<Vec<Added>, Error> {
-        self.add_to_folder(paths, None).await
+        self.add_to_category(paths, None).await
     }
 
-    pub async fn add_to_folder(
+    pub async fn add_to_category(
         &mut self,
         paths: &[PathBuf],
-        folder: Option<Uuid>,
+        category: Option<Uuid>,
     ) -> Result<Vec<Added>, Error> {
         enum Candidate {
             Existing(Asset),
@@ -570,14 +572,14 @@ impl Catalog {
                 }
             });
         }
-        if let Some(folder) = folder {
+        if let Some(category) = category {
             for outcome in &outcomes {
                 let asset = match outcome {
                     Added::Imported(asset) | Added::Existing(asset) => asset,
                     Added::Rejected { .. } => continue,
                 };
                 sqlx::query("INSERT INTO folder_asset VALUES (?, ?) ON CONFLICT DO NOTHING")
-                    .bind(folder.as_bytes().as_slice())
+                    .bind(category.as_bytes().as_slice())
                     .bind(asset.id.as_bytes().as_slice())
                     .execute(&mut *transaction)
                     .await?;
@@ -587,11 +589,11 @@ impl Catalog {
         Ok(outcomes)
     }
 
-    pub async fn folders(&mut self) -> Result<Vec<Folder>, Error> {
-        Self::read_folders(&mut self.db).await
+    pub async fn categories(&mut self) -> Result<Vec<Category>, Error> {
+        Self::read_categories(&mut self.db).await
     }
 
-    async fn read_folders(db: &mut SqliteConnection) -> Result<Vec<Folder>, Error> {
+    async fn read_categories(db: &mut SqliteConnection) -> Result<Vec<Category>, Error> {
         let rows =
             sqlx::query("SELECT id, parent_id, name, icon, color FROM folder ORDER BY name, id")
                 .fetch_all(db)
@@ -599,14 +601,14 @@ impl Catalog {
         rows.iter()
             .map(|row| {
                 let parent: Option<Vec<u8>> = row.try_get("parent_id")?;
-                Ok(Folder {
+                Ok(Category {
                     id: read_id(row)?,
                     parent: parent
                         .map(|bytes| Uuid::from_slice(&bytes))
                         .transpose()
-                        .map_err(|_| Error::InvalidRecord("parent folder"))?,
+                        .map_err(|_| Error::InvalidRecord("parent category"))?,
                     name: row.try_get("name")?,
-                    appearance: FolderAppearance {
+                    appearance: CategoryAppearance {
                         icon: row.try_get("icon")?,
                         color: row.try_get("color")?,
                     },
@@ -615,20 +617,24 @@ impl Catalog {
             .collect()
     }
 
-    pub async fn create_folder(&mut self, parent: Option<Uuid>, name: &str) -> Result<Uuid, Error> {
-        self.create_folder_with_appearance(parent, name, &FolderAppearance::default())
-            .await
-    }
-
-    pub async fn create_folder_with_appearance(
+    pub async fn create_category(
         &mut self,
         parent: Option<Uuid>,
         name: &str,
-        appearance: &FolderAppearance,
+    ) -> Result<Uuid, Error> {
+        self.create_category_with_appearance(parent, name, &CategoryAppearance::default())
+            .await
+    }
+
+    pub async fn create_category_with_appearance(
+        &mut self,
+        parent: Option<Uuid>,
+        name: &str,
+        appearance: &CategoryAppearance,
     ) -> Result<Uuid, Error> {
         let name = name.trim();
         if name.is_empty() {
-            return Err(Error::EmptyFolderName);
+            return Err(Error::EmptyCategoryName);
         }
         let id = Uuid::new_v4();
         let result = sqlx::query("INSERT INTO folder (id, parent_id, name, icon, color) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING")
@@ -640,15 +646,15 @@ impl Catalog {
             .execute(&mut self.db)
             .await?;
         if result.rows_affected() == 0 {
-            return Err(Error::FolderNameExists);
+            return Err(Error::CategoryNameExists);
         }
         Ok(id)
     }
 
-    pub async fn set_folder_appearance(
+    pub async fn set_category_appearance(
         &mut self,
         id: Uuid,
-        appearance: &FolderAppearance,
+        appearance: &CategoryAppearance,
     ) -> Result<(), Error> {
         let result = sqlx::query("UPDATE folder SET icon = ?, color = ? WHERE id = ?")
             .bind(&appearance.icon)
@@ -657,18 +663,18 @@ impl Catalog {
             .execute(&mut self.db)
             .await?;
         if result.rows_affected() == 0 {
-            return Err(Error::FolderMissing);
+            return Err(Error::CategoryMissing);
         }
         Ok(())
     }
 
-    pub async fn delete_folder(&mut self, id: Uuid) -> Result<(), Error> {
+    pub async fn delete_category(&mut self, id: Uuid) -> Result<(), Error> {
         let result = sqlx::query("DELETE FROM folder WHERE id = ?")
             .bind(id.as_bytes().as_slice())
             .execute(&mut self.db)
             .await?;
         if result.rows_affected() == 0 {
-            return Err(Error::FolderMissing);
+            return Err(Error::CategoryMissing);
         }
         Ok(())
     }
@@ -719,26 +725,26 @@ impl Catalog {
         view: AssetView,
         needle: &str,
         tag: Option<&str>,
-        include_subfolders: bool,
+        include_subcategories: bool,
     ) -> Result<Vec<(Asset, AssetState)>, Error> {
-        Self::read_filtered(&mut self.db, view, needle, tag, include_subfolders).await
+        Self::read_filtered(&mut self.db, view, needle, tag, include_subcategories).await
     }
 
-    /// Read search results, folders and their memberships from one catalog snapshot.
+    /// Read search results, categories and their memberships from one catalog snapshot.
     pub async fn browse_snapshot(
         &mut self,
         view: AssetView,
         needle: &str,
         tag: Option<&str>,
-        include_subfolders: bool,
-    ) -> Result<(Vec<(Asset, AssetState)>, Vec<Folder>, Organization), Error> {
+        include_subcategories: bool,
+    ) -> Result<(Vec<(Asset, AssetState)>, Vec<Category>, Organization), Error> {
         let mut snapshot = self.db.begin().await?;
         let rows =
-            Self::read_filtered(&mut snapshot, view, needle, tag, include_subfolders).await?;
-        let folders = Self::read_folders(&mut snapshot).await?;
+            Self::read_filtered(&mut snapshot, view, needle, tag, include_subcategories).await?;
+        let categories = Self::read_categories(&mut snapshot).await?;
         let organization = Self::read_organization(&mut snapshot).await?;
         snapshot.commit().await?;
-        Ok((rows, folders, organization))
+        Ok((rows, categories, organization))
     }
 
     async fn read_filtered(
@@ -746,7 +752,7 @@ impl Catalog {
         view: AssetView,
         needle: &str,
         tag: Option<&str>,
-        include_subfolders: bool,
+        include_subcategories: bool,
     ) -> Result<Vec<(Asset, AssetState)>, Error> {
         let mut query = sqlx::QueryBuilder::new(
             "SELECT asset.*, COALESCE(favorite, 0) AS favorite, COALESCE(trashed, 0) AS trashed
@@ -775,9 +781,9 @@ impl Catalog {
                     " AND NOT EXISTS (SELECT 1 FROM asset_tag WHERE asset_tag.asset_id = asset.id)",
                 );
             }
-            AssetView::Folder(id) => {
+            AssetView::Category(id) => {
                 query.push(" AND EXISTS (SELECT 1 FROM folder_asset WHERE folder_asset.asset_id = asset.id AND ");
-                if include_subfolders {
+                if include_subcategories {
                     query.push("folder_id IN (WITH RECURSIVE descendants(id) AS (SELECT ")
                         .push_bind(id.as_bytes().to_vec())
                         .push(" UNION SELECT folder.id FROM folder JOIN descendants ON folder.parent_id = descendants.id) SELECT id FROM descendants))");
@@ -885,21 +891,25 @@ impl Catalog {
                 .tags
                 .push(tag);
         }
-        let folders = sqlx::query("SELECT f.asset_id AS id, folder_id, COALESCE(s.trashed, 0) AS trashed FROM folder_asset f
+        let categories = sqlx::query("SELECT f.asset_id AS id, folder_id, COALESCE(s.trashed, 0) AS trashed FROM folder_asset f
             LEFT JOIN asset_state s ON s.asset_id = f.asset_id")
             .fetch_all(&mut *db).await?;
-        for row in folders {
+        for row in categories {
             let bytes: Vec<u8> = row.try_get("folder_id")?;
-            let folder = Uuid::from_slice(&bytes).map_err(|_| Error::InvalidRecord("folder ID"))?;
+            let category =
+                Uuid::from_slice(&bytes).map_err(|_| Error::InvalidRecord("category ID"))?;
             if !row.try_get::<bool, _>("trashed")? {
-                *result.counts.entry(AssetView::Folder(folder)).or_default() += 1;
+                *result
+                    .counts
+                    .entry(AssetView::Category(category))
+                    .or_default() += 1;
             }
             result
                 .assets
                 .entry(read_id(&row)?)
                 .or_default()
-                .folders
-                .push(folder);
+                .categories
+                .push(category);
         }
         Ok(result)
     }
@@ -964,14 +974,17 @@ impl Catalog {
                             .await?;
                     }
                 }
-                MetadataEdit::Folder { id: folder, linked } => {
+                MetadataEdit::Category {
+                    id: category,
+                    linked,
+                } => {
                     let sql = if *linked {
                         "INSERT INTO folder_asset VALUES (?, ?) ON CONFLICT DO NOTHING"
                     } else {
                         "DELETE FROM folder_asset WHERE folder_id = ? AND asset_id = ?"
                     };
                     sqlx::query(sql)
-                        .bind(folder.as_bytes().as_slice())
+                        .bind(category.as_bytes().as_slice())
                         .bind(id)
                         .execute(&mut *transaction)
                         .await?;

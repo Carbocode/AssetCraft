@@ -917,7 +917,7 @@ fn migrating_version_eight_preserves_asset_associations_and_delete_cascades() {
     let original = fixture.0.join("legacy.png");
     fixture.write("legacy.png", PNG);
     let asset = Uuid::new_v4();
-    let folder = Uuid::new_v4();
+    let category = Uuid::new_v4();
     block_on(async {
         let options = SqliteConnectOptions::new()
             .filename(&baseline)
@@ -930,7 +930,7 @@ fn migrating_version_eight_preserves_asset_associations_and_delete_cascades() {
         ] {
             sqlx::raw_sql(schema).execute(&mut db).await.unwrap();
         }
-        sqlx::query("INSERT INTO library VALUES (1, ?, 'Legacy catalog', 0, 'folder', NULL)")
+        sqlx::query("INSERT INTO library VALUES (1, ?, 'Legacy catalog', 0, 'category', NULL)")
             .bind(Uuid::new_v4().as_bytes().as_slice())
             .execute(&mut db)
             .await
@@ -943,12 +943,12 @@ fn migrating_version_eight_preserves_asset_associations_and_delete_cascades() {
             .await
             .unwrap();
         sqlx::query("INSERT INTO folder (id, name) VALUES (?, 'Textures')")
-            .bind(folder.as_bytes().as_slice())
+            .bind(category.as_bytes().as_slice())
             .execute(&mut db)
             .await
             .unwrap();
         sqlx::query("INSERT INTO folder_asset VALUES (?, ?)")
-            .bind(folder.as_bytes().as_slice())
+            .bind(category.as_bytes().as_slice())
             .bind(asset.as_bytes().as_slice())
             .execute(&mut db)
             .await
@@ -978,7 +978,7 @@ fn migrating_version_eight_preserves_asset_associations_and_delete_cascades() {
         let mut catalog = Catalog::open(&upgraded).await.unwrap();
         let organization = catalog.organization().await.unwrap();
         let details = &organization.assets[&asset];
-        assert_eq!(details.folders, [folder]);
+        assert_eq!(details.categories, [category]);
         assert_eq!(details.tags, ["Approved"]);
         assert_eq!(details.rating, 4);
         assert_eq!(details.notes, "Keep this");
@@ -1246,7 +1246,7 @@ fn an_invalid_catalog_directory_leaves_no_destination_file() {
 }
 
 #[test]
-fn catalog_preserves_assets_and_persists_nested_folders() {
+fn catalog_preserves_assets_and_persists_nested_categories() {
     use assetcraft::{Added, AssetView, Error};
 
     let fixture = Fixture::new();
@@ -1265,28 +1265,28 @@ fn catalog_preserves_assets_and_persists_nested_folders() {
         assert_eq!(assets[0].id.to_string(), old_id);
         let id = assets[0].id;
 
-        let root = catalog.create_folder(None, "Concepts").await.unwrap();
+        let root = catalog.create_category(None, "Concepts").await.unwrap();
         let child = catalog
-            .create_folder(Some(root), "References")
+            .create_category(Some(root), "References")
             .await
             .unwrap();
         assert!(matches!(
-            catalog.create_folder(Some(root), " References ").await,
-            Err(Error::FolderNameExists)
+            catalog.create_category(Some(root), " References ").await,
+            Err(Error::CategoryNameExists)
         ));
         assert!(matches!(
-            catalog.create_folder(None, "Concepts").await,
-            Err(Error::FolderNameExists)
+            catalog.create_category(None, "Concepts").await,
+            Err(Error::CategoryNameExists)
         ));
         assert!(
             catalog
-                .create_folder(Some(Uuid::new_v4()), "Orphan")
+                .create_category(Some(Uuid::new_v4()), "Orphan")
                 .await
                 .is_err()
         );
         let new = fixture.0.join("new.png");
         let outcomes = catalog
-            .add_to_folder(&[original.clone(), new], Some(child))
+            .add_to_category(&[original.clone(), new], Some(child))
             .await
             .unwrap();
         assert!(matches!(&outcomes[0], Added::Existing(asset) if asset.id == id));
@@ -1296,19 +1296,19 @@ fn catalog_preserves_assets_and_persists_nested_folders() {
         catalog.close().await.unwrap();
 
         let mut reopened = Catalog::open(&db).await.unwrap();
-        let folders = reopened.folders().await.unwrap();
-        assert_eq!(folders.len(), 2);
+        let categories = reopened.categories().await.unwrap();
+        assert_eq!(categories.len(), 2);
         assert_eq!(
-            folders
+            categories
                 .iter()
-                .find(|folder| folder.id == child)
+                .find(|category| category.id == child)
                 .unwrap()
                 .parent,
             Some(root)
         );
         assert_eq!(
             reopened
-                .find_in(AssetView::Folder(child), "")
+                .find_in(AssetView::Category(child), "")
                 .await
                 .unwrap()
                 .len(),
@@ -1350,7 +1350,7 @@ fn catalog_preserves_assets_and_persists_nested_folders() {
             2
         );
         let linked = reopened
-            .find_in(AssetView::Folder(child), "existing")
+            .find_in(AssetView::Category(child), "existing")
             .await
             .unwrap();
         assert_eq!(linked[0].0.path, original);
@@ -1360,8 +1360,8 @@ fn catalog_preserves_assets_and_persists_nested_folders() {
 }
 
 #[test]
-fn folder_appearance_survives_reopen() {
-    use assetcraft::FolderAppearance;
+fn category_appearance_survives_reopen() {
+    use assetcraft::CategoryAppearance;
 
     let fixture = Fixture::new();
     fixture.create();
@@ -1369,40 +1369,46 @@ fn folder_appearance_survives_reopen() {
     block_on(async {
         let mut catalog = Catalog::open(&db).await.unwrap();
         let parent = catalog
-            .create_folder(None, "Existing folder")
+            .create_category(None, "Existing category")
             .await
             .unwrap();
         catalog.close().await.unwrap();
 
         let mut catalog = Catalog::open(&db).await.unwrap();
-        let initial = catalog.folders().await.unwrap();
+        let initial = catalog.categories().await.unwrap();
         assert_eq!(initial[0].id, parent);
-        assert_eq!(initial[0].appearance, FolderAppearance::default());
+        assert_eq!(initial[0].appearance, CategoryAppearance::default());
 
-        let blue_star = FolderAppearance {
+        let blue_star = CategoryAppearance {
             icon: "star".to_owned(),
             color: Some("blue".to_owned()),
         };
         let child = catalog
-            .create_folder_with_appearance(Some(parent), "Child", &blue_star)
+            .create_category_with_appearance(Some(parent), "Child", &blue_star)
             .await
             .unwrap();
-        let image = FolderAppearance {
+        let image = CategoryAppearance {
             icon: "image".to_owned(),
             color: None,
         };
-        catalog.set_folder_appearance(parent, &image).await.unwrap();
+        catalog
+            .set_category_appearance(parent, &image)
+            .await
+            .unwrap();
         catalog.close().await.unwrap();
 
         let mut catalog = Catalog::open(&db).await.unwrap();
-        let folders = catalog.folders().await.unwrap();
-        let child = folders.iter().find(|folder| folder.id == child).unwrap();
+        let categories = catalog.categories().await.unwrap();
+        let child = categories
+            .iter()
+            .find(|category| category.id == child)
+            .unwrap();
         assert_eq!(child.parent, Some(parent));
         assert_eq!(child.appearance, blue_star);
         assert_eq!(
-            folders
+            categories
                 .iter()
-                .find(|folder| folder.id == parent)
+                .find(|category| category.id == parent)
                 .unwrap()
                 .appearance,
             image
@@ -1452,7 +1458,7 @@ fn library_appearance_survives_reopen() {
 }
 
 #[test]
-fn organization_survives_reopen_and_folder_deletion_preserves_assets() {
+fn organization_survives_reopen_and_category_deletion_preserves_assets() {
     use assetcraft::{AssetView, MetadataEdit};
 
     let fixture = Fixture::new();
@@ -1462,14 +1468,14 @@ fn organization_survives_reopen_and_folder_deletion_preserves_assets() {
     let path = fixture.0.join(CATALOG);
     block_on(async {
         let mut catalog = Catalog::open(&path).await.unwrap();
-        let first = catalog.create_folder(None, "References").await.unwrap();
+        let first = catalog.create_category(None, "References").await.unwrap();
         let child = catalog
-            .create_folder(Some(first), "Materials")
+            .create_category(Some(first), "Materials")
             .await
             .unwrap();
-        let second = catalog.create_folder(None, "Collection").await.unwrap();
+        let second = catalog.create_category(None, "Collection").await.unwrap();
         catalog
-            .add_to_folder(
+            .add_to_category(
                 &[fixture.0.join("one.png"), fixture.0.join("two.png")],
                 Some(child),
             )
@@ -1498,7 +1504,7 @@ fn organization_survives_reopen_and_folder_deletion_preserves_assets() {
         catalog
             .edit_metadata(
                 &ids,
-                &MetadataEdit::Folder {
+                &MetadataEdit::Category {
                     id: second,
                     linked: true,
                 },
@@ -1540,14 +1546,14 @@ fn organization_survives_reopen_and_folder_deletion_preserves_assets() {
         assert_eq!(organization.counts[&AssetView::All], 1);
         assert_eq!(organization.counts[&AssetView::Trash], 1);
         assert_eq!(organization.counts[&AssetView::Untagged], 0);
-        assert_eq!(organization.counts[&AssetView::Folder(child)], 1);
-        assert_eq!(organization.counts[&AssetView::Folder(second)], 1);
+        assert_eq!(organization.counts[&AssetView::Category(child)], 1);
+        assert_eq!(organization.counts[&AssetView::Category(second)], 1);
         assert_eq!(organization.tags["Color study"], 1);
         assert_eq!(organization.tags["Unused"], 0);
         assert!(!organization.tags.contains_key("Uncreated tag"));
         assert_eq!(
             catalog
-                .find_filtered(AssetView::Folder(first), "", Some("Color study"), true)
+                .find_filtered(AssetView::Category(first), "", Some("Color study"), true)
                 .await
                 .unwrap()
                 .iter()
@@ -1557,13 +1563,13 @@ fn organization_survives_reopen_and_folder_deletion_preserves_assets() {
         );
         assert!(
             catalog
-                .find_filtered(AssetView::Folder(first), "", Some("Color study"), false)
+                .find_filtered(AssetView::Category(first), "", Some("Color study"), false)
                 .await
                 .unwrap()
                 .is_empty()
         );
         let first_asset = &organization.assets[&ids[0]];
-        assert_eq!(first_asset.folders.len(), 2);
+        assert_eq!(first_asset.categories.len(), 2);
         assert_eq!(first_asset.rating, 4);
         assert_eq!(first_asset.notes, "A note\non two lines");
         assert_eq!(catalog.find("study").await.unwrap(), assets[..1]);
@@ -1576,21 +1582,21 @@ fn organization_survives_reopen_and_folder_deletion_preserves_assets() {
             1
         );
 
-        catalog.delete_folder(first).await.unwrap();
+        catalog.delete_category(first).await.unwrap();
         catalog.set_trashed(ids[1], false).await.unwrap();
         assert_eq!(
             catalog
-                .folders()
+                .categories()
                 .await
                 .unwrap()
                 .iter()
-                .map(|folder| folder.id)
+                .map(|category| category.id)
                 .collect::<Vec<_>>(),
             [second]
         );
         assert_eq!(
             catalog
-                .find_in(AssetView::Folder(second), "")
+                .find_in(AssetView::Category(second), "")
                 .await
                 .unwrap()
                 .len(),

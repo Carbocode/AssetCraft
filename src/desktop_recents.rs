@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-const LIMIT: usize = 12;
+const LIMIT: usize = 256;
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecentLibrary {
@@ -92,6 +92,19 @@ impl Settings for DesktopSettings {
 pub fn load() -> Vec<RecentLibrary> {
     let (store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
     store.get().resolved_recents()
+}
+
+pub fn forget(path: &Path) -> Result<Vec<RecentLibrary>, SettingsError> {
+    let path = std::path::absolute(path)?;
+    let (mut store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    store.update(|settings| {
+        settings
+            .recent_libraries
+            .retain(|entry| entry.path() != path);
+        settings.recent_appearances.remove(&path_key(&path));
+    });
+    store.flush()?;
+    Ok(store.get().resolved_recents())
 }
 
 pub fn remember(path: &Path, library: &Library) -> Result<Vec<RecentLibrary>, SettingsError> {
