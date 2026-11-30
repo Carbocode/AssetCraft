@@ -2436,6 +2436,7 @@ impl Desktop {
         if Button::new(Word::plain(label))
             .size(ControlSize::Sm)
             .sizing(Sizing::FillWidth)
+            .enabled(self.idle())
             .show(ui)
             .clicked()
         {
@@ -3350,6 +3351,9 @@ impl Desktop {
     }
 
     fn choose_library(&mut self, path: PathBuf) {
+        if !self.idle() {
+            return;
+        }
         if self
             .library
             .as_ref()
