@@ -89,15 +89,16 @@ impl SceneViewer {
         self.key
     }
 
-    pub fn open(&mut self, asset: &Asset, catalog: PathBuf) {
+    pub fn open(&mut self, path: PathBuf, format: Format, catalog: Option<PathBuf>) {
         self.close();
         let key = self.job_key();
         self.model_job = Some(key);
-        let path = asset.path.clone();
-        let format = asset.format;
         self.jobs.submit(key, Priority::VISIBLE, move |cancel| {
             let scene = Scene::open(&path, format, cancel).map(Arc::new);
-            let sources = if scene.is_ok() && !cancel.is_cancelled() {
+            let sources = if scene.is_ok()
+                && !cancel.is_cancelled()
+                && let Some(catalog) = catalog
+            {
                 futures_executor::block_on(async {
                     let mut catalog = Catalog::open(&catalog).await?;
                     let mut sources = catalog.find("").await?;

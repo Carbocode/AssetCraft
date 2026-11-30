@@ -5,6 +5,8 @@ mod desktop_audio;
 mod desktop_comments;
 mod desktop_documents;
 mod desktop_extra;
+mod desktop_file_browser;
+mod desktop_files;
 mod desktop_models;
 #[cfg(target_os = "linux")]
 mod desktop_movie_audio;
@@ -20,7 +22,7 @@ mod desktop_video;
 mod desktop_viewer;
 
 use assetcraft::{
-    Added, Appearance, Asset, AssetState, AssetView, Catalog, Error, Folder, Format, Library,
+    Added, Appearance, Asset, AssetState, AssetView, Catalog, Category, Error, Format, Library,
     MetadataEdit, Organization,
 };
 use craft::behavior::{
@@ -36,7 +38,7 @@ use craft::i18n::Word;
 use craft::theme::ControlSize;
 use craft::theme::variant::{Tone, Variant};
 use craft::theme::{LabelColor, ModeChoice, ThemeId, TypeRole};
-use craft::ui::buttons::{Button, IconButton};
+use craft::ui::buttons::{Button, IconButton, PopupMark};
 use craft::ui::choice::{Checkbox, Rating, Segmented, Switch};
 use craft::ui::contract::{
     ActivateOn, Bind, CollectionEvent, ColumnSpec, DropAt, DropKind, DropPlace, Entry, Pad,
@@ -47,23 +49,21 @@ use craft::ui::dialog::{Dialog, DialogHost};
 use craft::ui::display::{Divider, Elide, Icon, Picture, Shade, Text};
 use craft::ui::layout_components::{Row as ControlRow, Stack};
 use craft::ui::list::{
-    List, ListRow, ListWords, OpenSet, ThumbAspect, TreeLeaves, label_color_label,
+    List, ListRow, ListWords, OpenSet, ThumbAspect, ThumbSize, TreeLeaves, label_color_label,
 };
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::notices::Notice;
 use craft::ui::popover::DropVeil;
 use craft::ui::primitives::{ContentPainterCx, IconSpec, TextRun};
-use craft::ui::runtime::access::{Politeness, announce};
+use craft::ui::runtime::access::{Politeness, PopupKind, announce};
 use craft::ui::runtime::drag::{self, OsFiles};
 use craft::ui::runtime::env::{Env, RootEnv, WindowKey};
 use craft::ui::runtime::focus::FocusRequest;
 use craft::ui::runtime::frame::FrameInput;
-use craft::ui::sections::{DialogRole, FooterButton};
+use craft::ui::sections::{DialogRole, FooterButton, Section};
 use craft::ui::shell::app::{AppSpec, ShellApp, run};
 use craft::ui::shell::embed::CloseDecision;
-use craft::ui::shell::{
-    AppShell, RecentSort, RecentView, ShellRegion, StartAction, StartLayout, StartScreen, TitleBar,
-};
+use craft::ui::shell::{AppShell, ShellRegion, TitleBar};
 use craft::ui::style::{DataColor, GlyphRole, Ink, StyleCx, UiTokens};
 use craft::ui::table::Table;
 use craft::ui::text::TextField;
@@ -76,8 +76,10 @@ use craft::window::policy::{
     Backend, Frame as WindowFrame, Os, Runtime, TitleBarPref, WindowKind, decide, decide_for,
 };
 use desktop_comments::{CommentChange, CommentEdit};
+use desktop_file_browser::FileBrowser;
+use desktop_files::{Directory, Edit as FileEdit};
 use desktop_recents::RecentLibrary;
-use desktop_thumbnails::{PreviewSurface, Previews};
+use desktop_thumbnails::{PreviewSurface, Previews, paint_file_icon};
 use desktop_viewer::{Viewer, ViewerAction};
 use futures_executor::block_on;
 use std::borrow::Cow;
@@ -98,16 +100,22 @@ enum Pick {
 }
 
 enum Operation {
+    ReadDirectory(PathBuf, Option<usize>),
+    MoveInto(Vec<PathBuf>, PathBuf, PathBuf),
+    OpenFile(PathBuf),
+    InspectFile(PathBuf, usize),
+    EditDisk(PathBuf, FileEdit),
     Open(PathBuf),
     Create(PathBuf, LibraryDraft),
     Add(PathBuf, Vec<PathBuf>, Browse),
     Find(PathBuf, Browse),
-    CreateFolder(PathBuf, Folder),
-    SetFolderAppearance(PathBuf, Uuid, Appearance),
+    CreateCategory(PathBuf, Category),
+    SetCategoryAppearance(PathBuf, Uuid, Appearance),
     SetLibraryAppearance(PathBuf, Appearance),
+    ForgetLibrary(PathBuf),
     Edit(PathBuf, Uuid, AssetEdit, Browse),
     Metadata(PathBuf, Vec<Uuid>, MetadataEdit, Browse),
-    DeleteFolder(PathBuf, Uuid, Browse),
+    DeleteCategory(PathBuf, Uuid, Browse),
     CreateTag(PathBuf, String),
     SaveNote(PathBuf, Uuid, String),
     EditComment(PathBuf, Uuid, CommentEdit),
@@ -163,13 +171,13 @@ struct Browse {
     filters: Filters,
     order: AssetOrder,
     shuffle: Uuid,
-    hide_subfolders: bool,
+    hide_subcategories: bool,
 }
 
 impl Browse {
-    fn folder(&self) -> Option<Uuid> {
+    fn category(&self) -> Option<Uuid> {
         match self.view {
-            AssetView::Folder(id) => Some(id),
+            AssetView::Category(id) => Some(id),
             _ => None,
         }
     }
@@ -183,15 +191,17 @@ struct LibraryDraft {
 
 struct DraggedAssets(Vec<Uuid>);
 
-struct FolderDraft {
-    folder: Folder,
+struct DraggedFiles(Vec<PathBuf>);
+
+struct CategoryDraft {
+    category: Category,
     focus: bool,
 }
 
-const FOLDER_NAME: ColumnKey = ColumnKey::new("folder-name");
-const DRAFT_FOLDER: Uuid = Uuid::nil();
+const CATEGORY_NAME: ColumnKey = ColumnKey::new("category-name");
+const DRAFT_CATEGORY: Uuid = Uuid::nil();
 const APPEARANCE_ICONS: &[(&str, &str)] = &[
-    ("folder", "Folder"),
+    ("folder", "Category"),
     ("image", "Image"),
     ("star", "Star"),
     ("bookmark", "Bookmark"),
@@ -262,6 +272,84 @@ fn appearance_menu(ui: &mut Ui, current: &Appearance) -> Option<Appearance> {
     (appearance != *current).then_some(appearance)
 }
 
+fn library_dropdown(
+    ui: &mut Ui,
+    appearance: Option<&Appearance>,
+    idle: bool,
+) -> Option<LibraryMenuAction> {
+    let icon = appearance.map_or_else(
+        || IconSpec::svg(IconId::new("folder_open")),
+        appearance_icon,
+    );
+    let label = if appearance.is_some() {
+        "Library actions"
+    } else {
+        "Open or create a library"
+    };
+    let opener = chrome_icon_with(icon, label)
+        .enabled(idle)
+        .popup(PopupKind::Menu)
+        .popup_mark(PopupMark::Menu)
+        .show(ui);
+    let mut action = None;
+    let _ = Menu::new(Word::plain("Library"))
+        .opened_by(&opener, Trigger::Click)
+        .show(ui, |ui, _| {
+            let Some(appearance) = appearance else {
+                if MenuItem::new(Word::plain("Create library…"))
+                    .icon(IconSpec::svg(IconId::new("plus")))
+                    .show(ui)
+                    .ran
+                {
+                    action = Some(LibraryMenuAction::Create);
+                }
+                if MenuItem::new(Word::plain("Open library…"))
+                    .icon(IconSpec::svg(IconId::new("folder_open")))
+                    .show(ui)
+                    .ran
+                {
+                    action = Some(LibraryMenuAction::Open);
+                }
+                return;
+            };
+            if MenuItem::new(Word::plain("File Browser"))
+                .icon(IconSpec::svg(IconId::new("home")))
+                .show(ui)
+                .ran
+            {
+                action = Some(LibraryMenuAction::FileBrowser);
+            }
+            Divider::horizontal().show(ui);
+            if MenuItem::new(Word::plain("Create library…"))
+                .icon(IconSpec::svg(IconId::new("plus")))
+                .show(ui)
+                .ran
+            {
+                action = Some(LibraryMenuAction::Create);
+            }
+            if MenuItem::new(Word::plain("Open library…"))
+                .icon(IconSpec::svg(IconId::new("folder_open")))
+                .show(ui)
+                .ran
+            {
+                action = Some(LibraryMenuAction::Open);
+            }
+            Menu::submenu_row(ui, Word::plain("Edit"), |ui, _| {
+                if let Some(appearance) = appearance_menu(ui, appearance) {
+                    action = Some(LibraryMenuAction::SetAppearance(appearance));
+                }
+            });
+            if MenuItem::new(Word::plain("Manage tags…"))
+                .icon(IconSpec::svg(IconId::new("bookmark")))
+                .show(ui)
+                .ran
+            {
+                action = Some(LibraryMenuAction::ManageTags);
+            }
+        });
+    action
+}
+
 const NAVIGATION_ITEMS: [(Option<AssetView>, &str, &str); 7] = [
     (Some(AssetView::All), "All assets", "layout_grid"),
     (Some(AssetView::Random), "Random", "refresh"),
@@ -272,27 +360,31 @@ const NAVIGATION_ITEMS: [(Option<AssetView>, &str, &str); 7] = [
     (Some(AssetView::Trash), "Trash", "trash"),
 ];
 
-struct FolderTree<'a> {
-    rows: Vec<(&'a Folder, usize)>,
-    children: HashMap<Option<Uuid>, Vec<&'a Folder>>,
+struct CategoryTree<'a> {
+    rows: Vec<(&'a Category, usize)>,
+    children: HashMap<Option<Uuid>, Vec<&'a Category>>,
     open: &'a OpenSet<Uuid>,
 }
 
-impl<'a> FolderTree<'a> {
-    fn new(folders: &'a [Folder], draft: Option<&'a Folder>, open: &'a OpenSet<Uuid>) -> Self {
+impl<'a> CategoryTree<'a> {
+    fn new(
+        categories: &'a [Category],
+        draft: Option<&'a Category>,
+        open: &'a OpenSet<Uuid>,
+    ) -> Self {
         let mut children: HashMap<_, Vec<_>> = HashMap::new();
-        for folder in folders.iter().chain(draft) {
-            children.entry(folder.parent).or_default().push(folder);
+        for category in categories.iter().chain(draft) {
+            children.entry(category.parent).or_default().push(category);
         }
         let mut rows = Vec::new();
         let mut pending = Vec::new();
         if let Some(roots) = children.get(&None) {
-            pending.extend(roots.iter().rev().map(|&folder| (folder, 0)));
+            pending.extend(roots.iter().rev().map(|&category| (category, 0)));
         }
-        while let Some((folder, depth)) = pending.pop() {
-            rows.push((folder, depth));
-            if open.is_open(&folder.id)
-                && let Some(branch) = children.get(&Some(folder.id))
+        while let Some((category, depth)) = pending.pop() {
+            rows.push((category, depth));
+            if open.is_open(&category.id)
+                && let Some(branch) = children.get(&Some(category.id))
             {
                 pending.extend(branch.iter().rev().map(|&child| (child, depth + 1)));
             }
@@ -305,7 +397,7 @@ impl<'a> FolderTree<'a> {
     }
 }
 
-impl DisplayOrder<Uuid> for FolderTree<'_> {
+impl DisplayOrder<Uuid> for CategoryTree<'_> {
     fn len(&self) -> usize {
         self.rows.len()
     }
@@ -313,7 +405,9 @@ impl DisplayOrder<Uuid> for FolderTree<'_> {
         self.rows[at].0.id
     }
     fn index_of(&self, key: &Uuid) -> Option<usize> {
-        self.rows.iter().position(|(folder, _)| folder.id == *key)
+        self.rows
+            .iter()
+            .position(|(category, _)| category.id == *key)
     }
     fn text(&self, at: usize) -> Option<Cow<'_, str>> {
         Some(Cow::Borrowed(&self.rows[at].0.name))
@@ -329,7 +423,7 @@ impl DisplayOrder<Uuid> for FolderTree<'_> {
     }
 }
 
-impl ItemSource<Uuid> for FolderTree<'_> {}
+impl ItemSource<Uuid> for CategoryTree<'_> {}
 
 struct Row {
     asset: Asset,
@@ -346,15 +440,15 @@ struct FileInfo {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum GridEntry {
-    Asset { id: Uuid, folder: Option<Uuid> },
-    Folder(Uuid),
+    Asset { id: Uuid, category: Option<Uuid> },
+    Category(Uuid),
 }
 
 impl GridEntry {
     fn asset(self) -> Option<Uuid> {
         match self {
             Self::Asset { id, .. } => Some(id),
-            Self::Folder(_) => None,
+            Self::Category(_) => None,
         }
     }
 }
@@ -381,22 +475,22 @@ impl AssetGrid {
     fn prepare(
         rows: &[Row],
         browse: &Browse,
-        folders: &[Folder],
+        categories: &[Category],
         organization: &Organization,
         collapsed: &HashSet<Uuid>,
     ) -> Self {
-        let parent = browse.folder();
+        let parent = browse.category();
         let sections = parent
-            .filter(|_| !browse.hide_subfolders)
+            .filter(|_| !browse.hide_subcategories)
             .map_or_else(Vec::new, |parent| {
-                folder_sections(folders, parent, collapsed)
+                category_sections(categories, parent, collapsed)
             });
         let (entries, groups) = if sections.is_empty() {
             let entries = rows
                 .iter()
                 .map(|row| GridEntry::Asset {
                     id: row.asset.id,
-                    folder: parent,
+                    category: parent,
                 })
                 .collect::<Vec<_>>();
             (entries, Vec::new())
@@ -404,37 +498,40 @@ impl AssetGrid {
             let indices: HashMap<_, _> = sections
                 .iter()
                 .enumerate()
-                .filter(|(_, (folder, _))| !collapsed.contains(&folder.id))
-                .map(|(at, (folder, _))| (folder.id, at + 1))
+                .filter(|(_, (category, _))| !collapsed.contains(&category.id))
+                .map(|(at, (category, _))| (category.id, at + 1))
                 .chain(parent.map(|id| (id, 0)))
                 .collect();
             let mut entries = vec![Vec::new(); sections.len() + 1];
             for row in rows {
                 let id = row.asset.id;
                 if let Some(details) = organization.assets.get(&id) {
-                    for folder in &details.folders {
-                        if let Some(&at) = indices.get(folder) {
+                    for category in &details.categories {
+                        if let Some(&at) = indices.get(category) {
                             entries[at].push(GridEntry::Asset {
                                 id,
-                                folder: Some(*folder),
+                                category: Some(*category),
                             });
                         }
                     }
                 } else {
-                    entries[0].push(GridEntry::Asset { id, folder: parent });
+                    entries[0].push(GridEntry::Asset {
+                        id,
+                        category: parent,
+                    });
                 }
             }
             let mut groups = Vec::with_capacity(sections.len());
             let mut start = entries[0].len();
-            for ((folder, depth), members) in sections.into_iter().zip(&entries[1..]) {
+            for ((category, depth), members) in sections.into_iter().zip(&entries[1..]) {
                 groups.push(
                     TileGroup::new(
-                        GridEntry::Folder(folder.id),
+                        GridEntry::Category(category.id),
                         start,
                         members.len(),
-                        &folder.name,
+                        &category.name,
                     )
-                    .open(!collapsed.contains(&folder.id))
+                    .open(!collapsed.contains(&category.id))
                     .depth(depth)
                     .icon(IconId::new("folder")),
                 );
@@ -496,15 +593,15 @@ impl AssetGrid {
     }
 }
 
-fn folder_sections<'a>(
-    folders: &'a [Folder],
+fn category_sections<'a>(
+    categories: &'a [Category],
     parent: Uuid,
     collapsed: &HashSet<Uuid>,
-) -> Vec<(&'a Folder, usize)> {
-    let mut children: HashMap<Uuid, Vec<&Folder>> = HashMap::new();
-    for folder in folders {
-        if let Some(above) = folder.parent {
-            children.entry(above).or_default().push(folder);
+) -> Vec<(&'a Category, usize)> {
+    let mut children: HashMap<Uuid, Vec<&Category>> = HashMap::new();
+    for category in categories {
+        if let Some(above) = category.parent {
+            children.entry(above).or_default().push(category);
         }
     }
     let mut pending: Vec<_> = children
@@ -512,16 +609,16 @@ fn folder_sections<'a>(
         .into_iter()
         .flatten()
         .rev()
-        .map(|folder| (folder, 0))
+        .map(|category| (category, 0))
         .collect();
     let mut sections = Vec::new();
-    while let Some((folder, depth)) = pending.pop() {
-        if !collapsed.contains(&folder.id)
-            && let Some(branch) = children.remove(&folder.id)
+    while let Some((category, depth)) = pending.pop() {
+        if !collapsed.contains(&category.id)
+            && let Some(branch) = children.remove(&category.id)
         {
             pending.extend(branch.into_iter().rev().map(|child| (child, depth + 1)));
         }
-        sections.push((folder, depth));
+        sections.push((category, depth));
     }
     sections
 }
@@ -574,6 +671,7 @@ enum DisplayMode {
     #[default]
     Grid,
     Justified,
+    List,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -582,30 +680,55 @@ enum Sidebar {
     Inspector,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum SidebarSelection {
+    #[default]
+    None,
+    Location(PathBuf),
+    View(AssetView),
+    Library(PathBuf),
+}
+
+enum LibraryMenuAction {
+    FileBrowser,
+    Create,
+    Open,
+    SetAppearance(Appearance),
+    ManageTags,
+}
+
 struct OpenLibrary {
     path: PathBuf,
     library: Library,
 }
 
 enum Update {
+    DirectoryRead(Directory, Option<usize>),
+    FileOpened,
+    FileInspected(usize, Option<Format>),
+    DiskEdited(bool, std::io::Result<Directory>),
     Opened(
         OpenLibrary,
         Vec<Row>,
-        Vec<Folder>,
+        Vec<Category>,
         Organization,
         Result<Vec<RecentLibrary>, craft::settings::SettingsError>,
     ),
-    Found(Browse, Vec<Row>, Vec<Folder>, Organization),
-    FolderCreated(Uuid, Option<Uuid>, Vec<Folder>),
-    FolderAppearanceChanged(Uuid, Appearance),
+    Found(Browse, Vec<Row>, Vec<Category>, Organization),
+    CategoryCreated(Uuid, Option<Uuid>, Vec<Category>),
+    CategoryAppearanceChanged(Uuid, Appearance),
     LibraryAppearanceChanged(
         PathBuf,
         Library,
         Result<Vec<RecentLibrary>, craft::settings::SettingsError>,
     ),
+    LibraryForgotten(
+        PathBuf,
+        Result<Vec<RecentLibrary>, craft::settings::SettingsError>,
+    ),
     Edited(&'static str, Result<(Vec<Row>, Organization), Error>),
     Added(Vec<Added>, Result<(Vec<Row>, Organization), Error>),
-    FolderDeleted(Vec<Folder>, Browse, Vec<Row>, Organization),
+    CategoryDeleted(Vec<Category>, Browse, Vec<Row>, Organization),
     TagCreated(Organization),
     NoteSaved(PathBuf, Uuid, String, Result<(), Error>),
     CommentChanged(Uuid, Option<i64>, Result<CommentChange, Error>),
@@ -614,19 +737,40 @@ enum Update {
 impl Operation {
     async fn run(self) -> Result<Update, Error> {
         match self {
+            Self::ReadDirectory(path, history) => {
+                Ok(Update::DirectoryRead(Directory::read(path)?, history))
+            }
+            Self::MoveInto(sources, target, current) => {
+                for source in sources {
+                    FileEdit::Move(source).apply(&target)?;
+                }
+                Ok(Update::DiskEdited(true, Directory::read(current)))
+            }
+            Self::EditDisk(category, edit) => {
+                let moved = edit.apply(&category)?;
+                Ok(Update::DiskEdited(moved, Directory::read(category)))
+            }
+            Self::InspectFile(path, index) => Ok(Update::FileInspected(
+                index,
+                desktop_files::preview_format(&path)?,
+            )),
+            Self::OpenFile(path) => {
+                desktop_files::open_file(&path)?;
+                Ok(Update::FileOpened)
+            }
             Self::Open(path) => {
                 let path = path.canonicalize().unwrap_or(path);
                 let mut catalog = Catalog::open(&path).await?;
                 let library = catalog.library().clone();
                 let rows = lookup(&mut catalog, &Browse::default()).await?;
-                let folders = catalog.folders().await?;
+                let categories = catalog.categories().await?;
                 let organization = catalog.organization().await?;
                 catalog.close().await?;
                 let recents = desktop_recents::remember(&path, &library);
                 Ok(Update::Opened(
                     OpenLibrary { path, library },
                     rows,
-                    folders,
+                    categories,
                     organization,
                     recents,
                 ))
@@ -648,39 +792,43 @@ impl Operation {
             }
             Self::Add(path, paths, browse) => {
                 let mut catalog = Catalog::open(&path).await?;
-                let outcomes = catalog.add_to_folder(&paths, browse.folder()).await?;
+                let outcomes = catalog.add_to_category(&paths, browse.category()).await?;
                 let rows = refresh(&mut catalog, &browse).await;
                 catalog.close().await?;
                 Ok(Update::Added(outcomes, rows))
             }
             Self::Find(path, browse) => {
                 let mut catalog = Catalog::open(&path).await?;
-                let (assets, folders, organization) = catalog
+                let (assets, categories, organization) = catalog
                     .browse_snapshot(
                         browse.view.clone(),
                         &browse.query,
                         browse.filters.tag.as_deref(),
-                        !browse.hide_subfolders,
+                        !browse.hide_subcategories,
                     )
                     .await?;
                 catalog.close().await?;
                 let rows = browse_rows(assets, &browse);
-                Ok(Update::Found(browse, rows, folders, organization))
+                Ok(Update::Found(browse, rows, categories, organization))
             }
-            Self::CreateFolder(path, folder) => {
+            Self::CreateCategory(path, category) => {
                 let mut catalog = Catalog::open(&path).await?;
                 let id = catalog
-                    .create_folder_with_appearance(folder.parent, &folder.name, &folder.appearance)
+                    .create_category_with_appearance(
+                        category.parent,
+                        &category.name,
+                        &category.appearance,
+                    )
                     .await?;
-                let folders = catalog.folders().await?;
+                let categories = catalog.categories().await?;
                 catalog.close().await?;
-                Ok(Update::FolderCreated(id, folder.parent, folders))
+                Ok(Update::CategoryCreated(id, category.parent, categories))
             }
-            Self::SetFolderAppearance(path, id, appearance) => {
+            Self::SetCategoryAppearance(path, id, appearance) => {
                 let mut catalog = Catalog::open(&path).await?;
-                catalog.set_folder_appearance(id, &appearance).await?;
+                catalog.set_category_appearance(id, &appearance).await?;
                 catalog.close().await?;
-                Ok(Update::FolderAppearanceChanged(id, appearance))
+                Ok(Update::CategoryAppearanceChanged(id, appearance))
             }
             Self::SetLibraryAppearance(path, appearance) => {
                 let mut catalog = Catalog::open(&path).await?;
@@ -689,6 +837,10 @@ impl Operation {
                 catalog.close().await?;
                 let recents = desktop_recents::remember(&path, &library);
                 Ok(Update::LibraryAppearanceChanged(path, library, recents))
+            }
+            Self::ForgetLibrary(path) => {
+                let recents = desktop_recents::forget(&path);
+                Ok(Update::LibraryForgotten(path, recents))
             }
             Self::CreateTag(path, name) => {
                 let mut catalog = Catalog::open(&path).await?;
@@ -742,19 +894,24 @@ impl Operation {
                 catalog.close().await?;
                 Ok(Update::Edited("Asset details saved", result))
             }
-            Self::DeleteFolder(path, id, mut browse) => {
+            Self::DeleteCategory(path, id, mut browse) => {
                 let mut catalog = Catalog::open(&path).await?;
-                catalog.delete_folder(id).await?;
-                let folders = catalog.folders().await?;
-                if let Some(id) = browse.folder()
-                    && !folders.iter().any(|folder| folder.id == id)
+                catalog.delete_category(id).await?;
+                let categories = catalog.categories().await?;
+                if let Some(id) = browse.category()
+                    && !categories.iter().any(|category| category.id == id)
                 {
                     browse.view = AssetView::All;
                     browse.query.clear();
                 }
                 let (rows, organization) = refresh(&mut catalog, &browse).await?;
                 catalog.close().await?;
-                Ok(Update::FolderDeleted(folders, browse, rows, organization))
+                Ok(Update::CategoryDeleted(
+                    categories,
+                    browse,
+                    rows,
+                    organization,
+                ))
             }
             Self::Edit(path, id, edit, browse) => {
                 let mut catalog = Catalog::open(&path).await?;
@@ -800,7 +957,7 @@ async fn lookup(catalog: &mut Catalog, browse: &Browse) -> Result<Vec<Row>, Erro
             browse.view.clone(),
             &browse.query,
             browse.filters.tag.as_deref(),
-            !browse.hide_subfolders,
+            !browse.hide_subcategories,
         )
         .await?;
     Ok(browse_rows(assets, browse))
@@ -973,10 +1130,13 @@ struct Desktop {
     work: Option<Word>,
     library: Option<OpenLibrary>,
     library_draft: Option<LibraryDraft>,
+    library_list_open: bool,
     recents: Vec<RecentLibrary>,
+    browsing_files: bool,
+    files: FileBrowser,
     query: String,
     browse: Browse,
-    folders: Vec<Folder>,
+    categories: Vec<Category>,
     organization: Organization,
     notes_draft: Option<(Uuid, String)>,
     pending_notes: HashMap<(PathBuf, Uuid), PendingNote>,
@@ -984,10 +1144,10 @@ struct Desktop {
     close_note_dialog: bool,
     tag_draft: Option<String>,
     add_tags_draft: Option<AddTagsDraft>,
-    delete_folder: Option<Uuid>,
-    open_folders: OpenSet<Uuid>,
+    delete_category: Option<Uuid>,
+    open_categories: OpenSet<Uuid>,
     collapsed_sections: HashSet<Uuid>,
-    folder_draft: Option<FolderDraft>,
+    category_draft: Option<CategoryDraft>,
     rows: Vec<Row>,
     positions: HashMap<Uuid, usize>,
     asset_grid: AssetGrid,
@@ -1004,6 +1164,7 @@ struct Desktop {
     navigation_hidden: bool,
     inspector_hidden: bool,
     sidebar_focus: Option<Sidebar>,
+    sidebar_selection: SidebarSelection,
 }
 
 impl Desktop {
@@ -1039,10 +1200,13 @@ impl Desktop {
             work: None,
             library: None,
             library_draft: None,
+            library_list_open: true,
             recents: desktop_recents::load(),
+            browsing_files: true,
+            files: FileBrowser::new(),
             query: String::new(),
             browse: Browse::default(),
-            folders: Vec::new(),
+            categories: Vec::new(),
             organization: Organization::default(),
             notes_draft: None,
             pending_notes: HashMap::new(),
@@ -1050,10 +1214,10 @@ impl Desktop {
             close_note_dialog: false,
             tag_draft: None,
             add_tags_draft: None,
-            delete_folder: None,
-            open_folders: OpenSet::new(),
+            delete_category: None,
+            open_categories: OpenSet::new(),
             collapsed_sections: HashSet::new(),
-            folder_draft: None,
+            category_draft: None,
             rows: Vec::new(),
             positions: HashMap::new(),
             asset_grid: AssetGrid::default(),
@@ -1070,6 +1234,7 @@ impl Desktop {
             navigation_hidden: false,
             inspector_hidden: false,
             sidebar_focus: None,
+            sidebar_selection: SidebarSelection::default(),
         }
     }
 
@@ -1140,7 +1305,86 @@ impl Desktop {
         };
         self.work = None;
         match finished.result {
-            Ok(Update::Opened(library, rows, folders, organization, recents)) => {
+            Ok(Update::DirectoryRead(directory, position)) => {
+                if let Some(position) = position {
+                    self.files.directory_position = position;
+                } else if self
+                    .files
+                    .directory_history
+                    .get(self.files.directory_position)
+                    != Some(&directory.path)
+                {
+                    self.files
+                        .directory_history
+                        .truncate(self.files.directory_position + 1);
+                    self.files.directory_position = self.files.directory_history.len();
+                    self.files.directory_history.push(directory.path.clone());
+                }
+                self.close_file_viewer();
+                if self
+                    .files
+                    .directory
+                    .as_ref()
+                    .is_none_or(|old| old.path != directory.path)
+                {
+                    self.files.file_filter.clear();
+                }
+                self.files.directory_address = directory.path.display().to_string();
+                self.announcement = Some(self.files.directory_address.clone());
+                self.sidebar_selection = SidebarSelection::Location(directory.path.clone());
+                self.files.directory = Some(directory);
+                self.files.file_selection = Selection::default();
+            }
+            Ok(Update::FileOpened) => {}
+            Ok(Update::DiskEdited(moved, directory)) => {
+                if moved {
+                    self.files.file_clipboard = None;
+                }
+                self.files.file_selection = Selection::default();
+                match directory {
+                    Ok(directory) => {
+                        if self
+                            .files
+                            .directory
+                            .as_ref()
+                            .is_none_or(|current| current.path == directory.path)
+                        {
+                            self.files.directory = Some(directory);
+                        } else if moved
+                            && let Some(current) =
+                                self.files.directory.as_ref().map(|dir| dir.path.clone())
+                        {
+                            self.read_directory(current, Some(self.files.directory_position));
+                        }
+                        self.announcement =
+                            Some(Word::plain("Category updated").english.to_owned());
+                    }
+                    Err(error) => self.set_status(
+                        Tone::Warn,
+                        "Change saved, but the category could not be refreshed".to_owned(),
+                        vec![error.to_string()],
+                    ),
+                }
+            }
+            Ok(Update::FileInspected(index, format)) => {
+                if let Some(entry) = self
+                    .files
+                    .directory
+                    .as_ref()
+                    .and_then(|directory| directory.entries.get(index))
+                {
+                    self.files.file_selection = Selection::single(index);
+                    self.files.open_file = Some(index);
+                    self.viewer.open(entry.path.clone(), format, None);
+                    self.announcement = Some(entry.name.clone());
+                }
+            }
+            Ok(Update::Opened(library, rows, categories, organization, recents)) => {
+                self.browsing_files = false;
+                self.library_list_open = false;
+                self.sidebar_selection = SidebarSelection::View(AssetView::All);
+                self.files.open_file = None;
+                self.files.context_menu = None;
                 self.library = Some(library);
                 self.previews.clear();
                 self.viewer.close();
@@ -1149,26 +1393,28 @@ impl Desktop {
                 self.library_draft = None;
                 self.query.clear();
                 self.browse = Browse::default();
-                self.folders = folders;
+                self.categories = categories;
                 self.organization = organization;
                 self.notes_draft = None;
                 self.tag_draft = None;
                 self.add_tags_draft = None;
-                self.delete_folder = None;
-                self.open_folders = OpenSet::new();
+                self.delete_category = None;
+                self.open_categories = OpenSet::new();
                 self.collapsed_sections.clear();
-                self.folder_draft = None;
+                self.category_draft = None;
                 self.replace_rows(rows);
                 self.announcement = Some(Word::plain("Library open").english.to_owned());
                 self.receive_recents(recents);
             }
-            Ok(Update::Found(browse, rows, folders, organization)) => {
-                self.folders = folders;
+            Ok(Update::Found(browse, rows, categories, organization)) => {
+                self.browsing_files = false;
+                self.sidebar_selection = SidebarSelection::View(browse.view.clone());
+                self.categories = categories;
                 self.organization = organization;
                 if self.browse.view != browse.view {
                     self.query.clone_from(&browse.query);
-                    if let Some(id) = browse.folder() {
-                        self.open_folder_ancestors(id);
+                    if let Some(id) = browse.category() {
+                        self.open_category_ancestors(id);
                     }
                     if self.viewer.asset().is_some() {
                         self.viewer.close();
@@ -1179,27 +1425,31 @@ impl Desktop {
                 self.replace_rows(rows);
                 self.announcement = Some(format!("{} results", self.rows.len()));
             }
-            Ok(Update::FolderCreated(id, parent, folders)) => {
-                self.folders = folders;
-                self.folder_draft = None;
+            Ok(Update::CategoryCreated(id, parent, categories)) => {
+                self.categories = categories;
+                self.category_draft = None;
                 if let Some(parent) = parent {
-                    self.open_folders.set(&parent, true);
+                    self.open_categories.set(&parent, true);
                 }
                 self.browse = Browse {
-                    view: AssetView::Folder(id),
+                    view: AssetView::Category(id),
                     query: String::new(),
-                    hide_subfolders: false,
+                    hide_subcategories: false,
                     ..self.browse.clone()
                 };
                 self.query.clear();
                 self.replace_rows(Vec::new());
-                self.announcement = Some("Folder created".to_owned());
+                self.announcement = Some("Category created".to_owned());
             }
-            Ok(Update::FolderAppearanceChanged(id, appearance)) => {
-                if let Some(folder) = self.folders.iter_mut().find(|folder| folder.id == id) {
-                    folder.appearance = appearance;
+            Ok(Update::CategoryAppearanceChanged(id, appearance)) => {
+                if let Some(category) = self
+                    .categories
+                    .iter_mut()
+                    .find(|category| category.id == id)
+                {
+                    category.appearance = appearance;
                 }
-                self.announcement = Some("Folder appearance saved".to_owned());
+                self.announcement = Some("Category appearance saved".to_owned());
             }
             Ok(Update::LibraryAppearanceChanged(path, library, recents)) => {
                 for entry in &mut self.recents {
@@ -1214,6 +1464,41 @@ impl Desktop {
                 }
                 self.announcement = Some("Library appearance saved".to_owned());
                 self.receive_recents(recents);
+            }
+            Ok(Update::LibraryForgotten(path, recents)) => {
+                if self.library.as_ref().is_some_and(|open| open.path == path) {
+                    self.library = None;
+                    self.rows.clear();
+                    self.positions.clear();
+                    self.asset_grid = AssetGrid::default();
+                    self.categories.clear();
+                    self.organization = Organization::default();
+                    self.selection = Selection::default();
+                    self.browse = Browse::default();
+                    self.query.clear();
+                    self.viewer.close();
+                    self.files.open_file = None;
+                    self.browsing_files = true;
+                    self.library_list_open = true;
+                    self.sidebar_selection = self
+                        .files
+                        .directory
+                        .as_ref()
+                        .map_or(SidebarSelection::None, |dir| {
+                            SidebarSelection::Location(dir.path.clone())
+                        });
+                    self.status = None;
+                    self.library_draft = None;
+                    self.tag_draft = None;
+                    self.add_tags_draft = None;
+                    self.delete_category = None;
+                    self.open_categories = OpenSet::new();
+                    self.collapsed_sections.clear();
+                    self.category_draft = None;
+                    self.notes_draft = None;
+                }
+                self.receive_recents(recents);
+                self.announcement = Some("Library removed".to_owned());
             }
             Ok(Update::TagCreated(organization)) => {
                 self.organization = organization;
@@ -1266,13 +1551,13 @@ impl Desktop {
                     }
                 }
             }
-            Ok(Update::FolderDeleted(folders, browse, rows, organization)) => {
-                self.folders = folders;
+            Ok(Update::CategoryDeleted(categories, browse, rows, organization)) => {
+                self.categories = categories;
                 self.query.clone_from(&browse.query);
                 self.browse = browse;
                 self.organization = organization;
                 self.replace_rows(rows);
-                self.announcement = Some("Folder deleted".to_owned());
+                self.announcement = Some("Category deleted".to_owned());
             }
             Ok(Update::Edited(message, rows)) => match rows {
                 Ok((rows, organization)) => {
@@ -1297,7 +1582,7 @@ impl Desktop {
             Ok(recents) => self.recents = recents,
             Err(warning) => self.set_status(
                 Tone::Warn,
-                "Could not save recent libraries".to_owned(),
+                "Could not save libraries".to_owned(),
                 vec![warning.to_string()],
             ),
         }
@@ -1378,7 +1663,7 @@ impl Desktop {
         let asset_grid = AssetGrid::prepare(
             &self.rows,
             &self.browse,
-            &self.folders,
+            &self.categories,
             &self.organization,
             &self.collapsed_sections,
         );
@@ -1452,16 +1737,21 @@ impl Desktop {
         self.idle() && self.library.is_some() && self.browse.view != AssetView::Trash
     }
 
-    fn navigation(&mut self, ui: &mut Ui) {
+    fn library_views(&mut self, ui: &mut Ui) {
         let source = keyed(&NAVIGATION_ITEMS, |(view, _, _)| view.clone())
             .with_text(|(_, name, _)| Cow::Borrowed(*name));
-        let current = Some(self.browse.view.clone());
-        let selection = if NAVIGATION_ITEMS.iter().any(|(view, _, _)| *view == current) {
-            Selection::single(current)
-        } else {
-            Selection::default()
+        let selection = match &self.sidebar_selection {
+            SidebarSelection::View(view)
+                if NAVIGATION_ITEMS
+                    .iter()
+                    .any(|(candidate, _, _)| candidate.as_ref() == Some(view)) =>
+            {
+                Selection::single(Some(view.clone()))
+            }
+            _ => Selection::default(),
         };
         let out = List::new(Word::plain("Library views"))
+            .select(SelectMode::Single)
             .activate(ActivateOn::Click)
             .selection(Bind::given(selection))
             .sizing(Sizing::FillWidth)
@@ -1485,29 +1775,6 @@ impl Desktop {
                 }
             }
         }
-        ui.add_space(Env::of(ui).tokens.space.gap.section);
-        ui.horizontal(|ui| {
-            Text::new(Word::plain("Folders"))
-                .role(TypeRole::SectionCaption)
-                .shade(Shade::Muted)
-                .show(ui);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let parent = self.browse.folder();
-                let label = if parent.is_some() {
-                    "New subfolder"
-                } else {
-                    "New folder"
-                };
-                if chrome_icon("plus", label)
-                    .enabled(self.idle())
-                    .show(ui)
-                    .clicked()
-                {
-                    self.start_folder(parent);
-                }
-            });
-        });
-        self.folder_tree(ui);
     }
 
     fn count(&self, view: &AssetView) -> u64 {
@@ -1523,13 +1790,17 @@ impl Desktop {
         if !self.idle() {
             return;
         }
-        if self.browse.view == view {
+        if self.browse.view == view && !self.browsing_files {
             self.viewer_action(ViewerAction::Back, ctx);
         } else if let Some(library) = &self.library {
-            self.folder_draft = None;
+            let path = library.path.clone();
+            self.sidebar_selection = SidebarSelection::View(view.clone());
+            self.close_file_viewer();
+            self.browsing_files = false;
+            self.category_draft = None;
             self.submit(
                 Operation::Find(
-                    library.path.clone(),
+                    path,
                     Browse {
                         shuffle: if view == AssetView::Random {
                             Uuid::new_v4()
@@ -1543,7 +1814,7 @@ impl Desktop {
                         },
                         view,
                         query: String::new(),
-                        hide_subfolders: false,
+                        hide_subcategories: false,
                         ..self.browse.clone()
                     },
                 ),
@@ -1552,27 +1823,27 @@ impl Desktop {
         }
     }
 
-    fn open_folder_ancestors(&mut self, id: Uuid) {
+    fn open_category_ancestors(&mut self, id: Uuid) {
         let mut current = id;
         while let Some(ancestor) = self
-            .folders
+            .categories
             .iter()
-            .find(|folder| folder.id == current)
-            .and_then(|folder| folder.parent)
+            .find(|category| category.id == current)
+            .and_then(|category| category.parent)
         {
-            self.open_folders.set(&ancestor, true);
+            self.open_categories.set(&ancestor, true);
             current = ancestor;
         }
     }
 
-    fn start_folder(&mut self, parent: Option<Uuid>) {
+    fn start_category(&mut self, parent: Option<Uuid>) {
         if let Some(parent) = parent {
-            self.open_folders.set(&parent, true);
-            self.open_folder_ancestors(parent);
+            self.open_categories.set(&parent, true);
+            self.open_category_ancestors(parent);
         }
-        self.folder_draft = Some(FolderDraft {
-            folder: Folder {
-                id: DRAFT_FOLDER,
+        self.category_draft = Some(CategoryDraft {
+            category: Category {
+                id: DRAFT_CATEGORY,
                 parent,
                 name: String::new(),
                 appearance: Appearance::default(),
@@ -1581,68 +1852,73 @@ impl Desktop {
         });
     }
 
-    fn folder_tree(&mut self, ui: &mut Ui) {
-        let draft = self.folder_draft.as_ref();
-        if self.folders.is_empty() && draft.is_none() {
+    fn category_tree(&mut self, ui: &mut Ui) {
+        let draft = self.category_draft.as_ref();
+        if self.categories.is_empty() && draft.is_none() {
             return;
         }
         let idle = self.idle();
         let focus = draft.is_some_and(|draft| draft.focus);
-        let selection = draft
-            .map(|_| DRAFT_FOLDER)
-            .or_else(|| self.browse.folder())
-            .map_or_else(Selection::default, Selection::single);
-        let tree = FolderTree::new(
-            &self.folders,
-            draft.map(|draft| &draft.folder),
-            &self.open_folders,
+        let selection = if draft.is_some() {
+            Selection::single(DRAFT_CATEGORY)
+        } else {
+            match &self.sidebar_selection {
+                SidebarSelection::View(AssetView::Category(id)) => Selection::single(*id),
+                _ => Selection::default(),
+            }
+        };
+        let tree = CategoryTree::new(
+            &self.categories,
+            draft.map(|draft| &draft.category),
+            &self.open_categories,
         );
         let edited = RefCell::new(None);
         let create = Cell::new(false);
         let cancel = Cell::new(false);
         let draft_icon = Cell::new(None);
         let can_drop = idle && self.browse.view != AssetView::Trash;
-        let mut list = List::new(Word::plain("Custom folders"))
+        let mut list = List::new(Word::plain("Categories"))
+            .select(SelectMode::Single)
             .tree(true)
             .tree_leaves(TreeLeaves::Aligned)
             .natural_height(true)
             .takes_drop(DropKind::new::<DraggedAssets>(
                 DropPlace::Onto,
-                move |_, at| can_drop && matches!(at, DropAt::Onto(id) if *id != DRAFT_FOLDER),
+                move |_, at| can_drop && matches!(at, DropAt::Onto(id) if *id != DRAFT_CATEGORY),
             ))
             .activate(ActivateOn::Click)
             .selection(Bind::given(selection))
             .sizing(Sizing::FillWidth)
             .header(false)
             .columns(vec![ColumnSpec::new(
-                FOLDER_NAME,
+                CATEGORY_NAME,
                 "",
                 ColumnWidth::fill(1.0),
             )]);
         if focus {
-            list = list.reveal(DRAFT_FOLDER);
+            list = list.reveal(DRAFT_CATEGORY);
         }
         let out = list.show_items(ui, &tree, &mut |id, cx| {
-            let (folder, depth) = tree.rows[cx.at];
-            let title = if *id == DRAFT_FOLDER {
-                if folder.parent.is_some() {
-                    "New subfolder"
+            let (category, depth) = tree.rows[cx.at];
+            let title = if *id == DRAFT_CATEGORY {
+                if category.parent.is_some() {
+                    "New subcategory"
                 } else {
-                    "New folder"
+                    "New category"
                 }
             } else {
-                &folder.name
+                &category.name
             };
             let row = ListRow::new(title.to_owned())
                 .depth(depth)
                 .cells(cx.cells());
-            if *id == DRAFT_FOLDER {
-                let label = Word::plain(if folder.parent.is_some() {
-                    "Subfolder name"
+            if *id == DRAFT_CATEGORY {
+                let label = Word::plain(if category.parent.is_some() {
+                    "Subcategory name"
                 } else {
-                    "Folder name"
+                    "Category name"
                 });
-                let mut field = TextField::new(label, Bind::given(folder.name.clone()))
+                let mut field = TextField::new(label, Bind::given(category.name.clone()))
                     .placeholder(label)
                     .size(ControlSize::Sm)
                     .submits()
@@ -1653,23 +1929,23 @@ impl Desktop {
                 let (edited, create, cancel) = (&edited, &create, &cancel);
                 let draft_icon = &draft_icon;
                 row.lead_painter(move |_, rect| draft_icon.set(Some(rect)))
-                    .cell_field(FOLDER_NAME, field, move |output| {
+                    .cell_field(CATEGORY_NAME, field, move |output| {
                         let name = output.shown.as_ref().and_then(|shown| shown.same());
                         edited.replace(Some(name.map(|name| name.as_ref().clone())));
                         create.set(create.get() || output.submitted);
                         cancel.set(cancel.get() || output.escaped);
                     })
                     .trailing_field(
-                        chrome_icon("check", "Create folder")
-                            .enabled(idle && !folder.name.trim().is_empty()),
+                        chrome_icon("check", "Create category")
+                            .enabled(idle && !category.name.trim().is_empty()),
                         move |output| {
                             create.set(create.get() || output.clicked());
                         },
                     )
             } else {
                 let row = row
-                    .icon(appearance_icon(&folder.appearance))
-                    .trailing(self.count(&AssetView::Folder(*id)).to_string());
+                    .icon(appearance_icon(&category.appearance))
+                    .trailing(self.count(&AssetView::Category(*id)).to_string());
                 if tree.has_children(cx.at) {
                     row.group(tree.open(cx.at))
                 } else {
@@ -1680,18 +1956,18 @@ impl Desktop {
         let mut change = None;
         if let (Some(rect), Some(draft)) = (draft_icon.get(), draft) {
             let opener = chrome_icon_with(
-                appearance_icon(&draft.folder.appearance),
-                "Folder appearance",
+                appearance_icon(&draft.category.appearance),
+                "Category appearance",
             )
-            .id_salt("draft-folder-appearance")
+            .id_salt("draft-category-appearance")
             .size(ControlSize::Sm)
             .enabled(idle)
             .show_at(ui, rect);
-            let _ = Menu::new(Word::plain("Folder appearance"))
+            let _ = Menu::new(Word::plain("Category appearance"))
                 .opened_by(&opener, Trigger::Click)
                 .show(ui, |ui, _| {
-                    change = appearance_menu(ui, &draft.folder.appearance)
-                        .map(|look| (DRAFT_FOLDER, look));
+                    change = appearance_menu(ui, &draft.category.appearance)
+                        .map(|look| (DRAFT_CATEGORY, look));
                     Divider::horizontal().show(ui);
                     if MenuItem::new(Word::plain("Cancel")).show(ui).ran {
                         cancel.set(true);
@@ -1699,55 +1975,57 @@ impl Desktop {
                 });
         }
         if let Some(id) = out.menu.as_ref().map(|request| request.key)
-            && id != DRAFT_FOLDER
+            && id != DRAFT_CATEGORY
             && let Some(at) = tree.index_of(&id)
         {
             let appearance = &tree.rows[at].0.appearance;
-            let _ =
-                Menu::context(Word::plain("Folder appearance"), &out.response).show(ui, |ui, _| {
+            let _ = Menu::context(Word::plain("Category appearance"), &out.response).show(
+                ui,
+                |ui, _| {
                     change = appearance_menu(ui, appearance).map(|look| (id, look));
                     Divider::horizontal().show(ui);
-                    if MenuItem::new(Word::plain("Delete folder…"))
+                    if MenuItem::new(Word::plain("Delete category…"))
                         .enabled(idle)
                         .show(ui)
                         .ran
                     {
-                        self.delete_folder = Some(id);
+                        self.delete_category = Some(id);
                     }
-                });
+                },
+            );
         }
         if let Some(name) = edited.into_inner()
-            && let Some(draft) = &mut self.folder_draft
+            && let Some(draft) = &mut self.category_draft
         {
             draft.focus = false;
             if let Some(name) = name {
-                draft.folder.name = name;
+                draft.category.name = name;
             }
         }
         if idle {
             if let Some((id, appearance)) = change {
-                if id == DRAFT_FOLDER {
-                    if let Some(draft) = &mut self.folder_draft {
-                        draft.folder.appearance = appearance;
+                if id == DRAFT_CATEGORY {
+                    if let Some(draft) = &mut self.category_draft {
+                        draft.category.appearance = appearance;
                         draft.focus = true;
                     }
                 } else if let Some(library) = &self.library {
                     self.submit(
-                        Operation::SetFolderAppearance(library.path.clone(), id, appearance),
-                        Word::plain("Saving folder appearance…"),
+                        Operation::SetCategoryAppearance(library.path.clone(), id, appearance),
+                        Word::plain("Saving category appearance…"),
                     );
                 }
             }
             if cancel.get() {
-                self.folder_draft = None;
+                self.category_draft = None;
             } else if create.get()
-                && let Some(draft) = &self.folder_draft
-                && !draft.folder.name.trim().is_empty()
+                && let Some(draft) = &self.category_draft
+                && !draft.category.name.trim().is_empty()
                 && let Some(library) = &self.library
             {
                 self.submit(
-                    Operation::CreateFolder(library.path.clone(), draft.folder.clone()),
-                    Word::plain("Creating folder…"),
+                    Operation::CreateCategory(library.path.clone(), draft.category.clone()),
+                    Word::plain("Creating category…"),
                 );
             }
         }
@@ -1757,29 +2035,29 @@ impl Desktop {
                     at: DropAt::Onto(id),
                     payload,
                     ..
-                } if can_drop && id != DRAFT_FOLDER => {
+                } if can_drop && id != DRAFT_CATEGORY => {
                     if let Some(assets) = payload.get::<DraggedAssets>() {
                         self.edit_metadata(
                             assets.0.clone(),
-                            MetadataEdit::Folder { id, linked: true },
+                            MetadataEdit::Category { id, linked: true },
                         );
                     }
                 }
-                CollectionEvent::Activate(id) if id != DRAFT_FOLDER => {
-                    self.navigate_to(AssetView::Folder(id), ui.ctx())
+                CollectionEvent::Activate(id) if id != DRAFT_CATEGORY => {
+                    self.navigate_to(AssetView::Category(id), ui.ctx())
                 }
                 CollectionEvent::Open(change) => {
                     let groups = self
-                        .folders
+                        .categories
                         .iter()
-                        .filter_map(|folder| folder.parent)
+                        .filter_map(|category| category.parent)
                         .chain(
-                            self.folder_draft
+                            self.category_draft
                                 .as_ref()
-                                .and_then(|draft| draft.folder.parent),
+                                .and_then(|draft| draft.category.parent),
                         )
                         .collect::<std::collections::HashSet<_>>();
-                    self.open_folders
+                    self.open_categories
                         .apply(&change.key, change.open, change.all, &groups);
                 }
                 _ => {}
@@ -1799,27 +2077,27 @@ impl Desktop {
         }
     }
 
-    fn folder_delete_dialog(&mut self, ui: &mut Ui) {
-        let folder = self
-            .delete_folder
-            .and_then(|id| self.folders.iter().find(|folder| folder.id == id));
-        let mut open = folder.is_some();
+    fn category_delete_dialog(&mut self, ui: &mut Ui) {
+        let category = self
+            .delete_category
+            .and_then(|id| self.categories.iter().find(|category| category.id == id));
+        let mut open = category.is_some();
         let buttons = [
-            FooterButton::new(Word::plain("Delete folder"), DialogRole::Accept),
+            FooterButton::new(Word::plain("Delete category"), DialogRole::Accept),
             FooterButton::new(Word::plain("Cancel"), DialogRole::Cancel),
         ];
-        let shown = Dialog::prompt(Word::plain("Delete folder"))
+        let shown = Dialog::prompt(Word::plain("Delete category"))
             .opened(Bind::bound(&mut open))
             .buttons(buttons)
             .show(ui, |ui, _| {
-                if let Some(folder) = folder {
-                    Text::new(format!("Delete “{}”?", folder.name)).show(ui);
+                if let Some(category) = category {
+                    Text::new(format!("Delete “{}”?", category.name)).show(ui);
                     if self
-                        .folders
+                        .categories
                         .iter()
-                        .any(|child| child.parent == Some(folder.id))
+                        .any(|child| child.parent == Some(category.id))
                     {
-                        Text::new(Word::plain("Its subfolders will also be deleted.")).show(ui);
+                        Text::new(Word::plain("Its subcategories will also be deleted.")).show(ui);
                     }
                     Text::new(Word::plain("The assets will stay in the library.")).show(ui);
                 }
@@ -1827,14 +2105,14 @@ impl Desktop {
         if shown.output.closed.is_some() {
             if shown.output.picked == Some(0)
                 && self.idle()
-                && let (Some(id), Some(library)) = (self.delete_folder, &self.library)
+                && let (Some(id), Some(library)) = (self.delete_category, &self.library)
             {
                 self.submit(
-                    Operation::DeleteFolder(library.path.clone(), id, self.browse.clone()),
-                    Word::plain("Deleting folder…"),
+                    Operation::DeleteCategory(library.path.clone(), id, self.browse.clone()),
+                    Word::plain("Deleting category…"),
                 );
             }
-            self.delete_folder = None;
+            self.delete_category = None;
         }
     }
 
@@ -2037,8 +2315,6 @@ impl Desktop {
     }
 
     fn file_properties(&self, ui: &mut Ui, row: &Row) {
-        const NAME: ColumnKey = ColumnKey::new("property-name");
-        const VALUE: ColumnKey = ColumnKey::new("property-value");
         let format = row.asset.format.name();
         let mut properties = vec![("Format", format.to_owned())];
         if row.available
@@ -2048,13 +2324,7 @@ impl Desktop {
         }
         properties.extend(self.previews.properties(&row.asset.path));
         if let Some(file) = &row.file {
-            let size = if file.bytes < 1024 {
-                format!("{} B", file.bytes)
-            } else if file.bytes < 1024 * 1024 {
-                format!("{:.1} KiB", file.bytes as f64 / 1024.0)
-            } else {
-                format!("{:.1} MiB", file.bytes as f64 / (1024.0 * 1024.0))
-            };
+            let size = file_size(file.bytes);
             properties.push(("File size", size));
             if let Some(created) = file.created {
                 properties.push(("File created", format_local_date(created.into())));
@@ -2072,41 +2342,12 @@ impl Desktop {
             ));
         }
         properties.push(("Original location", row.asset.path.display().to_string()));
-
-        ui.add_space(Env::of(ui).tokens.space.gap.section);
-        Text::new(Word::plain("Properties"))
-            .role(TypeRole::SectionCaption)
-            .shade(Shade::Muted)
-            .show(ui);
-        let columns = vec![
-            ColumnSpec::new(NAME, Word::plain("Property"), ColumnWidth::Content).at_most(0.42),
-            ColumnSpec::new(VALUE, Word::plain("Value"), ColumnWidth::fill(1.0)),
-        ];
-        let source =
-            keyed(&properties, |(name, _)| *name).with_text(|(name, _)| Cow::Borrowed(*name));
-        Table::new(Word::plain("File properties"), columns)
-            .header(false)
-            .select(SelectMode::None)
-            .natural_height(true)
-            .row_height(RowHeight::Text)
-            .size(ControlSize::Sm)
-            .sizing(Sizing::FillWidth)
-            .striped(true)
-            .show_items(ui, &source, &mut |_, cx| {
-                let (name, value) = &properties[cx.at];
-                ListRow::new(Word::plain(name))
-                    .cells(cx.cells())
-                    .striped(cx.row.striped)
-                    .cell_muted(NAME)
-                    .tooltip(Word::plain(name))
-                    .cell_lines(VALUE, value.clone())
-                    .cell_selectable(VALUE)
-            });
+        property_table(ui, "Properties", &properties);
     }
 
     fn asset_metadata(&mut self, ui: &mut Ui, ids: &[Uuid]) {
         let mut tag_counts = BTreeMap::new();
-        let mut folder_counts = HashMap::new();
+        let mut category_counts = HashMap::new();
         let mut ratings = ids.iter().map(|id| {
             self.organization
                 .assets
@@ -2122,8 +2363,8 @@ impl Desktop {
             for tag in &details.tags {
                 *tag_counts.entry(tag.clone()).or_insert(0) += 1;
             }
-            for folder in &details.folders {
-                *folder_counts.entry(*folder).or_insert(0) += 1;
+            for category in &details.categories {
+                *category_counts.entry(*category).or_insert(0) += 1;
             }
         }
         let enabled = self.idle() && self.browse.view != AssetView::Trash;
@@ -2174,63 +2415,63 @@ impl Desktop {
         }
 
         ui.add_space(gap);
-        Text::new(Word::plain("Folders"))
+        Text::new(Word::plain("Categorys"))
             .role(TypeRole::SectionCaption)
             .shade(Shade::Muted)
             .show(ui);
-        let mut folders: Vec<_> = self
-            .folders
+        let mut categories: Vec<_> = self
+            .categories
             .iter()
-            .map(|folder| (folder_path(&self.folders, folder), folder))
+            .map(|category| (category_path(&self.categories, category), category))
             .collect();
-        folders.sort_by(|(a, _), (b, _)| a.cmp(b));
-        if !folder_counts.is_empty() {
+        categories.sort_by(|(a, _), (b, _)| a.cmp(b));
+        if !category_counts.is_empty() {
             let max_width = ui.available_width();
             ui.horizontal_wrapped(|ui| {
-                for (path, folder) in &folders {
-                    if let Some(count) = folder_counts.get(&folder.id)
+                for (path, category) in &categories {
+                    if let Some(count) = category_counts.get(&category.id)
                         && membership_chip(
                             ui,
-                            ("folder", folder.id),
-                            appearance_icon(&folder.appearance),
-                            membership_label(&folder.name, *count, ids.len()),
+                            ("category", category.id),
+                            appearance_icon(&category.appearance),
+                            membership_label(&category.name, *count, ids.len()),
                             format!("Remove from {path}"),
                             max_width,
                             enabled,
                         )
                     {
-                        edit = Some(MetadataEdit::Folder {
-                            id: folder.id,
+                        edit = Some(MetadataEdit::Category {
+                            id: category.id,
                             linked: false,
                         });
                     }
                 }
             });
         }
-        let opener = Button::new(Word::plain("Add folder"))
+        let opener = Button::new(Word::plain("Add category"))
             .size(ControlSize::Sm)
             .enabled(
                 enabled
-                    && folders
+                    && categories
                         .iter()
-                        .any(|(_, folder)| folder_counts.get(&folder.id) != Some(&ids.len())),
+                        .any(|(_, category)| category_counts.get(&category.id) != Some(&ids.len())),
             )
             .show(ui);
-        let _ = Menu::new(Word::plain("Add folder"))
+        let _ = Menu::new(Word::plain("Add category"))
             .opened_by(&opener, Trigger::Click)
             .show(ui, |ui, _| {
-                for (path, folder) in folders
+                for (path, category) in categories
                     .iter()
-                    .filter(|(_, folder)| folder_counts.get(&folder.id) != Some(&ids.len()))
+                    .filter(|(_, category)| category_counts.get(&category.id) != Some(&ids.len()))
                 {
                     if MenuItem::new(path.clone())
-                        .id_salt(folder.id)
-                        .icon(appearance_icon(&folder.appearance))
+                        .id_salt(category.id)
+                        .icon(appearance_icon(&category.appearance))
                         .show(ui)
                         .ran
                     {
-                        edit = Some(MetadataEdit::Folder {
-                            id: folder.id,
+                        edit = Some(MetadataEdit::Category {
+                            id: category.id,
                             linked: true,
                         });
                     }
@@ -2510,7 +2751,12 @@ impl Desktop {
         let viewport = ui.ctx().content_rect();
         let left = (viewport.left() + sidebar_width(ui, self.navigation_hidden))
             .clamp(available.left(), available.right());
-        let viewed = self.viewed_position();
+        let viewed = if self.browsing_files {
+            None
+        } else {
+            self.viewed_position()
+        };
+        let file_viewing = self.browsing_files && self.files.open_file.is_some();
         let right = (viewport.right() - sidebar_width(ui, self.inspector_hidden))
             .clamp(left, available.right());
         let inspector_button_left =
@@ -2526,7 +2772,9 @@ impl Desktop {
                     .max_rect(rect)
                     .layout(Layout::right_to_left(Align::Center)),
                 |ui| {
-                    self.add_button(ui);
+                    if !self.browsing_files {
+                        self.add_button(ui);
+                    }
                     self.sidebar_button(ui, Sidebar::Navigation);
                 },
             );
@@ -2557,6 +2805,25 @@ impl Desktop {
                     });
                 },
             );
+        } else if file_viewing {
+            ui.scope_builder(
+                UiBuilder::new()
+                    .id_salt("file-viewer-toolbar")
+                    .max_rect(rect),
+                |ui| {
+                    ui.set_clip_rect(ui.clip_rect().intersect(rect));
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        if self.navigation_hidden {
+                            self.sidebar_button(ui, Sidebar::Navigation);
+                        }
+                        if let Some(action) = self.file_viewer_header(ui) {
+                            self.file_viewer_action(action);
+                        }
+                    });
+                },
+            );
+        } else if self.browsing_files {
+            self.file_workspace_toolbar(ui, rect);
         } else {
             self.workspace_toolbar(ui, rect);
         }
@@ -2587,7 +2854,11 @@ impl Desktop {
         let Some(&position) = self.asset_grid.visible_positions.get(&row.asset.id) else {
             return;
         };
-        self.viewer.open(&row.asset, library.path.clone());
+        self.viewer.open(
+            row.asset.path.clone(),
+            Some(row.asset.format),
+            Some((row.asset.id, library.path.clone())),
+        );
         self.announcement = Some(format!(
             "{} · {} / {}",
             row.asset.display_name,
@@ -2629,6 +2900,15 @@ impl Desktop {
                 ctx.request_repaint();
                 return;
             }
+            ViewerAction::OpenExternal => {
+                if let Some(path) = self.viewer.path() {
+                    self.submit(
+                        Operation::OpenFile(path.to_path_buf()),
+                        Word::plain("Opening file…"),
+                    );
+                }
+                return;
+            }
             ViewerAction::Previous => position.checked_sub(1),
             ViewerAction::Next => Some(position + 1),
         };
@@ -2640,119 +2920,277 @@ impl Desktop {
     }
 
     fn viewer_status(&mut self, ui: &mut Ui) {
-        if let Some(at) = self.viewed_position() {
-            let pad = panel_padding(ui);
-            Frame::new()
-                .inner_margin(Margin::symmetric(pad, 0))
-                .show(ui, |ui| {
-                    self.viewer.status(ui, self.rows[at].asset.format);
-                });
-        }
+        let pad = panel_padding(ui);
+        Frame::new()
+            .inner_margin(Margin::symmetric(pad, 0))
+            .show(ui, |ui| {
+                self.viewer.status(ui);
+            });
     }
 
-    fn library_menu(&mut self, ui: &mut Ui) {
-        let Some(library) = &self.library else {
-            return;
-        };
-        let name = library.library.name.clone();
-        let width = ui.available_width();
-        let rail = Env::of(ui).tokens.size.rail.width;
+    fn library_section(&mut self, ui: &mut Ui) {
+        let appearance = self
+            .library
+            .as_ref()
+            .map(|library| library.library.appearance.clone());
         let idle = self.idle();
-        let opener = if width >= rail * 2.5 {
-            Button::new(name)
-                .icon(appearance_icon(&library.library.appearance))
-                .trailing_icon(IconSpec::svg(IconId::new("chevron_down")))
-                .tooltip(Word::plain("Switch library"))
-                .variant(Variant::GHOST)
-                .size(ControlSize::Md)
-                .enabled(idle)
-                .show(ui)
-        } else {
-            chrome_icon_with(
-                appearance_icon(&library.library.appearance),
-                "Switch library",
-            )
-            .enabled(idle)
-            .show(ui)
-        };
-
-        let mut open_file = false;
-        let mut home = false;
-        let mut create = false;
-        let mut selected = None;
-        let mut manage_tags = false;
-        let mut appearance = None;
-        let _ = Menu::new(Word::plain("Switch library"))
-            .opened_by(&opener, Trigger::Click)
+        let list_visible = self.library.is_none() || self.library_list_open;
+        let name = self
+            .library
+            .as_ref()
+            .map(|library| library.library.name.clone());
+        let path = self
+            .library
+            .as_ref()
+            .map(|library| library.path.display().to_string());
+        let mut action = None;
+        let shown = Section::new(Word::plain("Library"))
+            .id_salt("sidebar-library")
+            .controls(|ui, _| {
+                action = library_dropdown(ui, appearance.as_ref(), idle);
+            })
             .show(ui, |ui, _| {
-                home = MenuItem::new(Word::plain("Home"))
-                    .icon(IconSpec::svg(IconId::new("home")))
-                    .show(ui)
-                    .ran;
-                Divider::horizontal().show(ui);
-                create = MenuItem::new(Word::plain("Create library…"))
-                    .icon(IconSpec::svg(IconId::new("plus")))
-                    .show(ui)
-                    .ran;
-                open_file = MenuItem::new(Word::plain("Open library…"))
-                    .icon(IconSpec::svg(IconId::new("folder_open")))
-                    .show(ui)
-                    .ran;
-                Menu::submenu_row(ui, Word::plain("Edit"), |ui, _| {
-                    appearance = appearance_menu(ui, &library.library.appearance);
-                });
-                manage_tags = MenuItem::new(Word::plain("Manage tags…"))
-                    .icon(IconSpec::svg(IconId::new("bookmark")))
-                    .show(ui)
-                    .ran;
-                if !self.recents.is_empty() {
-                    Divider::horizontal().show(ui);
-                    for entry in &self.recents {
-                        let path = entry.path();
-                        if MenuItem::new(entry.name.clone())
-                            .id_salt(path)
-                            .icon(appearance_icon(&entry.appearance))
-                            .tooltip(path.display().to_string())
-                            .check(entry.path() == library.path)
-                            .show(ui)
-                            .ran
-                            && entry.path() != library.path
-                        {
-                            selected = Some(path.to_path_buf());
+                if list_visible {
+                    self.library_list(ui);
+                } else if let (Some(name), Some(path)) = (&name, &path) {
+                    Text::new(name.clone())
+                        .role(TypeRole::BodyStrong)
+                        .elide(Elide::Middle)
+                        .show(ui);
+                    Text::new(path.clone())
+                        .role(TypeRole::Caption)
+                        .shade(Shade::Muted)
+                        .elide(Elide::End)
+                        .show(ui);
+                    if Button::new(Word::plain("All libraries"))
+                        .icon(IconSpec::svg(IconId::new("list")))
+                        .size(ControlSize::Sm)
+                        .sizing(Sizing::FillWidth)
+                        .show(ui)
+                        .clicked()
+                    {
+                        self.library_list_open = true;
+                        if let Some(library) = &self.library {
+                            self.sidebar_selection =
+                                SidebarSelection::Library(library.path.clone());
                         }
                     }
                 }
             });
-        if idle && let Some(path) = selected {
-            self.submit(Operation::Open(path), Word::plain("Opening library…"));
-        } else if idle && let Some(appearance) = appearance {
-            self.submit(
-                Operation::SetLibraryAppearance(library.path.clone(), appearance),
-                Word::plain("Saving library appearance…"),
-            );
-        } else if idle && open_file {
-            self.open_picker();
-        } else if idle && create {
-            self.open_create_library(ui.ctx());
-        } else if idle && manage_tags {
-            self.open_tag_manager();
-        } else if idle && home {
-            self.library = None;
-            self.add_tags_draft = None;
-            self.status = None;
-            self.folder_draft = None;
-            self.folders.clear();
-            self.previews.clear();
-            self.replace_rows(Vec::new());
-            ui.ctx().request_repaint();
+        let library_rect = shown.response.rect;
+        if let Some(files) = drag::active::<DraggedFiles>(ui.ctx()) {
+            let pointer = ui.ctx().input(|input| input.pointer.latest_pos());
+            let hovered = pointer.is_some_and(|at| library_rect.contains(at));
+            if hovered {
+                let env = Env::of(ui);
+                ui.painter().rect_stroke(
+                    library_rect,
+                    UiTokens::corner(env.tokens.shape.radius.panel),
+                    craft::egui::Stroke::new(
+                        2.0,
+                        craft::egui::Color32::from(craft::theme::Srgba::from(
+                            env.tokens.color.accent.strong,
+                        )),
+                    ),
+                    craft::egui::StrokeKind::Inside,
+                );
+            }
+            if hovered
+                && ui.ctx().input(|input| input.pointer.any_released())
+                && let Some(library) = &self.library
+            {
+                let path = library.path.clone();
+                self.submit(
+                    Operation::Add(path, files.0.clone(), self.browse.clone()),
+                    Word::plain("Adding dropped files…"),
+                );
+            }
         }
+        if let Some(action) = action {
+            self.apply_library_menu(action, ui.ctx());
+        }
+        if self.library.is_none() || self.library_list_open {
+            return;
+        }
+        let _ = Section::new(Word::plain("Library views"))
+            .id_salt("sidebar-library-views")
+            .show(ui, |ui, _| self.library_views(ui));
+        let idle = self.idle();
+        let parent = self.browse.category();
+        let label = if parent.is_some() {
+            "New subcategory"
+        } else {
+            "New category"
+        };
+        let mut add = false;
+        let _ = Section::new(Word::plain("Categories"))
+            .id_salt("sidebar-categories")
+            .controls(|ui, _| {
+                add = chrome_icon("plus", label).enabled(idle).show(ui).clicked();
+            })
+            .show(ui, |ui, _| self.category_tree(ui));
+        if add {
+            self.start_category(parent);
+        }
+    }
+
+    fn apply_library_menu(&mut self, action: LibraryMenuAction, ctx: &Context) {
+        match action {
+            LibraryMenuAction::FileBrowser => {
+                self.show_file_browser();
+                ctx.request_repaint();
+            }
+            LibraryMenuAction::Create => self.open_create_library(ctx),
+            LibraryMenuAction::Open => self.open_picker(),
+            LibraryMenuAction::SetAppearance(appearance) => {
+                if let Some(library) = &self.library {
+                    let path = library.path.clone();
+                    self.submit(
+                        Operation::SetLibraryAppearance(path, appearance),
+                        Word::plain("Saving library appearance…"),
+                    );
+                }
+            }
+            LibraryMenuAction::ManageTags => self.open_tag_manager(),
+        }
+    }
+
+    fn library_list(&mut self, ui: &mut Ui) {
+        if self.recents.is_empty() {
+            Text::new(Word::plain("No libraries yet"))
+                .shade(Shade::Muted)
+                .show(ui);
+            return;
+        }
+        let current_index = match &self.sidebar_selection {
+            SidebarSelection::Library(path) => self
+                .recents
+                .iter()
+                .position(|entry| entry.path() == path.as_path()),
+            _ => None,
+        };
+        let selection = current_index.map_or_else(Selection::default, Selection::single);
+        let (events, menu, response) = {
+            let indexed: Vec<_> = self.recents.iter().enumerate().collect();
+            let source = keyed(&indexed, |(index, _)| *index)
+                .with_text(|(_, entry)| Cow::Borrowed(entry.name.as_str()));
+            let rows = ui
+                .add_enabled_ui(self.idle(), |ui| {
+                    List::new(Word::plain("Libraries"))
+                        .select(SelectMode::Single)
+                        .activate(ActivateOn::Click)
+                        .selection(Bind::given(selection))
+                        .sizing(Sizing::FillWidth)
+                        .natural_height(true)
+                        .show_items(ui, &source, &mut |_, cx| {
+                            let entry = &self.recents[cx.at];
+                            let path = entry.path().display().to_string();
+                            ListRow::new(entry.name.clone())
+                                .detail(path.clone())
+                                .tooltip(path)
+                                .icon(appearance_icon(&entry.appearance))
+                        })
+                })
+                .inner;
+            (rows.events, rows.menu, rows.response)
+        };
+        let mut open = None;
+        let mut remove = None;
+        if let Some(request) = menu
+            && let Some(entry) = self.recents.get(request.key)
+        {
+            let path = entry.path().to_path_buf();
+            let _ = Menu::context(Word::plain("Library"), &response).show(ui, |ui, _| {
+                if MenuItem::new(Word::plain("Open"))
+                    .icon(IconSpec::svg(IconId::new("folder_open")))
+                    .show(ui)
+                    .ran
+                {
+                    open = Some(path.clone());
+                }
+                if MenuItem::new(Word::plain("Remove library from list"))
+                    .icon(IconSpec::svg(IconId::new("trash")))
+                    .show(ui)
+                    .ran
+                {
+                    remove = Some(path.clone());
+                }
+            });
+        }
+        if let Some(index) = events.into_iter().find_map(|event| match event {
+            CollectionEvent::Activate(index) => Some(index),
+            _ => None,
+        }) && let Some(entry) = self.recents.get(index)
+        {
+            open = Some(entry.path().to_path_buf());
+        }
+        if let Some(path) = remove {
+            self.submit(
+                Operation::ForgetLibrary(path),
+                Word::plain("Removing library…"),
+            );
+        } else if let Some(path) = open {
+            self.choose_library(path);
+        }
+    }
+
+    fn choose_library(&mut self, path: PathBuf) {
+        if self
+            .library
+            .as_ref()
+            .is_some_and(|library| library.path == path)
+        {
+            self.close_file_viewer();
+            self.browsing_files = false;
+            self.library_list_open = false;
+            self.sidebar_selection = SidebarSelection::View(self.browse.view.clone());
+        } else {
+            self.library_list_open = false;
+            self.sidebar_selection = SidebarSelection::Library(path.clone());
+            self.submit(Operation::Open(path), Word::plain("Opening library…"));
+        }
+    }
+
+    fn view_title(&self) -> String {
+        match &self.browse.view {
+            AssetView::Category(id) => self
+                .categories
+                .iter()
+                .find(|category| category.id == *id)
+                .map(|category| category_path(&self.categories, category))
+                .unwrap_or_else(|| "Category".to_owned()),
+            AssetView::Tag(tag) => tag.clone(),
+            view => NAVIGATION_ITEMS
+                .iter()
+                .find(|(candidate, _, _)| candidate.as_ref() == Some(view))
+                .map_or_else(|| "Library".to_owned(), |(_, name, _)| (*name).to_owned()),
+        }
+    }
+
+    fn display_control(&mut self, ui: &mut Ui) {
+        let entries = [
+            Entry::new(DisplayMode::Justified, Word::plain("Justified"))
+                .icon(IconSpec::svg(IconId::new("layout_grid"))),
+            Entry::new(DisplayMode::Grid, Word::plain("Grid"))
+                .icon(IconSpec::svg(IconId::new("grid"))),
+            Entry::new(DisplayMode::List, Word::plain("List"))
+                .icon(IconSpec::svg(IconId::new("list"))),
+        ];
+        let _ = Segmented::new(
+            Word::plain("View"),
+            Bind::bound(&mut self.display),
+            &entries,
+        )
+        .sizing(Sizing::Content)
+        .size(ControlSize::Md)
+        .show(ui);
     }
 
     fn workspace_toolbar(&mut self, ui: &mut Ui, room: Rect) {
         let env = Env::of(ui);
         let gap = env.tokens.space.gap.item;
         let rail = env.tokens.size.rail.width;
-        let side_width = (room.width() - rail * 3.0).max(0.0) / 2.0;
+        let side_width = (room.width() - rail * 3.5).max(0.0) / 2.0;
         let modes = Rect::from_min_max(
             craft::egui::pos2(room.left() + side_width, room.top()),
             craft::egui::pos2(room.right() - side_width, room.bottom()),
@@ -2770,7 +3208,10 @@ impl Desktop {
                     self.sidebar_button(ui, Sidebar::Navigation);
                     self.add_button(ui);
                 }
-                self.library_menu(ui);
+                Text::new(self.view_title())
+                    .role(TypeRole::BodyStrong)
+                    .elide(Elide::Middle)
+                    .show(ui);
             },
         );
 
@@ -2781,18 +3222,7 @@ impl Desktop {
                 .layout(Layout::left_to_right(Align::Center)),
             |ui| {
                 ui.set_width(modes.width());
-                let entries = [
-                    Entry::new(DisplayMode::Justified, Word::plain("Justified")),
-                    Entry::new(DisplayMode::Grid, Word::plain("Grid")),
-                ];
-                let _ = Segmented::new(
-                    Word::plain("View"),
-                    Bind::bound(&mut self.display),
-                    &entries,
-                )
-                .sizing(Sizing::Content)
-                .size(ControlSize::Md)
-                .show(ui);
+                self.display_control(ui);
             },
         );
 
@@ -2817,10 +3247,10 @@ impl Desktop {
     fn browse_controls(&mut self, ui: &mut Ui) {
         let idle = self.idle();
         let rail = Env::of(ui).tokens.size.rail.width;
-        let has_children = self.browse.folder().is_some_and(|parent| {
-            self.folders
+        let has_children = self.browse.category().is_some_and(|parent| {
+            self.categories
                 .iter()
-                .any(|folder| folder.parent == Some(parent))
+                .any(|category| category.parent == Some(parent))
         });
         let toolbar_toggle = has_children && ui.available_width() >= rail * 2.0;
         let width = ui.available_width() - if toolbar_toggle { rail } else { 0.0 };
@@ -2828,20 +3258,20 @@ impl Desktop {
         let search_width = width - if combined { rail } else { rail * 2.0 };
         let inline = search_width >= rail;
         let mut next = self.browse.clone();
-        let subfolders_label = if next.hide_subfolders {
-            "Show subfolders"
+        let subcategories_label = if next.hide_subcategories {
+            "Show subcategories"
         } else {
-            "Hide subfolders"
+            "Hide subcategories"
         };
         let mut submitted = inline && self.search_field(ui, search_width, idle);
         if toolbar_toggle
-            && chrome_icon("folder_open", subfolders_label)
-                .selected(!next.hide_subfolders)
+            && chrome_icon("folder_open", subcategories_label)
+                .selected(!next.hide_subcategories)
                 .enabled(idle)
                 .show(ui)
                 .clicked()
         {
-            next.hide_subfolders = !next.hide_subfolders;
+            next.hide_subcategories = !next.hide_subcategories;
         }
         if !combined {
             let sort = chrome_icon("sort_ascending", "Sort")
@@ -2867,8 +3297,8 @@ impl Desktop {
                     Divider::horizontal().show(ui);
                 }
                 if has_children && !toolbar_toggle {
-                    if MenuItem::new(Word::plain(subfolders_label)).show(ui).ran {
-                        next.hide_subfolders = !next.hide_subfolders;
+                    if MenuItem::new(Word::plain(subcategories_label)).show(ui).ran {
+                        next.hide_subcategories = !next.hide_subcategories;
                     }
                     Divider::horizontal().show(ui);
                 }
@@ -2925,30 +3355,7 @@ impl Desktop {
 
     fn zoom_controls(&mut self, ui: &mut Ui) {
         let zoom = self.zoom_spec(1.0);
-        let range = zoom.range();
-        let _ = ControlRow::new().show(ui, |ui, _| {
-            if chrome_icon("grid", "Smaller thumbnails")
-                .enabled(self.zoom > *range.start())
-                .show(ui)
-                .clicked()
-            {
-                self.zoom = zoom.step(self.zoom, ZoomStep::Out);
-            }
-            let _ = Slider::new(
-                Bind::bound(&mut self.zoom).reset(zoom.default_value()),
-                range.clone(),
-            )
-            .label(Word::plain("Thumbnail zoom"))
-            .size(ControlSize::Md)
-            .show(ui);
-            if chrome_icon("grid_small", "Larger thumbnails")
-                .enabled(self.zoom < *range.end())
-                .show(ui)
-                .clicked()
-            {
-                self.zoom = zoom.step(self.zoom, ZoomStep::In);
-            }
-        });
+        tile_zoom_controls(ui, &mut self.zoom, zoom);
     }
 
     fn status_strip(&mut self, ui: &mut Ui) {
@@ -2967,97 +3374,46 @@ impl Desktop {
                     .show(ui);
                     ui.with_layout(Layout::right_to_left(craft::egui::Align::Center), |ui| {
                         self.zoom_controls(ui);
-                        let label = if self.show_details {
-                            "Hide thumbnail details"
-                        } else {
-                            "Show thumbnail details"
-                        };
-                        if chrome_icon("info", label)
-                            .selected(self.show_details)
-                            .show(ui)
-                            .clicked()
-                        {
-                            self.show_details = !self.show_details;
+                        if self.display != DisplayMode::List {
+                            let label = if self.show_details {
+                                "Hide thumbnail details"
+                            } else {
+                                "Show thumbnail details"
+                            };
+                            if chrome_icon("info", label)
+                                .selected(self.show_details)
+                                .show(ui)
+                                .clicked()
+                            {
+                                self.show_details = !self.show_details;
+                            }
                         }
                     });
                 })
             });
     }
 
-    fn start_screen(&mut self, ui: &mut Ui) {
-        let mut selected = None;
-        let mut appearance_change = None;
-        let recents = &self.recents;
-        let mut recent_rows = |ui: &mut Ui| {
-            let indexed: Vec<_> = recents.iter().enumerate().collect();
-            let source = keyed(&indexed, |(index, _)| *index)
-                .with_text(|(_, entry)| Cow::Borrowed(entry.name.as_str()));
-            let rows = List::new(Word::plain("Recent libraries"))
-                .activate(ActivateOn::Click)
-                .sizing(Sizing::FillWidth)
-                .natural_height(true)
-                .show_items(ui, &source, &mut |&index, _| {
-                    let entry = &recents[index];
-                    let path = entry.path().display().to_string();
-                    ListRow::new(entry.name.clone())
-                        .detail(path.clone())
-                        .tooltip(path)
-                        .icon(appearance_icon(&entry.appearance))
+    fn file_status_strip(&mut self, ui: &mut Ui) {
+        let pad = panel_padding(ui);
+        let items = self
+            .files
+            .directory
+            .as_ref()
+            .map_or(0, |directory| directory.entries.len());
+        let selected = self.files.file_selection.items.len();
+        Frame::new()
+            .inner_margin(Margin::symmetric(pad, 0))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    Text::new(format!("{items} items · {selected} selected"))
+                        .role(TypeRole::Caption)
+                        .shade(Shade::Muted)
+                        .show(ui);
+                    ui.with_layout(Layout::right_to_left(craft::egui::Align::Center), |ui| {
+                        self.zoom_controls(ui);
+                    });
                 });
-            if let Some(request) = &rows.menu {
-                let entry = &recents[request.key];
-                let _ = Menu::context(Word::plain("Library appearance"), &rows.response).show(
-                    ui,
-                    |ui, _| {
-                        appearance_change = appearance_menu(ui, &entry.appearance)
-                            .map(|look| (entry.path().to_path_buf(), look));
-                    },
-                );
-            }
-            for event in rows.events {
-                if let CollectionEvent::Activate(index) = event {
-                    selected = Some(recents[index].path().to_path_buf());
-                }
-            }
-        };
-        let mut page = StartScreen::new(
-            Bind::given(RecentView::List),
-            Bind::given(RecentSort::Opened),
-            &[],
-        )
-        .layout(StartLayout::Column)
-        .title(Word::plain("AssetCraft"))
-        .new_label(Word::plain("Create library"))
-        .open_label(Word::plain("Open library"));
-        if !recents.is_empty() {
-            page = page.app_section(Word::plain("Recent libraries"), &mut recent_rows);
-        }
-        let idle = self.idle();
-        let output = ui.add_enabled_ui(idle, |ui| page.show(ui)).inner;
-        if !idle {
-            return;
-        }
-        if let Some(path) = selected {
-            self.submit(Operation::Open(path), Word::plain("Opening library…"));
-            return;
-        }
-        if let Some((path, appearance)) = appearance_change {
-            self.submit(
-                Operation::SetLibraryAppearance(path, appearance),
-                Word::plain("Saving library appearance…"),
-            );
-            return;
-        }
-        for action in output.actions {
-            match action {
-                StartAction::Open => self.open_picker(),
-                StartAction::New => {
-                    self.open_create_library(ui.ctx());
-                }
-                _ => continue,
-            }
-            break;
-        }
+            });
     }
 
     fn import_window_drop(&mut self, drop: &OsFiles) {
@@ -3065,7 +3421,7 @@ impl Desktop {
             self.failure("Open another view before adding files".to_owned());
         } else if self.can_import()
             && self.library_draft.is_none()
-            && self.delete_folder.is_none()
+            && self.delete_category.is_none()
             && let Some(library) = &self.library
         {
             let paths: Vec<_> = drop
@@ -3135,23 +3491,25 @@ impl Desktop {
         }
     }
 
-    fn workspace(&mut self, ui: &mut Ui) {
+    fn workspace(&mut self, ui: &mut Ui, files: bool) {
+        let navigation_hidden = self.navigation_hidden;
+        let inspector_hidden = self.inspector_hidden;
         let room = ui.available_rect_before_wrap();
-        let left = room.left() + sidebar_width(ui, self.navigation_hidden);
-        let right = room.right() - sidebar_width(ui, self.inspector_hidden);
+        let left = room.left() + sidebar_width(ui, navigation_hidden);
+        let right = room.right() - sidebar_width(ui, inspector_hidden);
         let at = |x, right| {
             Rect::from_min_max(
                 craft::egui::pos2(x, room.top()),
                 craft::egui::pos2(right, room.bottom()),
             )
         };
-        if !self.navigation_hidden {
+        if !navigation_hidden {
             let _ = ShellRegion::chrome(
-                ShellPane::new("library-navigation")
+                ShellPane::new("workspace-navigation")
                     .edge(PaneEdge::Start)
                     .at(at(room.left(), left)),
             )
-            .label(Word::plain("Library navigation"))
+            .label(Word::plain("Navigation"))
             .show(ui, |ui, _| {
                 let area = ui.available_rect_before_wrap();
                 Stack::new()
@@ -3159,17 +3517,24 @@ impl Desktop {
                     .pad(Pad::Regular)
                     .scroll(Scroll::vertical())
                     .show_at(ui, area, |ui, _| {
-                        ui.add_enabled_ui(!self.viewer.editing_comment(), |ui| self.navigation(ui));
+                        ui.add_enabled_ui(!self.viewer.editing_comment(), |ui| {
+                            self.resource_list(ui);
+                            self.library_section(ui);
+                        });
                     });
             });
         }
-        if !self.inspector_hidden {
+        if !inspector_hidden {
             let _ = ShellRegion::chrome(
-                ShellPane::new("asset-inspector")
+                ShellPane::new("workspace-information")
                     .edge(PaneEdge::End)
                     .at(at(right, room.right())),
             )
-            .label(Word::plain("Asset inspector"))
+            .label(Word::plain(if files {
+                "Information"
+            } else {
+                "Asset inspector"
+            }))
             .show(ui, |ui, _| {
                 let area = ui.available_rect_before_wrap();
                 Stack::new()
@@ -3177,14 +3542,20 @@ impl Desktop {
                     .pad(Pad::Regular)
                     .scroll(Scroll::vertical())
                     .show_at(ui, area, |ui, _| {
-                        self.inspector(ui);
+                        if files {
+                            self.file_information(ui);
+                        } else {
+                            self.inspector(ui);
+                        }
                     });
             });
         }
         let viewed = self.viewed_position();
         ui.scope_builder(
             UiBuilder::new()
-                .id_salt(if viewed.is_some() {
+                .id_salt(if files {
+                    "file-workspace"
+                } else if viewed.is_some() {
                     "asset-viewer"
                 } else {
                     "asset-grid"
@@ -3192,6 +3563,17 @@ impl Desktop {
                 .max_rect(at(left, right)),
             |ui| {
                 ui.set_clip_rect(ui.clip_rect().intersect(at(left, right)));
+                if files {
+                    self.operation_status(ui);
+                    if self.files.open_file.is_some() {
+                        self.file_viewer_body(ui);
+                    } else {
+                        Frame::new()
+                            .inner_margin(Margin::same(panel_padding(ui)))
+                            .show(ui, |ui| self.file_browser_contents(ui));
+                    }
+                    return;
+                }
                 self.operation_status(ui);
                 if let Some(at) = viewed {
                     let writable = self.can_write_comment();
@@ -3291,12 +3673,8 @@ impl Desktop {
         }
     }
 
-    fn body(&mut self, ui: &mut Ui) {
-        if self.library.is_none() {
-            self.start_screen(ui);
-            return;
-        }
-        let empty = if !self.browse.query.is_empty() || self.browse.filters != Filters::default() {
+    fn empty_message(&self) -> &'static str {
+        if !self.browse.query.is_empty() || self.browse.filters != Filters::default() {
             "No matching files"
         } else {
             match self.browse.view {
@@ -3305,10 +3683,155 @@ impl Desktop {
                 AssetView::Favorites => "No favorites",
                 AssetView::Untagged => "No untagged files",
                 AssetView::Trash => "Trash is empty",
-                AssetView::Folder(_) => "This folder is empty",
+                AssetView::Category(_) => "This category is empty",
                 AssetView::Tag(_) => "No files with this tag",
             }
-        };
+        }
+    }
+
+    fn asset_list(&mut self, ui: &mut Ui) {
+        const ASSET_NAME: ColumnKey = ColumnKey::new("asset-name");
+        const ASSET_FORMAT: ColumnKey = ColumnKey::new("asset-format");
+        const ASSET_SIZE: ColumnKey = ColumnKey::new("asset-size");
+        const ASSET_MODIFIED: ColumnKey = ColumnKey::new("asset-modified");
+        let idle = self.idle();
+        let mut keys: HashMap<Uuid, GridEntry> = HashMap::new();
+        for entry in &self.asset_grid.entries {
+            if let Some(id) = entry.asset() {
+                keys.entry(id).or_insert(*entry);
+            }
+        }
+        let entries: Vec<(GridEntry, String)> = self
+            .asset_grid
+            .visible_assets
+            .iter()
+            .filter_map(|id| {
+                let at = *self.positions.get(id)?;
+                let entry = keys.get(id).copied().unwrap_or(GridEntry::Asset {
+                    id: *id,
+                    category: None,
+                });
+                Some((entry, self.rows[at].asset.display_name.clone()))
+            })
+            .collect();
+        let source = keyed(&entries, |(entry, _)| *entry)
+            .with_text(|(_, name)| Cow::Borrowed(name.as_str()));
+        let empty = self.empty_message();
+        let columns = vec![
+            ColumnSpec::new(ASSET_NAME, Word::plain("Name"), ColumnWidth::fill(2.2))
+                .resizable()
+                .movable(),
+            ColumnSpec::new(ASSET_FORMAT, Word::plain("Format"), ColumnWidth::fill(1.0))
+                .resizable()
+                .movable(),
+            ColumnSpec::new(ASSET_SIZE, Word::plain("Size"), ColumnWidth::fill(1.0))
+                .numeric()
+                .resizable()
+                .movable(),
+            ColumnSpec::new(
+                ASSET_MODIFIED,
+                Word::plain("Modified"),
+                ColumnWidth::fill(1.4),
+            )
+            .resizable()
+            .movable(),
+        ];
+        let mut table = Table::new(Word::plain("Library assets"), columns)
+            .select(SelectMode::Multi)
+            .activate(ActivateOn::DoubleClick)
+            .selection(Bind::bound(&mut self.selection))
+            .takes_drop(DropKind::new::<DraggedFiles>(DropPlace::Between, |_, _| {
+                true
+            }))
+            .empty(Word::plain(empty))
+            .sizing(Sizing::FillWidth);
+        if !craft::ui::runtime::measure::active(ui.ctx())
+            && std::mem::take(&mut self.restore_grid_focus)
+        {
+            table = table.request_focus(FocusRequest::Take);
+        }
+        let pad = panel_padding(ui);
+        let shown = ui
+            .add_enabled_ui(idle, |ui| {
+                Frame::new()
+                    .inner_margin(Margin::same(pad))
+                    .show(ui, |ui| {
+                        table.show_items(ui, &source, &mut |entry, cx| {
+                            let Some(id) = entry.asset() else {
+                                return ListRow::new("");
+                            };
+                            let Some(&at) = self.positions.get(&id) else {
+                                return ListRow::new("");
+                            };
+                            let row = &self.rows[at];
+                            let name = row.asset.display_name.clone();
+                            let mut item = ListRow::new(name.clone())
+                                .cells(cx.cells())
+                                .tooltip(name)
+                                .cell(ASSET_FORMAT, row.asset.format.name().to_owned())
+                                .cell(
+                                    ASSET_SIZE,
+                                    row.file
+                                        .as_ref()
+                                        .map_or_else(String::new, |file| file_size(file.bytes)),
+                                )
+                                .cell(
+                                    ASSET_MODIFIED,
+                                    row.file
+                                        .as_ref()
+                                        .and_then(|file| file.modified)
+                                        .map_or_else(String::new, |modified| {
+                                            format_local_date(modified.into())
+                                        }),
+                                );
+                            if row.available {
+                                let path = &row.asset.path;
+                                item = item.thumb(thumb_size_for_zoom(self.zoom), |cx, rect| {
+                                    if !self.previews.paint(cx, rect, path, PreviewSurface::Grid) {
+                                        paint_file_icon(cx, rect, path);
+                                    }
+                                });
+                            } else {
+                                item = item.icon(IconSpec::svg(IconId::new("file")));
+                            }
+                            item
+                        })
+                    })
+                    .inner
+            })
+            .inner;
+        let dropped = shown.events.iter().find_map(|event| match event {
+            CollectionEvent::Dropped { payload, .. } => {
+                payload.get::<DraggedFiles>().map(|files| files.0.clone())
+            }
+            _ => None,
+        });
+        let activated = shown.events.into_iter().find_map(|event| match event {
+            CollectionEvent::Activate(entry) => entry.asset(),
+            _ => None,
+        });
+        if let Some(paths) = dropped {
+            if idle && let Some(library) = &self.library {
+                let path = library.path.clone();
+                self.submit(
+                    Operation::Add(path, paths, self.browse.clone()),
+                    Word::plain("Adding dropped files…"),
+                );
+            }
+        } else if idle
+            && let Some(id) = activated
+            && let Some(&at) = self.positions.get(&id)
+        {
+            self.open_asset(at, ui.ctx());
+        }
+    }
+
+    fn body(&mut self, ui: &mut Ui) {
+        if self.display == DisplayMode::List {
+            self.asset_list(ui);
+            return;
+        }
+        let empty = self.empty_message();
         let source = Assets {
             rows: &self.rows,
             positions: &self.positions,
@@ -3357,6 +3880,9 @@ impl Desktop {
             .activate(ActivateOn::DoubleClick)
             .drag_payload(|drag| Some(DraggedAssets(unique_assets(&drag.keys))))
             .drag_preview(RowPreview::None)
+            .takes_drop(DropKind::new::<DraggedFiles>(DropPlace::Between, |_, _| {
+                true
+            }))
             .empty(Word::plain(empty))
             .groups(&self.asset_grid.groups)
             .collapsible()
@@ -3378,7 +3904,7 @@ impl Desktop {
         } else {
             grid.aspect(4.0 / 3.0).fill_row()
         };
-        let (section, opened) = Frame::new()
+        let (section, opened, dropped) = Frame::new()
             .inner_margin(Margin::symmetric(horizontal_pad, pad))
             .show(ui, |ui| {
                 let shown = grid.show_items(ui, &source, &mut |key, _| {
@@ -3402,7 +3928,9 @@ impl Desktop {
                         ThumbAspect::new(size.width as u16, size.height as u16)
                     });
                     tile.thumb(aspect, |cx, rect| {
-                        self.previews.paint(cx, rect, path, PreviewSurface::Grid)
+                        if !self.previews.paint(cx, rect, path, PreviewSurface::Grid) {
+                            paint_file_icon(cx, rect, path);
+                        }
                     })
                 });
                 let section = shown.events.into_iter().find_map(|event| match event {
@@ -3415,6 +3943,12 @@ impl Desktop {
                     }
                     _ => None,
                 });
+                let dropped = shown.response.events.iter().find_map(|event| match event {
+                    CollectionEvent::Dropped { payload, .. } => {
+                        payload.get::<DraggedFiles>().map(|files| files.0.clone())
+                    }
+                    _ => None,
+                });
                 let opened = shown
                     .response
                     .events
@@ -3423,7 +3957,7 @@ impl Desktop {
                         CollectionEvent::Activate(key) => key.asset(),
                         _ => None,
                     });
-                (section, opened)
+                (section, opened, dropped)
             })
             .inner;
         if grid_zoom != shown_zoom {
@@ -3433,7 +3967,17 @@ impl Desktop {
                 (grid_zoom / scale).max(0.6)
             };
         }
-        if let Some((GridEntry::Folder(id), open)) = section {
+        if let Some(paths) = dropped {
+            if self.idle()
+                && let Some(library) = &self.library
+            {
+                let path = library.path.clone();
+                self.submit(
+                    Operation::Add(path, paths, self.browse.clone()),
+                    Word::plain("Adding dropped files…"),
+                );
+            }
+        } else if let Some((GridEntry::Category(id), open)) = section {
             if open {
                 self.collapsed_sections.remove(&id);
             } else {
@@ -3446,6 +3990,86 @@ impl Desktop {
         {
             self.open_asset(at, ui.ctx());
         }
+    }
+}
+
+fn property_table(ui: &mut Ui, title: &'static str, properties: &[(&'static str, String)]) {
+    const NAME: ColumnKey = ColumnKey::new("property-name");
+    const VALUE: ColumnKey = ColumnKey::new("property-value");
+    ui.add_space(Env::of(ui).tokens.space.gap.section);
+    Text::new(Word::plain(title))
+        .role(TypeRole::SectionCaption)
+        .shade(Shade::Muted)
+        .show(ui);
+    let columns = vec![
+        ColumnSpec::new(NAME, Word::plain("Property"), ColumnWidth::Content).at_most(0.42),
+        ColumnSpec::new(VALUE, Word::plain("Value"), ColumnWidth::fill(1.0)),
+    ];
+    let source = keyed(properties, |(name, _)| *name).with_text(|(name, _)| Cow::Borrowed(*name));
+    Table::new(Word::plain("File properties"), columns)
+        .header(false)
+        .select(SelectMode::None)
+        .natural_height(true)
+        .row_height(RowHeight::Text)
+        .size(ControlSize::Sm)
+        .sizing(Sizing::FillWidth)
+        .striped(true)
+        .show_items(ui, &source, &mut |_, cx| {
+            let (name, value) = &properties[cx.at];
+            ListRow::new(Word::plain(name))
+                .cells(cx.cells())
+                .striped(cx.row.striped)
+                .cell_muted(NAME)
+                .tooltip(Word::plain(name))
+                .cell_lines(VALUE, value.clone())
+                .cell_selectable(VALUE)
+        });
+}
+
+fn tile_zoom_controls(ui: &mut Ui, value: &mut f64, zoom: TileZoom) {
+    let range = zoom.range();
+    let _ = ControlRow::new().show(ui, |ui, _| {
+        if chrome_icon("grid", "Smaller items")
+            .enabled(*value > *range.start())
+            .show(ui)
+            .clicked()
+        {
+            *value = zoom.step(*value, ZoomStep::Out);
+        }
+        let _ = Slider::new(
+            Bind::bound(value).reset(zoom.default_value()),
+            range.clone(),
+        )
+        .label(Word::plain("Item size"))
+        .size(ControlSize::Md)
+        .show(ui);
+        if chrome_icon("grid_small", "Larger items")
+            .enabled(*value < *range.end())
+            .show(ui)
+            .clicked()
+        {
+            *value = zoom.step(*value, ZoomStep::In);
+        }
+    });
+}
+
+fn thumb_size_for_zoom(zoom: f64) -> ThumbSize {
+    if zoom < 1.2 {
+        ThumbSize::Small
+    } else if zoom < 2.0 {
+        ThumbSize::Medium
+    } else {
+        ThumbSize::Large
+    }
+}
+
+fn file_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
     }
 }
 
@@ -3525,11 +4149,13 @@ fn membership_label(name: &str, count: usize, selected: usize) -> String {
     }
 }
 
-fn folder_path(folders: &[Folder], folder: &Folder) -> String {
-    let mut names = vec![folder.name.as_str()];
-    let mut parent = folder.parent;
-    while let Some(above) = parent.and_then(|id| folders.iter().find(|folder| folder.id == id)) {
-        if names.len() == folders.len() {
+fn category_path(categories: &[Category], category: &Category) -> String {
+    let mut names = vec![category.name.as_str()];
+    let mut parent = category.parent;
+    while let Some(above) =
+        parent.and_then(|id| categories.iter().find(|category| category.id == id))
+    {
+        if names.len() == categories.len() {
             break;
         }
         names.push(&above.name);
@@ -3608,8 +4234,9 @@ impl ShellApp for Desktop {
     }
 
     fn ui(&mut self, ui: &mut Ui) {
-        let viewing = self.viewed_position().is_some();
-        let opened = self.library.is_some();
+        let opened = !self.browsing_files && self.library.is_some();
+        let file_viewing = self.browsing_files && self.files.open_file.is_some();
+        let viewing = file_viewing || (opened && self.viewed_position().is_some());
         let width = ui.ctx().content_rect().width()
             - sidebar_width(ui, self.navigation_hidden)
             - sidebar_width(ui, self.inspector_hidden);
@@ -3622,11 +4249,7 @@ impl ShellApp for Desktop {
         self.zoom_limit = next_zoom_limit;
         let mut shell = AppShell::new(WindowKey::main()).title_bar(|ui, _, app: &mut Self| {
             let output = TitleBar::new()
-                .show(ui, |ui, _| {
-                    if opened {
-                        app.workspace_header(ui);
-                    }
-                })
+                .show(ui, |ui, _| app.workspace_header(ui))
                 .output;
             if output.close_requested {
                 ui.ctx().send_viewport_cmd(ViewportCommand::Close);
@@ -3636,32 +4259,36 @@ impl ShellApp for Desktop {
             shell = shell.status(true, |ui, _, app| app.viewer_status(ui));
         } else if opened {
             shell = shell.status(true, |ui, _, app| app.status_strip(ui));
+        } else if self.browsing_files {
+            shell = shell.status(true, |ui, _, app| app.file_status_strip(ui));
         }
         shell
             .body_label(Word::plain(if viewing {
                 "Asset viewer"
-            } else {
+            } else if opened {
                 "Library"
+            } else {
+                "File Browser"
             }))
             .body(|ui, _, app| {
-                DropVeil::new(Word::plain("Drop files to import")).show_with_files(
-                    ui,
-                    |ui, drop| {
-                        if let Some(drop) = drop {
-                            app.import_window_drop(drop);
-                        }
-                        if opened {
-                            app.workspace(ui);
-                        } else {
-                            app.operation_status(ui);
-                            app.body(ui);
-                        }
-                    },
-                );
+                if opened {
+                    DropVeil::new(Word::plain("Drop files to import")).show_with_files(
+                        ui,
+                        |ui, drop| {
+                            if let Some(drop) = drop {
+                                app.import_window_drop(drop);
+                            }
+                            app.workspace(ui, false);
+                        },
+                    );
+                } else {
+                    app.workspace(ui, true);
+                }
             })
             .show(ui, self);
+        self.file_name_dialog(ui);
         self.create_library_dialog(ui);
-        self.folder_delete_dialog(ui);
+        self.category_delete_dialog(ui);
         let tag_manager_open = self.tag_draft.is_some();
         self.manage_tags_dialog(ui);
         self.add_tags_dialog(ui);
@@ -3676,11 +4303,16 @@ impl ShellApp for Desktop {
         self.paint_drag_preview(ui);
         self.receive_pick(ui.ctx());
         self.dialogs.run(ui);
-        if !tag_manager_open
+        if viewing
+            && !tag_manager_open
             && !self.close_note_dialog
             && let Some(action) = self.viewer.keyboard(ui)
         {
-            self.viewer_action(action, ui.ctx());
+            if self.browsing_files {
+                self.file_viewer_action(action);
+            } else {
+                self.viewer_action(action, ui.ctx());
+            }
         }
         if let Some(message) = self.announcement.take() {
             announce(ui.ctx(), message, Politeness::Polite);
@@ -3716,7 +4348,13 @@ fn main() -> eframe::Result {
     run(spec, move |ctx| {
         let mut desktop = Desktop::new(ctx);
         if let Some(catalog) = catalog {
-            desktop.submit(Operation::Open(catalog), Word::plain("Opening library…"));
+            if catalog.is_dir() {
+                desktop.read_directory(std::path::absolute(&catalog).unwrap_or(catalog), None);
+            } else {
+                desktop.submit(Operation::Open(catalog), Word::plain("Opening library…"));
+            }
+        } else {
+            desktop.show_file_browser();
         }
         desktop
     })

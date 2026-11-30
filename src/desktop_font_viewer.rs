@@ -1,10 +1,10 @@
 use std::{
     collections::HashMap,
     io::{ErrorKind, Read},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
-use assetcraft::{Asset, Format, local_file};
+use assetcraft::{Format, local_file};
 use craft::behavior::{EditPolicy, kurbo::Rect as OutlineBounds};
 use craft::egui::{self, Color32, Context, Id, Rect, Ui, epaint::Mesh};
 use craft::font_catalog::{FontOutline, sfnt};
@@ -106,9 +106,7 @@ impl FontViewer {
         }
     }
 
-    pub(super) fn open(&mut self, asset: &Asset) {
-        let path = asset.path.clone();
-        let format = asset.format;
+    pub(super) fn open(&mut self, path: PathBuf, format: Format) {
         self.jobs
             .submit(self.key, Priority::VISIBLE, move |cancel| {
                 if cancel.is_cancelled() {

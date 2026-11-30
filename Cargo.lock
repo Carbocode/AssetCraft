@@ -1107,6 +1107,7 @@ dependencies = [
  "craft-palette",
  "craft-pcraft-format",
  "craft-pdf",
+ "craft-platform",
  "craft-print",
  "craft-psd",
  "craft-quit",

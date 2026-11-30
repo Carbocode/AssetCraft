@@ -23,7 +23,7 @@ use craft::ui::primitives::textures::{
     Priority, TextureState, ThumbFit, ThumbPaint, ThumbRequest, ThumbnailOptions, Thumbnails,
     fit_rect, thumb_image,
 };
-use craft::ui::primitives::{ContentPainterCx, IconSpec, PaintShape, TextRun};
+use craft::ui::primitives::{ContentPainterCx, IconSpec, PaintShape, StrokeWidth, TextRun};
 use craft::ui::style::UiTokens;
 use std::collections::HashMap;
 use std::fs::File;
@@ -452,14 +452,14 @@ impl Previews {
         rect: Rect,
         path: &Path,
         surface: PreviewSurface,
-    ) {
+    ) -> bool {
         let state = self.state(cx, rect, path, surface);
         self.textures.paint(
             cx,
             rect,
             &state,
             &ThumbPaint::default().fit(ThumbFit::Contain).checker(false),
-        );
+        )
     }
 
     pub fn paint_selection(
@@ -473,7 +473,9 @@ impl Previews {
         if count == 1
             && let Some(path) = paths[0]
         {
-            self.paint(cx, rect, path, surface);
+            if !self.paint(cx, rect, path, surface) {
+                paint_file_icon(cx, rect, path);
+            }
             return;
         }
         if count == 0 {
@@ -582,6 +584,73 @@ impl Previews {
         self.textures
             .state(ctx, &self.files, &key, &request, Priority::VISIBLE)
     }
+}
+
+/// Paints a folder tile: a raised card with a large folder glyph, so a folder reads as a place rather than as a file with
+/// no preview.
+pub fn paint_folder_tile(cx: &ContentPainterCx<'_>, rect: Rect) {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let style = cx.style_cx();
+    let tokens = style.tokens;
+    let side = rect.width().min(rect.height());
+    let card = rect.shrink(side * 0.03);
+    let radius = UiTokens::corner(tokens.shape.radius.panel);
+    let shape = PaintShape::Rect(card, radius);
+    let fill = style.color(tokens.color.surface.raised);
+    let edge = style.color(tokens.color.line.border);
+    let glyph = (side * 0.55).clamp(tokens.size.icon.lg, tokens.size.thumb.card);
+    let icon = Rect::from_center_size(rect.center(), vec2(glyph, glyph));
+    cx.with_draw(|draw| {
+        draw.fill(&shape, fill);
+        draw.stroke(&shape, StrokeWidth::Thin, edge);
+        draw.icon(icon, &IconSpec::svg(IconId::new("folder")));
+    });
+}
+
+/// Paints the type glyph for a file whose preview is unavailable: a category icon for a known extension, the generic
+/// file glyph otherwise.
+pub fn paint_file_icon(cx: &ContentPainterCx<'_>, rect: Rect, path: &Path) {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let style = cx.style_cx();
+    let side = (rect.width().min(rect.height()) * 0.55)
+        .clamp(style.tokens.size.icon.sm, style.tokens.size.icon.lg * 2.0);
+    let icon = Rect::from_center_size(rect.center(), vec2(side, side));
+    cx.with_draw(|draw| draw.icon(icon, &file_icon(path)));
+}
+
+fn file_icon(path: &Path) -> IconSpec<'static> {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let icon = match extension.as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "tif" | "tiff" | "bmp" | "gif" | "ico" | "tga"
+        | "qoi" | "dds" | "exr" | "hdr" | "pnm" | "pcx" | "xpm" | "jp2" | "j2k" | "jpegls"
+        | "iff" | "fits" | "dpx" | "cin" | "cineon" | "dcm" | "dicom" | "avif" | "heic"
+        | "heif" | "jxl" | "sgi" | "sunraster" | "raw" | "cr2" | "cr3" | "nef" | "arw" | "dng"
+        | "orf" | "rw2" | "raf" => "image",
+        "svg" | "svgz" | "pdf" | "eps" | "ai" => "artboard",
+        "mp4" | "mov" | "webm" | "mkv" | "avi" | "mxf" | "mpegts" | "mpg" | "mpeg" | "wmv"
+        | "flv" => "play",
+        "wav" | "aiff" | "aif" | "flac" | "mp3" | "m4a" | "ogg" | "oga" | "opus" | "aac"
+        | "wma" => "play",
+        "ttf" | "otf" | "ttc" | "woff" | "woff2" => "font_variable",
+        "glb" | "gltf" | "obj" | "stl" | "ply" | "3mf" | "fbx" | "dae" | "abc" | "usd" | "usda"
+        | "usdc" | "usdz" | "mtlx" => "pentagon",
+        "dxf" | "dwg" => "ruler",
+        "psd" | "psb" | "ora" | "kra" | "xcf" | "pcraft" | "vectorcraft" | "designcraft"
+        | "sketch" | "aep" | "aepx" | "lottie" | "dotlottie" => "layers",
+        "txt" | "md" | "json" | "csv" | "xml" | "yaml" | "yml" | "toml" | "html" | "css" | "js"
+        | "ts" | "rs" | "py" | "sql" | "log" => "text",
+        "gpl" | "ase" => "palette",
+        _ => "file",
+    };
+    IconSpec::svg(IconId::new(icon))
 }
 
 fn paint_stack_count(cx: &ContentPainterCx<'_>, room: Rect, anchor: Pos2, count: usize) {

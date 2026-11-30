@@ -5,7 +5,7 @@ use crate::{
     desktop_thumbnails::decode_preview,
     desktop_transport::Transport,
 };
-use assetcraft::{Asset, Catalog, Error, Format, PointComment};
+use assetcraft::{Catalog, Error, Format, PointComment};
 use craft::behavior::{
     CancelReason, CanvasView, Cursor, CursorIcon, IconId, PixelSize, ZoomScheme,
     canvas::zoom,
@@ -52,6 +52,7 @@ pub enum ViewerAction {
     Next,
     ToggleCommentTool,
     EditComment(CommentEdit),
+    OpenExternal,
 }
 
 struct ViewerPan {
@@ -228,9 +229,9 @@ enum ImageState {
 }
 
 struct OpenAsset {
-    id: Uuid,
-    format: Format,
-    catalog_path: PathBuf,
+    path: PathBuf,
+    format: Option<Format>,
+    catalog: Option<(Uuid, PathBuf)>,
     state: ImageState,
     camera: CanvasView,
     hand: ViewerPan,
@@ -282,19 +283,32 @@ impl Viewer {
     }
 
     pub fn asset(&self) -> Option<Uuid> {
-        self.open.as_ref().map(|open| open.id)
+        self.open.as_ref()?.catalog.as_ref().map(|(id, _)| *id)
     }
 
-    pub fn open(&mut self, asset: &Asset, catalog_path: PathBuf) {
+    pub fn path(&self) -> Option<&std::path::Path> {
+        self.open.as_ref().map(|open| open.path.as_path())
+    }
+
+    pub fn open(
+        &mut self,
+        path: PathBuf,
+        format: Option<Format>,
+        catalog: Option<(Uuid, PathBuf)>,
+    ) {
         let focus_back = self.open.is_none();
         self.close();
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         self.open = Some(OpenAsset {
-            id: asset.id,
-            format: asset.format,
-            catalog_path: catalog_path.clone(),
-            state: ImageState::Loading,
+            path: path.clone(),
+            format,
+            catalog: catalog.clone(),
+            state: if format.is_some() {
+                ImageState::Loading
+            } else {
+                ImageState::Unsupported
+            },
             camera: CanvasView::new(Rect::NOTHING, Point::ZERO, 1.0),
             hand: ViewerPan {
                 hand: HandTool::new(NavigationOptions::default()),
@@ -307,19 +321,21 @@ impl Viewer {
             comments: PointComments::default(),
             comment_load_error: None,
         });
-        if asset.format.is_model() {
-            self.scene.open(asset, catalog_path);
+        let Some(format) = format else {
+            return;
+        };
+        if format.is_model() {
+            self.scene.open(path, format, catalog.map(|(_, path)| path));
             return;
         }
-        if asset.format.is_video() || asset.format.is_audio() {
-            self.player.open(asset);
+        if format.is_video() || format.is_audio() {
+            self.player.open(path, format);
             return;
         }
-        if asset.format.is_font() {
-            self.font.open(asset);
+        if format.is_font() {
+            self.font.open(path, format);
             return;
         }
-        let path = asset.path.clone();
         self.queue
             .submit(generation, Priority::VISIBLE, move |cancel| {
                 let preview = decode_preview(&path, cancel)?;
@@ -380,8 +396,9 @@ impl Viewer {
         generation: u64,
         open: &OpenAsset,
     ) {
-        let path = open.catalog_path.clone();
-        let id = open.id;
+        let Some((id, path)) = open.catalog.clone() else {
+            return;
+        };
         queue.submit(generation, Priority::VISIBLE, move |_| {
             block_on(async {
                 let mut catalog = Catalog::open(&path).await?;
@@ -410,7 +427,11 @@ impl Viewer {
         retry: Option<i64>,
         result: Result<CommentChange, Error>,
     ) {
-        if let Some(open) = self.open.as_mut().filter(|open| open.id == asset) {
+        if let Some(open) = self
+            .open
+            .as_mut()
+            .filter(|open| open.catalog.as_ref().is_some_and(|(id, _)| *id == asset))
+        {
             open.comments.changed(retry, result);
         }
     }
@@ -512,9 +533,12 @@ impl Viewer {
         if slider_focused
             || open.comments.editing()
             || open.comments.saving
-            || (open.format.is_font() && self.font.control_focused(ctx))
-            || (open.format.is_audio() && self.player.control_focused(ctx))
-            || (open.format.is_model() && self.scene.projection_focused(ctx))
+            || (open.format.is_some_and(Format::is_font) && self.font.control_focused(ctx))
+            || (open
+                .format
+                .is_some_and(|format| format.is_audio() || format.is_video())
+                && self.player.control_focused(ctx))
+            || (open.format.is_some_and(Format::is_model) && self.scene.projection_focused(ctx))
             || focus::focused_rec(ctx).is_some_and(|focused| focused.stop.text)
         {
             return None;
@@ -546,6 +570,8 @@ impl Viewer {
         writable: bool,
     ) -> Option<ViewerAction> {
         let open = self.open.as_mut()?;
+        let in_library = open.catalog.is_some();
+        let format = open.format;
         let browsing = !open.comments.editing() && !open.comments.saving;
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let tool_label = if open.comments.placing {
@@ -553,10 +579,13 @@ impl Viewer {
             } else {
                 "Add point comment"
             };
-            let comment_tool = !open.format.is_model()
-                && !open.format.is_video()
-                && !open.format.is_audio()
-                && !open.format.is_font()
+            let comment_tool = in_library
+                && format.is_some_and(|format| {
+                    !format.is_model()
+                        && !format.is_video()
+                        && !format.is_audio()
+                        && !format.is_font()
+                })
                 && crate::chrome_icon("note", tool_label)
                     .selected(open.comments.placing)
                     .enabled(browsing && writable && open.comments.available())
@@ -575,18 +604,23 @@ impl Viewer {
                 .clicked();
             let back = ui
                 .with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let mut back = Button::new(Word::plain("Library"))
-                        .tooltip(Word::plain("Back to library"))
-                        .icon(IconSpec::svg(IconId::new("arrow_left_fixed")))
-                        .enabled(browsing)
-                        .variant(Variant::GHOST);
+                    let mut back =
+                        Button::new(Word::plain(if in_library { "Library" } else { "Files" }))
+                            .tooltip(Word::plain(if in_library {
+                                "Back to library"
+                            } else {
+                                "Back to files"
+                            }))
+                            .icon(IconSpec::svg(IconId::new("arrow_left_fixed")))
+                            .enabled(browsing)
+                            .variant(Variant::GHOST);
                     if !craft::ui::runtime::measure::active(ui.ctx())
                         && std::mem::take(&mut open.focus_back)
                     {
                         back = back.request_focus(FocusRequest::Take);
                     }
                     let back = back.show(ui).clicked();
-                    if !open.format.is_audio() {
+                    if format.is_none_or(|format| !format.is_audio()) {
                         Text::new(name.to_owned())
                             .role(TypeRole::BodyStrong)
                             .elide(Elide::Middle)
@@ -612,17 +646,20 @@ impl Viewer {
 
     pub fn body(&mut self, ui: &mut Ui, name: &str, writable: bool) -> Option<ViewerAction> {
         let open = self.open.as_mut()?;
-        if open.format.is_model() {
-            self.scene.show(ui, name);
-            return None;
-        }
-        if open.format.is_video() || open.format.is_audio() {
-            open.transport_slider = self.player.show(ui, name);
-            return None;
-        }
-        if open.format.is_font() {
-            self.font.show(ui);
-            return None;
+        let format = open.format;
+        if let Some(format) = format {
+            if format.is_model() {
+                self.scene.show(ui, name);
+                return None;
+            }
+            if format.is_video() || format.is_audio() {
+                open.transport_slider = self.player.show(ui, name);
+                return None;
+            }
+            if format.is_font() {
+                self.font.show(ui);
+                return None;
+            }
         }
         if let Some(error) = &open.comment_load_error {
             let notice = Notice::new(Tone::Bad, Word::plain("Could not load comments"))
@@ -633,7 +670,10 @@ impl Viewer {
                 open.comment_load_error = None;
                 Self::load_comments(&self.comment_queue, self.generation, open);
             }
-        } else if matches!(open.state, ImageState::Ready(_)) && !open.comments.available() {
+        } else if open.catalog.is_some()
+            && matches!(open.state, ImageState::Ready(_))
+            && !open.comments.available()
+        {
             Text::new(Word::plain("Loading comments…")).show(ui);
         }
         if let ImageState::Ready(image) = &mut open.state {
@@ -668,6 +708,8 @@ impl Viewer {
                     }
                     ImageState::Ready(_) => return None,
                 };
+                let unsupported = matches!(state, ImageState::Unsupported);
+                let mut external = false;
                 ui.centered_and_justified(|ui| {
                     ui.vertical_centered(|ui| {
                         Text::new(label).show(ui);
@@ -677,9 +719,16 @@ impl Viewer {
                                 .shade(Shade::Muted)
                                 .show(ui);
                         }
+                        if unsupported
+                            && Button::new(Word::plain("Open with default app"))
+                                .show(ui)
+                                .clicked()
+                        {
+                            external = true;
+                        }
                     });
                 });
-                return None;
+                return external.then_some(ViewerAction::OpenExternal);
             }
         };
         let size = image.size();
@@ -744,22 +793,25 @@ impl Viewer {
         action
     }
 
-    pub fn status(&mut self, ui: &mut Ui, format: Format) {
+    pub fn status(&mut self, ui: &mut Ui) {
         let Some(open) = &mut self.open else { return };
         let size = match &open.state {
             ImageState::Ready(image) => Some(image.size()),
             _ => None,
         };
+        let format = open.format;
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if let Some(size) = size.filter(|_| open.camera.rect.is_positive()) {
                 ControlRow::new().show(ui, |ui, _| open.zoom_controls(ui, size));
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                let label = format.name();
-                let metadata = size.filter(|_| format.codec().is_some()).map_or_else(
-                    || label.to_owned(),
-                    |size| format!("{label} · {} × {} px", size.width, size.height),
-                );
+                let label = format.map_or("No preview", Format::name);
+                let metadata = size
+                    .filter(|_| format.is_some_and(|f| f.codec().is_some()))
+                    .map_or_else(
+                        || label.to_owned(),
+                        |size| format!("{label} · {} × {} px", size.width, size.height),
+                    );
                 Text::new(metadata)
                     .role(TypeRole::Caption)
                     .shade(Shade::Muted)

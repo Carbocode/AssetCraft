@@ -18,7 +18,7 @@ required-features = ["desktop"]
 
 [features]
 desktop = [
-    "craft/ui-app", "craft/color", "craft/dialogs", "craft/image-codecs-avif-decode",
+    "craft/ui-app", "craft/platform", "craft/color", "craft/dialogs", "craft/image-codecs-avif-decode",
     "craft/image-codecs-heif", "craft/image-codecs-jxl", "craft/settings", "craft/window",
     "craft/svg-tree-render-system-fonts", "craft/pdf-raster", "craft/font-catalog",
     "craft/raw-cr3", "craft/psd", "craft/designcraft-format",
