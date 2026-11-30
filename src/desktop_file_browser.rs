@@ -31,6 +31,7 @@ use craft::ui::tile_grid::{CaptionPlace, GridZoom, Tile, TileGrid};
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::{cell::RefCell, rc::Rc};
 
 const NAME: ColumnKey = ColumnKey::new("file-name");
 const SIZE: ColumnKey = ColumnKey::new("file-size");
@@ -55,6 +56,14 @@ pub(super) enum FileMenuTarget {
     Background,
 }
 
+struct VisibleOrder {
+    filter: String,
+    hidden: bool,
+    sort: Option<ColumnSort>,
+    entries: Rc<[usize]>,
+    files: Rc<[usize]>,
+}
+
 pub(super) struct FileBrowser {
     pub(super) directory: Option<Directory>,
     pub(super) directory_address: String,
@@ -66,6 +75,7 @@ pub(super) struct FileBrowser {
     file_volumes: Vec<(&'static str, &'static str, PathBuf)>,
     pub(super) file_filter: String,
     file_sort: Option<ColumnSort>,
+    visible_order: RefCell<Option<VisibleOrder>>,
     file_columns: ColumnLayout,
     pub(super) open_file: Option<usize>,
     pub(super) file_clipboard: Option<(PathBuf, bool)>,
@@ -86,12 +96,17 @@ impl FileBrowser {
             file_volumes: desktop_files::volumes(),
             file_filter: String::new(),
             file_sort: Some(ColumnSort::ascending(NAME)),
+            visible_order: RefCell::new(None),
             file_columns: ColumnLayout::default(),
             open_file: None,
             file_clipboard: None,
             file_name_draft: None,
             context_menu: None,
         }
+    }
+    pub(super) fn replace_directory(&mut self, directory: Directory) {
+        self.directory = Some(directory);
+        self.visible_order.get_mut().take();
     }
 }
 
@@ -166,7 +181,9 @@ impl Desktop {
                 return;
             }
             ViewerAction::OpenExternal => {
-                if let Some(path) = self.viewer.path() {
+                if self.idle()
+                    && let Some(path) = self.viewer.path()
+                {
                     self.submit(
                         Operation::OpenFile(path.to_path_buf()),
                         Word::plain("Opening file…"),
@@ -210,16 +227,27 @@ impl Desktop {
         Some((entry.name.clone(), position, visible.len()))
     }
 
-    fn visible_indices(&self, files_only: bool) -> Vec<usize> {
+    fn visible_indices(&self, files_only: bool) -> Rc<[usize]> {
         let Some(directory) = &self.files.directory else {
-            return Vec::new();
+            return Rc::from([]);
         };
+        let mut cache = self.files.visible_order.borrow_mut();
+        if let Some(order) = cache.as_ref().filter(|order| {
+            order.filter == self.files.file_filter
+                && order.hidden == self.files.show_hidden_files
+                && order.sort == self.files.file_sort
+        }) {
+            return if files_only {
+                order.files.clone()
+            } else {
+                order.entries.clone()
+            };
+        }
         let filter = self.files.file_filter.to_lowercase();
         let mut visible: Vec<usize> = directory
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, entry)| !files_only || entry.stat.is_some())
             .filter(|(_, entry)| Self::visible_file(entry, self.files.show_hidden_files, &filter))
             .map(|(index, _)| index)
             .collect();
@@ -244,7 +272,25 @@ impl Desktop {
                 visible.reverse();
             }
         }
-        visible
+        let files: Rc<[usize]> = visible
+            .iter()
+            .copied()
+            .filter(|&index| directory.entries[index].stat.is_some())
+            .collect();
+        let entries: Rc<[usize]> = visible.into();
+        let shown = if files_only {
+            files.clone()
+        } else {
+            entries.clone()
+        };
+        *cache = Some(VisibleOrder {
+            filter: self.files.file_filter.clone(),
+            hidden: self.files.show_hidden_files,
+            sort: self.files.file_sort.clone(),
+            entries,
+            files,
+        });
+        shown
     }
 
     fn visible_file(entry: &FileEntry, show_hidden: bool, filter: &str) -> bool {
@@ -594,6 +640,7 @@ impl Desktop {
 
         if let Some(entry) = entry
             && !entry.directory
+            && entry.stat.is_some()
             && desktop_files::is_archive(&entry.path)
             && MenuItem::new(Word::plain("Extract here"))
                 .icon(IconSpec::svg(IconId::new("layers")))
@@ -605,6 +652,7 @@ impl Desktop {
         }
 
         if let Some(entry) = entry
+            && desktop_files::ATOMIC_RENAME
             && MenuItem::new(Word::plain("Rename…"))
                 .enabled(
                     idle && entry
@@ -691,7 +739,9 @@ impl Desktop {
             }
             FileMenuAction::Open(index) => self.open_entry(index),
             FileMenuAction::OpenExternal(path) => {
-                self.submit(Operation::OpenFile(path), Word::plain("Opening file…"));
+                if self.idle() {
+                    self.submit(Operation::OpenFile(path), Word::plain("Opening file…"));
+                }
             }
             FileMenuAction::Rename(path, name) => {
                 self.files.file_name_draft = Some((Some(path), name));
@@ -966,7 +1016,8 @@ impl Desktop {
             return;
         };
         let visible: Vec<_> = visible_order
-            .into_iter()
+            .iter()
+            .copied()
             .filter_map(|index| directory.entries.get(index).map(|entry| (index, entry)))
             .collect();
         if visible.is_empty() {
@@ -978,7 +1029,19 @@ impl Desktop {
             } else {
                 "This folder is empty"
             };
+            let response = ui.interact(
+                ui.available_rect_before_wrap(),
+                ui.scope_id().with("empty-folder-actions"),
+                Sense::click(),
+            );
             super::empty_state(ui, "folder_open", title, "Nothing to show here yet");
+            let mut action = None;
+            Menu::context(Word::plain("File actions"), &response).show(ui, |ui, _| {
+                action = self.file_menu_items(ui, None, true);
+            });
+            if let Some(action) = action {
+                self.apply_file_menu(action);
+            }
             return;
         }
         let selected: HashSet<usize> = self.files.file_selection.items.iter().copied().collect();
@@ -1010,7 +1073,7 @@ impl Desktop {
                             .takes_drop(DropKind::new::<DraggedFiles>(
                                 DropPlace::Onto,
                                 |_, at| {
-                                    matches!(at, DropAt::Onto(index) if directory.entries.get(*index).is_some_and(|entry: &FileEntry| entry.directory))
+                                    cfg!(target_os = "linux") && matches!(at, DropAt::Onto(index) if directory.entries.get(*index).is_some_and(|entry: &FileEntry| entry.directory))
                                 },
                             ))
                             .zoom(GridZoom::Bound(Bind::bound(&mut zoom), zoom_spec));
@@ -1100,7 +1163,7 @@ impl Desktop {
                             .takes_drop(DropKind::new::<DraggedFiles>(
                                 DropPlace::Onto,
                                 |_, at| {
-                                    matches!(at, DropAt::Onto(index) if directory.entries.get(*index).is_some_and(|entry: &FileEntry| entry.directory))
+                                    cfg!(target_os = "linux") && matches!(at, DropAt::Onto(index) if directory.entries.get(*index).is_some_and(|entry: &FileEntry| entry.directory))
                                 },
                             ))
                             .sizing(Sizing::FillWidth)
@@ -1169,7 +1232,9 @@ impl Desktop {
             self.files.file_sort = sort;
         }
         if let Some((target, sources)) = dropped {
-            if idle && let Some(current) = self.files.directory.as_ref().map(|dir| dir.path.clone())
+            if idle
+                && cfg!(target_os = "linux")
+                && let Some(current) = self.files.directory.as_ref().map(|dir| dir.path.clone())
             {
                 self.submit(
                     Operation::MoveInto(sources, target, current),

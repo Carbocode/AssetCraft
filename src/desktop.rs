@@ -470,12 +470,7 @@ impl<'a> LibraryList<'a> {
         categories: &'a [Category],
         organization: &'a Organization,
         collapsed: &'a HashSet<Uuid>,
-        parent: Option<Uuid>,
     ) -> Self {
-        let direct = |entry: &GridEntry| match entry {
-            GridEntry::Asset { category, .. } => parent.is_none() || *category == parent,
-            GridEntry::Category(_) => true,
-        };
         let first = grid
             .groups
             .first()
@@ -483,12 +478,7 @@ impl<'a> LibraryList<'a> {
         let capacity = grid.entries.len() + grid.groups.len();
         let mut entries = Vec::with_capacity(capacity);
         let mut depths = Vec::with_capacity(capacity);
-        for entry in grid
-            .entries
-            .iter()
-            .take(first)
-            .filter(|entry| direct(entry))
-        {
+        for entry in grid.entries.iter().take(first) {
             entries.push(*entry);
             depths.push(0);
         }
@@ -498,24 +488,13 @@ impl<'a> LibraryList<'a> {
             depths.push(group.depth);
             let start = group.start.max(covered);
             let end = (group.start + group.count).min(grid.entries.len());
-            for entry in grid
-                .entries
-                .iter()
-                .take(end)
-                .skip(start)
-                .filter(|entry| direct(entry))
-            {
+            for entry in grid.entries.iter().take(end).skip(start) {
                 entries.push(*entry);
                 depths.push(group.depth + 1);
             }
             covered = covered.max(end);
         }
-        for entry in grid
-            .entries
-            .iter()
-            .skip(covered)
-            .filter(|entry| direct(entry))
-        {
+        for entry in grid.entries.iter().skip(covered) {
             entries.push(*entry);
             depths.push(0);
         }
@@ -852,6 +831,7 @@ enum Update {
     FileOpened,
     FileInspected(usize, Option<Format>),
     DiskEdited(bool, std::io::Result<Directory>),
+    FilesMoved(u64, std::io::Result<Directory>, Option<String>),
     Opened(
         OpenLibrary,
         Vec<Row>,
@@ -894,10 +874,16 @@ impl Operation {
                 Ok(Update::DirectoryRead(Directory::read(path)?, history))
             }
             Self::MoveInto(sources, target, current) => {
+                let mut moved = 0;
+                let mut failure = None;
                 for source in sources {
-                    FileEdit::Move(source).apply(&target)?;
+                    if let Err(error) = FileEdit::Move(source.clone()).apply(&target) {
+                        failure = Some(format!("{}: {error}", source.display()));
+                        break;
+                    }
+                    moved += 1;
                 }
-                Ok(Update::DiskEdited(true, Directory::read(current)))
+                Ok(Update::FilesMoved(moved, Directory::read(current), failure))
             }
             Self::EditDisk(category, edit) => {
                 let moved = edit.apply(&category)?;
@@ -1493,10 +1479,24 @@ impl Desktop {
                 self.files.directory_address = directory.path.display().to_string();
                 self.announcement = Some(self.files.directory_address.clone());
                 self.sidebar_selection = SidebarSelection::Location(directory.path.clone());
-                self.files.directory = Some(directory);
+                self.files.replace_directory(directory);
                 self.files.file_selection = Selection::default();
             }
             Ok(Update::FileOpened) => {}
+            Ok(Update::FilesMoved(moved, directory, failure)) => {
+                self.files.file_selection = Selection::default();
+                let mut details = failure.into_iter().collect::<Vec<_>>();
+                match directory {
+                    Ok(directory) => self.files.replace_directory(directory),
+                    Err(error) => details.push(format!("Could not refresh folder: {error}")),
+                }
+                let summary = format!("Files moved: {moved}");
+                if details.is_empty() {
+                    self.announcement = Some(summary);
+                } else {
+                    self.set_status(Tone::Warn, summary, details);
+                }
+            }
             Ok(Update::DiskEdited(moved, directory)) => {
                 if moved {
                     self.files.file_clipboard = None;
@@ -1510,7 +1510,7 @@ impl Desktop {
                             .as_ref()
                             .is_none_or(|current| current.path == directory.path)
                         {
-                            self.files.directory = Some(directory);
+                            self.files.replace_directory(directory);
                         } else if moved
                             && let Some(current) =
                                 self.files.directory.as_ref().map(|dir| dir.path.clone())
@@ -1627,6 +1627,10 @@ impl Desktop {
                 self.receive_recents(recents);
             }
             Ok(Update::LibraryForgotten(path, recents)) => {
+                let Ok(recents) = recents else {
+                    self.receive_recents(recents);
+                    return;
+                };
                 if self.library.as_ref().is_some_and(|open| open.path == path) {
                     self.library = None;
                     self.rows.clear();
@@ -1658,7 +1662,7 @@ impl Desktop {
                     self.category_draft = None;
                     self.notes_draft = None;
                 }
-                self.receive_recents(recents);
+                self.recents = recents;
                 self.announcement = Some("Library removed".to_owned());
             }
             Ok(Update::TagCreated(organization)) => {
@@ -2435,13 +2439,7 @@ impl Desktop {
             .show(ui)
             .clicked()
         {
-            if active {
-                self.browsing_files = false;
-                self.library_list_open = false;
-                self.sidebar_selection = SidebarSelection::View(self.browse.view.clone());
-            } else {
-                self.choose_library(path.to_path_buf());
-            }
+            self.choose_library(path.to_path_buf());
         }
     }
 
@@ -3121,7 +3119,9 @@ impl Desktop {
                 return;
             }
             ViewerAction::OpenExternal => {
-                if let Some(path) = self.viewer.path() {
+                if self.idle()
+                    && let Some(path) = self.viewer.path()
+                {
                     self.submit(
                         Operation::OpenFile(path.to_path_buf()),
                         Word::plain("Opening file…"),
@@ -3174,7 +3174,9 @@ impl Desktop {
                 }
             });
         let library_rect = shown.response.rect;
-        if let Some(files) = drag::active::<DraggedFiles>(ui.ctx()) {
+        if self.can_import()
+            && let Some(files) = drag::active::<DraggedFiles>(ui.ctx())
+        {
             let pointer = ui.ctx().input(|input| input.pointer.latest_pos());
             let hovered = pointer.is_some_and(|at| library_rect.contains(at));
             if hovered {
@@ -3944,7 +3946,6 @@ impl Desktop {
             &self.categories,
             &self.organization,
             &self.collapsed_sections,
-            self.browse.category(),
         );
         let empty = self.empty_message();
         if source.len() == 0 {

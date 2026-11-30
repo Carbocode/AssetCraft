@@ -304,6 +304,7 @@ dependencies = [
  "futures-executor",
  "harfrust 0.13.3",
  "ktx2",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "sha2",

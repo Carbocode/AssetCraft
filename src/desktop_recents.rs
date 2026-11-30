@@ -95,7 +95,7 @@ pub fn load() -> Vec<RecentLibrary> {
 }
 
 pub fn forget(path: &Path) -> Result<Vec<RecentLibrary>, SettingsError> {
-    let path = path.canonicalize().or_else(|_| std::path::absolute(path))?;
+    let path = std::path::absolute(path)?;
     let (mut store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
     store.update(|settings| {
         settings

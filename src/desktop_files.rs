@@ -69,7 +69,11 @@ pub(super) fn open_file(path: &Path) -> io::Result<()> {
     {
         run(std::process::Command::new("gio").arg("open").arg(path))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        run(std::process::Command::new("open").arg("--").arg(path))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let target = path.to_str().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "File path is not valid UTF-8")
@@ -104,7 +108,9 @@ pub(super) fn places() -> Vec<(&'static str, &'static str, PathBuf)> {
         ("Music", "MUSIC", &["Music"], "play"),
         ("Videos", "VIDEOS", &["Videos", "Movies"], "play"),
     ] {
-        if let Some(path) = user_directory(key).or_else(|| standard_place(&home, candidates)) {
+        if let Some(path) = user_directory(key).or_else(|| standard_place(&home, candidates))
+            && !places.iter().any(|(_, _, existing)| *existing == path)
+        {
             places.push((name, icon, path));
         }
     }
@@ -235,32 +241,64 @@ impl Edit {
     }
 }
 
+fn system_tool(name: &str) -> Option<PathBuf> {
+    ["/usr/bin", "/bin"]
+        .into_iter()
+        .map(|dir| Path::new(dir).join(name))
+        .find(|path| path.is_file())
+}
+
+fn archive_decoder(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?.to_ascii_lowercase();
+    let program = if name.ends_with(".zip") {
+        "unzip"
+    } else if [".7z", ".rar"].iter().any(|suffix| name.ends_with(suffix)) {
+        "7z"
+    } else if [
+        ".tar",
+        ".tar.gz",
+        ".tar.bz2",
+        ".tar.xz",
+        ".tar.zst",
+        ".tar.lz",
+        ".tar.lzma",
+        ".tgz",
+        ".tbz2",
+        ".txz",
+    ]
+    .iter()
+    .any(|suffix| name.ends_with(suffix))
+    {
+        "tar"
+    } else {
+        return None;
+    };
+    system_tool(program)
+}
+
 pub(super) fn is_archive(path: &Path) -> bool {
-    let extension = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    matches!(
-        extension.as_str(),
-        "zip"
-            | "tar"
-            | "gz"
-            | "tgz"
-            | "bz2"
-            | "tbz2"
-            | "xz"
-            | "txz"
-            | "7z"
-            | "rar"
-            | "zst"
-            | "lz"
-            | "lzma"
-            | "cab"
-    )
+    cfg!(target_os = "linux") && system_tool("bwrap").is_some() && archive_decoder(path).is_some()
 }
 
 fn extract_archive(archive: &Path, folder: &Path) -> io::Result<()> {
+    let unsupported = || {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Isolated extraction is unavailable for this archive",
+        )
+    };
+    if !cfg!(target_os = "linux") {
+        return Err(unsupported());
+    }
+    let sandbox = system_tool("bwrap").ok_or_else(unsupported)?;
+    let decoder = archive_decoder(archive).ok_or_else(unsupported)?;
+    let archive_file = local_file::open_read(archive)?;
+    if !archive_file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Not a regular file",
+        ));
+    }
     let destination = folder.join(archive_stem(archive));
     if fs::symlink_metadata(&destination).is_ok() {
         return Err(io::Error::new(
@@ -271,69 +309,43 @@ fn extract_archive(archive: &Path, folder: &Path) -> io::Result<()> {
     let staging = tempfile::tempdir_in(folder)?;
     let content = staging.path().join("entry");
     fs::create_dir(&content)?;
-    let extension = archive
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let mut errors = Vec::new();
-    let mut attempt = |result: io::Result<()>| {
-        if let Err(error) = result {
-            errors.push(error.to_string());
-            false
-        } else {
-            errors.clear();
-            true
-        }
-    };
-    let extracted = if extension == "zip" {
-        attempt(run_quiet(
-            "unzip",
-            &[
-                std::ffi::OsStr::new("-q"),
-                archive.as_os_str(),
-                std::ffi::OsStr::new("-d"),
-                content.as_os_str(),
-            ],
-        )) || attempt(run_quiet(
-            "tar",
-            &[
-                std::ffi::OsStr::new("-xf"),
-                archive.as_os_str(),
-                std::ffi::OsStr::new("-C"),
-                content.as_os_str(),
-            ],
-        ))
-    } else if matches!(extension.as_str(), "7z" | "rar") {
-        attempt(run_quiet(
-            "7z",
-            &[
-                std::ffi::OsStr::new("x"),
-                std::ffi::OsStr::new("-y"),
-                std::ffi::OsStr::new(&format!("-o{}", content.display())),
-                archive.as_os_str(),
-            ],
-        ))
-    } else {
-        attempt(run_quiet(
-            "tar",
-            &[
-                std::ffi::OsStr::new("-xf"),
-                archive.as_os_str(),
-                std::ffi::OsStr::new("-C"),
-                content.as_os_str(),
-            ],
-        ))
-    };
-    if !extracted {
-        return Err(io::Error::other(if errors.is_empty() {
-            "Could not extract this archive".to_owned()
-        } else {
-            errors.join("; ")
-        }));
+    let mut command = std::process::Command::new(sandbox);
+    command.args([
+        "--unshare-all",
+        "--die-with-parent",
+        "--clearenv",
+        "--setenv",
+        "PATH",
+        "/usr/bin:/bin",
+    ]);
+    for dir in ["/usr", "/bin", "/lib", "/lib64"] {
+        command.args(["--ro-bind-try", dir, dir]);
     }
+    command
+        .args([
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            "/tmp",
+            "--ro-bind",
+            "/proc/self/fd/0",
+            "/archive",
+            "--bind",
+        ])
+        .arg(&content)
+        .args(["/out", "--chdir", "/out", "--"])
+        .arg(&decoder)
+        .stdin(archive_file);
+    match decoder.file_name().and_then(|name| name.to_str()) {
+        Some("unzip") => command.args(["-q", "/archive", "-d", "/out"]),
+        Some("7z") => command.args(["x", "-y", "-o/out", "/archive"]),
+        _ => command.args(["-xf", "/archive", "-C", "/out"]),
+    };
+    run(&mut command)?;
     let mut entries = fs::read_dir(&content)?.collect::<Result<Vec<_>, _>>()?;
-    let source = if entries.len() == 1 && entries[0].path().is_dir() {
+    let source = if entries.len() == 1 && entries[0].file_type()?.is_dir() {
         entries.remove(0).path()
     } else {
         content
@@ -348,8 +360,26 @@ fn archive_stem(path: &Path) -> String {
         .unwrap_or_else(|| "archive".to_owned());
     let lower = name.to_ascii_lowercase();
     for suffix in [
-        ".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".tbz2", ".txz", ".zip", ".tar", ".gz", ".bz2",
-        ".xz", ".7z", ".rar", ".zst", ".lz", ".lzma", ".cab",
+        ".tar.gz",
+        ".tar.bz2",
+        ".tar.xz",
+        ".tar.zst",
+        ".tar.lz",
+        ".tar.lzma",
+        ".tgz",
+        ".tbz2",
+        ".txz",
+        ".zip",
+        ".tar",
+        ".gz",
+        ".bz2",
+        ".xz",
+        ".7z",
+        ".rar",
+        ".zst",
+        ".lz",
+        ".lzma",
+        ".cab",
     ] {
         if lower.ends_with(suffix) {
             let stem = &name[..name.len() - suffix.len()];
@@ -359,20 +389,6 @@ fn archive_stem(path: &Path) -> String {
         }
     }
     name
-}
-
-fn run_quiet(program: &str, args: &[&std::ffi::OsStr]) -> io::Result<()> {
-    let output = std::process::Command::new(program).args(args).output()?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        Err(io::Error::other(if stderr.trim().is_empty() {
-            output.status.to_string()
-        } else {
-            stderr.trim().to_owned()
-        }))
-    }
 }
 
 fn child(folder: &Path, name: &str) -> io::Result<PathBuf> {
@@ -411,14 +427,20 @@ fn move_entry(source: &Path, destination: &Path) -> io::Result<()> {
         .arg(destination))
 }
 
+pub(super) const ATOMIC_RENAME: bool = cfg!(any(target_os = "linux", target_os = "macos"));
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn rename_entry(source: &Path, destination: &Path) -> io::Result<()> {
-    if fs::symlink_metadata(destination).is_ok() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "An item with this name already exists",
-        ));
-    }
-    fs::rename(source, destination)
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, source, CWD, destination, RenameFlags::NOREPLACE).map_err(Into::into)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn rename_entry(_source: &Path, _destination: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Atomic rename is unavailable",
+    ))
 }
 
 fn run(command: &mut std::process::Command) -> io::Result<()> {
@@ -435,7 +457,7 @@ fn run(command: &mut std::process::Command) -> io::Result<()> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
 

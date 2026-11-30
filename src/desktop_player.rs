@@ -18,8 +18,9 @@ use craft::theme::{
     ControlSize, Srgba, TypeRole,
     variant::{Tone, Variant},
 };
-use craft::ui::contract::{Bind, Props, Show, Sizing};
+use craft::ui::contract::{Bind, Props, Show, ShowContainer, Sizing, Trigger};
 use craft::ui::display::{Elide, Shade, Text};
+use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::runtime::{
     env::{Env, in_room},
     focus,
@@ -389,7 +390,7 @@ impl Player {
                 0.0..=(duration.max(1) as f64 / 1e9),
             )
             .label(Word::plain("Playback position"))
-            .value_text(media_timestamp(self.transport.position, duration))
+            .value_text(media_timestamp(self.transport.position, duration, audio))
             .sizing(Sizing::FillWidth)
             .enabled(duration > 0)
             .show(ui)
@@ -407,7 +408,7 @@ impl Player {
             ui.painter().text(
                 egui::pos2(x, timeline.center().y),
                 align,
-                media_timestamp(value, duration),
+                media_timestamp(value, duration, audio),
                 time_font.clone(),
                 color(colors.text.muted),
             );
@@ -500,6 +501,42 @@ impl Player {
         );
         in_room(ui, actions, |ui| {
             ui.horizontal(|ui| {
+                if !audio && marks.len() > 1 && actions.width() < 140.0 {
+                    let opener = chrome_icon("chevron_down", "Playback actions")
+                        .size(ControlSize::Sm)
+                        .show(ui);
+                    Menu::new(Word::plain("Playback actions"))
+                        .opened_by(&opener, Trigger::Click)
+                        .show(ui, |ui, _| {
+                            restart = MenuItem::new(Word::plain("Restart"))
+                                .enabled(duration > 0)
+                                .show(ui)
+                                .ran;
+                            if MenuItem::new(Word::plain("Loop"))
+                                .check(self.transport.looping)
+                                .enabled(duration > 0)
+                                .show(ui)
+                                .ran
+                            {
+                                self.transport.looping = !self.transport.looping;
+                            }
+                            if MenuItem::new(Word::plain("Previous frame"))
+                                .enabled(duration > 0)
+                                .show(ui)
+                                .ran
+                            {
+                                frame_seek = Some(marks[next.saturating_sub(2)]);
+                            }
+                            if MenuItem::new(Word::plain("Next frame"))
+                                .enabled(duration > 0)
+                                .show(ui)
+                                .ran
+                            {
+                                frame_seek = marks.get(next).or_else(|| marks.last()).copied();
+                            }
+                        });
+                    return;
+                }
                 if actions.width() >= 59.0 {
                     restart = chrome_icon("arrow_left_fixed", "Restart")
                         .size(ControlSize::Sm)
@@ -596,6 +633,9 @@ impl Player {
                 .or(frame_seek)
                 .or(restart.then_some(0));
             if let Some(next) = seek {
+                if !audio {
+                    self.transport.pause();
+                }
                 self.transport.seek(next.clamp(0, duration));
                 if !audio {
                     self.seek = true;
@@ -664,9 +704,9 @@ impl Player {
     }
 }
 
-fn media_timestamp(ns: i64, duration: i64) -> String {
+fn media_timestamp(ns: i64, duration: i64, audio: bool) -> String {
     let seconds = ns.max(0) / 1_000_000_000;
-    if duration >= 3_600_000_000_000 {
+    let mut text = if duration >= 3_600_000_000_000 {
         format!(
             "{:02}:{:02}:{:02}",
             seconds / 3600,
@@ -675,7 +715,12 @@ fn media_timestamp(ns: i64, duration: i64) -> String {
         )
     } else {
         format!("{:02}:{:02}", seconds / 60, seconds % 60)
+    };
+    if !audio {
+        use std::fmt::Write;
+        let _ = write!(text, ".{:03}", ns.max(0) / 1_000_000 % 1000);
     }
+    text
 }
 
 fn paint_waveform(

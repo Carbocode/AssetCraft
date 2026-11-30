@@ -28,6 +28,8 @@ WOFF2 preview uses the MIT-licensed `wuff` 0.2.10 decoder that Craft also uses. 
 
 Model companion files use capability-relative opens from `cap-primitives` 4.0.3. AssetCraft uses the crate under MIT. [Published crate and licence files](https://docs.rs/crate/cap-primitives/4.0.3/source/)
 
+Atomic file renames on Linux and macOS use `rustix` 1.1.6 under Apache-2.0. [Published crate source and licence files](https://docs.rs/crate/rustix/1.1.6/source/)
+
 ## Preview gallery
 
 The images under `docs/screenshots/` use window captures of AssetCraft v0.2.0 on Linux. The four overview images place those captures in original layouts. The captured assets are credited below. The layouts and original demo artwork are covered by the repository's Apache-2.0 licence.

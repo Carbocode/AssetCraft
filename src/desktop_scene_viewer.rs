@@ -35,6 +35,7 @@ pub struct SceneViewer {
     scene: Option<Arc<Scene>>,
     model_job: Option<u64>,
     environments: Vec<Asset>,
+    in_library: bool,
     environment: Option<Arc<Environment>>,
     environment_path: Option<PathBuf>,
     environment_job: Option<u64>,
@@ -67,6 +68,7 @@ impl SceneViewer {
             scene: None,
             model_job: None,
             environments: Vec::new(),
+            in_library: false,
             environment: None,
             environment_path: None,
             environment_job: None,
@@ -91,6 +93,7 @@ impl SceneViewer {
 
     pub fn open(&mut self, path: PathBuf, format: Format, catalog: Option<PathBuf>) {
         self.close();
+        self.in_library = catalog.is_some();
         let key = self.job_key();
         self.model_job = Some(key);
         self.jobs.submit(key, Priority::VISIBLE, move |cancel| {
@@ -437,9 +440,11 @@ impl SceneViewer {
                         choice = Some(None);
                     }
                     if self.environments.is_empty() {
-                        Text::new(Word::plain(
-                            "Import an HDR or EXR panorama into this library to use it here.",
-                        ))
+                        Text::new(Word::plain(if self.in_library {
+                            "Import an HDR or EXR panorama into this library to use it here."
+                        } else {
+                            "Open the model from a library containing an HDR or EXR panorama."
+                        }))
                         .show(ui);
                     }
                     for entry in &self.environments {

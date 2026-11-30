@@ -5,6 +5,9 @@ This software is based in part on the work of the Independent JPEG Group.
 
 AssetCraft uses tempfile 3.27.0 under the Apache License, Version 2.0.
 
+AssetCraft uses rustix 1.1.6 under the Apache License, Version 2.0.
+Copyrights in the rustix project are retained by their contributors.
+
 AssetCraft uses heic-rs 0.1.4 through Craft Image Codecs. Its upstream notice follows.
 
 heic-rs is an independent implementation of ISO/IEC 23008-12 (HEIF) and of the
