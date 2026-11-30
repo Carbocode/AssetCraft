@@ -23,7 +23,7 @@ use craft::ui::primitives::textures::{
     Priority, TextureState, ThumbFit, ThumbPaint, ThumbRequest, ThumbnailOptions, Thumbnails,
     fit_rect, thumb_image,
 };
-use craft::ui::primitives::{ContentPainterCx, IconSpec, PaintShape, StrokeWidth, TextRun};
+use craft::ui::primitives::{ContentPainterCx, IconSpec, PaintShape, TextRun};
 use craft::ui::style::UiTokens;
 use std::collections::HashMap;
 use std::fs::File;
@@ -595,18 +595,9 @@ pub fn paint_folder_tile(cx: &ContentPainterCx<'_>, rect: Rect) {
     let style = cx.style_cx();
     let tokens = style.tokens;
     let side = rect.width().min(rect.height());
-    let card = rect.shrink(side * 0.03);
-    let radius = UiTokens::corner(tokens.shape.radius.panel);
-    let shape = PaintShape::Rect(card, radius);
-    let fill = style.color(tokens.color.surface.raised);
-    let edge = style.color(tokens.color.line.border);
     let glyph = (side * 0.55).clamp(tokens.size.icon.lg, tokens.size.thumb.card);
     let icon = Rect::from_center_size(rect.center(), vec2(glyph, glyph));
-    cx.with_draw(|draw| {
-        draw.fill(&shape, fill);
-        draw.stroke(&shape, StrokeWidth::Thin, edge);
-        draw.icon(icon, &IconSpec::svg(IconId::new("folder")));
-    });
+    cx.with_draw(|draw| draw.icon(icon, &IconSpec::svg(IconId::new("folder"))));
 }
 
 /// Paints the type glyph for a file whose preview is unavailable: a category icon for a known extension, the generic

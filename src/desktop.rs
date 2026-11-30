@@ -284,7 +284,7 @@ fn library_dropdown(
     let label = if appearance.is_some() {
         "Library actions"
     } else {
-        "Open or create a library"
+        "Import or create a library"
     };
     let opener = chrome_icon_with(icon, label)
         .enabled(idle)
@@ -303,7 +303,7 @@ fn library_dropdown(
                 {
                     action = Some(LibraryMenuAction::Create);
                 }
-                if MenuItem::new(Word::plain("Open library…"))
+                if MenuItem::new(Word::plain("Import library…"))
                     .icon(IconSpec::svg(IconId::new("folder_open")))
                     .show(ui)
                     .ran
@@ -327,7 +327,7 @@ fn library_dropdown(
             {
                 action = Some(LibraryMenuAction::Create);
             }
-            if MenuItem::new(Word::plain("Open library…"))
+            if MenuItem::new(Word::plain("Import library…"))
                 .icon(IconSpec::svg(IconId::new("folder_open")))
                 .show(ui)
                 .ran
@@ -461,6 +461,166 @@ fn unique_assets(entries: &[GridEntry]) -> Vec<Uuid> {
         .filter(|id| seen.insert(*id))
         .collect()
 }
+
+struct LibraryList<'a> {
+    entries: Vec<GridEntry>,
+    depths: Vec<usize>,
+    index: HashMap<GridEntry, usize>,
+    rows: &'a [Row],
+    positions: &'a HashMap<Uuid, usize>,
+    categories: &'a [Category],
+    category_positions: HashMap<Uuid, usize>,
+    parents: HashSet<Uuid>,
+    organization: &'a Organization,
+    collapsed: &'a HashSet<Uuid>,
+}
+
+impl<'a> LibraryList<'a> {
+    fn new(
+        grid: &AssetGrid,
+        rows: &'a [Row],
+        positions: &'a HashMap<Uuid, usize>,
+        categories: &'a [Category],
+        organization: &'a Organization,
+        collapsed: &'a HashSet<Uuid>,
+        parent: Option<Uuid>,
+    ) -> Self {
+        let direct = |entry: &GridEntry| match entry {
+            GridEntry::Asset { category, .. } => parent.is_none() || *category == parent,
+            GridEntry::Category(_) => true,
+        };
+        let first = grid
+            .groups
+            .first()
+            .map_or(grid.entries.len(), |group| group.start);
+        let capacity = grid.entries.len() + grid.groups.len();
+        let mut entries = Vec::with_capacity(capacity);
+        let mut depths = Vec::with_capacity(capacity);
+        for entry in grid
+            .entries
+            .iter()
+            .take(first)
+            .filter(|entry| direct(entry))
+        {
+            entries.push(*entry);
+            depths.push(0);
+        }
+        let mut covered = first;
+        for group in &grid.groups {
+            entries.push(group.key);
+            depths.push(group.depth);
+            let start = group.start.max(covered);
+            let end = (group.start + group.count).min(grid.entries.len());
+            for entry in grid
+                .entries
+                .iter()
+                .take(end)
+                .skip(start)
+                .filter(|entry| direct(entry))
+            {
+                entries.push(*entry);
+                depths.push(group.depth + 1);
+            }
+            covered = covered.max(end);
+        }
+        for entry in grid
+            .entries
+            .iter()
+            .skip(covered)
+            .filter(|entry| direct(entry))
+        {
+            entries.push(*entry);
+            depths.push(0);
+        }
+        let index = entries
+            .iter()
+            .enumerate()
+            .map(|(at, key)| (*key, at))
+            .collect();
+        let category_positions = categories
+            .iter()
+            .enumerate()
+            .map(|(at, category)| (category.id, at))
+            .collect();
+        let parents = categories
+            .iter()
+            .filter_map(|category| category.parent)
+            .collect();
+        Self {
+            entries,
+            depths,
+            index,
+            rows,
+            positions,
+            categories,
+            category_positions,
+            parents,
+            organization,
+            collapsed,
+        }
+    }
+
+    fn category(&self, id: Uuid) -> Option<&Category> {
+        self.category_positions
+            .get(&id)
+            .and_then(|at| self.categories.get(*at))
+    }
+
+    fn count(&self, id: Uuid) -> u64 {
+        self.organization
+            .counts
+            .get(&AssetView::Category(id))
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+impl DisplayOrder<GridEntry> for LibraryList<'_> {
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn key(&self, at: usize) -> GridEntry {
+        self.entries[at]
+    }
+
+    fn index_of(&self, key: &GridEntry) -> Option<usize> {
+        self.index.get(key).copied()
+    }
+
+    fn text(&self, at: usize) -> Option<Cow<'_, str>> {
+        match self.key(at) {
+            GridEntry::Category(id) => self
+                .category(id)
+                .map(|category| Cow::Borrowed(category.name.as_str())),
+            GridEntry::Asset { id, .. } => self
+                .positions
+                .get(&id)
+                .and_then(|at| self.rows.get(*at))
+                .map(|row| Cow::Borrowed(row.asset.display_name.as_str())),
+        }
+    }
+
+    fn depth(&self, at: usize) -> usize {
+        self.depths[at]
+    }
+
+    fn has_children(&self, at: usize) -> bool {
+        match self.key(at) {
+            GridEntry::Category(id) => self.parents.contains(&id),
+            GridEntry::Asset { .. } => false,
+        }
+    }
+
+    fn open(&self, at: usize) -> bool {
+        match self.key(at) {
+            GridEntry::Category(id) => !self.collapsed.contains(&id),
+            GridEntry::Asset { .. } => true,
+        }
+    }
+}
+
+impl ItemSource<GridEntry> for LibraryList<'_> {}
 
 #[derive(Default)]
 struct AssetGrid {
@@ -735,6 +895,14 @@ enum Update {
 }
 
 impl Operation {
+    fn error_alert(&self) -> Option<&'static str> {
+        match self {
+            Self::Open(_) => Some("Could not import library"),
+            Self::Create(..) => Some("Could not create library"),
+            _ => None,
+        }
+    }
+
     async fn run(self) -> Result<Update, Error> {
         match self {
             Self::ReadDirectory(path, history) => {
@@ -1107,6 +1275,11 @@ struct Status {
     details: Vec<String>,
 }
 
+struct Alert {
+    title: &'static str,
+    message: String,
+}
+
 struct PendingNote {
     text: String,
     due: Instant,
@@ -1125,7 +1298,7 @@ struct Desktop {
     environment: RootEnv,
     panels: FilePanels,
     dialogs: DialogHost,
-    queue: JobQueue<(), Result<Update, Error>>,
+    queue: JobQueue<Option<&'static str>, Result<Update, Error>>,
     pending_pick: Option<(PickId, Pick)>,
     work: Option<Word>,
     library: Option<OpenLibrary>,
@@ -1152,6 +1325,7 @@ struct Desktop {
     positions: HashMap<Uuid, usize>,
     asset_grid: AssetGrid,
     status: Option<Status>,
+    alert: Option<Alert>,
     announcement: Option<String>,
     previews: Previews,
     viewer: Viewer,
@@ -1222,6 +1396,7 @@ impl Desktop {
             positions: HashMap::new(),
             asset_grid: AssetGrid::default(),
             status: None,
+            alert: None,
             announcement: None,
             previews,
             viewer,
@@ -1252,8 +1427,9 @@ impl Desktop {
         self.status = None;
         self.announcement = Some(text.english.to_owned());
         self.work = Some(text);
+        let alert = operation.error_alert();
         self.queue
-            .submit((), Priority::VISIBLE, move |_| block_on(operation.run()));
+            .submit(alert, Priority::VISIBLE, move |_| block_on(operation.run()));
     }
 
     fn receive_pick(&mut self, ctx: &Context) {
@@ -1273,7 +1449,7 @@ impl Desktop {
             picked => match pick {
                 Pick::Open => {
                     if let Some(path) = picked.first_path() {
-                        self.submit(Operation::Open(path), Word::plain("Opening library…"));
+                        self.submit(Operation::Open(path), Word::plain("Importing library…"));
                     }
                 }
                 Pick::Create(draft) => {
@@ -1403,7 +1579,7 @@ impl Desktop {
                 self.collapsed_sections.clear();
                 self.category_draft = None;
                 self.replace_rows(rows);
-                self.announcement = Some(Word::plain("Library open").english.to_owned());
+                self.announcement = Some(Word::plain("Library imported").english.to_owned());
                 self.receive_recents(recents);
             }
             Ok(Update::Found(browse, rows, categories, organization)) => {
@@ -1570,7 +1746,16 @@ impl Desktop {
                 }
             },
             Ok(Update::Added(outcomes, rows)) => self.report_import(outcomes, rows),
-            Err(error) => self.failure(error.to_string()),
+            Err(error) => {
+                if let Some(title) = finished.key {
+                    self.alert = Some(Alert {
+                        title,
+                        message: error.to_string(),
+                    });
+                } else {
+                    self.failure(error.to_string());
+                }
+            }
         }
     }
 
@@ -1689,7 +1874,7 @@ impl Desktop {
     fn open_picker(&mut self) {
         self.pick(
             Pick::Open,
-            PickRequest::open("open-library").title("Open library"),
+            PickRequest::open("import-library").title("Import library"),
         );
     }
 
@@ -3062,18 +3247,21 @@ impl Desktop {
                 .show(ui);
             return;
         }
-        let current_index = match &self.sidebar_selection {
-            SidebarSelection::Library(path) => self
-                .recents
-                .iter()
-                .position(|entry| entry.path() == path.as_path()),
-            _ => None,
+        let selection = match &self.sidebar_selection {
+            SidebarSelection::Library(path)
+                if self
+                    .recents
+                    .iter()
+                    .any(|entry| entry.path() == path.as_path()) =>
+            {
+                Selection::single(path.clone())
+            }
+            _ => Selection::default(),
         };
-        let selection = current_index.map_or_else(Selection::default, Selection::single);
         let (events, menu, response) = {
-            let indexed: Vec<_> = self.recents.iter().enumerate().collect();
-            let source = keyed(&indexed, |(index, _)| *index)
-                .with_text(|(_, entry)| Cow::Borrowed(entry.name.as_str()));
+            let entries: Vec<_> = self.recents.iter().collect();
+            let source = keyed(&entries, |entry| entry.path().to_path_buf())
+                .with_text(|entry| Cow::Borrowed(entry.name.as_str()));
             let rows = ui
                 .add_enabled_ui(self.idle(), |ui| {
                     List::new(Word::plain("Libraries"))
@@ -3082,12 +3270,18 @@ impl Desktop {
                         .selection(Bind::given(selection))
                         .sizing(Sizing::FillWidth)
                         .natural_height(true)
-                        .show_items(ui, &source, &mut |_, cx| {
-                            let entry = &self.recents[cx.at];
-                            let path = entry.path().display().to_string();
+                        .show_items(ui, &source, &mut |path, _| {
+                            let Some(entry) = self
+                                .recents
+                                .iter()
+                                .find(|entry| entry.path() == path.as_path())
+                            else {
+                                return ListRow::new("");
+                            };
+                            let detail = entry.path().display().to_string();
                             ListRow::new(entry.name.clone())
-                                .detail(path.clone())
-                                .tooltip(path)
+                                .detail(detail.clone())
+                                .tooltip(detail)
                                 .icon(appearance_icon(&entry.appearance))
                         })
                 })
@@ -3096,10 +3290,8 @@ impl Desktop {
         };
         let mut open = None;
         let mut remove = None;
-        if let Some(request) = menu
-            && let Some(entry) = self.recents.get(request.key)
-        {
-            let path = entry.path().to_path_buf();
+        if let Some(request) = menu {
+            let path = request.key;
             let _ = Menu::context(Word::plain("Library"), &response).show(ui, |ui, _| {
                 if MenuItem::new(Word::plain("Open"))
                     .icon(IconSpec::svg(IconId::new("folder_open")))
@@ -3117,12 +3309,11 @@ impl Desktop {
                 }
             });
         }
-        if let Some(index) = events.into_iter().find_map(|event| match event {
-            CollectionEvent::Activate(index) => Some(index),
-            _ => None,
-        }) && let Some(entry) = self.recents.get(index)
+        if let Some(CollectionEvent::Activate(path)) = events
+            .into_iter()
+            .find(|event| matches!(event, CollectionEvent::Activate(_)))
         {
-            open = Some(entry.path().to_path_buf());
+            open = Some(path);
         }
         if let Some(path) = remove {
             self.submit(
@@ -3145,9 +3336,8 @@ impl Desktop {
             self.library_list_open = false;
             self.sidebar_selection = SidebarSelection::View(self.browse.view.clone());
         } else {
-            self.library_list_open = false;
             self.sidebar_selection = SidebarSelection::Library(path.clone());
-            self.submit(Operation::Open(path), Word::plain("Opening library…"));
+            self.submit(Operation::Open(path), Word::plain("Importing library…"));
         }
     }
 
@@ -3204,6 +3394,7 @@ impl Desktop {
                 .max_rect(left)
                 .layout(Layout::left_to_right(Align::Center)),
             |ui| {
+                ui.add_space(f32::from(panel_padding(ui)));
                 if self.navigation_hidden {
                     self.sidebar_button(ui, Sidebar::Navigation);
                     self.add_button(ui);
@@ -3491,6 +3682,27 @@ impl Desktop {
         }
     }
 
+    fn alert_dialog(&mut self, ui: &mut Ui) {
+        let Some(title) = self.alert.as_ref().map(|alert| alert.title) else {
+            return;
+        };
+        let message = self
+            .alert
+            .as_ref()
+            .map(|alert| alert.message.clone())
+            .unwrap_or_default();
+        let mut open = true;
+        let shown = Dialog::prompt(Word::plain(title))
+            .opened(Bind::bound(&mut open))
+            .buttons([FooterButton::new(Word::plain("OK"), DialogRole::Accept)])
+            .show(ui, |ui, _| {
+                Text::new(message.clone()).show(ui);
+            });
+        if shown.output.closed.is_some() || shown.output.picked.is_some() {
+            self.alert = None;
+        }
+    }
+
     fn workspace(&mut self, ui: &mut Ui, files: bool) {
         let navigation_hidden = self.navigation_hidden;
         let inspector_hidden = self.inspector_hidden;
@@ -3695,27 +3907,15 @@ impl Desktop {
         const ASSET_SIZE: ColumnKey = ColumnKey::new("asset-size");
         const ASSET_MODIFIED: ColumnKey = ColumnKey::new("asset-modified");
         let idle = self.idle();
-        let mut keys: HashMap<Uuid, GridEntry> = HashMap::new();
-        for entry in &self.asset_grid.entries {
-            if let Some(id) = entry.asset() {
-                keys.entry(id).or_insert(*entry);
-            }
-        }
-        let entries: Vec<(GridEntry, String)> = self
-            .asset_grid
-            .visible_assets
-            .iter()
-            .filter_map(|id| {
-                let at = *self.positions.get(id)?;
-                let entry = keys.get(id).copied().unwrap_or(GridEntry::Asset {
-                    id: *id,
-                    category: None,
-                });
-                Some((entry, self.rows[at].asset.display_name.clone()))
-            })
-            .collect();
-        let source = keyed(&entries, |(entry, _)| *entry)
-            .with_text(|(_, name)| Cow::Borrowed(name.as_str()));
+        let source = LibraryList::new(
+            &self.asset_grid,
+            &self.rows,
+            &self.positions,
+            &self.categories,
+            &self.organization,
+            &self.collapsed_sections,
+            self.browse.category(),
+        );
         let empty = self.empty_message();
         let columns = vec![
             ColumnSpec::new(ASSET_NAME, Word::plain("Name"), ColumnWidth::fill(2.2))
@@ -3737,6 +3937,7 @@ impl Desktop {
             .movable(),
         ];
         let mut table = Table::new(Word::plain("Library assets"), columns)
+            .tree(true)
             .select(SelectMode::Multi)
             .activate(ActivateOn::DoubleClick)
             .selection(Bind::bound(&mut self.selection))
@@ -3757,10 +3958,25 @@ impl Desktop {
                     .inner_margin(Margin::same(pad))
                     .show(ui, |ui| {
                         table.show_items(ui, &source, &mut |entry, cx| {
-                            let Some(id) = entry.asset() else {
-                                return ListRow::new("");
+                            let GridEntry::Asset { id, .. } = entry else {
+                                let GridEntry::Category(id) = entry else {
+                                    return ListRow::new("");
+                                };
+                                let Some(category) = source.category(*id) else {
+                                    return ListRow::new("");
+                                };
+                                let open = source.has_children(cx.at).then(|| source.open(cx.at));
+                                let row = ListRow::new(category.name.clone())
+                                    .cells(cx.cells())
+                                    .tooltip(category.name.clone())
+                                    .icon(appearance_icon(&category.appearance))
+                                    .trailing(source.count(*id).to_string());
+                                return match open {
+                                    Some(open) => row.group(open),
+                                    None => row,
+                                };
                             };
-                            let Some(&at) = self.positions.get(&id) else {
+                            let Some(&at) = self.positions.get(id) else {
                                 return ListRow::new("");
                             };
                             let row = &self.rows[at];
@@ -3800,17 +4016,32 @@ impl Desktop {
                     .inner
             })
             .inner;
-        let dropped = shown.events.iter().find_map(|event| match event {
-            CollectionEvent::Dropped { payload, .. } => {
-                payload.get::<DraggedFiles>().map(|files| files.0.clone())
+        let mut dropped = None;
+        let mut activated = None;
+        let mut toggled = None;
+        for event in shown.events {
+            match event {
+                CollectionEvent::Dropped { payload, .. } => {
+                    dropped = payload.get::<DraggedFiles>().map(|files| files.0.clone());
+                }
+                CollectionEvent::Activate(entry) => activated = Some(entry),
+                CollectionEvent::Open(change) => {
+                    if let GridEntry::Category(id) = change.key {
+                        toggled = Some((id, change.open));
+                    }
+                }
+                _ => {}
             }
-            _ => None,
-        });
-        let activated = shown.events.into_iter().find_map(|event| match event {
-            CollectionEvent::Activate(entry) => entry.asset(),
-            _ => None,
-        });
-        if let Some(paths) = dropped {
+        }
+        if let Some((id, open)) = toggled {
+            if open {
+                self.collapsed_sections.remove(&id);
+            } else {
+                self.collapsed_sections.insert(id);
+            }
+            self.refresh_grid();
+            ui.ctx().request_repaint();
+        } else if let Some(paths) = dropped {
             if idle && let Some(library) = &self.library {
                 let path = library.path.clone();
                 self.submit(
@@ -3818,11 +4049,17 @@ impl Desktop {
                     Word::plain("Adding dropped files…"),
                 );
             }
-        } else if idle
-            && let Some(id) = activated
-            && let Some(&at) = self.positions.get(&id)
-        {
-            self.open_asset(at, ui.ctx());
+        } else if idle && let Some(entry) = activated {
+            match entry {
+                GridEntry::Category(id) => {
+                    self.navigate_to(AssetView::Category(id), ui.ctx());
+                }
+                GridEntry::Asset { id, .. } => {
+                    if let Some(&at) = self.positions.get(&id) {
+                        self.open_asset(at, ui.ctx());
+                    }
+                }
+            }
         }
     }
 
@@ -3913,7 +4150,7 @@ impl Desktop {
                     };
                     let path = &row.asset.path;
                     let size = self.previews.dimensions(path);
-                    let mut tile = Tile::new(row.asset.display_name.clone());
+                    let mut tile = Tile::new(row.asset.display_name.clone()).flat_thumbnail();
                     if self.show_details
                         && let Some(size) = size
                     {
@@ -4288,6 +4525,7 @@ impl ShellApp for Desktop {
             .show(ui, self);
         self.file_name_dialog(ui);
         self.create_library_dialog(ui);
+        self.alert_dialog(ui);
         self.category_delete_dialog(ui);
         let tag_manager_open = self.tag_draft.is_some();
         self.manage_tags_dialog(ui);
@@ -4351,7 +4589,7 @@ fn main() -> eframe::Result {
             if catalog.is_dir() {
                 desktop.read_directory(std::path::absolute(&catalog).unwrap_or(catalog), None);
             } else {
-                desktop.submit(Operation::Open(catalog), Word::plain("Opening library…"));
+                desktop.submit(Operation::Open(catalog), Word::plain("Importing library…"));
             }
         } else {
             desktop.show_file_browser();

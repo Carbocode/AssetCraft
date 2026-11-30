@@ -96,30 +96,58 @@ pub(super) fn preview_format(path: &Path) -> io::Result<Option<Format>> {
 pub(super) fn places() -> Vec<(&'static str, &'static str, PathBuf)> {
     let home = home();
     let mut places = vec![("Home", "home", home.clone())];
-    for (name, key) in [
-        ("Desktop", "DESKTOP"),
-        ("Documents", "DOCUMENTS"),
-        ("Downloads", "DOWNLOAD"),
-        ("Pictures", "PICTURES"),
-        ("Music", "MUSIC"),
-        ("Videos", "VIDEOS"),
+    for (name, key, candidates, icon) in [
+        ("Desktop", "DESKTOP", &["Desktop"][..], "monitor"),
+        ("Documents", "DOCUMENTS", &["Documents"], "file"),
+        ("Downloads", "DOWNLOAD", &["Downloads"], "arrow_down"),
+        ("Pictures", "PICTURES", &["Pictures"], "image"),
+        ("Music", "MUSIC", &["Music"], "play"),
+        ("Videos", "VIDEOS", &["Videos", "Movies"], "play"),
     ] {
-        let mut path = home.join(name);
-        if cfg!(target_os = "linux")
-            && let Ok(output) = std::process::Command::new("xdg-user-dir").arg(key).output()
-            && output.status.success()
-            && let Ok(output) = String::from_utf8(output.stdout)
-        {
-            let candidate = PathBuf::from(output.trim_end_matches('\n'));
-            if candidate.is_absolute() {
-                path = candidate;
-            }
-        }
-        if path != home && path.is_dir() {
-            places.push((name, "folder", path));
+        if let Some(path) = user_directory(key).or_else(|| standard_place(&home, candidates)) {
+            places.push((name, icon, path));
         }
     }
     places
+}
+
+#[cfg(target_os = "linux")]
+fn user_directory(key: &str) -> Option<PathBuf> {
+    let output = std::process::Command::new("xdg-user-dir")
+        .arg(key)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let path = PathBuf::from(
+        String::from_utf8(output.stdout)
+            .ok()?
+            .trim_end_matches('\n'),
+    );
+    (path.is_absolute() && path.is_dir()).then_some(path)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn user_directory(_key: &str) -> Option<PathBuf> {
+    None
+}
+
+fn standard_place(home: &Path, candidates: &[&str]) -> Option<PathBuf> {
+    for candidate in candidates {
+        let path = home.join(candidate);
+        if path.is_dir() {
+            return Some(path);
+        }
+    }
+    let redirected = home.join("OneDrive");
+    for candidate in candidates {
+        let path = redirected.join(candidate);
+        if path.is_dir() {
+            return Some(path);
+        }
+    }
+    None
 }
 
 pub(super) fn volumes() -> Vec<(&'static str, &'static str, PathBuf)> {

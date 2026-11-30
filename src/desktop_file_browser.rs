@@ -1,6 +1,6 @@
 use super::{
     Desktop, DisplayMode, DraggedFiles, Operation, Sidebar, SidebarSelection, chrome_icon,
-    file_size, format_local_date, property_table,
+    file_size, format_local_date, panel_padding, property_table,
 };
 use crate::desktop_files::{self, Directory, Edit as FileEdit, FileEntry};
 use crate::desktop_thumbnails::{PreviewSurface, paint_file_icon, paint_folder_tile};
@@ -755,6 +755,7 @@ impl Desktop {
                 .layout(Layout::left_to_right(Align::Center)),
             |ui| {
                 ui.set_clip_rect(ui.clip_rect().intersect(left));
+                ui.add_space(f32::from(panel_padding(ui)));
                 if self.navigation_hidden {
                     self.sidebar_button(ui, Sidebar::Navigation);
                 }
@@ -993,7 +994,7 @@ impl Desktop {
                         let collection = grid
                             .show_items(ui, &source, &mut |&index, _| {
                                 let entry = &directory.entries[index];
-                                let tile = Tile::new(entry.name.clone());
+                                let tile = Tile::new(entry.name.clone()).flat_thumbnail();
                                 if let Some(stat) = entry.stat {
                                     self.previews.observe(&entry.path, Some(stat));
                                     tile.thumb(ThumbAspect::SQUARE, |cx, rect| {
