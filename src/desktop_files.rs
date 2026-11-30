@@ -185,6 +185,7 @@ pub(super) enum Edit {
     Copy(PathBuf),
     Move(PathBuf),
     Trash(PathBuf),
+    Extract(PathBuf),
 }
 
 impl Edit {
@@ -226,7 +227,151 @@ impl Edit {
                 run(std::process::Command::new("gio").arg("trash").arg(source))?;
                 Ok(false)
             }
+            Self::Extract(archive) => {
+                extract_archive(&archive, folder)?;
+                Ok(false)
+            }
         }
+    }
+}
+
+pub(super) fn is_archive(path: &Path) -> bool {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(
+        extension.as_str(),
+        "zip"
+            | "tar"
+            | "gz"
+            | "tgz"
+            | "bz2"
+            | "tbz2"
+            | "xz"
+            | "txz"
+            | "7z"
+            | "rar"
+            | "zst"
+            | "lz"
+            | "lzma"
+            | "cab"
+    )
+}
+
+fn extract_archive(archive: &Path, folder: &Path) -> io::Result<()> {
+    let destination = folder.join(archive_stem(archive));
+    if fs::symlink_metadata(&destination).is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "An item with this name already exists",
+        ));
+    }
+    let staging = tempfile::tempdir_in(folder)?;
+    let content = staging.path().join("entry");
+    fs::create_dir(&content)?;
+    let extension = archive
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let mut errors = Vec::new();
+    let mut attempt = |result: io::Result<()>| {
+        if let Err(error) = result {
+            errors.push(error.to_string());
+            false
+        } else {
+            errors.clear();
+            true
+        }
+    };
+    let extracted = if extension == "zip" {
+        attempt(run_quiet(
+            "unzip",
+            &[
+                std::ffi::OsStr::new("-q"),
+                archive.as_os_str(),
+                std::ffi::OsStr::new("-d"),
+                content.as_os_str(),
+            ],
+        )) || attempt(run_quiet(
+            "tar",
+            &[
+                std::ffi::OsStr::new("-xf"),
+                archive.as_os_str(),
+                std::ffi::OsStr::new("-C"),
+                content.as_os_str(),
+            ],
+        ))
+    } else if matches!(extension.as_str(), "7z" | "rar") {
+        attempt(run_quiet(
+            "7z",
+            &[
+                std::ffi::OsStr::new("x"),
+                std::ffi::OsStr::new("-y"),
+                std::ffi::OsStr::new(&format!("-o{}", content.display())),
+                archive.as_os_str(),
+            ],
+        ))
+    } else {
+        attempt(run_quiet(
+            "tar",
+            &[
+                std::ffi::OsStr::new("-xf"),
+                archive.as_os_str(),
+                std::ffi::OsStr::new("-C"),
+                content.as_os_str(),
+            ],
+        ))
+    };
+    if !extracted {
+        return Err(io::Error::other(if errors.is_empty() {
+            "Could not extract this archive".to_owned()
+        } else {
+            errors.join("; ")
+        }));
+    }
+    let mut entries = fs::read_dir(&content)?.collect::<Result<Vec<_>, _>>()?;
+    let source = if entries.len() == 1 && entries[0].path().is_dir() {
+        entries.remove(0).path()
+    } else {
+        content
+    };
+    rename_entry(&source, &destination)
+}
+
+fn archive_stem(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "archive".to_owned());
+    let lower = name.to_ascii_lowercase();
+    for suffix in [
+        ".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".tbz2", ".txz", ".zip", ".tar", ".gz", ".bz2",
+        ".xz", ".7z", ".rar", ".zst", ".lz", ".lzma", ".cab",
+    ] {
+        if lower.ends_with(suffix) {
+            let stem = &name[..name.len() - suffix.len()];
+            if !stem.is_empty() {
+                return stem.to_owned();
+            }
+        }
+    }
+    name
+}
+
+fn run_quiet(program: &str, args: &[&std::ffi::OsStr]) -> io::Result<()> {
+    let output = std::process::Command::new(program).args(args).output()?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(io::Error::other(if stderr.trim().is_empty() {
+            output.status.to_string()
+        } else {
+            stderr.trim().to_owned()
+        }))
     }
 }
 

@@ -35,6 +35,7 @@ const MODIFIED: ColumnKey = ColumnKey::new("file-modified");
 enum FileMenuAction {
     NewFolder,
     Open(usize),
+    Extract(PathBuf),
     OpenExternal(PathBuf),
     Rename(PathBuf, String),
     Clipboard(PathBuf, bool),
@@ -586,6 +587,18 @@ impl Desktop {
         }
 
         if let Some(entry) = entry
+            && !entry.directory
+            && desktop_files::is_archive(&entry.path)
+            && MenuItem::new(Word::plain("Extract here"))
+                .icon(IconSpec::svg(IconId::new("layers")))
+                .enabled(idle)
+                .show(ui)
+                .ran
+        {
+            action = Some(FileMenuAction::Extract(entry.path.clone()));
+        }
+
+        if let Some(entry) = entry
             && MenuItem::new(Word::plain("Rename…"))
                 .enabled(
                     idle && entry
@@ -692,6 +705,7 @@ impl Desktop {
                 );
             }
             FileMenuAction::Trash(path) => self.edit_disk(FileEdit::Trash(path)),
+            FileMenuAction::Extract(path) => self.edit_disk(FileEdit::Extract(path)),
             FileMenuAction::ToggleHidden => {
                 self.files.show_hidden_files = !self.files.show_hidden_files;
                 self.files.file_selection = Selection::default();
@@ -799,12 +813,12 @@ impl Desktop {
         for (position, icon, label) in [
             (
                 self.files.directory_position.checked_sub(1),
-                "arrow_left",
+                "chevron_left",
                 "Back",
             ),
             (
                 Some(self.files.directory_position + 1),
-                "arrow_right",
+                "chevron_right",
                 "Forward",
             ),
         ] {
@@ -951,7 +965,14 @@ impl Desktop {
             .collect();
         if visible.is_empty() {
             self.files.context_menu = None;
-            Text::new(Word::plain("No visible files or folders")).show(ui);
+            let title = if !self.files.file_filter.is_empty() {
+                "No files match the filter"
+            } else if !self.files.show_hidden_files {
+                "No visible files or folders"
+            } else {
+                "This folder is empty"
+            };
+            super::empty_state(ui, "folder_open", title, "Nothing to show here yet");
             return;
         }
         let (activated, sort, dropped, background, menu, response) = ui

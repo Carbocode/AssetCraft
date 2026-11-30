@@ -638,6 +638,8 @@ fn file_icon(path: &Path) -> IconSpec<'static> {
         | "sketch" | "aep" | "aepx" | "lottie" | "dotlottie" => "layers",
         "txt" | "md" | "json" | "csv" | "xml" | "yaml" | "yml" | "toml" | "html" | "css" | "js"
         | "ts" | "rs" | "py" | "sql" | "log" => "text",
+        "zip" | "tar" | "gz" | "tgz" | "bz2" | "tbz2" | "xz" | "txz" | "7z" | "rar" | "zst"
+        | "lz" | "lzma" | "cab" => "layers",
         "gpl" | "ase" => "palette",
         _ => "file",
     };

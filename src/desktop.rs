@@ -27,7 +27,8 @@ use assetcraft::{
 };
 use craft::behavior::{
     ColumnKey, ColumnWidth, DisplayOrder, EditPolicy, Flow, IconId, ItemSource, SizeHint, keyed,
-    placement::Defaults, selection::Selection,
+    placement::Defaults,
+    selection::{Selection, SelectionChange},
 };
 use craft::dialogs::service::{FilePanels, FileService};
 use craft::egui::{Align, Context, Frame, Layout, Margin, Rect, Ui, UiBuilder, ViewportCommand};
@@ -276,11 +277,12 @@ fn library_dropdown(
     ui: &mut Ui,
     appearance: Option<&Appearance>,
     idle: bool,
+    show_appearance: bool,
 ) -> Option<LibraryMenuAction> {
-    let icon = appearance.map_or_else(
-        || IconSpec::svg(IconId::new("folder_open")),
-        appearance_icon,
-    );
+    let icon = match appearance {
+        Some(appearance) if show_appearance => appearance_icon(appearance),
+        _ => IconSpec::svg(IconId::new("bookmark")),
+    };
     let label = if appearance.is_some() {
         "Library actions"
     } else {
@@ -312,14 +314,6 @@ fn library_dropdown(
                 }
                 return;
             };
-            if MenuItem::new(Word::plain("File Browser"))
-                .icon(IconSpec::svg(IconId::new("home")))
-                .show(ui)
-                .ran
-            {
-                action = Some(LibraryMenuAction::FileBrowser);
-            }
-            Divider::horizontal().show(ui);
             if MenuItem::new(Word::plain("Create library…"))
                 .icon(IconSpec::svg(IconId::new("plus")))
                 .show(ui)
@@ -339,13 +333,6 @@ fn library_dropdown(
                     action = Some(LibraryMenuAction::SetAppearance(appearance));
                 }
             });
-            if MenuItem::new(Word::plain("Manage tags…"))
-                .icon(IconSpec::svg(IconId::new("bookmark")))
-                .show(ui)
-                .ran
-            {
-                action = Some(LibraryMenuAction::ManageTags);
-            }
         });
     action
 }
@@ -693,7 +680,7 @@ impl AssetGrid {
                     )
                     .open(!collapsed.contains(&category.id))
                     .depth(depth)
-                    .icon(IconId::new("folder")),
+                    .icon(IconId::from(Cow::Owned(category.appearance.icon.clone()))),
                 );
                 start += members.len();
             }
@@ -850,11 +837,9 @@ enum SidebarSelection {
 }
 
 enum LibraryMenuAction {
-    FileBrowser,
     Create,
     Open,
     SetAppearance(Appearance),
-    ManageTags,
 }
 
 struct OpenLibrary {
@@ -1906,7 +1891,7 @@ impl Desktop {
     }
 
     fn add_button(&mut self, ui: &mut Ui) {
-        if chrome_icon("plus", "Add files")
+        if chrome_icon("new_file", "Add files")
             .enabled(self.can_import())
             .show(ui)
             .clicked()
@@ -2405,6 +2390,59 @@ impl Desktop {
             assets.0.len(),
             PreviewSurface::Drag,
         );
+    }
+
+    fn library_information(&mut self, ui: &mut Ui, path: &std::path::Path) {
+        let entry = self
+            .recents
+            .iter()
+            .find(|entry| entry.path() == path)
+            .cloned();
+        let active = self
+            .library
+            .as_ref()
+            .is_some_and(|library| library.path == path);
+        let name = entry.as_ref().map_or_else(
+            || {
+                path.file_stem()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "Library".to_owned())
+            },
+            |entry| entry.name.clone(),
+        );
+        let gap = Env::of(ui).tokens.space.gap;
+        Text::new(name).role(TypeRole::BodyStrong).show(ui);
+        if let Some(entry) = &entry {
+            ui.add_space(gap.tight);
+            Icon::new(appearance_icon(&entry.appearance))
+                .size(ControlSize::Md)
+                .show(ui);
+        }
+        let properties = vec![
+            ("Path", path.display().to_string()),
+            ("State", if active { "Open" } else { "Not open" }.to_owned()),
+        ];
+        property_table(ui, "Library", &properties);
+        ui.add_space(gap.section);
+        let label = if active {
+            "Show library"
+        } else {
+            "Import library"
+        };
+        if Button::new(Word::plain(label))
+            .size(ControlSize::Sm)
+            .sizing(Sizing::FillWidth)
+            .show(ui)
+            .clicked()
+        {
+            if active {
+                self.browsing_files = false;
+                self.library_list_open = false;
+                self.sidebar_selection = SidebarSelection::View(self.browse.view.clone());
+            } else {
+                self.choose_library(path.to_path_buf());
+            }
+        }
     }
 
     fn inspector_content(&mut self, ui: &mut Ui) {
@@ -2957,9 +2995,6 @@ impl Desktop {
                     .max_rect(rect)
                     .layout(Layout::right_to_left(Align::Center)),
                 |ui| {
-                    if !self.browsing_files {
-                        self.add_button(ui);
-                    }
                     self.sidebar_button(ui, Sidebar::Navigation);
                 },
             );
@@ -3120,46 +3155,22 @@ impl Desktop {
             .map(|library| library.library.appearance.clone());
         let idle = self.idle();
         let list_visible = self.library.is_none() || self.library_list_open;
-        let name = self
-            .library
-            .as_ref()
-            .map(|library| library.library.name.clone());
-        let path = self
-            .library
-            .as_ref()
-            .map(|library| library.path.display().to_string());
+        let can_show_list = self.library.is_some() && !self.library_list_open;
         let mut action = None;
+        let mut show_list = false;
         let shown = Section::new(Word::plain("Library"))
             .id_salt("sidebar-library")
             .controls(|ui, _| {
-                action = library_dropdown(ui, appearance.as_ref(), idle);
+                action = library_dropdown(ui, appearance.as_ref(), idle, !list_visible);
+                if can_show_list && chrome_icon("list", "All libraries").show(ui).clicked() {
+                    show_list = true;
+                }
             })
             .show(ui, |ui, _| {
                 if list_visible {
                     self.library_list(ui);
-                } else if let (Some(name), Some(path)) = (&name, &path) {
-                    Text::new(name.clone())
-                        .role(TypeRole::BodyStrong)
-                        .elide(Elide::Middle)
-                        .show(ui);
-                    Text::new(path.clone())
-                        .role(TypeRole::Caption)
-                        .shade(Shade::Muted)
-                        .elide(Elide::End)
-                        .show(ui);
-                    if Button::new(Word::plain("All libraries"))
-                        .icon(IconSpec::svg(IconId::new("list")))
-                        .size(ControlSize::Sm)
-                        .sizing(Sizing::FillWidth)
-                        .show(ui)
-                        .clicked()
-                    {
-                        self.library_list_open = true;
-                        if let Some(library) = &self.library {
-                            self.sidebar_selection =
-                                SidebarSelection::Library(library.path.clone());
-                        }
-                    }
+                } else if self.library.is_some() {
+                    self.library_views(ui);
                 }
             });
         let library_rect = shown.response.rect;
@@ -3191,15 +3202,18 @@ impl Desktop {
                 );
             }
         }
+        if show_list {
+            self.library_list_open = true;
+            if let Some(library) = &self.library {
+                self.sidebar_selection = SidebarSelection::Library(library.path.clone());
+            }
+        }
         if let Some(action) = action {
             self.apply_library_menu(action, ui.ctx());
         }
         if self.library.is_none() || self.library_list_open {
             return;
         }
-        let _ = Section::new(Word::plain("Library views"))
-            .id_salt("sidebar-library-views")
-            .show(ui, |ui, _| self.library_views(ui));
         let idle = self.idle();
         let parent = self.browse.category();
         let label = if parent.is_some() {
@@ -3221,10 +3235,6 @@ impl Desktop {
 
     fn apply_library_menu(&mut self, action: LibraryMenuAction, ctx: &Context) {
         match action {
-            LibraryMenuAction::FileBrowser => {
-                self.show_file_browser();
-                ctx.request_repaint();
-            }
             LibraryMenuAction::Create => self.open_create_library(ctx),
             LibraryMenuAction::Open => self.open_picker(),
             LibraryMenuAction::SetAppearance(appearance) => {
@@ -3236,7 +3246,6 @@ impl Desktop {
                     );
                 }
             }
-            LibraryMenuAction::ManageTags => self.open_tag_manager(),
         }
     }
 
@@ -3266,7 +3275,7 @@ impl Desktop {
                 .add_enabled_ui(self.idle(), |ui| {
                     List::new(Word::plain("Libraries"))
                         .select(SelectMode::Single)
-                        .activate(ActivateOn::Click)
+                        .activate(ActivateOn::DoubleClick)
                         .selection(Bind::given(selection))
                         .sizing(Sizing::FillWidth)
                         .natural_height(true)
@@ -3278,10 +3287,8 @@ impl Desktop {
                             else {
                                 return ListRow::new("");
                             };
-                            let detail = entry.path().display().to_string();
                             ListRow::new(entry.name.clone())
-                                .detail(detail.clone())
-                                .tooltip(detail)
+                                .tooltip(entry.path().display().to_string())
                                 .icon(appearance_icon(&entry.appearance))
                         })
                 })
@@ -3309,10 +3316,25 @@ impl Desktop {
                 }
             });
         }
-        if let Some(CollectionEvent::Activate(path)) = events
-            .into_iter()
-            .find(|event| matches!(event, CollectionEvent::Activate(_)))
-        {
+        let mut activated = None;
+        for event in events {
+            match event {
+                CollectionEvent::Activate(path) => activated = Some(path),
+                CollectionEvent::Picked { key, .. } => {
+                    self.sidebar_selection = SidebarSelection::Library(key);
+                }
+                CollectionEvent::Selection {
+                    change: SelectionChange::Set(items),
+                    ..
+                } => {
+                    if let Some(path) = items.last() {
+                        self.sidebar_selection = SidebarSelection::Library(path.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(path) = activated {
             open = Some(path);
         }
         if let Some(path) = remove {
@@ -3397,12 +3419,12 @@ impl Desktop {
                 ui.add_space(f32::from(panel_padding(ui)));
                 if self.navigation_hidden {
                     self.sidebar_button(ui, Sidebar::Navigation);
-                    self.add_button(ui);
                 }
                 Text::new(self.view_title())
                     .role(TypeRole::BodyStrong)
                     .elide(Elide::Middle)
                     .show(ui);
+                self.add_button(ui);
             },
         );
 
@@ -3715,6 +3737,10 @@ impl Desktop {
                 craft::egui::pos2(right, room.bottom()),
             )
         };
+        let selected_library = match &self.sidebar_selection {
+            SidebarSelection::Library(path) => Some(path.clone()),
+            _ => None,
+        };
         if !navigation_hidden {
             let _ = ShellRegion::chrome(
                 ShellPane::new("workspace-navigation")
@@ -3742,7 +3768,9 @@ impl Desktop {
                     .edge(PaneEdge::End)
                     .at(at(right, room.right())),
             )
-            .label(Word::plain(if files {
+            .label(Word::plain(if selected_library.is_some() {
+                "Library"
+            } else if files {
                 "Information"
             } else {
                 "Asset inspector"
@@ -3754,7 +3782,9 @@ impl Desktop {
                     .pad(Pad::Regular)
                     .scroll(Scroll::vertical())
                     .show_at(ui, area, |ui, _| {
-                        if files {
+                        if let Some(path) = &selected_library {
+                            self.library_information(ui, path);
+                        } else if files {
                             self.file_information(ui);
                         } else {
                             self.inspector(ui);
@@ -3917,6 +3947,10 @@ impl Desktop {
             self.browse.category(),
         );
         let empty = self.empty_message();
+        if source.len() == 0 {
+            empty_state(ui, "folder_open", empty, "Add files or drop them here");
+            return;
+        }
         let columns = vec![
             ColumnSpec::new(ASSET_NAME, Word::plain("Name"), ColumnWidth::fill(2.2))
                 .resizable()
@@ -4069,6 +4103,10 @@ impl Desktop {
             return;
         }
         let empty = self.empty_message();
+        if self.asset_grid.entries.is_empty() && self.asset_grid.groups.is_empty() {
+            empty_state(ui, "folder_open", empty, "Add files or drop them here");
+            return;
+        }
         let source = Assets {
             rows: &self.rows,
             positions: &self.positions,
@@ -4228,6 +4266,26 @@ impl Desktop {
             self.open_asset(at, ui.ctx());
         }
     }
+}
+
+fn empty_state(ui: &mut Ui, icon: &'static str, title: &'static str, hint: &'static str) {
+    ui.centered_and_justified(|ui| {
+        ui.vertical_centered(|ui| {
+            let gap = Env::of(ui).tokens.space.gap;
+            Icon::new(IconSpec::svg(IconId::new(icon)))
+                .size(ControlSize::Md)
+                .show(ui);
+            ui.add_space(gap.tight);
+            Text::new(Word::plain(title))
+                .role(TypeRole::BodyStrong)
+                .show(ui);
+            ui.add_space(gap.tight);
+            Text::new(Word::plain(hint))
+                .role(TypeRole::Caption)
+                .shade(Shade::Muted)
+                .show(ui);
+        });
+    });
 }
 
 fn property_table(ui: &mut Ui, title: &'static str, properties: &[(&'static str, String)]) {
