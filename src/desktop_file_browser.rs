@@ -3,14 +3,16 @@ use super::{
     file_size, format_local_date, panel_padding, property_table,
 };
 use crate::desktop_files::{self, Directory, Edit as FileEdit, FileEntry};
-use crate::desktop_thumbnails::{PreviewSurface, paint_file_icon, paint_folder_tile};
+use crate::desktop_thumbnails::{
+    PreviewSurface, paint_file_icon, paint_folder_tile, paint_selection_ring,
+};
 use crate::desktop_viewer::ViewerAction;
 use craft::behavior::{ColumnKey, ColumnWidth, IconId, keyed, selection::Selection};
 use craft::egui::{Align, Layout, Rect, Sense, Ui, UiBuilder, Vec2};
 use craft::i18n::Word;
 use craft::theme::variant::Tone;
 use craft::theme::{ControlSize, TypeRole};
-use craft::ui::buttons::Button;
+use craft::ui::buttons::{Button, PopupMark};
 use craft::ui::contract::{
     ActivateOn, Bind, CollectionEvent, ColumnEvent, ColumnLayout, ColumnSort, ColumnSpec, DropAt,
     DropKind, DropPlace, Props, SelectMode, Show, ShowCollection, ShowContainer, Sizing, Trigger,
@@ -20,12 +22,14 @@ use craft::ui::display::{Divider, Elide, Picture, Shade, Text};
 use craft::ui::list::{List, ListRow, ThumbAspect};
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::primitives::IconSpec;
+use craft::ui::runtime::access::PopupKind;
 use craft::ui::runtime::env::Env;
 use craft::ui::sections::{DialogRole, FooterButton, Section};
 use craft::ui::table::Table;
 use craft::ui::text::TextField;
 use craft::ui::tile_grid::{CaptionPlace, GridZoom, Tile, TileGrid};
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 const NAME: ColumnKey = ColumnKey::new("file-name");
@@ -254,6 +258,7 @@ impl Desktop {
         let mut destination = None;
         let _ = Section::new(Word::plain("Places"))
             .id_salt("sidebar-places")
+            .quiet_header()
             .show(ui, |ui, _| {
                 destination = self.location_rows(ui, "Places", &places);
             });
@@ -517,9 +522,10 @@ impl Desktop {
         let Some(_) = self.files.directory else {
             return;
         };
-        let opener = Button::new(Word::plain("File actions"))
+        let opener = chrome_icon("more", "File actions")
+            .popup(PopupKind::Menu)
+            .popup_mark(PopupMark::Menu)
             .enabled(self.idle())
-            .trailing_icon(IconSpec::svg(IconId::new("chevron_down")))
             .show(ui);
         let selected = self.files.file_selection.items.first().copied();
         let mut action = None;
@@ -975,6 +981,7 @@ impl Desktop {
             super::empty_state(ui, "folder_open", title, "Nothing to show here yet");
             return;
         }
+        let selected: HashSet<usize> = self.files.file_selection.items.iter().copied().collect();
         let (activated, sort, dropped, background, menu, response) = ui
             .add_enabled_ui(idle, |ui| {
                 let source = keyed(&visible, |(index, _)| *index)
@@ -1018,18 +1025,30 @@ impl Desktop {
                                 let tile = Tile::new(entry.name.clone()).flat_thumbnail();
                                 if let Some(stat) = entry.stat {
                                     self.previews.observe(&entry.path, Some(stat));
-                                    tile.thumb(ThumbAspect::SQUARE, |cx, rect| {
-                                        if !self.previews.paint(
+                                    let is_selected = selected.contains(&index);
+                                    let previews = &self.previews;
+                                    let path = entry.path.clone();
+                                    tile.thumb(ThumbAspect::SQUARE, move |cx, rect| {
+                                        if !previews.paint(
                                             cx,
                                             rect,
-                                            &entry.path,
+                                            &path,
                                             PreviewSurface::Grid,
                                         ) {
-                                            paint_file_icon(cx, rect, &entry.path);
+                                            paint_file_icon(cx, rect, &path);
+                                        }
+                                        if is_selected {
+                                            paint_selection_ring(cx, rect);
                                         }
                                     })
                                 } else if entry.directory {
-                                    tile.thumb(ThumbAspect::SQUARE, paint_folder_tile)
+                                    let is_selected = selected.contains(&index);
+                                    tile.thumb(ThumbAspect::SQUARE, move |cx, rect| {
+                                        paint_folder_tile(cx, rect);
+                                        if is_selected {
+                                            paint_selection_ring(cx, rect);
+                                        }
+                                    })
                                 } else {
                                     tile.icon(IconSpec::svg(IconId::new("file")))
                                 }

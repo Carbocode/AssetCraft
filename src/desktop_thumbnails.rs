@@ -586,6 +586,20 @@ impl Previews {
     }
 }
 
+/// Draws the selection ring over a flat thumbnail: no background, but the selected tile still reads as selected.
+pub fn paint_selection_ring(cx: &ContentPainterCx<'_>, rect: Rect) {
+    let style = cx.style_cx();
+    let tokens = style.tokens;
+    let corner = UiTokens::corner(tokens.shape.radius.control);
+    let color = Color32::from(Srgba::from(tokens.color.accent.strong));
+    cx.painter.rect_stroke(
+        rect,
+        corner,
+        Stroke::new(2.0, color),
+        craft::egui::StrokeKind::Inside,
+    );
+}
+
 /// Paints a folder tile: a raised card with a large folder glyph, so a folder reads as a place rather than as a file with
 /// no preview.
 pub fn paint_folder_tile(cx: &ContentPainterCx<'_>, rect: Rect) {

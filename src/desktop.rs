@@ -80,7 +80,7 @@ use desktop_comments::{CommentChange, CommentEdit};
 use desktop_file_browser::FileBrowser;
 use desktop_files::{Directory, Edit as FileEdit};
 use desktop_recents::RecentLibrary;
-use desktop_thumbnails::{PreviewSurface, Previews, paint_file_icon};
+use desktop_thumbnails::{PreviewSurface, Previews, paint_file_icon, paint_selection_ring};
 use desktop_viewer::{Viewer, ViewerAction};
 use futures_executor::block_on;
 use std::borrow::Cow;
@@ -4148,6 +4148,7 @@ impl Desktop {
         } else {
             1.0
         };
+        let selected: HashSet<GridEntry> = self.selection.items.iter().copied().collect();
         let zoom = self.zoom_spec(scale);
         let shown_zoom = self.zoom * scale;
         let mut grid_zoom = shown_zoom;
@@ -4202,9 +4203,14 @@ impl Desktop {
                     let aspect = size.map_or(ThumbAspect::SQUARE, |size| {
                         ThumbAspect::new(size.width as u16, size.height as u16)
                     });
-                    tile.thumb(aspect, |cx, rect| {
-                        if !self.previews.paint(cx, rect, path, PreviewSurface::Grid) {
+                    let is_selected = selected.contains(key);
+                    let previews = &self.previews;
+                    tile.thumb(aspect, move |cx, rect| {
+                        if !previews.paint(cx, rect, path, PreviewSurface::Grid) {
                             paint_file_icon(cx, rect, path);
+                        }
+                        if is_selected {
+                            paint_selection_ring(cx, rect);
                         }
                     })
                 });
