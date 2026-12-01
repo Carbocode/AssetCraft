@@ -10,6 +10,10 @@ AssetCraft uses the Microsoft windows crate 0.62.2 under the Apache License, Ver
 AssetCraft uses rustix 1.1.6 under the Apache License, Version 2.0.
 Copyrights in the rustix project are retained by their contributors.
 
+AssetCraft uses win-desktop-utils 0.5.7 under the Apache License, Version 2.0.
+
+AssetCraft uses CPAL 0.18.2 under the Apache License, Version 2.0.
+
 AssetCraft uses heic-rs 0.1.4 through Craft Image Codecs. Its upstream notice follows.
 
 heic-rs is an independent implementation of ISO/IEC 23008-12 (HEIF) and of the

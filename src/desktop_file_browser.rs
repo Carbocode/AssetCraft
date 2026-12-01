@@ -453,7 +453,7 @@ impl Desktop {
             .show(ui);
         if Button::new(Word::plain("Empty Trash…"))
             .icon(IconSpec::svg(IconId::new("trash")))
-            .enabled(self.can_empty_trash())
+            .enabled(self.can_empty_system_trash())
             .show(ui)
             .clicked()
         {
@@ -482,18 +482,18 @@ impl Desktop {
         }
     }
 
-    fn can_empty_trash(&self) -> bool {
+    fn can_empty_system_trash(&self) -> bool {
         self.idle()
             && self.browsing_files
             && self.sidebar_selection == SidebarSelection::Trash
             && matches!(&self.files.trash_listing, Some(Ok(listing)) if !listing.entries.is_empty() && listing.warnings.is_empty())
     }
 
-    pub(super) fn empty_trash_dialog(&mut self, ui: &mut Ui) {
+    pub(super) fn empty_system_trash_dialog(&mut self, ui: &mut Ui) {
         if !self.files.empty_trash_open {
             return;
         }
-        let enabled = self.can_empty_trash();
+        let enabled = self.can_empty_system_trash();
         let shown = Dialog::prompt(Word::plain("Empty system Trash?"))
             .opened(Bind::bound(&mut self.files.empty_trash_open))
             .close_on_enter(false)
@@ -509,7 +509,10 @@ impl Desktop {
             });
         if shown.output.picked == Some(1) && enabled {
             self.files.empty_trash_open = false;
-            self.submit(Operation::EmptyTrash, Word::plain("Emptying system Trash…"));
+            self.submit(
+                Operation::EmptySystemTrash,
+                Word::plain("Emptying system Trash…"),
+            );
         }
     }
 
@@ -1047,15 +1050,15 @@ impl Desktop {
             {
                 action = Some(FileMenuAction::Paste(path.clone(), *cut, folder));
             }
-            if let Some(entry) = entry
-                && MenuItem::new(Word::plain("Move to system trash"))
-                    .icon(IconSpec::svg(IconId::new("trash")))
-                    .enabled(idle)
-                    .show(ui)
-                    .ran
-            {
-                action = Some(FileMenuAction::Trash(entry.path.clone()));
-            }
+        }
+        if let Some(entry) = entry
+            && MenuItem::new(Word::plain("Move to system trash"))
+                .icon(IconSpec::svg(IconId::new("trash")))
+                .enabled(idle)
+                .show(ui)
+                .ran
+        {
+            action = Some(FileMenuAction::Trash(entry.path.clone()));
         }
 
         if !context || background {

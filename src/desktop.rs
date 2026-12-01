@@ -9,7 +9,6 @@ mod desktop_extra;
 mod desktop_file_browser;
 mod desktop_files;
 mod desktop_models;
-#[cfg(target_os = "linux")]
 mod desktop_movie_audio;
 mod desktop_player;
 mod desktop_recents;
@@ -27,8 +26,8 @@ mod desktop_video;
 mod desktop_viewer;
 
 use assetcraft::{
-    Added, Appearance, Asset, AssetState, AssetView, Catalog, Category, Error, Format, Library,
-    MetadataEdit, Organization,
+    Added, Appearance, Asset, AssetState, AssetView, Catalog, Category, EmptyTrash, Error, Format,
+    Library, LibraryKind, MetadataEdit, Organization, RelinkPlan,
 };
 use craft::behavior::{
     ColumnKey, ColumnWidth, DisplayOrder, EditPolicy, Flow, IconId, ItemSource, SizeHint, keyed,
@@ -98,17 +97,20 @@ use std::time::{Duration, Instant, SystemTime};
 use uuid::Uuid;
 
 const APP_ID: &str = "assetcraft";
+const LIBRARY_CATALOG: &str = "catalog.sqlite";
 
 enum Pick {
     Open,
-    Create(LibraryDraft),
+    OpenLibraryFolder,
+    CreateLocation,
     Add,
+    RelinkFolder(PathBuf),
 }
 
 enum Operation {
     ReadDirectory(PathBuf, Option<usize>),
     ReadTrash,
-    EmptyTrash,
+    EmptySystemTrash,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     RestoreTrash(desktop_trash::RestoreItem),
     MoveInto(Vec<PathBuf>, PathBuf, PathBuf),
@@ -116,13 +118,19 @@ enum Operation {
     InspectFile(PathBuf, usize),
     EditDisk(PathBuf, FileEdit),
     Open(PathBuf),
-    Create(PathBuf, LibraryDraft),
+    Create(LibraryDraft),
+    ShowLibraryFolder(PathBuf),
     Add(PathBuf, Vec<PathBuf>, Browse),
+    CheckRelink(PathBuf, PathBuf, PathBuf),
+    ApplyRelink(PathBuf, RelinkPlan, Browse),
     Find(PathBuf, Browse),
     CreateCategory(PathBuf, Category),
     SetCategoryAppearance(PathBuf, Uuid, Appearance),
     SetLibraryAppearance(PathBuf, Appearance),
     ForgetLibrary(PathBuf),
+    DeleteLibrary(PathBuf),
+    ConvertLibrary(PathBuf),
+    EmptyTrash(PathBuf, LibraryKind, Browse),
     Edit(PathBuf, Uuid, AssetEdit, Browse),
     Metadata(PathBuf, Vec<Uuid>, MetadataEdit, Browse),
     DeleteCategory(PathBuf, Uuid, Browse),
@@ -196,6 +204,9 @@ impl Browse {
 #[derive(Clone, Default)]
 struct LibraryDraft {
     name: String,
+    kind: LibraryKind,
+    location: Option<PathBuf>,
+    focus_name: bool,
     appearance: Appearance,
 }
 
@@ -306,23 +317,6 @@ fn library_dropdown(
     let _ = Menu::new(Word::plain("Library"))
         .opened_by(&opener, Trigger::Click)
         .show(ui, |ui, _| {
-            let Some(appearance) = appearance else {
-                if MenuItem::new(Word::plain("Create library…"))
-                    .icon(IconSpec::svg(IconId::new("plus")))
-                    .show(ui)
-                    .ran
-                {
-                    action = Some(LibraryMenuAction::Create);
-                }
-                if MenuItem::new(Word::plain("Import library…"))
-                    .icon(IconSpec::svg(IconId::new("folder_open")))
-                    .show(ui)
-                    .ran
-                {
-                    action = Some(LibraryMenuAction::Open);
-                }
-                return;
-            };
             if MenuItem::new(Word::plain("Create library…"))
                 .icon(IconSpec::svg(IconId::new("plus")))
                 .show(ui)
@@ -330,13 +324,17 @@ fn library_dropdown(
             {
                 action = Some(LibraryMenuAction::Create);
             }
-            if MenuItem::new(Word::plain("Import library…"))
-                .icon(IconSpec::svg(IconId::new("folder_open")))
-                .show(ui)
-                .ran
-            {
-                action = Some(LibraryMenuAction::Open);
-            }
+            Menu::submenu_row(ui, Word::plain("Import…"), |ui, _| {
+                if MenuItem::new(Word::plain("Library folder…")).show(ui).ran {
+                    action = Some(LibraryMenuAction::OpenFolder);
+                }
+                if MenuItem::new(Word::plain("Catalog file…")).show(ui).ran {
+                    action = Some(LibraryMenuAction::Open);
+                }
+            });
+            let Some(appearance) = appearance else {
+                return;
+            };
             Menu::submenu_row(ui, Word::plain("Edit"), |ui, _| {
                 if let Some(appearance) = appearance_menu(ui, appearance) {
                     action = Some(LibraryMenuAction::SetAppearance(appearance));
@@ -828,6 +826,7 @@ enum SidebarSelection {
 enum LibraryMenuAction {
     Create,
     Open,
+    OpenFolder,
     SetAppearance(Appearance),
 }
 
@@ -836,10 +835,16 @@ struct OpenLibrary {
     library: Library,
 }
 
+struct RelinkReview {
+    catalog: PathBuf,
+    source: PathBuf,
+    plan: RelinkPlan,
+}
+
 enum Update {
     DirectoryRead(Directory, Option<usize>),
     TrashRead(std::io::Result<desktop_trash::TrashListing>),
-    TrashEmptied(
+    SystemTrashEmptied(
         std::io::Result<()>,
         std::io::Result<desktop_trash::TrashListing>,
     ),
@@ -857,6 +862,8 @@ enum Update {
         Vec<Row>,
         Vec<Category>,
         Organization,
+        Vec<String>,
+        bool,
         Result<Vec<RecentLibrary>, craft::settings::SettingsError>,
     ),
     Found(Browse, Vec<Row>, Vec<Category>, Organization),
@@ -869,10 +876,14 @@ enum Update {
     ),
     LibraryForgotten(
         PathBuf,
+        bool,
         Result<Vec<RecentLibrary>, craft::settings::SettingsError>,
     ),
     Edited(&'static str, Result<(Vec<Row>, Organization), Error>),
     Added(Vec<Added>, Result<(Vec<Row>, Organization), Error>),
+    TrashEmptied(EmptyTrash, Result<(Vec<Row>, Organization), Error>),
+    RelinkReview(RelinkReview),
+    Relinked(usize, Result<(Vec<Row>, Organization), Error>),
     CategoryDeleted(Vec<Category>, Browse, Vec<Row>, Organization),
     TagCreated(Organization),
     NoteSaved(PathBuf, Uuid, String, Result<(), Error>),
@@ -884,6 +895,9 @@ impl Operation {
         match self {
             Self::Open(_) => Some("Could not import library"),
             Self::Create(..) => Some("Could not create library"),
+            Self::ConvertLibrary(_) => Some("Could not convert library"),
+            Self::EmptyTrash(..) => Some("Could not empty trash"),
+            Self::CheckRelink(..) | Self::ApplyRelink(..) => Some("Could not relink folder"),
             _ => None,
         }
     }
@@ -891,7 +905,7 @@ impl Operation {
     async fn run(self) -> Result<Update, Error> {
         match self {
             Self::ReadTrash => Ok(Update::TrashRead(desktop_trash::read())),
-            Self::EmptyTrash => Ok(Update::TrashEmptied(
+            Self::EmptySystemTrash => Ok(Update::SystemTrashEmptied(
                 desktop_trash::empty(),
                 desktop_trash::read(),
             )),
@@ -923,6 +937,10 @@ impl Operation {
                 index,
                 desktop_files::preview_format(&path)?,
             )),
+            Self::ShowLibraryFolder(path) => {
+                desktop_files::open_folder(&path)?;
+                Ok(Update::FileOpened)
+            }
             Self::OpenFile(path) => {
                 desktop_files::open_file(&path)?;
                 Ok(Update::FileOpened)
@@ -941,12 +959,56 @@ impl Operation {
                     rows,
                     categories,
                     organization,
+                    Vec::new(),
+                    false,
                     recents,
                 ))
             }
-            Self::Create(path, draft) => {
-                let catalog =
-                    Catalog::create_with_appearance(&path, &draft.name, &draft.appearance).await?;
+            Self::EmptyTrash(path, kind, browse) => {
+                let mut catalog = Catalog::open(&path).await?;
+                if catalog.library().kind != kind {
+                    return Err(std::io::Error::other(
+                        "The library type changed. Reopen it and try again",
+                    )
+                    .into());
+                }
+                let outcome = catalog
+                    .empty_trash(desktop_files::move_to_system_trash)
+                    .await?;
+                let rows = refresh(&mut catalog, &browse).await;
+                Ok(Update::TrashEmptied(outcome, rows))
+            }
+            Self::ConvertLibrary(source) => {
+                let (path, library, mut warnings) = convert_library(&source).await?;
+                let refreshed = async {
+                    let mut catalog = Catalog::open(&path).await?;
+                    let browse = Browse::default();
+                    let (assets, categories, organization) = catalog
+                        .browse_snapshot(browse.view.clone(), "", None, true)
+                        .await?;
+                    Ok::<_, Error>((browse_rows(assets, &browse), categories, organization))
+                }
+                .await;
+                let needs_reload = refreshed.is_err();
+                let (rows, categories, organization) = refreshed.unwrap_or_else(|error| {
+                    warnings.push(format!(
+                        "Could not refresh the library. Reopen it from Libraries: {error}"
+                    ));
+                    Default::default()
+                });
+                let recents = desktop_recents::replace(&source, &path, &library);
+                Ok(Update::Opened(
+                    OpenLibrary { path, library },
+                    rows,
+                    categories,
+                    organization,
+                    warnings,
+                    needs_reload,
+                    recents,
+                ))
+            }
+            Self::Create(draft) => {
+                let (path, catalog) = create_library_folder(&draft).await?;
                 let path = path.canonicalize().unwrap_or(path);
                 let library = catalog.library().clone();
                 catalog.close().await?;
@@ -956,6 +1018,8 @@ impl Operation {
                     Vec::new(),
                     Vec::new(),
                     Organization::default(),
+                    Vec::new(),
+                    false,
                     recents,
                 ))
             }
@@ -965,6 +1029,19 @@ impl Operation {
                 let rows = refresh(&mut catalog, &browse).await;
                 catalog.close().await?;
                 Ok(Update::Added(outcomes, rows))
+            }
+            Self::CheckRelink(path, source, destination) => {
+                let mut catalog = Catalog::open(&path).await?;
+                let plan = catalog.plan_relink(&source, &destination).await?;
+                Ok(Update::RelinkReview(RelinkReview {
+                    catalog: path,
+                    source,
+                    plan,
+                }))
+            }
+            Self::ApplyRelink(path, plan, browse) => {
+                let mut catalog = Catalog::open(&path).await?;
+                finish_relink(&mut catalog, plan, &browse).await
             }
             Self::Find(path, browse) => {
                 let mut catalog = Catalog::open(&path).await?;
@@ -1009,7 +1086,14 @@ impl Operation {
             }
             Self::ForgetLibrary(path) => {
                 let recents = desktop_recents::forget(&path);
-                Ok(Update::LibraryForgotten(path, recents))
+                Ok(Update::LibraryForgotten(path, false, recents))
+            }
+            Self::DeleteLibrary(path) => {
+                Catalog::validate_for_trash(&path).await?;
+                let target = library_package_folder(&path).unwrap_or(&path);
+                desktop_files::move_to_system_trash(target)?;
+                let recents = desktop_recents::forget(&path);
+                Ok(Update::LibraryForgotten(path, true, recents))
             }
             Self::CreateTag(path, name) => {
                 let mut catalog = Catalog::open(&path).await?;
@@ -1108,6 +1192,116 @@ impl Operation {
             }
         }
     }
+}
+
+fn library_package_folder(path: &std::path::Path) -> Option<&std::path::Path> {
+    if path.file_name()? != LIBRARY_CATALOG {
+        return None;
+    }
+    path.parent()
+        .filter(|folder| folder.extension().is_some_and(|ext| ext == "assetcraft"))
+}
+
+async fn convert_library(
+    source: &std::path::Path,
+) -> Result<(PathBuf, Library, Vec<String>), Error> {
+    use craft::atomic::{AtomicFs, RealFs};
+
+    let mut catalog = Catalog::open(source).await?;
+    if library_package_folder(source).is_some() {
+        catalog.convert_to_managed().await?;
+        return Ok((source.to_path_buf(), catalog.library().clone(), Vec::new()));
+    }
+    let parent = source
+        .parent()
+        .ok_or(Error::InvalidRecord("library path"))?;
+    let stem = source
+        .file_stem()
+        .ok_or(Error::InvalidRecord("library file name"))?;
+    let mut name = stem.to_os_string();
+    name.push(".assetcraft");
+    let destination = parent.join(name);
+    if destination.symlink_metadata().is_ok() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "A library package already exists at {}",
+                destination.display()
+            ),
+        )
+        .into());
+    }
+    let stage = tempfile::Builder::new()
+        .prefix(".conversion-")
+        .suffix(".assetcraft")
+        .tempdir_in(parent)?;
+    let staged_catalog = stage.path().join(LIBRARY_CATALOG);
+    catalog.stage_managed_copy(&staged_catalog).await?;
+    catalog.close().await?;
+    let staged = Catalog::open(&staged_catalog).await?;
+    let library = staged.library().clone();
+    staged.close().await?;
+    RealFs.sync_dir(stage.path())?;
+    desktop_files::publish_library_folder(stage.path(), &destination)?;
+    let mut warnings = Vec::new();
+    if let Err(error) = RealFs.sync_dir(parent) {
+        warnings.push(format!(
+            "The library was published at {}, but the parent directory could not be synced: {error}",
+            destination.display()
+        ));
+    }
+    Ok((destination.join(LIBRARY_CATALOG), library, warnings))
+}
+
+fn default_library_location() -> Option<PathBuf> {
+    craft::settings::paths::data_dir(APP_ID).map(|path| path.join("libraries"))
+}
+
+async fn create_library_folder(draft: &LibraryDraft) -> Result<(PathBuf, Catalog), Error> {
+    let name = draft.name.trim();
+    if name.is_empty() {
+        return Err(Error::EmptyName);
+    }
+    let location = draft
+        .location
+        .clone()
+        .or_else(default_library_location)
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "Choose a location for the library",
+            )
+        })?;
+    // Validate the name before appending the suffix so "." and ".." are rejected too.
+    desktop_files::child(&location, name)?;
+    let folder = desktop_files::child(&location, &format!("{name}.assetcraft"))?;
+    if draft.location.is_none() {
+        std::fs::create_dir_all(&location)?;
+    }
+    std::fs::create_dir(&folder).map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!("Could not create {}: {error}", folder.display()),
+        )
+    })?;
+    let path = folder.join(LIBRARY_CATALOG);
+    match Catalog::create_with_kind(&path, name, &draft.appearance, draft.kind).await {
+        Ok(catalog) => Ok((path, catalog)),
+        Err(error) => {
+            // Only an empty folder created by this operation may be removed.
+            let _ = std::fs::remove_dir(&folder);
+            Err(error)
+        }
+    }
+}
+
+async fn finish_relink(
+    catalog: &mut Catalog,
+    plan: RelinkPlan,
+    browse: &Browse,
+) -> Result<Update, Error> {
+    let count = catalog.apply_relink(plan).await?;
+    Ok(Update::Relinked(count, refresh(catalog, browse).await))
 }
 
 async fn refresh(
@@ -1301,8 +1495,12 @@ struct Desktop {
     dialogs: DialogHost,
     queue: JobQueue<Option<&'static str>, Result<Update, Error>>,
     pending_pick: Option<(PickId, Pick)>,
+    relink_original: Option<PathBuf>,
+    relink_review: Option<RelinkReview>,
     work: Option<Word>,
+    library_lifecycle: Option<PathBuf>,
     library: Option<OpenLibrary>,
+    library_needs_reload: bool,
     library_draft: Option<LibraryDraft>,
     library_list_open: bool,
     recents: Vec<RecentLibrary>,
@@ -1319,6 +1517,9 @@ struct Desktop {
     tag_draft: Option<String>,
     add_tags_draft: Option<AddTagsDraft>,
     delete_category: Option<Uuid>,
+    delete_library: Option<PathBuf>,
+    convert_library: Option<PathBuf>,
+    empty_trash_open: bool,
     open_categories: OpenSet<Uuid>,
     collapsed_sections: HashSet<Uuid>,
     category_draft: Option<CategoryDraft>,
@@ -1372,8 +1573,12 @@ impl Desktop {
             dialogs: DialogHost::new(),
             queue,
             pending_pick: None,
+            relink_original: None,
+            relink_review: None,
             work: None,
+            library_lifecycle: None,
             library: None,
+            library_needs_reload: false,
             library_draft: None,
             library_list_open: true,
             recents: desktop_recents::load(),
@@ -1390,6 +1595,9 @@ impl Desktop {
             tag_draft: None,
             add_tags_draft: None,
             delete_category: None,
+            delete_library: None,
+            convert_library: None,
+            empty_trash_open: false,
             open_categories: OpenSet::new(),
             collapsed_sections: HashSet::new(),
             category_draft: None,
@@ -1428,6 +1636,10 @@ impl Desktop {
         self.status = None;
         self.announcement = Some(text.english.to_owned());
         self.work = Some(text);
+        self.library_lifecycle = match &operation {
+            Operation::ConvertLibrary(path) | Operation::DeleteLibrary(path) => Some(path.clone()),
+            _ => None,
+        };
         let alert = operation.error_alert();
         self.queue
             .submit(alert, Priority::VISIBLE, move |_| block_on(operation.run()));
@@ -1453,12 +1665,20 @@ impl Desktop {
                         self.submit(Operation::Open(path), Word::plain("Importing library…"));
                     }
                 }
-                Pick::Create(draft) => {
-                    if let Some(path) = picked.first_path() {
+                Pick::OpenLibraryFolder => {
+                    if let Some(folder) = picked.first_path() {
                         self.submit(
-                            Operation::Create(path, draft),
-                            Word::plain("Creating library…"),
+                            Operation::Open(folder.join(LIBRARY_CATALOG)),
+                            Word::plain("Opening library…"),
                         );
+                    }
+                }
+                Pick::CreateLocation => {
+                    if let (Some(path), Some(draft)) =
+                        (picked.first_path(), &mut self.library_draft)
+                    {
+                        draft.location = Some(path);
+                        self.status = None;
                     }
                 }
                 Pick::Add => {
@@ -1472,6 +1692,15 @@ impl Desktop {
                         );
                     }
                 }
+                Pick::RelinkFolder(source) => {
+                    if let (Some(destination), Some(library)) = (picked.first_path(), &self.library)
+                    {
+                        self.submit(
+                            Operation::CheckRelink(library.path.clone(), source, destination),
+                            Word::plain("Verifying originals…"),
+                        );
+                    }
+                }
             },
         }
     }
@@ -1481,6 +1710,7 @@ impl Desktop {
             return;
         };
         self.work = None;
+        self.library_lifecycle = None;
         match finished.result {
             Ok(Update::DirectoryRead(directory, position)) => {
                 if let Some(position) = position {
@@ -1524,7 +1754,7 @@ impl Desktop {
                 });
                 self.files.replace_trash_listing(result);
             }
-            Ok(Update::TrashEmptied(action, listing)) => {
+            Ok(Update::SystemTrashEmptied(action, listing)) => {
                 let mut details: Vec<_> = action
                     .err()
                     .map(|error| error.to_string())
@@ -1630,13 +1860,36 @@ impl Desktop {
                     self.announcement = Some(entry.name.clone());
                 }
             }
-            Ok(Update::Opened(library, rows, categories, organization, recents)) => {
+            Ok(Update::Opened(
+                library,
+                rows,
+                categories,
+                organization,
+                mut warnings,
+                needs_reload,
+                recents,
+            )) => {
+                match recents {
+                    Ok(recents) => self.recents = recents,
+                    Err(error) => {
+                        warnings.push(format!("Could not save libraries: {error}"));
+                        self.recents.retain(|entry| entry.path() != library.path);
+                        self.recents.push(RecentLibrary::from_catalog(
+                            library.path.clone(),
+                            &library.library,
+                        ));
+                        self.recents.sort_by_cached_key(|entry| {
+                            (entry.name.to_lowercase(), entry.path().to_path_buf())
+                        });
+                    }
+                }
                 self.browsing_files = false;
                 self.library_list_open = false;
                 self.sidebar_selection = SidebarSelection::View(AssetView::All);
                 self.files.open_file = None;
                 self.files.context_menu = None;
                 self.library = Some(library);
+                self.library_needs_reload = needs_reload;
                 self.previews.clear();
                 self.viewer.close();
                 self.restore_grid_focus = false;
@@ -1655,7 +1908,13 @@ impl Desktop {
                 self.category_draft = None;
                 self.replace_rows(rows);
                 self.announcement = Some(Word::plain("Library imported").english.to_owned());
-                self.receive_recents(recents);
+                if !warnings.is_empty() {
+                    self.set_status(
+                        Tone::Warn,
+                        "Library opened with warnings".to_owned(),
+                        warnings,
+                    );
+                }
             }
             Ok(Update::Found(browse, rows, categories, organization)) => {
                 self.browsing_files = false;
@@ -1716,11 +1975,11 @@ impl Desktop {
                 self.announcement = Some("Library appearance saved".to_owned());
                 self.receive_recents(recents);
             }
-            Ok(Update::LibraryForgotten(path, recents)) => {
-                let Ok(recents) = recents else {
+            Ok(Update::LibraryForgotten(path, deleted, recents)) => {
+                if !deleted && recents.is_err() {
                     self.receive_recents(recents);
                     return;
-                };
+                }
                 if self.library.as_ref().is_some_and(|open| open.path == path) {
                     self.library = None;
                     self.rows.clear();
@@ -1751,9 +2010,16 @@ impl Desktop {
                     self.collapsed_sections.clear();
                     self.category_draft = None;
                     self.notes_draft = None;
+                } else if self.sidebar_selection == SidebarSelection::Library(path.clone()) {
+                    self.sidebar_selection = SidebarSelection::None;
                 }
-                self.recents = recents;
-                self.announcement = Some("Library removed".to_owned());
+                self.recents.retain(|entry| entry.path() != path);
+                self.announcement = Some(if deleted {
+                    "Library moved to system trash".to_owned()
+                } else {
+                    "Library removed".to_owned()
+                });
+                self.receive_recents(recents);
             }
             Ok(Update::TagCreated(organization)) => {
                 self.organization = organization;
@@ -1824,9 +2090,63 @@ impl Desktop {
                     self.set_status(Tone::Warn, message.to_owned(), vec![error.to_string()])
                 }
             },
+            Ok(Update::TrashEmptied(outcome, rows)) => {
+                let mut details: Vec<_> = outcome
+                    .failures
+                    .into_iter()
+                    .map(|(path, error)| format!("{}: {error}", path.display()))
+                    .collect();
+                match rows {
+                    Ok((rows, organization)) => {
+                        self.organization = organization;
+                        self.replace_rows(rows);
+                    }
+                    Err(error) => details.push(format!("Could not refresh trash: {error}")),
+                }
+                let tone = if details.is_empty() {
+                    Tone::Good
+                } else {
+                    Tone::Warn
+                };
+                self.set_status(
+                    tone,
+                    format!("Removed {} items from the library trash", outcome.removed),
+                    details,
+                );
+            }
             Ok(Update::Added(outcomes, rows)) => self.report_import(outcomes, rows),
+            Ok(Update::RelinkReview(review)) => {
+                self.announcement = Some("Some originals could not be verified".to_owned());
+                self.relink_review = Some(review);
+            }
+            Ok(Update::Relinked(count, rows)) => {
+                let message = format!("Relinked {count} originals");
+                match rows {
+                    Ok((rows, organization)) => {
+                        if self.viewer.asset().is_some() {
+                            self.viewer.close();
+                            self.restore_grid_focus = true;
+                        }
+                        self.organization = organization;
+                        self.replace_rows(rows);
+                        self.set_status(Tone::Good, message, Vec::new());
+                    }
+                    Err(error) => self.set_status(
+                        Tone::Warn,
+                        format!("{message}, but the library could not be refreshed"),
+                        vec![error.to_string()],
+                    ),
+                }
+            }
             Err(error) => {
-                if let Some(title) = finished.key {
+                if finished.key == Some("Could not create library") && self.library_draft.is_some()
+                {
+                    self.set_status(
+                        Tone::Warn,
+                        "Could not create library".into(),
+                        vec![error.to_string()],
+                    );
+                } else if let Some(title) = finished.key {
                     self.alert = Some(Alert {
                         title,
                         message: error.to_string(),
@@ -2518,12 +2838,7 @@ impl Desktop {
         ];
         property_table(ui, "Library", &properties);
         ui.add_space(gap.section);
-        let label = if active {
-            "Show library"
-        } else {
-            "Import library"
-        };
-        if Button::new(Word::plain(label))
+        if Button::new(Word::plain("Show library"))
             .size(ControlSize::Sm)
             .sizing(Sizing::FillWidth)
             .enabled(self.idle())
@@ -2531,6 +2846,19 @@ impl Desktop {
             .clicked()
         {
             self.choose_library(path.to_path_buf());
+        }
+        if let Some(folder) = path.parent()
+            && Button::new(Word::plain("Show library folder"))
+                .size(ControlSize::Sm)
+                .sizing(Sizing::FillWidth)
+                .enabled(self.idle())
+                .show(ui)
+                .clicked()
+        {
+            self.submit(
+                Operation::ShowLibraryFolder(folder.to_path_buf()),
+                Word::plain("Opening library folder…"),
+            );
         }
     }
 
@@ -2593,6 +2921,18 @@ impl Desktop {
             Text::new(Word::plain("Original unavailable"))
                 .tone(Tone::Warn)
                 .show(ui);
+            if self
+                .library
+                .as_ref()
+                .is_some_and(|library| library.library.kind == LibraryKind::Linked)
+                && Button::new(Word::plain("Relink folder…"))
+                    .size(ControlSize::Sm)
+                    .enabled(self.idle())
+                    .show(ui)
+                    .clicked()
+            {
+                self.relink_original = Some(row.asset.path.clone());
+            }
         }
 
         let state = row.state;
@@ -2862,6 +3202,9 @@ impl Desktop {
         let Some(library) = &self.library else {
             return;
         };
+        let editable = self.browse.view != AssetView::Trash
+            && !self.closing
+            && self.library_lifecycle.as_ref() != Some(&library.path);
         let key = (library.path.clone(), id);
         if self
             .notes_draft
@@ -2896,9 +3239,9 @@ impl Desktop {
         .lines(3)
         .max_lines(5)
         .sizing(Sizing::FillWidth)
-        .enabled(self.browse.view != AssetView::Trash && !self.closing)
+        .enabled(editable)
         .show(ui);
-        if *draft != previous {
+        if editable && *draft != previous {
             self.pending_notes.insert(
                 key,
                 PendingNote {
@@ -3337,6 +3680,10 @@ impl Desktop {
         match action {
             LibraryMenuAction::Create => self.open_create_library(ctx),
             LibraryMenuAction::Open => self.open_picker(),
+            LibraryMenuAction::OpenFolder => self.pick(
+                Pick::OpenLibraryFolder,
+                PickRequest::folder("import-library-folder").title("Import library folder"),
+            ),
             LibraryMenuAction::SetAppearance(appearance) => {
                 if let Some(library) = &self.library {
                     let path = library.path.clone();
@@ -3397,15 +3744,34 @@ impl Desktop {
         };
         let mut open = None;
         let mut remove = None;
+        let mut delete = None;
+        let mut convert = None;
         if let Some(request) = menu {
             let path = request.key;
             let _ = Menu::context(Word::plain("Library"), &response).show(ui, |ui, _| {
-                if MenuItem::new(Word::plain("Open"))
+                if MenuItem::new(Word::plain("Show library"))
                     .icon(IconSpec::svg(IconId::new("folder_open")))
                     .show(ui)
                     .ran
                 {
                     open = Some(path.clone());
+                }
+                if self
+                    .recents
+                    .iter()
+                    .any(|entry| entry.path() == path && entry.kind == LibraryKind::Linked)
+                    && MenuItem::new(Word::plain("Convert to Managed…"))
+                        .enabled(
+                            self.idle()
+                                && !self
+                                    .pending_notes
+                                    .keys()
+                                    .any(|(catalog, _)| catalog == &path),
+                        )
+                        .show(ui)
+                        .ran
+                {
+                    convert = Some(path.clone());
                 }
                 if MenuItem::new(Word::plain("Remove library from list"))
                     .icon(IconSpec::svg(IconId::new("trash")))
@@ -3413,6 +3779,20 @@ impl Desktop {
                     .ran
                 {
                     remove = Some(path.clone());
+                }
+                if MenuItem::new(Word::plain("Delete"))
+                    .icon(IconSpec::svg(IconId::new("trash")))
+                    .enabled(
+                        cfg!(any(target_os = "linux", target_os = "macos", windows))
+                            && !self
+                                .pending_notes
+                                .keys()
+                                .any(|(catalog, _)| catalog == &path),
+                    )
+                    .show(ui)
+                    .ran
+                {
+                    delete = Some(path.clone());
                 }
             });
         }
@@ -3437,7 +3817,11 @@ impl Desktop {
         if let Some(path) = activated {
             open = Some(path);
         }
-        if let Some(path) = remove {
+        if let Some(path) = convert {
+            self.convert_library = Some(path);
+        } else if let Some(path) = delete {
+            self.delete_library = Some(path);
+        } else if let Some(path) = remove {
             self.submit(
                 Operation::ForgetLibrary(path),
                 Word::plain("Removing library…"),
@@ -3447,14 +3831,91 @@ impl Desktop {
         }
     }
 
+    fn library_conversion_dialog(&mut self, ui: &mut Ui) {
+        let Some(path) = &self.convert_library else {
+            return;
+        };
+        let idle = self.idle()
+            && !self
+                .pending_notes
+                .keys()
+                .any(|(catalog, _)| catalog == path);
+        let mut open = true;
+        let shown = Dialog::prompt(Word::plain("Convert to Managed library?"))
+            .opened(Bind::bound(&mut open))
+            .buttons([
+                FooterButton::new(Word::plain("Convert"), DialogRole::Accept).enabled(idle),
+                FooterButton::new(Word::plain("Cancel"), DialogRole::Cancel),
+            ])
+            .show(ui, |ui, _| {
+                Text::new(Word::plain("AssetCraft will copy and verify the assets. The original files will stay where they are.")).show(ui);
+                if library_package_folder(path).is_none() {
+                    Text::new(Word::plain("A new library folder will be created beside this catalog.")).show(ui);
+                }
+            });
+        if shown.output.closed.is_some()
+            && let Some(path) = self.convert_library.take()
+            && shown.output.picked == Some(0)
+            && idle
+        {
+            self.submit(
+                Operation::ConvertLibrary(path),
+                Word::plain("Copying and verifying library assets…"),
+            );
+        }
+    }
+
+    fn library_delete_dialog(&mut self, ui: &mut Ui) {
+        let Some(path) = &self.delete_library else {
+            return;
+        };
+        let folder = library_package_folder(path);
+        let target = folder.unwrap_or(path);
+        let message = if folder.is_some() {
+            "The entire library folder and its contents will be moved to the system trash."
+        } else {
+            "The library catalog file will be moved to the system trash."
+        };
+        let idle = self.idle()
+            && !self
+                .pending_notes
+                .keys()
+                .any(|(catalog, _)| catalog == path);
+        let mut open = true;
+        let shown = Dialog::prompt(Word::plain("Delete library?"))
+            .opened(Bind::bound(&mut open))
+            .buttons([
+                FooterButton::new(Word::plain("Move to Trash"), DialogRole::Destructive)
+                    .enabled(idle),
+                FooterButton::new(Word::plain("Cancel"), DialogRole::Cancel),
+            ])
+            .show(ui, |ui, _| {
+                Text::new(Word::plain(message)).show(ui);
+                Text::new(target.display().to_string())
+                    .elide(Elide::Path)
+                    .show(ui);
+            });
+        if shown.output.closed.is_some()
+            && let Some(path) = self.delete_library.take()
+            && shown.output.picked == Some(0)
+            && idle
+        {
+            self.submit(
+                Operation::DeleteLibrary(path),
+                Word::plain("Moving library to system trash…"),
+            );
+        }
+    }
+
     fn choose_library(&mut self, path: PathBuf) {
         if !self.idle() {
             return;
         }
-        if self
-            .library
-            .as_ref()
-            .is_some_and(|library| library.path == path)
+        if !self.library_needs_reload
+            && self
+                .library
+                .as_ref()
+                .is_some_and(|library| library.path == path)
         {
             self.close_file_viewer();
             self.browsing_files = false;
@@ -3807,6 +4268,99 @@ impl Desktop {
         }
     }
 
+    fn pick_relink_folder(&mut self, source: PathBuf) {
+        self.pick(
+            Pick::RelinkFolder(source),
+            PickRequest::folder("relink-folder").title("Choose the new folder location"),
+        );
+    }
+
+    fn relink_dialogs(&mut self, ui: &mut Ui) {
+        if let Some(original) = &self.relink_original {
+            let mut open = true;
+            let idle = self.idle();
+            let shown = Dialog::prompt(Word::plain("Relink folder"))
+                .opened(Bind::bound(&mut open))
+                .buttons([FooterButton::new(Word::plain("Cancel"), DialogRole::Cancel)])
+                .show(ui, |ui, _| {
+                    Text::new(Word::plain("Which folder did you move?")).show(ui);
+                    craft::egui::ScrollArea::vertical()
+                        .max_height(ui.spacing().interact_size.y * 8.0)
+                        .show(ui, |ui| {
+                            let mut selected = None;
+                            for folder in original
+                                .ancestors()
+                                .skip(1)
+                                .filter(|path| path.is_absolute())
+                            {
+                                if Button::new(folder.display().to_string())
+                                    .enabled(idle)
+                                    .show(ui)
+                                    .clicked()
+                                {
+                                    selected = Some(folder.to_path_buf());
+                                }
+                            }
+                            selected
+                        })
+                        .inner
+                });
+            if let Some(source) = shown.inner.flatten() {
+                self.relink_original = None;
+                self.pick_relink_folder(source);
+            } else if shown.output.closed.is_some() {
+                self.relink_original = None;
+            }
+        }
+        let Some(review) = &self.relink_review else {
+            return;
+        };
+        let mut open = true;
+        let idle = self.idle();
+        let verified = review.plan.verified_count();
+        let issues = review.plan.issues();
+        let shown = Dialog::prompt(Word::plain("Review folder matches"))
+            .opened(Bind::bound(&mut open))
+            .buttons([
+                FooterButton::new(Word::plain("Choose another folder…"), DialogRole::Accept)
+                    .enabled(idle),
+                FooterButton::new(Word::plain("Relink verified files"), DialogRole::Alternate)
+                    .enabled(idle && verified > 0),
+                FooterButton::new(Word::plain("Cancel"), DialogRole::Cancel),
+            ])
+            .show(ui, |ui, _| {
+                Text::new(format!(
+                    "{verified} files verified. {} need attention.",
+                    issues.len()
+                ))
+                .show(ui);
+                craft::egui::ScrollArea::vertical()
+                    .max_height(ui.spacing().interact_size.y * 8.0)
+                    .show(ui, |ui| {
+                        for issue in issues {
+                            Text::new(format!(
+                                "{}: {}",
+                                issue.relative_path.display(),
+                                issue.reason
+                            ))
+                            .show(ui);
+                        }
+                    });
+            });
+        if shown.output.closed.is_some()
+            && let Some(review) = self.relink_review.take()
+        {
+            match shown.output.picked {
+                Some(0) => self.pick_relink_folder(review.source),
+                Some(1) if verified > 0 => self.submit(
+                    Operation::ApplyRelink(review.catalog, review.plan, self.browse.clone()),
+                    Word::plain("Relinking originals…"),
+                ),
+                _ => {}
+            }
+        }
+    }
+
     fn alert_dialog(&mut self, ui: &mut Ui) {
         let Some(title) = self.alert.as_ref().map(|alert| alert.title) else {
             return;
@@ -3943,7 +4497,10 @@ impl Desktop {
 
     fn open_create_library(&mut self, ctx: &Context) {
         self.status = None;
-        self.library_draft = Some(LibraryDraft::default());
+        self.library_draft = Some(LibraryDraft {
+            focus_name: true,
+            ..LibraryDraft::default()
+        });
         ctx.request_repaint();
     }
 
@@ -3953,7 +4510,7 @@ impl Desktop {
         let mut empty = LibraryDraft::default();
         let draft = self.library_draft.as_mut().unwrap_or(&mut empty);
         let buttons = [
-            FooterButton::new(Word::plain("Choose location…"), DialogRole::Accept)
+            FooterButton::new(Word::plain("Create"), DialogRole::Accept)
                 .enabled(!draft.name.trim().is_empty())
                 .stays_open(true),
             FooterButton::new(Word::plain("Cancel"), DialogRole::Cancel),
@@ -3962,51 +4519,117 @@ impl Desktop {
             .opened(Bind::bound(&mut open))
             .buttons(buttons)
             .show(ui, |ui, _| {
+                let tokens = &Env::of(ui).tokens;
+                let dialog_width = tokens.size.dialog.wrap.min(
+                    (ui.ctx().content_rect().width() - 4.0 * tokens.space.gap.section).max(0.0),
+                );
+                ui.set_width(dialog_width);
                 if let Some(status) = &self.status {
                     Notice::new(status.tone, status.summary.clone())
                         .lines(status.details.iter().cloned())
                         .show(ui);
                 }
-                ui.horizontal(|ui| {
-                    let opener =
-                        chrome_icon_with(appearance_icon(&draft.appearance), "Library appearance")
-                            .show(ui);
-                    let entered =
-                        TextField::new(Word::plain("Library name"), Bind::bound(&mut draft.name))
-                            .placeholder(Word::plain("Library name"))
+                Text::new(Word::plain("Library name"))
+                    .role(TypeRole::BodyStrong)
+                    .show(ui);
+                let focus_name = !craft::ui::runtime::measure::active(ui.ctx())
+                    && std::mem::take(&mut draft.focus_name);
+                let entered = ui
+                    .horizontal(|ui| {
+                        let opener = chrome_icon_with(
+                            appearance_icon(&draft.appearance),
+                            "Library appearance",
+                        )
+                        .show(ui);
+                        let mut field = TextField::new(
+                            Word::plain("Library name"),
+                            Bind::bound(&mut draft.name),
+                        )
+                        .placeholder(Word::plain("Library name"))
+                        .sizing(Sizing::FillWidth)
+                        .submits();
+                        if focus_name {
+                            field = field.request_focus(FocusRequest::Take);
+                        }
+                        let entered = field.show(ui).submitted;
+                        let mut appearance = None;
+                        let _ = Menu::new(Word::plain("Library appearance"))
+                            .opened_by(&opener, Trigger::Click)
+                            .show(ui, |ui, _| {
+                                appearance = appearance_menu(ui, &draft.appearance)
+                            });
+                        if let Some(appearance) = appearance {
+                            draft.appearance = appearance;
+                        }
+                        entered
+                    })
+                    .inner;
+                ui.add_space(Env::of(ui).tokens.space.gap.section);
+                Text::new(Word::plain("Location"))
+                    .role(TypeRole::BodyStrong)
+                    .show(ui);
+                let change = ui
+                    .horizontal(|ui| {
+                        let location = match &draft.location {
+                            Some(path) => Text::new(path.display().to_string()),
+                            None => Text::new(Word::plain("AssetCraft libraries")),
+                        };
+                        let button_width = tokens.size.dialog.button;
+                        let text_width =
+                            (dialog_width - button_width - ui.spacing().item_spacing.x).max(0.0);
+                        ui.allocate_ui_with_layout(
+                            craft::egui::vec2(text_width, ui.spacing().interact_size.y),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.set_width(text_width);
+                                location.elide(Elide::Middle).show(ui);
+                            },
+                        );
+                        Button::new(Word::plain("Change…"))
                             .sizing(Sizing::FillWidth)
-                            .submits()
                             .show(ui)
-                            .submitted;
-                    let mut appearance = None;
-                    let _ = Menu::new(Word::plain("Library appearance"))
-                        .opened_by(&opener, Trigger::Click)
-                        .show(ui, |ui, _| {
-                            appearance = appearance_menu(ui, &draft.appearance)
-                        });
-                    if let Some(appearance) = appearance {
-                        draft.appearance = appearance;
-                    }
-                    entered
-                })
-                .inner
+                            .clicked()
+                    })
+                    .inner;
+                ui.add_space(tokens.space.gap.section);
+                Text::new(Word::plain("Library type"))
+                    .role(TypeRole::BodyStrong)
+                    .show(ui);
+                let choices = [
+                    Entry::new(LibraryKind::Linked, Word::plain("Linked")),
+                    Entry::new(LibraryKind::Managed, Word::plain("Managed")),
+                ];
+                let _ = Segmented::new(
+                    Word::plain("Library type"),
+                    Bind::bound(&mut draft.kind),
+                    &choices,
+                )
+                .sizing(Sizing::Content)
+                .show(ui);
+                let description = match draft.kind {
+                    LibraryKind::Linked => "Keep files in their current locations.",
+                    LibraryKind::Managed => "Copy files into this library.",
+                };
+                Text::new(Word::plain(description))
+                    .shade(Shade::Muted)
+                    .show(ui);
+                (entered, change)
             });
         if !visible {
             return;
         }
+        let (entered, change) = shown.inner.unwrap_or_default();
         if shown.output.closed.is_some() {
             self.library_draft = None;
             self.status = None;
-        } else if (shown.output.picked == Some(0) || shown.inner.unwrap_or(false))
-            && !draft.name.trim().is_empty()
-        {
+        } else if (shown.output.picked == Some(0) || entered) && !draft.name.trim().is_empty() {
             let draft = draft.clone();
-            self.status = None;
+            self.submit(Operation::Create(draft), Word::plain("Creating library…"));
+        } else if change {
             self.pick(
-                Pick::Create(draft),
-                PickRequest::save("create-library")
-                    .title("Create library")
-                    .file_name("catalog.sqlite"),
+                Pick::CreateLocation,
+                PickRequest::folder("create-library-location")
+                    .title("Choose where to create the library"),
             );
         }
     }
@@ -4205,7 +4828,70 @@ impl Desktop {
         }
     }
 
+    fn can_empty_trash(&self) -> bool {
+        self.idle()
+            && self.browse.view == AssetView::Trash
+            && self
+                .organization
+                .counts
+                .get(&AssetView::Trash)
+                .is_some_and(|count| *count > 0)
+            && self.library.as_ref().is_some_and(|library| {
+                (library.library.kind == LibraryKind::Linked
+                    || cfg!(any(target_os = "linux", target_os = "macos", windows)))
+                    && !self
+                        .pending_notes
+                        .keys()
+                        .any(|(path, _)| path == &library.path)
+            })
+    }
+
+    fn empty_trash_dialog(&mut self, ui: &mut Ui) {
+        if !self.empty_trash_open {
+            return;
+        }
+        let Some(library) = &self.library else {
+            self.empty_trash_open = false;
+            return;
+        };
+        let enabled = self.can_empty_trash();
+        let kind = library.library.kind;
+        let message = match kind {
+            LibraryKind::Linked => {
+                "All asset references in Trash will be permanently removed from this library. The original files will stay where they are."
+            }
+            LibraryKind::Managed => {
+                "The managed files in Trash will be moved to the system trash. Their entries will be removed from this library."
+            }
+        };
+        let shown = Dialog::prompt(Word::plain("Empty Trash?"))
+            .opened(Bind::bound(&mut self.empty_trash_open))
+            .buttons([
+                FooterButton::new(Word::plain("Empty Trash"), DialogRole::Destructive)
+                    .enabled(enabled),
+                FooterButton::new(Word::plain("Cancel"), DialogRole::Cancel),
+            ])
+            .show(ui, |ui, _| {
+                Text::new(Word::plain(message)).show(ui);
+            });
+        if shown.output.closed.is_some() && shown.output.picked == Some(0) && enabled {
+            self.submit(
+                Operation::EmptyTrash(library.path.clone(), kind, self.browse.clone()),
+                Word::plain("Emptying trash…"),
+            );
+        }
+    }
+
     fn body(&mut self, ui: &mut Ui) {
+        if self.browse.view == AssetView::Trash
+            && Button::new(Word::plain("Empty Trash…"))
+                .icon(IconSpec::svg(IconId::new("trash")))
+                .enabled(self.can_empty_trash())
+                .show(ui)
+                .clicked()
+        {
+            self.empty_trash_open = true;
+        }
         if self.display == DisplayMode::List {
             self.asset_list(ui);
             return;
@@ -4696,7 +5382,7 @@ impl ShellApp for Desktop {
             })
             .show(ui, self);
         self.file_name_dialog(ui);
-        self.empty_trash_dialog(ui);
+        self.empty_system_trash_dialog(ui);
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         self.restore_trash_dialog(ui);
         #[cfg(target_os = "macos")]
@@ -4704,6 +5390,11 @@ impl ShellApp for Desktop {
         self.create_library_dialog(ui);
         self.alert_dialog(ui);
         self.category_delete_dialog(ui);
+        self.library_delete_dialog(ui);
+        self.library_conversion_dialog(ui);
+        self.empty_trash_dialog(ui);
+        let relink_open = self.relink_original.is_some() || self.relink_review.is_some();
+        self.relink_dialogs(ui);
         let tag_manager_open = self.tag_draft.is_some();
         self.manage_tags_dialog(ui);
         self.add_tags_dialog(ui);
@@ -4720,6 +5411,7 @@ impl ShellApp for Desktop {
         self.dialogs.run(ui);
         if viewing
             && !tag_manager_open
+            && !relink_open
             && !self.close_note_dialog
             && let Some(action) = self.viewer.keyboard(ui)
         {
@@ -4763,7 +5455,15 @@ fn main() -> eframe::Result {
     run(spec, move |ctx| {
         let mut desktop = Desktop::new(ctx);
         if let Some(catalog) = catalog {
-            if catalog.is_dir() {
+            if catalog.is_dir()
+                && catalog.extension().is_some_and(|ext| ext == "assetcraft")
+                && catalog.join(LIBRARY_CATALOG).is_file()
+            {
+                desktop.submit(
+                    Operation::Open(catalog.join(LIBRARY_CATALOG)),
+                    Word::plain("Opening library…"),
+                );
+            } else if catalog.is_dir() {
                 desktop.read_directory(std::path::absolute(&catalog).unwrap_or(catalog), None);
             } else {
                 desktop.submit(Operation::Open(catalog), Word::plain("Importing library…"));

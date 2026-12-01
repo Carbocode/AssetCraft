@@ -18,7 +18,7 @@ required-features = ["desktop"]
 
 [features]
 desktop = [
-    "dep:rustix", "dep:windows",
+    "dep:rustix", "dep:windows", "dep:win-desktop-utils", "dep:cpal", "craft/audio-dsp",
     "craft/ui-app", "craft/platform", "craft/color", "craft/dialogs", "craft/image-codecs-avif-decode",
     "craft/image-codecs-heif", "craft/image-codecs-jxl", "craft/settings", "craft/window",
     "craft/svg-tree-render-system-fonts", "craft/pdf-raster", "craft/font-catalog",
@@ -27,7 +27,7 @@ desktop = [
     "craft/video-h264-decode", "craft/video-prores", "craft/video-vp9-decode",
     "craft/mesh-abc", "craft/mesh-dae", "craft/mesh-fbx", "craft/mesh-gltf",
     "craft/mesh-obj", "craft/mesh-ply", "craft/mesh-stl", "craft/mesh-threemf",
-    "craft/dxf", "craft/dwg", "dep:eframe", "dep:flate2", "dep:serde", "dep:serde_json",
+    "craft/dxf", "craft/dwg", "dep:eframe", "dep:flate2", "dep:serde",
     "craft/xcf", "craft/palette", "craft/usd", "craft/materialx", "craft/lottie",
     "craft/sketch", "craft/aep", "craft/audio-decode", "craft/audio-flac-decode",
     "craft/audio-mp3-decode", "craft/audio-aac-decode", "craft/audio-alac-decode",
@@ -39,6 +39,7 @@ desktop = [
 ]
 
 [dependencies]
+cpal = { version = "=0.18.2", default-features = false, optional = true }
 cap-primitives = { version = "=4.0.3", optional = true }
 basisu = { version = "=0.1.0", optional = true }
 ktx2 = { version = "=0.5.0", optional = true }
@@ -49,7 +50,7 @@ flate2 = { version = "=1.1.11", optional = true, default-features = false }
 futures-executor = "=0.3.32"
 harfrust = { version = "=0.13.3", optional = true }
 serde = { version = "=1.0.229", features = ["derive"], optional = true }
-serde_json = { version = "=1.0.154", optional = true }
+serde_json = "=1.0.154"
 sha2 = "=0.10.9"
 skrifa = { version = "=0.47.0", optional = true }
 sqlx = { version = "=0.9.0", default-features = false, features = ["sqlite-bundled", "sqlite-deserialize"] }
@@ -60,8 +61,12 @@ wuff = { version = "=0.2.10", optional = true, default-features = false, feature
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 rustix = { version = "=1.1.6", features = ["fs", "process"], optional = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+cpal = { version = "=0.18.2", default-features = false, features = ["pipewire"], optional = true }
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "=0.62.2", optional = true, features = ["Win32_System_Com", "Win32_UI_Shell_PropertiesSystem"] }
+win-desktop-utils = { version = "=0.5.7", optional = true, default-features = false, features = ["recycle-bin"] }
 
 [[test]]
 name = "integration"

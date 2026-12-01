@@ -58,15 +58,726 @@ mod desktop_models;
 #[path = "../../src/desktop_video.rs"]
 mod desktop_video;
 
-#[cfg(all(feature = "desktop", target_os = "linux"))]
+#[cfg(feature = "desktop")]
 #[path = "../../src/desktop_sound.rs"]
 #[expect(
     dead_code,
-    reason = "Only the decoder entry point is exercised without PipeWire"
+    reason = "Integration tests exercise decoding without opening the default audio device"
 )]
 mod desktop_sound;
 
+#[cfg(feature = "desktop")]
+fn preview_pcm_for_test(
+    path: &Path,
+    format: Format,
+    position: i64,
+    offset: i64,
+) -> Result<Vec<f32>, String> {
+    let cancel = craft::host::queue::Cancel::new();
+    let source = desktop_sound::PcmSource::open(path, format, position, offset, &cancel)?;
+    let mut pcm = desktop_sound::ResampledPcm::new(source, 48_000, 2);
+    let mut samples = Vec::new();
+    while let Some(block) = pcm.next_block(&cancel)? {
+        samples.extend(block);
+    }
+    Ok(samples)
+}
+
 const CATALOG: &str = "catalog.sqlite";
+
+#[test]
+fn relinking_a_moved_folder_preserves_metadata_and_only_applies_verified_files() {
+    use assetcraft::MetadataEdit;
+
+    let fixture = Fixture::new();
+    fixture.create();
+    let source = fixture.0.join("originals");
+    fs::create_dir_all(source.join("nested")).unwrap();
+    let image = source.join("nested/image.png");
+    let other = source.join("other.png");
+    fs::write(&image, PNG).unwrap();
+    fs::write(&other, PNG).unwrap();
+    let source = source.canonicalize().unwrap();
+    let destination = fixture.0.join("moved");
+    let path = fixture.0.join(CATALOG);
+    block_on(async {
+        let mut catalog = Catalog::open(&path).await.unwrap();
+        let category = catalog.create_category(None, "References").await.unwrap();
+        catalog
+            .add_to_category(&[image, other], Some(category))
+            .await
+            .unwrap();
+        let before = catalog.find("").await.unwrap();
+        let nested = catalog.find("image.png").await.unwrap().remove(0);
+        catalog
+            .edit_metadata(&[nested.id], &MetadataEdit::Notes("Keep this note".into()))
+            .await
+            .unwrap();
+        catalog.create_tag("Review").await.unwrap();
+        catalog
+            .edit_metadata(
+                &[nested.id],
+                &MetadataEdit::Tags {
+                    add: vec!["Review".into()],
+                    remove: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+
+        fs::rename(&source, &destination).unwrap();
+        #[cfg(unix)]
+        {
+            fs::create_dir(&source).unwrap();
+            let alias = fixture.0.join("originals-alias");
+            std::os::unix::fs::symlink(&source, &alias).unwrap();
+            let plan = catalog.plan_relink(&alias, &destination).await.unwrap();
+            assert_eq!(plan.verified_count(), before.len());
+            assert!(plan.issues().is_empty());
+            fs::remove_dir(&source).unwrap();
+        }
+        let stale = catalog.plan_relink(&source, &destination).await.unwrap();
+        assert!(stale.issues().is_empty());
+        fs::write(destination.join("other.png"), JPEG).unwrap();
+        assert!(catalog.apply_relink(stale).await.is_err());
+        assert_eq!(catalog.find("").await.unwrap(), before);
+
+        let partial = catalog.plan_relink(&source, &destination).await.unwrap();
+        assert_eq!(partial.verified_count(), 1);
+        assert_eq!(partial.issues().len(), 1);
+        assert_eq!(partial.issues()[0].relative_path, Path::new("other.png"));
+        assert_eq!(catalog.find("").await.unwrap(), before);
+        assert_eq!(catalog.apply_relink(partial).await.unwrap(), 1);
+        catalog.close().await.unwrap();
+
+        let mut catalog = Catalog::open(&path).await.unwrap();
+        let relinked = catalog
+            .find_filtered(AssetView::Category(category), "", Some("Review"), true)
+            .await
+            .unwrap()
+            .remove(0)
+            .0;
+        assert_eq!(relinked.id, nested.id);
+        assert_eq!(
+            relinked.path,
+            destination.join("nested/image.png").canonicalize().unwrap()
+        );
+        assert_eq!(
+            catalog.organization().await.unwrap().assets[&nested.id].notes,
+            "Keep this note"
+        );
+        let remaining = catalog.find("other.png").await.unwrap().remove(0);
+        assert_eq!(remaining.path, source.join("other.png"));
+        fs::write(destination.join("other.png"), PNG).unwrap();
+        let retry = catalog.plan_relink(&source, &destination).await.unwrap();
+        assert!(retry.issues().is_empty());
+        assert_eq!(catalog.apply_relink(retry).await.unwrap(), 1);
+    });
+}
+
+#[test]
+fn managed_library_copies_originals_and_reopens_after_moving_the_package() {
+    use assetcraft::{Added, Appearance, LibraryKind, MetadataEdit};
+
+    let fixture = Fixture::new();
+    fixture.write("logo.png", PNG);
+    let source = fixture.0.join("logo.png");
+    let package = fixture.0.join("Design.assetcraft");
+    let moved_package = fixture.0.join("Moved.assetcraft");
+    fs::create_dir(&package).unwrap();
+
+    block_on(async {
+        let path = package.join(CATALOG);
+        let mut catalog = Catalog::create_with_kind(
+            &path,
+            "Design",
+            &Appearance::default(),
+            LibraryKind::Managed,
+        )
+        .await
+        .unwrap();
+        let brand = catalog.create_category(None, "Brand").await.unwrap();
+        let review = catalog.create_category(None, "Review").await.unwrap();
+        let mut results = catalog
+            .add_to_category(std::slice::from_ref(&source), Some(brand))
+            .await
+            .unwrap();
+        let Added::Imported(asset) = results.remove(0) else {
+            panic!("expected an imported asset");
+        };
+        let id = asset.id.simple().to_string();
+        let relative = format!("originals/{}/{id}.png", &id[..2]);
+        assert_eq!(asset.path, package.join(&relative));
+        assert_eq!(fs::read(&asset.path).unwrap(), PNG);
+        assert_eq!(fs::read(&source).unwrap(), PNG);
+        catalog
+            .edit_metadata(
+                &[asset.id],
+                &MetadataEdit::Category {
+                    id: review,
+                    linked: true,
+                },
+            )
+            .await
+            .unwrap();
+        catalog.close().await.unwrap();
+
+        fs::rename(&package, &moved_package).unwrap();
+        let mut catalog = Catalog::open(&moved_package.join(CATALOG)).await.unwrap();
+        assert_eq!(catalog.library().kind, LibraryKind::Managed);
+        for category in [brand, review] {
+            let assets = catalog
+                .find_in(AssetView::Category(category), "logo.png")
+                .await
+                .unwrap();
+            assert_eq!(assets.len(), 1);
+            let restored = &assets[0].0;
+            assert_eq!(restored.id, asset.id);
+            assert_eq!(restored.path, moved_package.join(&relative));
+            assert_eq!(fs::read(&restored.path).unwrap(), PNG);
+        }
+        let outcomes = catalog.add(&[moved_package.join(relative)]).await.unwrap();
+        assert!(matches!(&outcomes[..], [Added::Existing(existing)] if existing.id == asset.id));
+        catalog.close().await.unwrap();
+    });
+}
+
+#[test]
+fn a_version_thirteen_catalog_becomes_linked_when_reopened() {
+    let fixture = Fixture::new();
+    fixture.create();
+    fixture.write("logo.png", PNG);
+    fixture.ok(&["add", CATALOG, "logo.png"]);
+    block_on(async {
+        fixture
+            .execute_sql("ALTER TABLE library DROP COLUMN kind; PRAGMA user_version = 13")
+            .await;
+        let path = fixture.0.join(CATALOG);
+        Catalog::validate_for_trash(&path).await.unwrap();
+        let mut db = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
+            .await
+            .unwrap();
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(version, 13);
+        db.close().await.unwrap();
+        let mut catalog = Catalog::open(&path).await.unwrap();
+        assert_eq!(catalog.library().kind, assetcraft::LibraryKind::Linked);
+        let assets = catalog.find("logo").await.unwrap();
+        assert_eq!(assets[0].path, fixture.0.join("logo.png"));
+        catalog.close().await.unwrap();
+    });
+}
+
+#[test]
+fn a_failed_catalog_migration_preserves_the_previous_version() {
+    let fixture = Fixture::new();
+    fixture.create();
+    block_on(async {
+        fixture.execute_sql(
+            "ALTER TABLE library DROP COLUMN kind; DELETE FROM library; PRAGMA user_version = 13",
+        ).await;
+        let path = fixture.0.join(CATALOG);
+        assert!(matches!(
+            Catalog::open(&path).await,
+            Err(assetcraft::Error::InvalidRecord("library"))
+        ));
+        let mut connection =
+            SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
+                .await
+                .unwrap();
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(version, 13);
+    });
+}
+
+#[test]
+fn a_rolled_back_managed_import_removes_its_copies() {
+    let fixture = Fixture::new();
+    fixture.write("logo.png", PNG);
+    let source = fixture.0.join("logo.png");
+    let package = fixture.0.join("Design.assetcraft");
+    fs::create_dir(&package).unwrap();
+    block_on(async {
+        let mut catalog = Catalog::create_with_kind(
+            &package.join(CATALOG),
+            "Design",
+            &assetcraft::Appearance::default(),
+            assetcraft::LibraryKind::Managed,
+        )
+        .await
+        .unwrap();
+        let category = catalog.create_category(None, "Temporary").await.unwrap();
+        catalog.delete_category(category).await.unwrap();
+        assert!(
+            catalog
+                .add_to_category(std::slice::from_ref(&source), Some(category))
+                .await
+                .is_err()
+        );
+        assert!(catalog.find("").await.unwrap().is_empty());
+        for shard in fs::read_dir(package.join("originals")).unwrap() {
+            assert!(
+                fs::read_dir(shard.unwrap().path())
+                    .unwrap()
+                    .next()
+                    .is_none()
+            );
+        }
+        assert_eq!(fs::read(&source).unwrap(), PNG);
+    });
+}
+
+#[test]
+fn linked_conversion_recovers_after_a_failed_copy_and_commits_all_paths_together() {
+    use assetcraft::{Appearance, LibraryKind, MetadataEdit};
+
+    let fixture = Fixture::new();
+    let package = fixture.0.join("Design.assetcraft");
+    fs::create_dir(&package).unwrap();
+    let catalog_path = package.join(CATALOG);
+    fixture.write("a.png", PNG);
+    fixture.write("z.png", PNG);
+    let first = fixture.0.join("a.png");
+    let last = fixture.0.join("z.png");
+
+    block_on(async {
+        let mut catalog =
+            Catalog::create_with_appearance(&catalog_path, "Design", &Appearance::default())
+                .await
+                .unwrap();
+        catalog.add(&[first.clone(), last.clone()]).await.unwrap();
+        let before = catalog.find("").await.unwrap();
+        let id = before[0].id;
+        catalog
+            .edit_metadata(&[id], &MetadataEdit::Notes("Keep this note".into()))
+            .await
+            .unwrap();
+        let mut stale = Catalog::open(&catalog_path).await.unwrap();
+        fs::remove_file(&last).unwrap();
+        assert!(catalog.convert_to_managed().await.is_err());
+        catalog.close().await.unwrap();
+
+        let mut catalog = Catalog::open(&catalog_path).await.unwrap();
+        assert_eq!(catalog.library().kind, LibraryKind::Linked);
+        assert_eq!(catalog.find("").await.unwrap(), before);
+        fs::write(&last, PNG).unwrap();
+        let mut edited = PNG.to_vec();
+        edited.extend_from_slice(b"edited");
+        fs::write(&first, &edited).unwrap();
+        catalog.convert_to_managed().await.unwrap();
+        assert_eq!(catalog.library().kind, LibraryKind::Managed);
+        for (converted, original) in catalog.find("").await.unwrap().iter().zip(&before) {
+            assert_eq!(converted.id, original.id);
+            assert!(converted.path.starts_with(package.join("originals")));
+            assert_eq!(
+                fs::read(&converted.path).unwrap(),
+                fs::read(&original.path).unwrap()
+            );
+        }
+        assert_eq!(
+            catalog.organization().await.unwrap().assets[&id].notes,
+            "Keep this note"
+        );
+
+        assert!(stale.find("").await.is_err());
+        assert!(
+            stale
+                .browse_snapshot(AssetView::All, "", None, false)
+                .await
+                .is_err()
+        );
+        fixture.write("later.png", PNG);
+        assert!(stale.add(&[fixture.0.join("later.png")]).await.is_err());
+        assert_eq!(catalog.find("").await.unwrap().len(), before.len());
+        catalog.close().await.unwrap();
+    });
+}
+
+#[test]
+fn a_standalone_linked_catalog_can_be_converted_into_a_separate_package() {
+    let fixture = Fixture::new();
+    fixture.create();
+    fixture.write("logo.png", PNG);
+    fixture.ok(&["add", CATALOG, "logo.png"]);
+    let stage = fixture.0.join("Staged.assetcraft");
+    fs::create_dir(&stage).unwrap();
+
+    block_on(async {
+        let mut source = Catalog::open(&fixture.0.join(CATALOG)).await.unwrap();
+        source
+            .stage_managed_copy(&stage.join(CATALOG))
+            .await
+            .unwrap();
+        let mut converted = Catalog::open(&stage.join(CATALOG)).await.unwrap();
+        assert_eq!(source.library().kind, assetcraft::LibraryKind::Linked);
+        assert_eq!(converted.library().kind, assetcraft::LibraryKind::Managed);
+        assert_eq!(source.library().id, converted.library().id);
+        let before = source.find("logo").await.unwrap().remove(0);
+        let after = converted.find("logo").await.unwrap().remove(0);
+        assert_eq!(before.id, after.id);
+        assert_eq!(before.path, fixture.0.join("logo.png"));
+        assert!(after.path.starts_with(&stage));
+        assert_eq!(fs::read(after.path).unwrap(), PNG);
+    });
+}
+
+#[test]
+fn trashing_an_asset_keeps_its_bytes_and_restores_its_reference_in_both_library_types() {
+    use assetcraft::{Appearance, LibraryKind};
+
+    let fixture = Fixture::new();
+    fixture.write("logo.png", PNG);
+    let source = fixture.0.join("logo.png");
+    block_on(async {
+        for kind in [LibraryKind::Linked, LibraryKind::Managed] {
+            let folder = fixture.0.join(format!("{}.assetcraft", kind.as_str()));
+            fs::create_dir(&folder).unwrap();
+            let path = folder.join(CATALOG);
+            let mut catalog =
+                Catalog::create_with_kind(&path, "Design", &Appearance::default(), kind)
+                    .await
+                    .unwrap();
+            let category = catalog.create_category(None, "Brand").await.unwrap();
+            catalog
+                .add_to_category(std::slice::from_ref(&source), Some(category))
+                .await
+                .unwrap();
+            let asset = catalog.find("").await.unwrap().remove(0);
+            catalog.set_trashed(asset.id, true).await.unwrap();
+            catalog.close().await.unwrap();
+
+            let mut catalog = Catalog::open(&path).await.unwrap();
+            assert!(catalog.find("").await.unwrap().is_empty());
+            let trash = catalog.find_in(AssetView::Trash, "").await.unwrap();
+            assert_eq!(trash.len(), 1);
+            assert_eq!(trash[0].0, asset);
+            assert_eq!(fs::read(&asset.path).unwrap(), PNG);
+            assert_eq!(fs::read(&source).unwrap(), PNG);
+            catalog.set_trashed(asset.id, false).await.unwrap();
+            let restored = catalog
+                .find_in(AssetView::Category(category), "")
+                .await
+                .unwrap();
+            assert_eq!(restored.len(), 1);
+            assert_eq!(restored[0].0, asset);
+            assert!(
+                catalog
+                    .find_in(AssetView::Trash, "")
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    });
+}
+
+#[test]
+fn emptying_linked_trash_removes_only_trashed_references() {
+    let fixture = Fixture::new();
+    fixture.create();
+    fixture.write("keep.png", PNG);
+    fixture.write("purge.png", PNG);
+    fixture.ok(&["add", CATALOG, "keep.png", "purge.png"]);
+
+    block_on(async {
+        let path = fixture.0.join(CATALOG);
+        let mut catalog = Catalog::open(&path).await.unwrap();
+        let asset = catalog.find("purge").await.unwrap().remove(0);
+        catalog.set_trashed(asset.id, true).await.unwrap();
+        let outcome = catalog
+            .empty_trash(|_| panic!("linked files must stay in place"))
+            .await
+            .unwrap();
+        assert_eq!(outcome.removed, 1);
+        assert!(outcome.failures.is_empty());
+        catalog.close().await.unwrap();
+
+        let mut catalog = Catalog::open(&path).await.unwrap();
+        assert!(
+            catalog
+                .find_in(AssetView::Trash, "")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(catalog.find("").await.unwrap()[0].display_name, "keep.png");
+        assert_eq!(fs::read(fixture.0.join("purge.png")).unwrap(), PNG);
+        assert_eq!(fs::read(fixture.0.join("keep.png")).unwrap(), PNG);
+    });
+}
+
+#[test]
+fn emptying_managed_trash_moves_only_managed_files_and_keeps_failures_for_retry() {
+    use assetcraft::{Appearance, LibraryKind};
+
+    let fixture = Fixture::new();
+    fixture.write("first.png", PNG);
+    fixture.write("retry.png", PNG);
+    fixture.write("keep.png", PNG);
+    let package = fixture.0.join("Design.assetcraft");
+    let bin = fixture.0.join("fake-system-trash");
+    fs::create_dir(&package).unwrap();
+    fs::create_dir(&bin).unwrap();
+
+    block_on(async {
+        let path = package.join(CATALOG);
+        let mut catalog = Catalog::create_with_kind(
+            &path,
+            "Design",
+            &Appearance::default(),
+            LibraryKind::Managed,
+        )
+        .await
+        .unwrap();
+        catalog
+            .add(&[
+                fixture.0.join("first.png"),
+                fixture.0.join("retry.png"),
+                fixture.0.join("keep.png"),
+            ])
+            .await
+            .unwrap();
+        let first = catalog.find("first").await.unwrap().remove(0);
+        let retry = catalog.find("retry").await.unwrap().remove(0);
+        catalog.set_trashed(first.id, true).await.unwrap();
+        catalog.set_trashed(retry.id, true).await.unwrap();
+        let outcome = catalog
+            .empty_trash(|path| {
+                assert!(path.starts_with(package.join("originals")));
+                if path == retry.path {
+                    return Err(std::io::Error::other("trash unavailable"));
+                }
+                assert_eq!(path, first.path);
+                fs::rename(path, bin.join(path.file_name().unwrap()))
+            })
+            .await
+            .unwrap();
+        assert_eq!(outcome.removed, 1);
+        assert_eq!(outcome.failures.len(), 1);
+        assert!(retry.path.is_file());
+        assert!(!first.path.exists());
+        catalog.close().await.unwrap();
+
+        let mut catalog = Catalog::open(&path).await.unwrap();
+        assert_eq!(
+            catalog.find_in(AssetView::Trash, "").await.unwrap()[0].0,
+            retry
+        );
+        assert_eq!(catalog.find("").await.unwrap()[0].display_name, "keep.png");
+        for name in ["first.png", "retry.png", "keep.png"] {
+            assert_eq!(fs::read(fixture.0.join(name)).unwrap(), PNG);
+        }
+        // A system-trash move may succeed before the catalog transaction rolls back.
+        fs::rename(&retry.path, bin.join(retry.path.file_name().unwrap())).unwrap();
+        assert!(catalog.set_trashed(retry.id, false).await.is_err());
+        let outcome = catalog
+            .empty_trash(|_| panic!("the managed original was already moved"))
+            .await
+            .unwrap();
+        assert_eq!(outcome.removed, 1);
+        assert!(outcome.failures.is_empty());
+        assert!(
+            catalog
+                .find_in(AssetView::Trash, "")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(catalog.find("").await.unwrap()[0].path.is_file());
+        assert_eq!(fs::read_dir(&bin).unwrap().count(), 2);
+    });
+}
+
+#[test]
+fn conversion_replaces_its_interrupted_copy_after_the_original_changes() {
+    let fixture = Fixture::new();
+    fixture.write("logo.png", PNG);
+    let source = fixture.0.join("logo.png");
+    let package = fixture.0.join("Design.assetcraft");
+    fs::create_dir(&package).unwrap();
+
+    block_on(async {
+        let mut catalog = Catalog::create(&package.join(CATALOG), "Design")
+            .await
+            .unwrap();
+        catalog.add(std::slice::from_ref(&source)).await.unwrap();
+        let asset = catalog.find("").await.unwrap().remove(0);
+        let id = asset.id.simple().to_string();
+        let shard = package.join("originals").join(&id[..2]);
+        fs::create_dir_all(&shard).unwrap();
+        let copy = shard.join(format!("{id}.png"));
+        let marker = copy.with_extension("png.conversion-sha256");
+        // On interruption the verified copy and its ownership record survive, but the
+        // SQLite transaction rolls back. Recreate that on-disk state.
+        fs::write(&copy, PNG).unwrap();
+        fs::write(&marker, asset.sha256_at_import).unwrap();
+        let mut edited = PNG.to_vec();
+        edited.extend_from_slice(b"edited");
+        fs::write(&source, &edited).unwrap();
+
+        catalog.convert_to_managed().await.unwrap();
+        assert_eq!(catalog.library().kind, assetcraft::LibraryKind::Managed);
+        assert_eq!(fs::read(&copy).unwrap(), edited);
+        assert_eq!(fs::read(&source).unwrap(), edited);
+        let converted = catalog.find("").await.unwrap().remove(0);
+        let digest: [u8; 32] = Sha256::digest(&edited).into();
+        assert_eq!(converted.sha256_at_import, digest);
+        assert!(!marker.exists());
+    });
+}
+
+#[test]
+fn a_model_with_external_resources_stays_linked() {
+    use assetcraft::Added;
+
+    let fixture = Fixture::new();
+    fixture.write(
+        "external.gltf",
+        br#"{"asset":{"version":"2.0"},"buffers":[{"uri":"geometry.bin","byteLength":4}]}"#,
+    );
+    fixture.write("embedded.gltf", br#"{"asset":{"version":"2.0"},"buffers":[{"uri":"data:application/octet-stream;base64,AAAAAA==","byteLength":4}]}"#);
+    fixture.write("geometry.bin", &[0; 4]);
+    let package = fixture.0.join("Design.assetcraft");
+    let managed = fixture.0.join("Managed.assetcraft");
+    fs::create_dir(&package).unwrap();
+    fs::create_dir(&managed).unwrap();
+    block_on(async {
+        let external = fixture.0.join("external.gltf");
+        let embedded = fixture.0.join("embedded.gltf");
+        let mut catalog = Catalog::create(&package.join(CATALOG), "Design")
+            .await
+            .unwrap();
+        catalog.add(std::slice::from_ref(&external)).await.unwrap();
+        let before = catalog.find("").await.unwrap();
+        assert_eq!(before.len(), 1);
+        let error = catalog.convert_to_managed().await.unwrap_err();
+        assert!(error.to_string().contains("external resources"));
+        assert_eq!(catalog.find("").await.unwrap(), before);
+        assert_eq!(catalog.library().kind, assetcraft::LibraryKind::Linked);
+
+        let mut target = Catalog::create_with_kind(
+            &managed.join(CATALOG),
+            "Managed",
+            &assetcraft::Appearance::default(),
+            assetcraft::LibraryKind::Managed,
+        )
+        .await
+        .unwrap();
+        let outcomes = target.add(&[external, embedded]).await.unwrap();
+        assert!(
+            matches!(&outcomes[..], [Added::Rejected { error, .. }, Added::Imported(_)] if error.to_string().contains("external resources"))
+        );
+        assert_eq!(target.find("").await.unwrap().len(), 1);
+    });
+}
+
+#[test]
+fn conversion_rejects_an_existing_copy_with_different_bytes_without_overwriting_it() {
+    let fixture = Fixture::new();
+    fixture.write("logo.png", PNG);
+    let source = fixture.0.join("logo.png");
+    let package = fixture.0.join("Design.assetcraft");
+    fs::create_dir(&package).unwrap();
+    let path = package.join(CATALOG);
+
+    block_on(async {
+        let mut catalog = Catalog::create(&path, "Design").await.unwrap();
+        catalog.add(std::slice::from_ref(&source)).await.unwrap();
+        let asset = catalog.find("").await.unwrap().remove(0);
+        let id = asset.id.simple().to_string();
+        let shard = package.join("originals").join(&id[..2]);
+        fs::create_dir_all(&shard).unwrap();
+        let collision = shard.join(format!("{id}.png"));
+        fs::write(&collision, JPEG).unwrap();
+
+        let error = catalog.convert_to_managed().await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("previous conversion copy differs")
+        );
+        catalog.close().await.unwrap();
+        let mut reopened = Catalog::open(&path).await.unwrap();
+        assert_eq!(reopened.library().kind, assetcraft::LibraryKind::Linked);
+        assert_eq!(reopened.find("").await.unwrap(), vec![asset]);
+        assert_eq!(fs::read(&source).unwrap(), PNG);
+        assert_eq!(fs::read(&collision).unwrap(), JPEG);
+    });
+}
+
+#[test]
+fn standalone_conversion_does_not_replace_an_existing_destination_catalog() {
+    let fixture = Fixture::new();
+    fixture.create();
+    fixture.write("logo.png", PNG);
+    fixture.ok(&["add", CATALOG, "logo.png"]);
+    let stage = fixture.0.join("Existing.assetcraft");
+    fs::create_dir(&stage).unwrap();
+    let destination = stage.join(CATALOG);
+
+    block_on(async {
+        let existing = Catalog::create(&destination, "Existing").await.unwrap();
+        let existing_id = existing.library().id;
+        existing.close().await.unwrap();
+        let bytes = fs::read(&destination).unwrap();
+
+        let mut source = Catalog::open(&fixture.0.join(CATALOG)).await.unwrap();
+        assert!(source.stage_managed_copy(&destination).await.is_err());
+        assert_eq!(fs::read(&destination).unwrap(), bytes);
+        let existing = Catalog::open(&destination).await.unwrap();
+        assert_eq!(existing.library().id, existing_id);
+        assert_eq!(source.library().kind, assetcraft::LibraryKind::Linked);
+        assert_eq!(
+            source.find("").await.unwrap()[0].path,
+            fixture.0.join("logo.png")
+        );
+    });
+}
+
+#[test]
+fn managed_library_can_retry_an_import_after_a_directory_collision() {
+    use assetcraft::{Added, Appearance, LibraryKind};
+
+    let fixture = Fixture::new();
+    fixture.write("logo.png", PNG);
+    let source = fixture.0.join("logo.png");
+    let package = fixture.0.join("Design.assetcraft");
+    fs::create_dir(&package).unwrap();
+    let path = package.join(CATALOG);
+    let originals = package.join("originals");
+
+    block_on(async {
+        let mut catalog = Catalog::create_with_kind(
+            &path,
+            "Design",
+            &Appearance::default(),
+            LibraryKind::Managed,
+        )
+        .await
+        .unwrap();
+        fs::write(&originals, b"existing content").unwrap();
+        let rejected = catalog.add(std::slice::from_ref(&source)).await.unwrap();
+        assert!(matches!(&rejected[..], [Added::Rejected { path, .. }] if path == &source));
+        assert!(catalog.find("").await.unwrap().is_empty());
+        assert_eq!(fs::read(&originals).unwrap(), b"existing content");
+        assert_eq!(fs::read(&source).unwrap(), PNG);
+        fs::rename(&originals, package.join("saved-content")).unwrap();
+
+        let imported = catalog.add(std::slice::from_ref(&source)).await.unwrap();
+        let [Added::Imported(asset)] = &imported[..] else {
+            panic!("expected successful retry");
+        };
+        assert_eq!(fs::read(&asset.path).unwrap(), PNG);
+        assert_eq!(catalog.find("").await.unwrap(), vec![asset.clone()]);
+        assert_eq!(fs::read(&source).unwrap(), PNG);
+    });
+}
 
 #[cfg(feature = "desktop")]
 #[test]
@@ -77,7 +788,7 @@ fn extended_assets_keep_previews_after_migrating_a_version_twelve_catalog() {
     fixture.create();
     fixture.write("existing.png", PNG);
     fixture.ok(&["add", CATALOG, "existing.png"]);
-    block_on(fixture.execute_sql("PRAGMA user_version = 12"));
+    block_on(fixture.execute_sql("ALTER TABLE library DROP COLUMN kind; PRAGMA user_version = 12"));
     let palette = b"GIMP Palette\nName: Earth\n25 76 125 Ocean\n83 121 51 Land\n";
     let source = b"#usda 1.0\n( upAxis = \"Y\" )\ndef Mesh \"Panel\" {\n point3f[] points = [(0, 0, 0), (2, 0, 0), (0, 2, 0)]\n int[] faceVertexCounts = [3]\n int[] faceVertexIndices = [0, 1, 2]\n}\n";
     let animation = br#"{"v":"5.7.0","w":96,"h":64,"fr":24,"ip":0,"op":48,"layers":[]}"#;
@@ -340,7 +1051,7 @@ fn document_assets_reopen_with_their_detected_formats_and_original_hashes() {
     fixture.write("previous.png", PNG);
     fixture.ok(&["add", CATALOG, "previous.png"]);
     // Version 9 uses the same table and allowed only raster formats in the application.
-    block_on(fixture.execute_sql("PRAGMA user_version = 9"));
+    block_on(fixture.execute_sql("ALTER TABLE library DROP COLUMN kind; PRAGMA user_version = 9"));
     let mut ora = Writer::new();
     ora.add("mimetype", b"image/openraster", Compression::Stored)
         .unwrap();
@@ -510,7 +1221,7 @@ fn video_preview_seeks_past_large_media_and_catalogues_the_container() {
 
     let fixture = Fixture::new();
     fixture.create();
-    block_on(fixture.execute_sql("PRAGMA user_version = 10"));
+    block_on(fixture.execute_sql("ALTER TABLE library DROP COLUMN kind; PRAGMA user_version = 10"));
     let mut frame = Frame::new(64, 32, ChromaFormat::Yuv422, 10, false).unwrap();
     frame.y.fill(320);
     frame.cb.fill(428);
@@ -588,7 +1299,7 @@ fn model_and_drawing_previews_survive_a_version_eleven_catalog_upgrade() {
     fixture.create();
     fixture.write("original.png", PNG);
     fixture.ok(&["add", CATALOG, "original.png"]);
-    block_on(fixture.execute_sql("PRAGMA user_version = 11"));
+    block_on(fixture.execute_sql("ALTER TABLE library DROP COLUMN kind; PRAGMA user_version = 11"));
 
     let obj = b"v 0 0 0\nv 2 0 0\nv 0 3 0\nf 1 2 3\n";
     let limits = Limits::default();
@@ -783,11 +1494,11 @@ fn catalog_open_and_create_preserve_unrecognized_or_unsupported_files() {
 
     fs::rename(fixture.0.join(CATALOG), fixture.0.join("untouched")).unwrap();
     fixture.create();
-    block_on(fixture.execute_sql("PRAGMA user_version = 14"));
+    block_on(fixture.execute_sql("PRAGMA user_version = 15"));
     let expected = fs::read(fixture.0.join(CATALOG)).unwrap();
     let output = fixture.run(["add", CATALOG, "image.png"]);
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("version 14 is unsupported"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("version 15 is unsupported"));
     assert_eq!(fs::read(fixture.0.join(CATALOG)).unwrap(), expected);
 
     block_on(fixture.execute_sql("PRAGMA user_version = 5"));
@@ -1002,7 +1713,7 @@ fn migrating_version_eight_preserves_asset_associations_and_delete_cascades() {
             .fetch_one(&mut db)
             .await
             .unwrap();
-        assert_eq!(version, 13);
+        assert_eq!(version, 14);
         sqlx::query("DELETE FROM asset WHERE id = ?")
             .bind(asset.as_bytes().as_slice())
             .execute(&mut db)
@@ -1033,7 +1744,14 @@ fn migrating_version_seven_preserves_comments_and_retires_deleted_ids() {
 
     // Rebuild only the comment table from the original version 7 definition.
     block_on(fixture.execute_sql("DROP TABLE asset_comment"));
-    block_on(fixture.execute_sql(include_str!("../../src/schema_7.sql")));
+    block_on(async {
+        fixture
+            .execute_sql("ALTER TABLE library DROP COLUMN kind")
+            .await;
+        fixture
+            .execute_sql(include_str!("../../src/schema_7.sql"))
+            .await;
+    });
     let path = fixture.0.join(CATALOG);
     block_on(async {
         let mut legacy =
@@ -2081,6 +2799,55 @@ mod desktop_movie_audio;
 
 #[cfg(feature = "desktop")]
 #[test]
+fn high_rate_audio_resamples_across_blocks_on_an_eight_channel_output() {
+    use craft::host::queue::Cancel;
+
+    let fixture = Fixture::new();
+    let rate = 192_000u32;
+    let frames = 24_000u32;
+    let bytes = frames * 2;
+    let mut wav = Vec::new();
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&[1, 0, 1, 0]);
+    wav.extend_from_slice(&rate.to_le_bytes());
+    wav.extend_from_slice(&(rate * 2).to_le_bytes());
+    wav.extend_from_slice(&[2, 0, 16, 0]);
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&bytes.to_le_bytes());
+    wav.extend_from_slice(&8192i16.to_le_bytes().repeat(frames as usize));
+    fixture.write("high-rate.wav", &wav);
+
+    let cancel = Cancel::new();
+    let source = desktop_sound::PcmSource::open(
+        &fixture.0.join("high-rate.wav"),
+        Format::Wav,
+        0,
+        0,
+        &cancel,
+    )
+    .unwrap();
+    let mut pcm = desktop_sound::ResampledPcm::new(source, 48_000, 8);
+    let mut rendered = 0usize;
+    while let Some(block) = pcm.next_block(&cancel).unwrap() {
+        let (output, remainder) = block.as_chunks::<8>();
+        assert!(remainder.is_empty());
+        for frame in output {
+            assert_eq!(frame[0], frame[1]);
+            assert!(frame[2..].iter().all(|sample| *sample == 0.0));
+            if rendered > 1024 && rendered < 5900 {
+                assert!((frame[0] - 0.25).abs() < 0.002);
+            }
+            rendered += 1;
+        }
+    }
+    assert!(rendered.abs_diff(6000usize) <= 1);
+}
+
+#[cfg(feature = "desktop")]
+#[test]
 fn large_movie_keeps_its_audio_edit_and_can_seek_to_pcm() {
     use craft::host::queue::Cancel;
     use craft::media::isobmff::{
@@ -2170,11 +2937,31 @@ fn large_movie_keeps_its_audio_edit_and_can_seek_to_pcm() {
     let cancel = Cancel::new();
     let video = desktop_video::stream::Video::open(&path, Format::Mov, &cancel).unwrap();
     assert_eq!(video.audio_offset(), Some(2_000_000_000));
-    #[cfg(target_os = "linux")]
     assert_eq!(
         desktop_sound::duration(&path, Format::Mov, &cancel).unwrap(),
         2_000_000_000
     );
+    let samples = preview_pcm_for_test(&path, Format::Mov, 1_500_000_000, 2_000_000_000).unwrap();
+    // The movie starts with a half-second of silence. Its 8 kHz mono track is
+    // rendered at 48 kHz stereo without losing the audio offset.
+    assert!(samples[..48_000].iter().all(|sample| sample.abs() < 0.0001));
+    assert!(
+        samples[50_000..90_000]
+            .iter()
+            .all(|sample| (*sample - 0.25).abs() < 0.001)
+    );
+    assert!(
+        samples[146_000..186_000]
+            .iter()
+            .all(|sample| (*sample - 0.5).abs() < 0.001)
+    );
+    let (frames, remainder) = samples.as_chunks::<2>();
+    assert!(remainder.is_empty());
+    assert!(frames.iter().all(|frame| frame[0] == frame[1]));
+    assert!(samples.len().abs_diff(240_000) <= 16);
+    let seeked = preview_pcm_for_test(&path, Format::Mov, 3_000_000_000, 2_000_000_000).unwrap();
+    assert!(seeked.len().abs_diff(96_000) <= 16);
+    assert!((seeked[2048] - 0.5).abs() < 0.001);
     let file = assetcraft::local_file::open_read(&path).unwrap();
     let mut audio = desktop_movie_audio::MovieAudio::open(file, &cancel).unwrap();
     assert_eq!(audio.info(), (8000, 1, Some(16000)));
