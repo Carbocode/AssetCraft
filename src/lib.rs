@@ -372,16 +372,31 @@ impl Catalog {
     pub async fn validate_for_trash(path: &Path) -> Result<(), Error> {
         let path = database_path(path)?;
         check_header(&path)?;
-        let mut db =
-            SqliteConnection::connect_with(&catalog_options().filename(&path).read_only(true))
-                .await?;
-        let row: Option<Vec<u8>> = sqlx::query_scalar("SELECT id FROM library WHERE singleton = 1")
-            .fetch_optional(&mut db)
-            .await?;
-        Uuid::from_slice(row.as_deref().ok_or(Error::InvalidRecord("library"))?)
-            .map_err(|_| Error::InvalidRecord("library"))?;
-        db.close().await?;
-        Ok(())
+        let result = async {
+            let mut db =
+                SqliteConnection::connect_with(&catalog_options().filename(&path).read_only(true))
+                    .await?;
+            let row: Option<Vec<u8>> =
+                sqlx::query_scalar("SELECT id FROM library WHERE singleton = 1")
+                    .fetch_optional(&mut db)
+                    .await?;
+            Uuid::from_slice(row.as_deref().ok_or(Error::InvalidRecord("library"))?)
+                .map_err(|_| Error::InvalidRecord("library"))?;
+            db.close().await?;
+            Ok::<(), Error>(())
+        }
+        .await;
+        match result {
+            // SQLITE_READONLY_ROLLBACK: a hot journal needs a writable connection.
+            Err(Error::Database(sqlx::Error::Database(error)))
+                if error.code().as_deref() == Some("776") =>
+            {
+                Err(io::Error::other(
+                    "This catalog needs SQLite recovery. Open the library, then try moving it to the trash again.",
+                ).into())
+            }
+            result => result,
+        }
     }
 
     pub async fn open(path: &Path) -> Result<Self, Error> {
