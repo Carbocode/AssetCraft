@@ -4,7 +4,12 @@ use std::io;
 #[path = "desktop_trash_linux.rs"]
 mod linux;
 #[cfg(target_os = "windows")]
-pub(super) use super::desktop_trash_windows::{RestoreItem, restore};
+pub(super) use super::desktop_trash_windows::RestoreItem;
+
+#[cfg(target_os = "windows")]
+pub(super) fn restore(item: &RestoreItem) -> io::Result<Option<io::Error>> {
+    super::desktop_trash_windows::restore(item).map(|()| None)
+}
 #[cfg(target_os = "linux")]
 pub(super) use linux::{RestoreItem, restore};
 

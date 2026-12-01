@@ -845,7 +845,7 @@ enum Update {
     ),
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     TrashRestored(
-        std::io::Result<()>,
+        std::io::Result<Option<std::io::Error>>,
         std::io::Result<desktop_trash::TrashListing>,
     ),
     FileOpened,
@@ -1560,7 +1560,12 @@ impl Desktop {
             Ok(Update::TrashRestored(action, listing)) => {
                 self.files.replace_trash_listing(listing);
                 match action {
-                    Ok(()) => self.announcement = Some("Item restored".to_owned()),
+                    Ok(None) => self.announcement = Some("Item restored".to_owned()),
+                    Ok(Some(error)) => self.set_status(
+                        Tone::Warn,
+                        "Item restored, but its Trash metadata could not be removed".to_owned(),
+                        vec![error.to_string()],
+                    ),
                     Err(error) => self.set_status(
                         Tone::Warn,
                         "Could not restore item".to_owned(),

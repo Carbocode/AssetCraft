@@ -265,7 +265,7 @@ fn load_item(root: &Root, directories: &TrashDirectories, name: &OsStr) -> io::R
     })
 }
 
-pub(crate) fn restore(item: &RestoreItem) -> io::Result<()> {
+pub(crate) fn restore(item: &RestoreItem) -> io::Result<Option<io::Error>> {
     let directories = item.root.open()?;
     let parent = item.destination.parent().ok_or_else(invalid_metadata)?;
     let name = item.destination.file_name().ok_or_else(invalid_metadata)?;
@@ -312,11 +312,9 @@ pub(crate) fn restore(item: &RestoreItem) -> io::Result<()> {
         Ok(())
     };
     match cleanup() {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(io::Error::other(format!(
-            "The item was restored, but its Trash metadata could not be removed: {error}"
-        ))),
+        Ok(()) => Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Ok(Some(error)),
     }
 }
 
