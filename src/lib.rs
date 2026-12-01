@@ -1302,7 +1302,7 @@ fn publish_catalog(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 fn check_header(path: &Path) -> Result<(), Error> {
-    let mut file = local_file::open_read(path)?;
+    let mut file = local_file::open_catalog_header(path)?;
     if !file.metadata()?.is_file() {
         return Err(Error::NotARegularFile);
     }

@@ -47,6 +47,24 @@ pub fn decode_path(bytes: Vec<u8>) -> Option<PathBuf> {
 
 /// Open an original so its type can be checked before reading any content.
 pub fn open_read(path: &Path) -> io::Result<File> {
+    // FILE_SHARE_READ prevents writes and replacement while the original is open.
+    #[cfg(windows)]
+    return read_options().share_mode(0x0000_0001).open(path);
+    #[cfg(not(windows))]
+    read_options().open(path)
+}
+
+pub(super) fn open_catalog_header(path: &Path) -> io::Result<File> {
+    // Allow existing SQLite connections to keep their writable handles open.
+    #[cfg(windows)]
+    return read_options()
+        .share_mode(0x0000_0001 | 0x0000_0002)
+        .open(path);
+    #[cfg(not(windows))]
+    read_options().open(path)
+}
+
+fn read_options() -> OpenOptions {
     let mut options = OpenOptions::new();
     options.read(true);
     // O_NONBLOCK lets us inspect a file replaced with a FIFO without waiting for a writer.
@@ -54,8 +72,5 @@ pub fn open_read(path: &Path) -> io::Result<File> {
     options.custom_flags(0o4000);
     #[cfg(target_os = "macos")]
     options.custom_flags(0x0004);
-    // FILE_SHARE_READ prevents writes and replacement while the original is open.
-    #[cfg(windows)]
-    options.share_mode(0x0000_0001);
-    options.open(path)
+    options
 }
