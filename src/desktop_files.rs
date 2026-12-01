@@ -105,7 +105,7 @@ pub(super) fn places() -> Vec<(&'static str, &'static str, PathBuf)> {
         ("Documents", "DOCUMENTS", &["Documents"], "file"),
         ("Downloads", "DOWNLOAD", &["Downloads"], "arrow_down"),
         ("Pictures", "PICTURES", &["Pictures"], "image"),
-        ("Music", "MUSIC", &["Music"], "play"),
+        ("Music", "MUSIC", &["Music"], "solo"),
         ("Videos", "VIDEOS", &["Videos", "Movies"], "play"),
     ] {
         if let Some(path) = user_directory(key).or_else(|| standard_place(&home, candidates))
@@ -162,16 +162,16 @@ pub(super) fn volumes() -> Vec<(&'static str, &'static str, PathBuf)> {
         .ancestors()
         .last()
         .into_iter()
-        .map(|path| ("Root", "folder", path.to_path_buf()))
+        .map(|path| ("Root", "monitor", path.to_path_buf()))
         .collect::<Vec<_>>();
-    for (name, path) in [
-        ("Media", "/media"),
-        ("Mount points", "/mnt"),
-        ("Volumes", "/Volumes"),
+    for (name, icon, path) in [
+        ("Media", "folder_open", "/media"),
+        ("Mount points", "link", "/mnt"),
+        ("Volumes", "layers", "/Volumes"),
     ] {
         let path = PathBuf::from(path);
         if path.is_dir() {
-            locations.push((name, "folder", path));
+            locations.push((name, icon, path));
         }
     }
     if cfg!(target_os = "linux")
@@ -179,7 +179,7 @@ pub(super) fn volumes() -> Vec<(&'static str, &'static str, PathBuf)> {
     {
         let path = Path::new("/run/media").join(user);
         if path.is_dir() {
-            locations.push(("Removable media", "folder", path));
+            locations.push(("Removable media", "arrow_up", path));
         }
     }
     locations
@@ -444,17 +444,7 @@ fn rename_entry(_source: &Path, _destination: &Path) -> io::Result<()> {
 }
 
 fn run(command: &mut std::process::Command) -> io::Result<()> {
-    let output = command.output()?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        Err(io::Error::other(if stderr.trim().is_empty() {
-            output.status.to_string()
-        } else {
-            stderr.trim().to_owned()
-        }))
-    }
+    super::desktop_command::command_output(command).map(|_| ())
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]

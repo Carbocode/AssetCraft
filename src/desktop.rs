@@ -1,7 +1,8 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod desktop_audio;
+mod desktop_command;
 mod desktop_comments;
 mod desktop_documents;
 mod desktop_extra;
@@ -18,6 +19,10 @@ mod desktop_sound;
 mod desktop_textures;
 mod desktop_thumbnails;
 mod desktop_transport;
+mod desktop_trash;
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+mod desktop_trash_windows;
 mod desktop_video;
 mod desktop_viewer;
 
@@ -102,6 +107,10 @@ enum Pick {
 
 enum Operation {
     ReadDirectory(PathBuf, Option<usize>),
+    ReadTrash,
+    EmptyTrash,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    RestoreTrash(desktop_trash::RestoreItem),
     MoveInto(Vec<PathBuf>, PathBuf, PathBuf),
     OpenFile(PathBuf),
     InspectFile(PathBuf, usize),
@@ -811,6 +820,7 @@ enum SidebarSelection {
     #[default]
     None,
     Location(PathBuf),
+    Trash,
     View(AssetView),
     Library(PathBuf),
 }
@@ -828,6 +838,16 @@ struct OpenLibrary {
 
 enum Update {
     DirectoryRead(Directory, Option<usize>),
+    TrashRead(std::io::Result<desktop_trash::TrashListing>),
+    TrashEmptied(
+        std::io::Result<()>,
+        std::io::Result<desktop_trash::TrashListing>,
+    ),
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    TrashRestored(
+        std::io::Result<()>,
+        std::io::Result<desktop_trash::TrashListing>,
+    ),
     FileOpened,
     FileInspected(usize, Option<Format>),
     DiskEdited(bool, std::io::Result<Directory>),
@@ -870,6 +890,16 @@ impl Operation {
 
     async fn run(self) -> Result<Update, Error> {
         match self {
+            Self::ReadTrash => Ok(Update::TrashRead(desktop_trash::read())),
+            Self::EmptyTrash => Ok(Update::TrashEmptied(
+                desktop_trash::empty(),
+                desktop_trash::read(),
+            )),
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            Self::RestoreTrash(item) => Ok(Update::TrashRestored(
+                desktop_trash::restore(&item),
+                desktop_trash::read(),
+            )),
             Self::ReadDirectory(path, history) => {
                 Ok(Update::DirectoryRead(Directory::read(path)?, history))
             }
@@ -1477,12 +1507,67 @@ impl Desktop {
                     self.files.file_filter.clear();
                 }
                 self.files.directory_address = directory.path.display().to_string();
+                self.files.editing_directory_address = false;
                 self.announcement = Some(self.files.directory_address.clone());
                 self.sidebar_selection = SidebarSelection::Location(directory.path.clone());
                 self.files.replace_directory(directory);
                 self.files.file_selection = Selection::default();
             }
             Ok(Update::FileOpened) => {}
+            Ok(Update::TrashRead(result)) => {
+                self.announcement = Some(match &result {
+                    Ok(listing) if listing.warnings.is_empty() => {
+                        format!("Trash items: {}", listing.entries.len())
+                    }
+                    Ok(_) => "Some Trash folders could not be read".to_owned(),
+                    Err(_) => "Could not read the system Trash".to_owned(),
+                });
+                self.files.replace_trash_listing(result);
+            }
+            Ok(Update::TrashEmptied(action, listing)) => {
+                let mut details: Vec<_> = action
+                    .err()
+                    .map(|error| error.to_string())
+                    .into_iter()
+                    .collect();
+                match &listing {
+                    Ok(listing) if !listing.entries.is_empty() => {
+                        details.push(format!(
+                            "Items still in the system Trash: {}",
+                            listing.entries.len()
+                        ));
+                    }
+                    Err(error) => details.push(format!("Could not refresh system Trash: {error}")),
+                    Ok(_) => {}
+                }
+                if let Ok(listing) = &listing
+                    && !listing.warnings.is_empty()
+                {
+                    details.push("Some Trash folders could not be checked".to_owned());
+                }
+                self.files.replace_trash_listing(listing);
+                if details.is_empty() {
+                    self.announcement = Some("System Trash emptied".to_owned());
+                } else {
+                    self.set_status(
+                        Tone::Warn,
+                        "Could not verify an empty system Trash".to_owned(),
+                        details,
+                    );
+                }
+            }
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            Ok(Update::TrashRestored(action, listing)) => {
+                self.files.replace_trash_listing(listing);
+                match action {
+                    Ok(()) => self.announcement = Some("Item restored".to_owned()),
+                    Err(error) => self.set_status(
+                        Tone::Warn,
+                        "Could not restore item".to_owned(),
+                        vec![error.to_string()],
+                    ),
+                }
+            }
             Ok(Update::FilesMoved(moved, directory, failure)) => {
                 self.files.file_selection = Selection::default();
                 let mut details = failure.into_iter().collect::<Vec<_>>();
@@ -3041,6 +3126,13 @@ impl Desktop {
                     });
                 },
             );
+        } else if self.browsing_files && self.sidebar_selection == SidebarSelection::Trash {
+            ui.scope_builder(
+                UiBuilder::new().id_salt("trash-toolbar").max_rect(rect),
+                |ui| {
+                    ui.horizontal(|ui| self.trash_toolbar(ui));
+                },
+            );
         } else if self.browsing_files {
             self.file_workspace_toolbar(ui, rect);
         } else {
@@ -3790,6 +3882,8 @@ impl Desktop {
                     .show_at(ui, area, |ui, _| {
                         if let Some(path) = &selected_library {
                             self.library_information(ui, path);
+                        } else if files && self.sidebar_selection == SidebarSelection::Trash {
+                            Text::new(Word::plain("System Trash")).show(ui);
                         } else if files {
                             self.file_information(ui);
                         } else {
@@ -3813,7 +3907,11 @@ impl Desktop {
                 ui.set_clip_rect(ui.clip_rect().intersect(at(left, right)));
                 if files {
                     self.operation_status(ui);
-                    if self.files.open_file.is_some() {
+                    if self.sidebar_selection == SidebarSelection::Trash {
+                        Frame::new()
+                            .inner_margin(Margin::same(panel_padding(ui)))
+                            .show(ui, |ui| self.trash_contents(ui));
+                    } else if self.files.open_file.is_some() {
                         self.file_viewer_body(ui);
                     } else {
                         Frame::new()
@@ -4593,6 +4691,11 @@ impl ShellApp for Desktop {
             })
             .show(ui, self);
         self.file_name_dialog(ui);
+        self.empty_trash_dialog(ui);
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        self.restore_trash_dialog(ui);
+        #[cfg(target_os = "macos")]
+        self.trash_access_intro(ui);
         self.create_library_dialog(ui);
         self.alert_dialog(ui);
         self.category_delete_dialog(ui);

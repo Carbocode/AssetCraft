@@ -643,7 +643,7 @@ fn file_icon(path: &Path) -> IconSpec<'static> {
         "mp4" | "mov" | "webm" | "mkv" | "avi" | "mxf" | "mpegts" | "mpg" | "mpeg" | "wmv"
         | "flv" => "play",
         "wav" | "aiff" | "aif" | "flac" | "mp3" | "m4a" | "ogg" | "oga" | "opus" | "aac"
-        | "wma" => "play",
+        | "wma" => "solo",
         "ttf" | "otf" | "ttc" | "woff" | "woff2" => "font_variable",
         "glb" | "gltf" | "obj" | "stl" | "ply" | "3mf" | "fbx" | "dae" | "abc" | "usd" | "usda"
         | "usdc" | "usdz" | "mtlx" => "pentagon",

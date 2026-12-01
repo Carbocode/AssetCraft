@@ -11,7 +11,7 @@ pub struct RecentLibrary {
     pub name: String,
     #[serde(default)]
     pub appearance: Appearance,
-    #[serde(with = "recent_path")]
+    #[serde(with = "settings_path")]
     path: PathBuf,
 }
 
@@ -26,7 +26,14 @@ impl RecentLibrary {
 struct DesktopSettings {
     recent_libraries: Vec<RecentLibrary>,
     recent_appearances: BTreeMap<String, Appearance>,
+    pinned_folders: Vec<PinnedFolder>,
+    #[cfg(target_os = "macos")]
+    trash_access_intro_seen: bool,
 }
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+struct PinnedFolder(#[serde(with = "settings_path")] PathBuf);
 
 fn path_key(path: &Path) -> String {
     format!("{:?}", local_file::encode_path(path))
@@ -66,6 +73,14 @@ impl DesktopSettings {
             })
             .collect()
     }
+
+    fn set_folder_pin(&mut self, path: PathBuf, pinned: bool) {
+        if !pinned {
+            self.pinned_folders.retain(|folder| folder.0 != path);
+        } else if !self.pinned_folders.iter().any(|folder| folder.0 == path) {
+            self.pinned_folders.push(PinnedFolder(path));
+        }
+    }
 }
 
 impl Settings for DesktopSettings {
@@ -84,6 +99,16 @@ impl Settings for DesktopSettings {
                 },
             },
             ["recent_appearances", _] => MergeRule::Whole,
+            ["pinned_folders"] => MergeRule::Entries {
+                key: |entry| {
+                    let bytes = entry
+                        .as_array()?
+                        .iter()
+                        .map(|byte| byte.as_integer())
+                        .collect::<Option<Vec<_>>>()?;
+                    Some(format!("{bytes:?}"))
+                },
+            },
             _ => MergeRule::ByKey,
         }
     }
@@ -92,6 +117,39 @@ impl Settings for DesktopSettings {
 pub fn load() -> Vec<RecentLibrary> {
     let (store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
     store.get().resolved_recents()
+}
+
+pub fn pinned_folders() -> Vec<PathBuf> {
+    let (store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    pinned_paths(store.get())
+}
+
+#[cfg(target_os = "macos")]
+pub fn trash_access_intro_seen() -> bool {
+    let (store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    store.get().trash_access_intro_seen
+}
+
+#[cfg(target_os = "macos")]
+pub fn dismiss_trash_access_intro() -> Result<(), SettingsError> {
+    let (mut store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    store.update(|settings| settings.trash_access_intro_seen = true);
+    store.flush()
+}
+
+pub fn set_folder_pin(path: PathBuf, pinned: bool) -> Result<Vec<PathBuf>, SettingsError> {
+    let (mut store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    store.update(|settings| settings.set_folder_pin(path, pinned));
+    store.flush()?;
+    Ok(pinned_paths(store.get()))
+}
+
+fn pinned_paths(settings: &DesktopSettings) -> Vec<PathBuf> {
+    settings
+        .pinned_folders
+        .iter()
+        .map(|folder| folder.0.clone())
+        .collect()
 }
 
 pub fn forget(path: &Path) -> Result<Vec<RecentLibrary>, SettingsError> {
@@ -119,6 +177,29 @@ pub fn remember(path: &Path, library: &Library) -> Result<Vec<RecentLibrary>, Se
 mod tests {
     use super::*;
     use uuid::Uuid;
+
+    #[test]
+    fn folder_pins_survive_reopening_and_merge_with_concurrent_edits() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("Projects");
+        let second = directory.path().join("Music projects");
+        let (mut current, _) = SettingsStore::<DesktopSettings>::open_at(directory.path());
+        current.update(|settings| {
+            settings.set_folder_pin(first.clone(), true);
+            settings.set_folder_pin(first.clone(), true);
+        });
+        current.flush().unwrap();
+
+        let (mut other, _) = SettingsStore::<DesktopSettings>::open_at(directory.path());
+        assert_eq!(pinned_paths(other.get()), std::slice::from_ref(&first));
+        other.update(|settings| settings.set_folder_pin(second.clone(), true));
+        other.flush().unwrap();
+        current.update(|settings| settings.set_folder_pin(first, false));
+        current.flush().unwrap();
+
+        let (reopened, _) = SettingsStore::<DesktopSettings>::open_at(directory.path());
+        assert_eq!(pinned_paths(reopened.get()), [second]);
+    }
 
     #[test]
     fn appearance_changes_merge_with_new_recents() {
@@ -154,7 +235,7 @@ mod tests {
     }
 }
 
-mod recent_path {
+mod settings_path {
     use super::{Path, PathBuf, local_file};
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -164,7 +245,6 @@ mod recent_path {
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PathBuf, D::Error> {
         let bytes = Vec::<u8>::deserialize(deserializer)?;
-        local_file::decode_path(bytes)
-            .ok_or_else(|| serde::de::Error::custom("Invalid library path"))
+        local_file::decode_path(bytes).ok_or_else(|| serde::de::Error::custom("Invalid path"))
     }
 }

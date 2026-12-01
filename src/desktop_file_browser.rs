@@ -3,27 +3,33 @@ use super::{
     file_size, format_local_date, panel_padding, property_table,
 };
 use crate::desktop_files::{self, Directory, Edit as FileEdit, FileEntry};
+use crate::desktop_recents;
 use crate::desktop_thumbnails::{
     PreviewSurface, paint_file_icon, paint_folder_tile, paint_selection_ring,
 };
+use crate::desktop_trash::TrashListing;
 use crate::desktop_viewer::ViewerAction;
 use craft::behavior::{ColumnKey, ColumnWidth, IconId, keyed, selection::Selection};
-use craft::egui::{Align, Layout, Rect, Sense, Ui, UiBuilder, Vec2};
+use craft::egui::{Align, Key, Layout, Modifiers, Rect, Sense, Ui, UiBuilder, Vec2};
 use craft::i18n::Word;
 use craft::theme::variant::Tone;
 use craft::theme::{ControlSize, TypeRole};
+use craft::ui::bars::BreadcrumbBar;
 use craft::ui::buttons::{Button, PopupMark};
 use craft::ui::contract::{
     ActivateOn, Bind, CollectionEvent, ColumnEvent, ColumnLayout, ColumnSort, ColumnSpec, DropAt,
-    DropKind, DropPlace, Props, SelectMode, Show, ShowCollection, ShowContainer, Sizing, Trigger,
+    DropKind, DropPlace, Entry, Props, SelectMode, Show, ShowCollection, ShowContainer, Sizing,
+    Trigger,
 };
 use craft::ui::dialog::Dialog;
 use craft::ui::display::{Divider, Elide, Picture, Shade, Text};
 use craft::ui::list::{List, ListRow, ThumbAspect};
 use craft::ui::menu::{Menu, MenuItem};
+use craft::ui::notices::Notice;
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::access::PopupKind;
 use craft::ui::runtime::env::Env;
+use craft::ui::runtime::focus::FocusRequest;
 use craft::ui::sections::{DialogRole, FooterButton, Section};
 use craft::ui::table::Table;
 use craft::ui::text::TextField;
@@ -40,6 +46,7 @@ const MODIFIED: ColumnKey = ColumnKey::new("file-modified");
 enum FileMenuAction {
     NewFolder,
     Open(usize),
+    PinFolder(PathBuf),
     Extract(PathBuf),
     OpenExternal(PathBuf),
     Rename(PathBuf, String),
@@ -65,14 +72,24 @@ struct VisibleOrder {
 }
 
 pub(super) struct FileBrowser {
+    pub(super) trash_listing: Option<std::io::Result<TrashListing>>,
+    empty_trash_open: bool,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    trash_selection: Selection<usize>,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    trash_restore_draft: Option<crate::desktop_trash::RestoreItem>,
+    #[cfg(target_os = "macos")]
+    trash_access_intro_open: bool,
     pub(super) directory: Option<Directory>,
     pub(super) directory_address: String,
+    pub(super) editing_directory_address: bool,
     pub(super) directory_history: Vec<PathBuf>,
     pub(super) directory_position: usize,
     pub(super) file_selection: Selection<usize>,
     show_hidden_files: bool,
     file_places: Vec<(&'static str, &'static str, PathBuf)>,
     file_volumes: Vec<(&'static str, &'static str, PathBuf)>,
+    pinned_folders: Vec<PathBuf>,
     pub(super) file_filter: String,
     file_sort: Option<ColumnSort>,
     visible_order: RefCell<Option<VisibleOrder>>,
@@ -86,14 +103,24 @@ pub(super) struct FileBrowser {
 impl FileBrowser {
     pub(super) fn new() -> Self {
         Self {
+            trash_listing: None,
+            empty_trash_open: false,
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            trash_selection: Selection::default(),
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            trash_restore_draft: None,
+            #[cfg(target_os = "macos")]
+            trash_access_intro_open: !desktop_recents::trash_access_intro_seen(),
             directory: None,
             directory_address: String::new(),
+            editing_directory_address: false,
             directory_history: Vec::new(),
             directory_position: 0,
             file_selection: Selection::default(),
             show_hidden_files: false,
             file_places: desktop_files::places(),
             file_volumes: desktop_files::volumes(),
+            pinned_folders: desktop_recents::pinned_folders(),
             file_filter: String::new(),
             file_sort: Some(ColumnSort::ascending(NAME)),
             visible_order: RefCell::new(None),
@@ -107,6 +134,14 @@ impl FileBrowser {
     pub(super) fn replace_directory(&mut self, directory: Directory) {
         self.directory = Some(directory);
         self.visible_order.get_mut().take();
+    }
+
+    pub(super) fn replace_trash_listing(&mut self, listing: std::io::Result<TrashListing>) {
+        self.trash_listing = Some(listing);
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        {
+            self.trash_selection = Selection::default();
+        }
     }
 }
 
@@ -299,26 +334,285 @@ impl Desktop {
     }
 
     pub(super) fn resource_list(&mut self, ui: &mut Ui) {
-        let places = self.files.file_places.clone();
-        let volumes = self.files.file_volumes.clone();
+        let mut places: Vec<_> = self
+            .files
+            .file_places
+            .iter()
+            .map(|(name, icon, path)| (Cow::Borrowed(*name), *icon, path.clone()))
+            .collect();
+        places.extend(
+            self.files
+                .pinned_folders
+                .iter()
+                .filter(|path| {
+                    !self
+                        .files
+                        .file_places
+                        .iter()
+                        .any(|(_, _, place)| place == *path)
+                })
+                .map(|path| {
+                    let name = path
+                        .file_name()
+                        .unwrap_or(path.as_os_str())
+                        .to_string_lossy();
+                    (name, "pin", path.clone())
+                }),
+        );
+        let volumes: Vec<_> = self
+            .files
+            .file_volumes
+            .iter()
+            .map(|(name, icon, path)| (Cow::Borrowed(*name), *icon, path.clone()))
+            .collect();
         let mut destination = None;
+        let mut unpin = None;
         let _ = Section::new(Word::plain("Places"))
             .id_salt("sidebar-places")
             .quiet_header()
             .show(ui, |ui, _| {
-                destination = self.location_rows(ui, "Places", &places);
+                (destination, unpin) = self.location_rows(ui, "Places", &places);
             });
         let _ = Section::new(Word::plain("File system"))
             .id_salt("sidebar-file-system")
             .show(ui, |ui, _| {
-                if destination.is_none() {
-                    destination = self.location_rows(ui, "File system", &volumes);
+                let (volume, _) = self.location_rows(ui, "File system", &volumes);
+                destination = destination.take().or(volume);
+                let source = keyed(&[()], |()| ());
+                let selected = if self.sidebar_selection == SidebarSelection::Trash {
+                    Selection::single(())
+                } else {
+                    Selection::default()
+                };
+                let trash = ui
+                    .add_enabled_ui(self.idle(), |ui| {
+                        List::new(Word::plain("System Trash"))
+                            .select(SelectMode::Single)
+                            .activate(ActivateOn::Click)
+                            .selection(Bind::given(selected))
+                            .sizing(Sizing::FillWidth)
+                            .natural_height(true)
+                            .show_items(ui, &source, &mut |_, _| {
+                                ListRow::new(Word::plain("System Trash"))
+                                    .icon(IconSpec::svg(IconId::new("trash")))
+                            })
+                    })
+                    .inner;
+                if trash
+                    .events
+                    .into_iter()
+                    .any(|event| matches!(event, CollectionEvent::Activate(())))
+                {
+                    self.open_system_trash();
                 }
             });
-        if self.idle()
-            && let Some(path) = destination
+        if self.idle() {
+            if let Some(path) = unpin {
+                self.set_folder_pin(path, false);
+            } else if let Some(path) = destination {
+                self.browse_directory(path);
+            }
+        }
+    }
+
+    fn open_system_trash(&mut self) {
+        if self.idle() {
+            self.close_file_viewer();
+            self.viewer.close();
+            self.browsing_files = true;
+            self.files.context_menu = None;
+            self.sidebar_selection = SidebarSelection::Trash;
+            self.submit(Operation::ReadTrash, Word::plain("Reading system Trash…"));
+        }
+    }
+
+    pub(super) fn trash_toolbar(&mut self, ui: &mut Ui) {
+        if self.navigation_hidden {
+            self.sidebar_button(ui, Sidebar::Navigation);
+        }
+        if chrome_icon("chevron_left", "Back to files")
+            .enabled(self.idle())
+            .show(ui)
+            .clicked()
         {
-            self.browse_directory(path);
+            self.show_file_browser();
+        }
+        if chrome_icon("refresh", "Refresh system Trash")
+            .enabled(self.idle())
+            .show(ui)
+            .clicked()
+        {
+            self.open_system_trash();
+        }
+        Text::new(Word::plain("System Trash"))
+            .role(TypeRole::BodyStrong)
+            .show(ui);
+        if Button::new(Word::plain("Empty Trash…"))
+            .icon(IconSpec::svg(IconId::new("trash")))
+            .enabled(self.can_empty_trash())
+            .show(ui)
+            .clicked()
+        {
+            self.files.empty_trash_open = true;
+        }
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        {
+            let item = self.files.trash_selection.items.first().and_then(|index| {
+                self.files
+                    .trash_listing
+                    .as_ref()?
+                    .as_ref()
+                    .ok()?
+                    .entries
+                    .get(*index)?
+                    .restore
+                    .as_ref()
+            });
+            if Button::new(Word::plain("Restore…"))
+                .enabled(self.idle() && item.is_some())
+                .show(ui)
+                .clicked()
+            {
+                self.files.trash_restore_draft = item.cloned();
+            }
+        }
+    }
+
+    fn can_empty_trash(&self) -> bool {
+        self.idle()
+            && self.browsing_files
+            && self.sidebar_selection == SidebarSelection::Trash
+            && matches!(&self.files.trash_listing, Some(Ok(listing)) if !listing.entries.is_empty() && listing.warnings.is_empty())
+    }
+
+    pub(super) fn empty_trash_dialog(&mut self, ui: &mut Ui) {
+        if !self.files.empty_trash_open {
+            return;
+        }
+        let enabled = self.can_empty_trash();
+        let shown = Dialog::prompt(Word::plain("Empty system Trash?"))
+            .opened(Bind::bound(&mut self.files.empty_trash_open))
+            .close_on_enter(false)
+            .buttons([
+                FooterButton::new(Word::plain("Cancel"), DialogRole::Cancel),
+                FooterButton::new(Word::plain("Empty Trash"), DialogRole::Destructive)
+                    .enabled(enabled),
+            ])
+            .show(ui, |ui, _| {
+                Text::new(Word::plain(
+                    "This permanently deletes all items in the system Trash across connected drives.",
+                )).show(ui);
+            });
+        if shown.output.picked == Some(1) && enabled {
+            self.files.empty_trash_open = false;
+            self.submit(Operation::EmptyTrash, Word::plain("Emptying system Trash…"));
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(super) fn restore_trash_dialog(&mut self, ui: &mut Ui) {
+        let Some(item) = &self.files.trash_restore_draft else {
+            return;
+        };
+        let mut open = true;
+        let shown = Dialog::prompt(Word::plain("Restore to original location"))
+            .opened(Bind::bound(&mut open))
+            .buttons([
+                FooterButton::new(Word::plain("Restore"), DialogRole::Accept).enabled(self.idle()),
+                FooterButton::new(Word::plain("Cancel"), DialogRole::Cancel),
+            ])
+            .show(ui, |ui, _| {
+                Text::new(item.destination.display().to_string()).show(ui);
+            });
+        if shown.output.picked == Some(0) && self.idle() {
+            if let Some(item) = self.files.trash_restore_draft.take() {
+                self.submit(
+                    Operation::RestoreTrash(item),
+                    Word::plain("Restoring item…"),
+                );
+            }
+        } else if shown.output.closed.is_some() {
+            self.files.trash_restore_draft = None;
+        }
+    }
+
+    pub(super) fn trash_contents(&mut self, ui: &mut Ui) {
+        let Some(result) = &self.files.trash_listing else {
+            return;
+        };
+        let listing = match result {
+            Ok(listing) => listing,
+            Err(error) => {
+                Notice::new(Tone::Bad, Word::plain("Could not read the system Trash"))
+                    .lines([error.to_string()])
+                    .show(ui);
+                return;
+            }
+        };
+        if !listing.warnings.is_empty() {
+            Notice::new(
+                Tone::Warn,
+                Word::plain("Some Trash folders could not be read"),
+            )
+            .lines(listing.warnings.iter().cloned())
+            .show(ui);
+            #[cfg(target_os = "macos")]
+            Text::new(Word::plain(
+                "Check Full Disk Access in System Settings > Privacy & Security, then refresh.",
+            ))
+            .show(ui);
+        } else if listing.entries.is_empty() {
+            Text::new(Word::plain("System Trash is empty")).show(ui);
+        }
+        let entries: Vec<_> = listing.entries.iter().enumerate().collect();
+        let source = keyed(&entries, |(index, _)| *index)
+            .with_text(|(_, name)| Cow::Borrowed(name.name.as_str()));
+        let list = List::new(Word::plain("Trashed items"));
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        let list = list.select(SelectMode::None);
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        let list = list
+            .select(SelectMode::Single)
+            .selection(Bind::bound(&mut self.files.trash_selection));
+        list.show_items(ui, &source, &mut |_, cx| {
+            let entry = entries[cx.at].1;
+            let row = ListRow::new(entry.name.clone()).icon(IconSpec::svg(IconId::new("trash")));
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            let row = if let Some(item) = &entry.restore {
+                row.tooltip(item.destination.display().to_string())
+            } else {
+                row.tooltip(Word::plain("Original location unavailable"))
+            };
+            row
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn trash_access_intro(&mut self, ui: &mut Ui) {
+        if !self.files.trash_access_intro_open {
+            return;
+        }
+        let shown = Dialog::prompt(Word::plain("Full Disk Access"))
+            .opened(Bind::bound(&mut self.files.trash_access_intro_open))
+            .buttons([
+                FooterButton::new(Word::plain("Open System Settings"), DialogRole::Accept),
+                FooterButton::new(Word::plain("Later"), DialogRole::Cancel),
+            ])
+            .show(ui, |ui, _| {
+                Text::new(Word::plain("To view the system Trash in AssetCraft, enable AssetCraft under Privacy & Security > Full Disk Access in System Settings.")).show(ui);
+            });
+        if shown.output.picked == Some(0) {
+            if let Err(error) = craft::platform::open::open_external(
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
+            ) {
+                self.failure(error);
+            }
+        }
+        if shown.output.closed.is_some() {
+            self.files.trash_access_intro_open = false;
+            if let Err(error) = desktop_recents::dismiss_trash_access_intro() {
+                self.failure(error.to_string());
+            }
         }
     }
 
@@ -326,10 +620,10 @@ impl Desktop {
         &self,
         ui: &mut Ui,
         title: &'static str,
-        items: &[(&'static str, &'static str, PathBuf)],
-    ) -> Option<PathBuf> {
+        items: &[(Cow<'_, str>, &'static str, PathBuf)],
+    ) -> (Option<PathBuf>, Option<PathBuf>) {
         let source = keyed(items, |(_, _, path)| path.clone())
-            .with_text(|(name, _, _)| Cow::Borrowed(*name));
+            .with_text(|(name, _, _)| Cow::Borrowed(name.as_ref()));
         let selection = match &self.sidebar_selection {
             SidebarSelection::Location(path) if items.iter().any(|(_, _, item)| item == path) => {
                 Selection::single(path.clone())
@@ -346,16 +640,54 @@ impl Desktop {
                     .natural_height(true)
                     .show_items(ui, &source, &mut |_, cx| {
                         let (name, icon, path) = &items[cx.at];
-                        ListRow::new(Word::plain(name))
+                        ListRow::new(name.clone().into_owned())
                             .icon(IconSpec::svg(IconId::new(icon)))
                             .tooltip(path.display().to_string())
                     })
             })
             .inner;
-        rows.events.into_iter().find_map(|event| match event {
+        let mut unpin = None;
+        if let Some(request) = rows.menu
+            && items
+                .iter()
+                .any(|(_, icon, path)| *icon == "pin" && *path == request.key)
+        {
+            let _ =
+                Menu::context(Word::plain("Pinned folder"), &rows.response).show(ui, |ui, _| {
+                    if MenuItem::new(Word::plain("Unpin folder"))
+                        .icon(IconSpec::svg(IconId::new("pin")))
+                        .enabled(self.idle())
+                        .show(ui)
+                        .ran
+                    {
+                        unpin = Some(request.key.clone());
+                    }
+                });
+        }
+        let destination = rows.events.into_iter().find_map(|event| match event {
             CollectionEvent::Activate(path) => Some(path),
             _ => None,
-        })
+        });
+        (destination, unpin)
+    }
+
+    fn set_folder_pin(&mut self, path: PathBuf, pinned: bool) {
+        match desktop_recents::set_folder_pin(path, pinned) {
+            Ok(folders) => {
+                self.files.pinned_folders = folders;
+                let message = if pinned {
+                    "Folder pinned"
+                } else {
+                    "Folder unpinned"
+                };
+                self.announcement = Some(message.to_owned());
+            }
+            Err(error) => self.set_status(
+                Tone::Warn,
+                "Could not save pinned folders".to_owned(),
+                vec![error.to_string()],
+            ),
+        }
     }
 
     pub(super) fn file_information(&mut self, ui: &mut Ui) {
@@ -627,6 +959,23 @@ impl Desktop {
         }
 
         if let Some(entry) = entry
+            && entry.directory
+            && !self.files.pinned_folders.contains(&entry.path)
+            && !self
+                .files
+                .file_places
+                .iter()
+                .any(|(_, _, path)| *path == entry.path)
+            && MenuItem::new(Word::plain("Pin folder"))
+                .icon(IconSpec::svg(IconId::new("pin")))
+                .enabled(idle)
+                .show(ui)
+                .ran
+        {
+            action = Some(FileMenuAction::PinFolder(entry.path.clone()));
+        }
+
+        if let Some(entry) = entry
             && !entry.directory
             && entry.stat.is_some()
             && MenuItem::new(Word::plain("Open with default app"))
@@ -738,6 +1087,7 @@ impl Desktop {
                 self.files.file_name_draft = Some((None, String::new()));
             }
             FileMenuAction::Open(index) => self.open_entry(index),
+            FileMenuAction::PinFolder(path) => self.set_folder_pin(path, true),
             FileMenuAction::OpenExternal(path) => {
                 if self.idle() {
                     self.submit(Operation::OpenFile(path), Word::plain("Opening file…"));
@@ -912,25 +1262,64 @@ impl Desktop {
         {
             destination = Some((path.clone(), Some(self.files.directory_position)));
         }
-        if TextField::new(
-            Word::plain("Folder path"),
-            Bind::bound(&mut self.files.directory_address),
-        )
-        .placeholder(Word::plain("Enter a folder path"))
-        .sizing(Sizing::FillWidth)
-        .enabled(idle)
-        .submits()
-        .show(ui)
-        .submitted
-            && !self.files.directory_address.is_empty()
-        {
-            let path = PathBuf::from(&self.files.directory_address);
-            let path = if path.is_absolute() {
-                path
-            } else {
-                current.unwrap_or_else(desktop_files::home).join(path)
-            };
-            destination = Some((path, None));
+        let edit = chrome_icon("pencil", "Edit folder path")
+            .enabled(idle)
+            .show(ui);
+        let focus_address = idle
+            && (ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::L))
+                || edit.clicked());
+        if focus_address && !self.files.editing_directory_address {
+            self.files.directory_address = current
+                .as_deref()
+                .map_or_else(String::new, |path| path.display().to_string());
+            self.files.editing_directory_address = true;
+        }
+        if self.files.editing_directory_address || current.is_none() {
+            let mut field = TextField::new(
+                Word::plain("Folder path"),
+                Bind::bound(&mut self.files.directory_address),
+            )
+            .placeholder(Word::plain("Enter a folder path"))
+            .sizing(Sizing::FillWidth)
+            .enabled(idle)
+            .submits();
+            if focus_address {
+                field = field.request_focus(FocusRequest::Take);
+            }
+            let output = field.show(ui);
+            if output.escaped {
+                self.files.editing_directory_address = false;
+                edit.response.request_focus();
+            } else if output.submitted && !self.files.directory_address.is_empty() {
+                let path = PathBuf::from(&self.files.directory_address);
+                let path = if path.is_absolute() {
+                    path
+                } else {
+                    current.unwrap_or_else(desktop_files::home).join(path)
+                };
+                destination = Some((path, None));
+            }
+        } else if let Some(path) = current {
+            let mut crumbs: Vec<_> = path
+                .ancestors()
+                .filter(|ancestor| ancestor.is_absolute())
+                .map(|ancestor| {
+                    let name = ancestor
+                        .file_name()
+                        .unwrap_or(ancestor.as_os_str())
+                        .to_string_lossy()
+                        .into_owned();
+                    Entry::new(ancestor.to_path_buf(), name)
+                })
+                .collect();
+            crumbs.reverse();
+            if let Some(path) = BreadcrumbBar::new(Word::plain("Folder path"), &crumbs)
+                .enabled(idle)
+                .show(ui)
+                .picked
+            {
+                destination = Some((path, None));
+            }
         }
         if let Some((path, history)) = destination {
             self.read_directory(path, history);

@@ -2243,3 +2243,193 @@ fn video_seek_resumes_after_exhausting_its_packet_budget() {
     };
     assert!(image.to_rgba8()[0] > 150);
 }
+
+#[cfg(all(feature = "desktop", target_os = "linux"))]
+#[path = "../../src/desktop_command.rs"]
+mod desktop_command;
+#[cfg(all(feature = "desktop", target_os = "linux"))]
+#[path = "../../src/desktop_trash.rs"]
+mod desktop_trash;
+
+#[cfg(all(feature = "desktop", target_os = "linux"))]
+#[test]
+fn desktop_trash_gio_round_trip() {
+    const SANDBOX_BINARY: &str = "/assetcraft-trash-tests";
+    let executable = std::env::current_exe().unwrap();
+    if executable == Path::new(SANDBOX_BINARY) {
+        exercise_isolated_gio_trash();
+        println!("Isolated GIO Trash checks completed");
+        return;
+    }
+
+    let sandbox = || {
+        let mut command = Command::new("bwrap");
+        command.args([
+            "--unshare-all",
+            "--die-with-parent",
+            "--clearenv",
+            "--setenv",
+            "PATH",
+            "/usr/bin",
+            "--setenv",
+            "HOME",
+            "/tmp/assetcraft-home",
+            "--setenv",
+            "XDG_DATA_HOME",
+            "/tmp/assetcraft-home/data",
+            "--setenv",
+            "XDG_RUNTIME_DIR",
+            "/run",
+            "--ro-bind",
+            "/usr",
+            "/usr",
+            "--symlink",
+            "usr/bin",
+            "/bin",
+            "--symlink",
+            "usr/lib",
+            "/lib",
+            "--symlink",
+            "usr/lib64",
+            "/lib64",
+            "--ro-bind",
+            "/etc/passwd",
+            "/etc/passwd",
+            "--ro-bind",
+            "/etc/group",
+            "/etc/group",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+            "--tmpfs",
+            "/run",
+        ]);
+        command
+    };
+
+    let probe = sandbox()
+        .args([
+            "/usr/bin/dbus-run-session",
+            "--",
+            "/usr/bin/gio",
+            "info",
+            "trash:///",
+        ])
+        .output();
+    match probe {
+        Ok(probe) if probe.status.success() => {}
+        Ok(probe) => {
+            eprintln!(
+                "Skipping the native GIO test because its isolated backend is unavailable: {}",
+                String::from_utf8_lossy(&probe.stderr)
+            );
+            return;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("Skipping the native GIO test because Bubblewrap is unavailable");
+            return;
+        }
+        Err(error) => panic!("Could not start the GIO test sandbox: {error}"),
+    }
+
+    let output = sandbox()
+        .arg("--ro-bind")
+        .arg(executable)
+        .arg(SANDBOX_BINARY)
+        .args([
+            "/usr/bin/dbus-run-session",
+            "--",
+            SANDBOX_BINARY,
+            "--exact",
+            "desktop_trash_gio_round_trip",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "Isolated GIO Trash test failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("Isolated GIO Trash checks completed")
+    );
+}
+
+#[cfg(all(feature = "desktop", target_os = "linux"))]
+fn exercise_isolated_gio_trash() {
+    let home = Path::new("/tmp/assetcraft-home");
+    assert_eq!(std::env::var_os("HOME").as_deref(), Some(home.as_os_str()));
+    assert_eq!(
+        std::env::var_os("XDG_DATA_HOME").as_deref(),
+        Some(home.join("data").as_os_str())
+    );
+    fs::create_dir(home).unwrap();
+
+    let name = OsString::from_vec(b"fixture with tab\tnewline\nbackslash\\and byte\xff".to_vec());
+    let first_folder = home.join("first");
+    let second_folder = home.join("second");
+    fs::create_dir(&first_folder).unwrap();
+    fs::create_dir(&second_folder).unwrap();
+    let first = first_folder.join(&name);
+    let second = second_folder.join(&name);
+    fs::write(&first, b"first item").unwrap();
+    fs::write(&second, b"second item").unwrap();
+    assert!(!home.join("data/Trash").exists());
+    for path in [&first, &second] {
+        desktop_command::command_output(Command::new("gio").arg("trash").arg(path)).unwrap();
+    }
+
+    let listing = desktop_trash::read().unwrap();
+    assert!(listing.warnings.is_empty());
+    assert_eq!(listing.entries.len(), 2);
+    let item = listing
+        .entries
+        .iter()
+        .find_map(|entry| {
+            entry
+                .restore
+                .as_ref()
+                .filter(|item| item.destination == first)
+        })
+        .unwrap();
+
+    fs::write(&first, b"keep existing").unwrap();
+    assert_eq!(
+        desktop_trash::restore(item).unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read(&first).unwrap(), b"keep existing");
+    assert_eq!(desktop_trash::read().unwrap().entries.len(), 2);
+    fs::remove_file(&first).unwrap();
+    std::os::unix::fs::symlink(first_folder.join("missing"), &first).unwrap();
+    assert_eq!(
+        desktop_trash::restore(item).unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert!(fs::symlink_metadata(&first).unwrap().is_symlink());
+    fs::remove_file(&first).unwrap();
+    fs::remove_dir(&first_folder).unwrap();
+
+    desktop_trash::restore(item).unwrap();
+    assert_eq!(fs::read(&first).unwrap(), b"first item");
+    assert_eq!(
+        desktop_trash::restore(item).unwrap_err().kind(),
+        std::io::ErrorKind::Other
+    );
+    let remaining = desktop_trash::read().unwrap();
+    assert_eq!(remaining.entries.len(), 1);
+    assert_eq!(
+        remaining.entries[0].restore.as_ref().unwrap().destination,
+        second
+    );
+
+    desktop_trash::empty().unwrap();
+    assert!(desktop_trash::read().unwrap().entries.is_empty());
+    assert_eq!(fs::read(first).unwrap(), b"first item");
+    assert!(!second.exists());
+}
