@@ -601,12 +601,12 @@ impl Desktop {
             .show(ui, |ui, _| {
                 Text::new(Word::plain("To view the system Trash in AssetCraft, enable AssetCraft under Privacy & Security > Full Disk Access in System Settings.")).show(ui);
             });
-        if shown.output.picked == Some(0) {
-            if let Err(error) = craft::platform::open::open_external(
+        if shown.output.picked == Some(0)
+            && let Err(error) = craft::platform::open::open_external(
                 "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
-            ) {
-                self.failure(error);
-            }
+            )
+        {
+            self.failure(error);
         }
         if shown.output.closed.is_some() {
             self.files.trash_access_intro_open = false;
