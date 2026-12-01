@@ -65,6 +65,17 @@ pub(super) fn open_file(path: &Path) -> io::Result<()> {
             "Not a regular file",
         ));
     }
+    open_path(path)
+}
+
+pub(super) fn open_folder(path: &Path) -> io::Result<()> {
+    if !fs::metadata(path)?.is_dir() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Not a folder"));
+    }
+    open_path(path)
+}
+
+fn open_path(path: &Path) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         run(std::process::Command::new("gio").arg("open").arg(path))
@@ -230,7 +241,7 @@ impl Edit {
                 Ok(true)
             }
             Self::Trash(source) => {
-                run(std::process::Command::new("gio").arg("trash").arg(source))?;
+                move_to_system_trash(&source)?;
                 Ok(false)
             }
             Self::Extract(archive) => {
@@ -391,7 +402,7 @@ fn archive_stem(path: &Path) -> String {
     name
 }
 
-fn child(folder: &Path, name: &str) -> io::Result<PathBuf> {
+pub(super) fn child(folder: &Path, name: &str) -> io::Result<PathBuf> {
     use std::path::Component;
     let name_path = Path::new(name);
     let mut parts = name_path.components();
@@ -441,6 +452,84 @@ fn rename_entry(_source: &Path, _destination: &Path) -> io::Result<()> {
         io::ErrorKind::Unsupported,
         "Atomic rename is unavailable",
     ))
+}
+
+pub(super) fn publish_library_folder(source: &Path, destination: &Path) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    return rename_entry(source, destination);
+    #[cfg(windows)]
+    {
+        if destination.symlink_metadata().is_ok() {
+            return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+        }
+        // Windows cannot replace an existing destination directory with std::fs::rename.
+        fs::rename(source, destination)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    rename_entry(source, destination)
+}
+
+pub(super) fn move_to_system_trash(path: &Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    return run(std::process::Command::new("gio")
+        .args(["trash", "--"])
+        .arg(path));
+    #[cfg(target_os = "macos")]
+    return run(std::process::Command::new("/usr/bin/osascript")
+        .args([
+            "-l",
+            "JavaScript",
+            "-e",
+            r#"ObjC.import("Foundation");
+function run(args) {
+    const url = $.NSURL.fileURLWithPath(args[0]);
+    if (!$.NSFileManager.defaultManager.trashItemAtURLResultingItemURLError(url, null, null)) {
+        throw Error("Could not move the library to system Trash");
+    }
+}"#,
+        ])
+        .arg(path));
+    #[cfg(windows)]
+    {
+        let path = windows_shell_path(path)?;
+        win_desktop_utils::move_to_recycle_bin(&path).map_err(io::Error::other)?;
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+            Ok(_) => Err(io::Error::other(
+                "Windows did not move the item to the Recycle Bin",
+            )),
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = path;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "System trash is unavailable",
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn windows_shell_path(path: &Path) -> io::Result<PathBuf> {
+    use std::path::{Component, Prefix};
+
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return Ok(path.to_path_buf());
+    };
+    let Prefix::VerbatimDisk(drive) = prefix.kind() else {
+        return Ok(path.to_path_buf());
+    };
+    let mut shell_path = PathBuf::from(format!("{}:\\", char::from(drive)));
+    shell_path.extend(components.filter(|part| matches!(part, Component::Normal(_))));
+    if shell_path.canonicalize()? != path.canonicalize()? {
+        return Err(io::Error::other(
+            "Windows Shell cannot safely address this path",
+        ));
+    }
+    Ok(shell_path)
 }
 
 fn run(command: &mut std::process::Command) -> io::Result<()> {

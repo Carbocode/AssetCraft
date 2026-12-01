@@ -30,6 +30,10 @@ Model companion files use capability-relative opens from `cap-primitives` 4.0.3.
 
 Atomic file renames on Linux and macOS use `rustix` 1.1.6 under Apache-2.0. [Published crate source and licence files](https://docs.rs/crate/rustix/1.1.6/source/)
 
+The Windows Recycle Bin integration uses `win-desktop-utils` 0.5.7 under Apache-2.0. [Published source and licences](https://docs.rs/crate/win-desktop-utils/0.5.7/source/)
+
+Desktop audio output uses CPAL 0.18.2 under Apache-2.0. [Published source and licence](https://docs.rs/crate/cpal/0.18.2/source/)
+
 ## Preview gallery
 
 The images under `docs/screenshots/` use window captures of AssetCraft v0.2.0 on Linux. The four overview images place those captures in original layouts. The captured assets are credited below. The layouts and original demo artwork are covered by the repository's Apache-2.0 licence.

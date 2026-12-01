@@ -62,11 +62,15 @@ impl Transport {
     }
 
     /// Advance the playhead, reporting when the decoder must jump back to the start.
-    pub fn advance(&mut self, ui: &Ui, duration: i64) -> bool {
-        self.advance_at_frames(ui, duration, &[])
+    pub fn advance_audio(&mut self, ui: &Ui, duration: i64) {
+        self.advance(ui, duration, &[], true);
     }
 
     pub fn advance_at_frames(&mut self, ui: &Ui, duration: i64, frames: &[i64]) -> bool {
+        self.advance(ui, duration, frames, false)
+    }
+
+    fn advance(&mut self, ui: &Ui, duration: i64, frames: &[i64], wait_for_audio: bool) -> bool {
         let Some((started, initial)) = self.anchor else {
             return false;
         };
@@ -77,9 +81,11 @@ impl Transport {
         }
         let elapsed = i64::try_from((now - started).as_nanos()).unwrap_or(i64::MAX);
         let time = initial.saturating_add(elapsed);
-        if time >= duration && !self.looping {
+        if time >= duration && (wait_for_audio || !self.looping) {
             self.position = duration;
-            self.pause();
+            if !wait_for_audio {
+                self.pause();
+            }
         } else {
             self.position = time.rem_euclid(duration.max(1));
             let delay = if frames.is_empty() {

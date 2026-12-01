@@ -3,7 +3,10 @@
 mod formats;
 #[doc(hidden)]
 pub mod local_file;
+mod managed;
+mod relink;
 pub use formats::Format;
+pub use relink::{RelinkIssue, RelinkPlan};
 
 use chrono::Utc;
 use craft::atomic::{AtomicFs, RealFs};
@@ -29,7 +32,8 @@ const RASTER_VERSION: u32 = 9;
 const DOCUMENT_VERSION: u32 = 10;
 const VIDEO_VERSION: u32 = 11;
 const MODEL_VERSION: u32 = 12;
-const SCHEMA_VERSION: u32 = 13;
+const EXTENDED_ASSET_VERSION: u32 = 13;
+const SCHEMA_VERSION: u32 = 14;
 const SCHEMA: &str = include_str!("schema.sql");
 const POINT_COMMENTS_SCHEMA: &str = include_str!("schema_7.sql");
 const COMMENT_IDS_SCHEMA: &str = include_str!("schema_8.sql");
@@ -38,6 +42,7 @@ const DOCUMENT_SCHEMA: &str = include_str!("schema_10.sql");
 const VIDEO_SCHEMA: &str = include_str!("schema_11.sql");
 const MODEL_SCHEMA: &str = include_str!("schema_12.sql");
 const EXTENDED_ASSET_SCHEMA: &str = include_str!("schema_13.sql");
+const LIBRARY_KIND_SCHEMA: &str = include_str!("schema_14.sql");
 
 #[derive(Debug)]
 pub enum Error {
@@ -61,6 +66,7 @@ pub enum Error {
     NotARegularFile,
     UnsupportedImage,
     FileChanged,
+    Relink(String),
 }
 
 impl fmt::Display for Error {
@@ -92,6 +98,7 @@ impl fmt::Display for Error {
             Self::NotARegularFile => out.write_str("Choose a regular file"),
             Self::UnsupportedImage => out.write_str("Expected a recognized creative asset"),
             Self::FileChanged => out.write_str("The original changed while it was being read"),
+            Self::Relink(message) => out.write_str(message),
         }
     }
 }
@@ -118,9 +125,28 @@ impl From<sqlx::Error> for Error {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "desktop", derive(serde::Deserialize, serde::Serialize))]
+#[cfg_attr(feature = "desktop", serde(rename_all = "lowercase"))]
+pub enum LibraryKind {
+    #[default]
+    Linked,
+    Managed,
+}
+
+impl LibraryKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Linked => "linked",
+            Self::Managed => "managed",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Library {
     pub id: Uuid,
+    pub kind: LibraryKind,
     pub name: String,
     pub created_at_unix_ms: i64,
     pub appearance: Appearance,
@@ -225,9 +251,17 @@ pub enum Added {
     Rejected { path: PathBuf, error: Error },
 }
 
+#[derive(Debug, Default)]
+pub struct EmptyTrash {
+    pub removed: u64,
+    pub failures: Vec<(PathBuf, Error)>,
+}
+
 pub struct Catalog {
+    path: PathBuf,
     db: SqliteConnection,
     library: Library,
+    managed_root: Option<PathBuf>,
 }
 
 impl Catalog {
@@ -240,18 +274,31 @@ impl Catalog {
         name: &str,
         appearance: &Appearance,
     ) -> Result<Self, Error> {
+        Self::create_with_kind(path, name, appearance, LibraryKind::Linked).await
+    }
+
+    pub async fn create_with_kind(
+        path: &Path,
+        name: &str,
+        appearance: &Appearance,
+        kind: LibraryKind,
+    ) -> Result<Self, Error> {
         let name = name.trim();
         if name.is_empty() {
             return Err(Error::EmptyName);
         }
         let path = database_path(path)?;
         ensure_catalog_destination_unused(&path)?;
+        if kind == LibraryKind::Managed {
+            managed::package_root(&path)?;
+        }
         // Initialize privately so a failed SQL operation leaves no destination behind.
         let mut db =
             SqliteConnection::connect_with(&catalog_options().filename(":memory:").in_memory(true))
                 .await?;
         let library = Library {
             id: Uuid::new_v4(),
+            kind,
             name: name.to_owned(),
             created_at_unix_ms: Utc::now().timestamp_millis(),
             appearance: appearance.clone(),
@@ -276,12 +323,19 @@ impl Catalog {
         sqlx::raw_sql(MODEL_SCHEMA)
             .execute(&mut *transaction)
             .await?;
-        sqlx::query("INSERT INTO library (singleton, id, name, created_at_unix_ms, icon, color) VALUES (1, ?, ?, ?, ?, ?)")
+        sqlx::raw_sql(EXTENDED_ASSET_SCHEMA)
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::raw_sql(LIBRARY_KIND_SCHEMA)
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query("INSERT INTO library (singleton, id, name, created_at_unix_ms, icon, color, kind) VALUES (1, ?, ?, ?, ?, ?, ?)")
             .bind(library.id.as_bytes().as_slice())
             .bind(&library.name)
             .bind(library.created_at_unix_ms)
             .bind(&appearance.icon)
             .bind(appearance.color.as_deref())
+            .bind(kind.as_str())
             .execute(&mut *transaction)
             .await?;
         transaction.commit().await?;
@@ -289,6 +343,60 @@ impl Catalog {
         db.close().await?;
         publish_catalog(&path, &bytes)?;
         Self::open(&path).await
+    }
+
+    async fn read_library(db: &mut SqliteConnection) -> Result<Library, Error> {
+        let row = sqlx::query(
+            "SELECT id, name, created_at_unix_ms, icon, color, kind FROM library WHERE singleton = 1",
+        )
+        .fetch_optional(db)
+        .await?
+        .ok_or(Error::InvalidRecord("library"))?;
+        Ok(Library {
+            id: read_id(&row)?,
+            kind: match row.try_get::<&str, _>("kind")? {
+                "linked" => LibraryKind::Linked,
+                "managed" => LibraryKind::Managed,
+                _ => return Err(Error::InvalidRecord("library kind")),
+            },
+            name: row.try_get("name")?,
+            created_at_unix_ms: row.try_get("created_at_unix_ms")?,
+            appearance: Appearance {
+                icon: row.try_get("icon")?,
+                color: row.try_get("color")?,
+            },
+        })
+    }
+
+    /// Identify a catalog before moving it to trash without opening it for migration.
+    pub async fn validate_for_trash(path: &Path) -> Result<(), Error> {
+        let path = database_path(path)?;
+        check_header(&path)?;
+        let result = async {
+            let mut db =
+                SqliteConnection::connect_with(&catalog_options().filename(&path).read_only(true))
+                    .await?;
+            let row: Option<Vec<u8>> =
+                sqlx::query_scalar("SELECT id FROM library WHERE singleton = 1")
+                    .fetch_optional(&mut db)
+                    .await?;
+            Uuid::from_slice(row.as_deref().ok_or(Error::InvalidRecord("library"))?)
+                .map_err(|_| Error::InvalidRecord("library"))?;
+            db.close().await?;
+            Ok::<(), Error>(())
+        }
+        .await;
+        match result {
+            // SQLITE_READONLY_ROLLBACK: a hot journal needs a writable connection.
+            Err(Error::Database(sqlx::Error::Database(error)))
+                if error.code().as_deref() == Some("776") =>
+            {
+                Err(io::Error::other(
+                    "This catalog needs SQLite recovery. Open the library, then try moving it to the trash again.",
+                ).into())
+            }
+            result => result,
+        }
     }
 
     pub async fn open(path: &Path) -> Result<Self, Error> {
@@ -309,21 +417,6 @@ impl Catalog {
         if journal != "delete" {
             return Err(Error::UnexpectedJournal(journal));
         }
-        let row = sqlx::query(
-            "SELECT id, name, created_at_unix_ms, icon, color FROM library WHERE singleton = 1",
-        )
-        .fetch_optional(&mut db)
-        .await?
-        .ok_or(Error::InvalidRecord("library"))?;
-        let library = Library {
-            id: read_id(&row)?,
-            name: row.try_get("name")?,
-            created_at_unix_ms: row.try_get("created_at_unix_ms")?,
-            appearance: Appearance {
-                icon: row.try_get("icon")?,
-                color: row.try_get("color")?,
-            },
-        };
         if schema < SCHEMA_VERSION {
             // Rebuilding the parent table must not fire the asset deletion cascades.
             sqlx::query("PRAGMA foreign_keys = OFF")
@@ -372,17 +465,32 @@ impl Catalog {
                     .execute(&mut *transaction)
                     .await?;
             }
-            if current < SCHEMA_VERSION {
+            if current < EXTENDED_ASSET_VERSION {
                 sqlx::raw_sql(EXTENDED_ASSET_SCHEMA)
                     .execute(&mut *transaction)
                     .await?;
             }
+            if current < SCHEMA_VERSION {
+                sqlx::raw_sql(LIBRARY_KIND_SCHEMA)
+                    .execute(&mut *transaction)
+                    .await?;
+            }
+            Self::read_library(&mut transaction).await?;
             transaction.commit().await?;
             sqlx::query("PRAGMA foreign_keys = ON")
                 .execute(&mut db)
                 .await?;
         }
-        Ok(Self { db, library })
+        let library = Self::read_library(&mut db).await?;
+        let managed_root = (library.kind == LibraryKind::Managed)
+            .then(|| managed::package_root(&path))
+            .transpose()?;
+        Ok(Self {
+            path,
+            db,
+            library,
+            managed_root,
+        })
     }
 
     pub fn library(&self) -> &Library {
@@ -512,7 +620,7 @@ impl Catalog {
         category: Option<Uuid>,
     ) -> Result<Vec<Added>, Error> {
         enum Candidate {
-            Existing(Asset),
+            Existing(PathBuf),
             New(Asset),
             Rejected { path: PathBuf, error: Error },
         }
@@ -529,11 +637,19 @@ impl Catalog {
                     continue;
                 }
             };
-            if let Some(asset) = find_path(&mut self.db, &resolved).await? {
-                candidates.push(Candidate::Existing(asset));
-                continue;
+            if let Some(path) = stored_path(&resolved, self.managed_root.as_deref()) {
+                let exists: bool =
+                    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM asset WHERE path = ?)")
+                        .bind(path)
+                        .fetch_one(&mut self.db)
+                        .await?;
+                if exists {
+                    candidates.push(Candidate::Existing(resolved));
+                    continue;
+                }
             }
-            candidates.push(match inspect_file(resolved) {
+            let inspected = inspect_file(resolved);
+            candidates.push(match inspected {
                 Ok(asset) => Candidate::New(asset),
                 Err(error) => Candidate::Rejected {
                     path: path.clone(),
@@ -543,17 +659,58 @@ impl Catalog {
         }
 
         let mut transaction = self.db.begin_with("BEGIN IMMEDIATE").await?;
-        let mut outcomes = Vec::with_capacity(candidates.len());
-        for candidate in candidates {
-            outcomes.push(match candidate {
-                Candidate::Existing(asset) => Added::Existing(asset),
-                Candidate::Rejected { path, error } => Added::Rejected { path, error },
-                Candidate::New(asset) => {
-                    let inserted = sqlx::query(
+        managed::ensure_kind(&mut transaction, self.library.kind).await?;
+        let mut published = Vec::new();
+        let result = async {
+            let mut outcomes = Vec::with_capacity(candidates.len());
+            for candidate in candidates {
+                outcomes.push(match candidate {
+                    Candidate::Existing(path) => {
+                        match find_path(&mut transaction, &path, self.managed_root.as_deref())
+                            .await?
+                        {
+                            Some(current) => Added::Existing(current),
+                            None => Added::Rejected {
+                                path,
+                                error: io::Error::other(
+                                    "The catalog entry changed during import. Try again",
+                                )
+                                .into(),
+                            },
+                        }
+                    }
+                    Candidate::Rejected { path, error } => Added::Rejected { path, error },
+                    Candidate::New(mut asset) => {
+                        if let Some(current) =
+                            find_path(&mut transaction, &asset.path, self.managed_root.as_deref())
+                                .await?
+                        {
+                            outcomes.push(Added::Existing(current));
+                            continue;
+                        }
+                        if let Some(root) = &self.managed_root {
+                            match managed::copy_original(root, &asset) {
+                                Ok(path) => {
+                                    published.push((asset.id, path.clone()));
+                                    asset.path = path;
+                                }
+                                Err(error) => {
+                                    outcomes.push(Added::Rejected {
+                                        path: asset.path,
+                                        error,
+                                    });
+                                    continue;
+                                }
+                            }
+                        }
+                        let inserted = sqlx::query(
                         "INSERT INTO asset VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(path) DO NOTHING",
                     )
                     .bind(asset.id.as_bytes().as_slice())
-                    .bind(local_file::encode_path(&asset.path))
+                    .bind(
+                        stored_path(&asset.path, self.managed_root.as_deref())
+                            .ok_or(Error::InvalidRecord("asset path"))?,
+                    )
                     .bind(&asset.display_name)
                     .bind(asset.format.as_str())
                     .bind(asset.sha256_at_import.as_slice())
@@ -561,32 +718,65 @@ impl Catalog {
                     .execute(&mut *transaction)
                     .await?
                     .rows_affected();
-                    if inserted == 1 {
-                        Added::Imported(asset)
-                    } else {
-                        let existing = find_path(&mut transaction, &asset.path)
+                        if inserted == 1 {
+                            Added::Imported(asset)
+                        } else {
+                            let existing = find_path(
+                                &mut transaction,
+                                &asset.path,
+                                self.managed_root.as_deref(),
+                            )
                             .await?
                             .ok_or(Error::InvalidRecord("conflicting asset"))?;
-                        Added::Existing(existing)
+                            Added::Existing(existing)
+                        }
                     }
-                }
-            });
-        }
-        if let Some(category) = category {
-            for outcome in &outcomes {
-                let asset = match outcome {
-                    Added::Imported(asset) | Added::Existing(asset) => asset,
-                    Added::Rejected { .. } => continue,
-                };
-                sqlx::query("INSERT INTO folder_asset VALUES (?, ?) ON CONFLICT DO NOTHING")
-                    .bind(category.as_bytes().as_slice())
-                    .bind(asset.id.as_bytes().as_slice())
-                    .execute(&mut *transaction)
-                    .await?;
+                });
             }
+            if let Some(category) = category {
+                for outcome in &outcomes {
+                    let asset = match outcome {
+                        Added::Imported(asset) | Added::Existing(asset) => asset,
+                        Added::Rejected { .. } => continue,
+                    };
+                    sqlx::query("INSERT INTO folder_asset VALUES (?, ?) ON CONFLICT DO NOTHING")
+                        .bind(category.as_bytes().as_slice())
+                        .bind(asset.id.as_bytes().as_slice())
+                        .execute(&mut *transaction)
+                        .await?;
+                }
+            }
+            Ok::<_, Error>(outcomes)
         }
-        transaction.commit().await?;
-        Ok(outcomes)
+        .await;
+        let result = match result {
+            Ok(outcomes) => transaction
+                .commit()
+                .await
+                .map(|()| outcomes)
+                .map_err(Error::from),
+            Err(error) => {
+                transaction.rollback().await?;
+                Err(error)
+            }
+        };
+        if result.is_err() && !published.is_empty() {
+            // A failed commit can have an ambiguous outcome. Check under the write lock
+            // before removing anything that this import published.
+            let mut snapshot = self.db.begin_with("BEGIN IMMEDIATE").await?;
+            for (id, path) in published {
+                let exists: bool =
+                    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM asset WHERE id = ?)")
+                        .bind(id.as_bytes().as_slice())
+                        .fetch_one(&mut *snapshot)
+                        .await?;
+                if !exists {
+                    managed::remove_uncommitted_original(&path)?;
+                }
+            }
+            snapshot.commit().await?;
+        }
+        result
     }
 
     pub async fn categories(&mut self) -> Result<Vec<Category>, Error> {
@@ -692,15 +882,86 @@ impl Catalog {
     }
 
     pub async fn set_trashed(&mut self, id: Uuid, value: bool) -> Result<(), Error> {
+        let mut transaction = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        managed::ensure_kind(&mut transaction, self.library.kind).await?;
+        if !value && let Some(root) = &self.managed_root {
+            let path: Option<Vec<u8>> = sqlx::query_scalar("SELECT path FROM asset WHERE id = ?")
+                .bind(id.as_bytes().as_slice())
+                .fetch_optional(&mut *transaction)
+                .await?;
+            if let Some(path) = path {
+                // A missing managed file may already be in the system trash even if
+                // the database commit failed. Preserve the trashed row for purge retry.
+                let path = managed::resolve_path(root, id, &path)?;
+                match path.symlink_metadata() {
+                    Ok(metadata) if metadata.is_file() && path.canonicalize()? == path => {}
+                    Ok(_) => return Err(Error::InvalidRecord("managed original location")),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        return Err(io::Error::other(
+                            "The managed original is missing and cannot be restored",
+                        )
+                        .into());
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
         sqlx::query(
             "INSERT INTO asset_state (asset_id, trashed) VALUES (?, ?)
                      ON CONFLICT(asset_id) DO UPDATE SET trashed = excluded.trashed",
         )
         .bind(id.as_bytes().as_slice())
         .bind(value)
-        .execute(&mut self.db)
+        .execute(&mut *transaction)
         .await?;
+        transaction.commit().await?;
         Ok(())
+    }
+
+    /// Purge all trashed entries. Managed files must first be accepted by the system trash.
+    /// Missing managed files can be purged on retry if they were moved before a failed commit.
+    pub async fn empty_trash(
+        &mut self,
+        mut system_trash: impl FnMut(&Path) -> io::Result<()>,
+    ) -> Result<EmptyTrash, Error> {
+        let mut transaction = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        managed::ensure_kind(&mut transaction, self.library.kind).await?;
+        let mut outcome = EmptyTrash::default();
+
+        if let Some(root) = &self.managed_root {
+            let rows = sqlx::query(
+                "SELECT asset.* FROM asset JOIN asset_state ON asset.id = asset_state.asset_id
+                 WHERE trashed = 1 ORDER BY asset.path",
+            )
+            .fetch_all(&mut *transaction)
+            .await?;
+            // Validate every record before making filesystem changes.
+            let assets = rows
+                .iter()
+                .map(|row| read_asset(row, Some(root)))
+                .collect::<Result<Vec<_>, _>>()?;
+            for asset in assets {
+                if let Err(error) = managed::trash_original(root, &asset.path, &mut system_trash) {
+                    outcome.failures.push((asset.path, error));
+                    continue;
+                }
+                outcome.removed += sqlx::query("DELETE FROM asset WHERE id = ?")
+                    .bind(asset.id.as_bytes().as_slice())
+                    .execute(&mut *transaction)
+                    .await?
+                    .rows_affected();
+            }
+        } else {
+            outcome.removed = sqlx::query(
+                "DELETE FROM asset WHERE id IN (SELECT asset_id FROM asset_state WHERE trashed = 1)",
+            )
+            .execute(&mut *transaction)
+            .await?
+            .rows_affected();
+        }
+
+        transaction.commit().await?;
+        Ok(outcome)
     }
 
     pub async fn find(&mut self, needle: &str) -> Result<Vec<Asset>, Error> {
@@ -727,7 +988,19 @@ impl Catalog {
         tag: Option<&str>,
         include_subcategories: bool,
     ) -> Result<Vec<(Asset, AssetState)>, Error> {
-        Self::read_filtered(&mut self.db, view, needle, tag, include_subcategories).await
+        let mut snapshot = self.db.begin().await?;
+        managed::ensure_kind(&mut snapshot, self.library.kind).await?;
+        let rows = Self::read_filtered(
+            &mut snapshot,
+            self.managed_root.as_deref(),
+            view,
+            needle,
+            tag,
+            include_subcategories,
+        )
+        .await?;
+        snapshot.commit().await?;
+        Ok(rows)
     }
 
     /// Read search results, categories and their memberships from one catalog snapshot.
@@ -739,8 +1012,16 @@ impl Catalog {
         include_subcategories: bool,
     ) -> Result<(Vec<(Asset, AssetState)>, Vec<Category>, Organization), Error> {
         let mut snapshot = self.db.begin().await?;
-        let rows =
-            Self::read_filtered(&mut snapshot, view, needle, tag, include_subcategories).await?;
+        managed::ensure_kind(&mut snapshot, self.library.kind).await?;
+        let rows = Self::read_filtered(
+            &mut snapshot,
+            self.managed_root.as_deref(),
+            view,
+            needle,
+            tag,
+            include_subcategories,
+        )
+        .await?;
         let categories = Self::read_categories(&mut snapshot).await?;
         let organization = Self::read_organization(&mut snapshot).await?;
         snapshot.commit().await?;
@@ -749,6 +1030,7 @@ impl Catalog {
 
     async fn read_filtered(
         db: &mut SqliteConnection,
+        managed_root: Option<&Path>,
         view: AssetView,
         needle: &str,
         tag: Option<&str>,
@@ -813,7 +1095,7 @@ impl Catalog {
         rows.iter()
             .map(|row| {
                 Ok((
-                    read_asset(row)?,
+                    read_asset(row, managed_root)?,
                     AssetState {
                         favorite: row.try_get("favorite")?,
                         trashed: row.try_get("trashed")?,
@@ -1076,7 +1358,7 @@ fn publish_catalog(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 fn check_header(path: &Path) -> Result<(), Error> {
-    let mut file = local_file::open_read(path)?;
+    let mut file = local_file::open_catalog_header(path)?;
     if !file.metadata()?.is_file() {
         return Err(Error::NotARegularFile);
     }
@@ -1189,18 +1471,7 @@ fn inspect_file(path: PathBuf) -> Result<Asset, Error> {
     if original.limit() != 0 {
         return Err(Error::FileChanged);
     }
-    let after = fs::metadata(&path)?;
-    if !after.is_file() || before.len() != after.len() || before.modified()? != after.modified()? {
-        return Err(Error::FileChanged);
-    }
-    #[cfg(unix)]
-    if before.dev() != after.dev()
-        || before.ino() != after.ino()
-        || before.ctime() != after.ctime()
-        || before.ctime_nsec() != after.ctime_nsec()
-    {
-        return Err(Error::FileChanged);
-    }
+    ensure_same_file(&path, &before)?;
     let display_name = path
         .file_name()
         .ok_or(Error::NotARegularFile)?
@@ -1216,16 +1487,54 @@ fn inspect_file(path: PathBuf) -> Result<Asset, Error> {
     })
 }
 
-async fn find_path(db: &mut SqliteConnection, path: &Path) -> Result<Option<Asset>, Error> {
+fn ensure_same_file(path: &Path, before: &fs::Metadata) -> Result<(), Error> {
+    let after = fs::metadata(path)?;
+    if !after.is_file() || before.len() != after.len() || before.modified()? != after.modified()? {
+        return Err(Error::FileChanged);
+    }
+    #[cfg(unix)]
+    if before.dev() != after.dev()
+        || before.ino() != after.ino()
+        || before.ctime() != after.ctime()
+        || before.ctime_nsec() != after.ctime_nsec()
+    {
+        return Err(Error::FileChanged);
+    }
+    Ok(())
+}
+
+fn stored_path(path: &Path, managed_root: Option<&Path>) -> Option<Vec<u8>> {
+    match managed_root {
+        Some(root) => {
+            let relative = path.strip_prefix(root).ok()?;
+            Some(
+                relative
+                    .to_str()?
+                    .replace(std::path::MAIN_SEPARATOR, "/")
+                    .into_bytes(),
+            )
+        }
+        None => Some(local_file::encode_path(path)),
+    }
+}
+
+async fn find_path(
+    db: &mut SqliteConnection,
+    path: &Path,
+    managed_root: Option<&Path>,
+) -> Result<Option<Asset>, Error> {
+    let Some(stored) = stored_path(path, managed_root) else {
+        return Ok(None);
+    };
     sqlx::query(
         "SELECT id, path, display_name, format, sha256_at_import, imported_at_unix_ms
          FROM asset WHERE path = ?",
     )
-    .bind(local_file::encode_path(path))
+    .bind(stored)
     .fetch_optional(db)
     .await?
     .as_ref()
-    .map(read_asset)
+    .map(|row| read_asset(row, managed_root))
     .transpose()
 }
 
@@ -1233,12 +1542,16 @@ fn read_id(row: &sqlx::sqlite::SqliteRow) -> Result<Uuid, Error> {
     Uuid::from_slice(row.try_get::<&[u8], _>("id")?).map_err(|_| Error::InvalidRecord("id"))
 }
 
-fn read_asset(row: &sqlx::sqlite::SqliteRow) -> Result<Asset, Error> {
+fn read_asset(row: &sqlx::sqlite::SqliteRow, managed_root: Option<&Path>) -> Result<Asset, Error> {
     let format = Format::from_id(row.try_get("format")?).ok_or(Error::InvalidRecord("format"))?;
     let bytes: Vec<u8> = row.try_get("path")?;
-    let path = local_file::decode_path(bytes).ok_or(Error::InvalidRecord("path"))?;
+    let id = read_id(row)?;
+    let path = match managed_root {
+        Some(root) => managed::resolve_path(root, id, &bytes)?,
+        None => local_file::decode_path(bytes).ok_or(Error::InvalidRecord("path"))?,
+    };
     Ok(Asset {
-        id: read_id(row)?,
+        id,
         path,
         display_name: row.try_get("display_name")?,
         format,
