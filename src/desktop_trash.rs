@@ -1,18 +1,12 @@
 use std::io;
 
 #[cfg(target_os = "linux")]
-use std::{os::unix::ffi::OsStringExt, path::PathBuf, process::Command};
-
+#[path = "desktop_trash_linux.rs"]
+mod linux;
 #[cfg(target_os = "windows")]
 pub(super) use super::desktop_trash_windows::{RestoreItem, restore};
-
 #[cfg(target_os = "linux")]
-#[derive(Clone, Debug)]
-pub(super) struct RestoreItem {
-    uri: String,
-    pub(super) destination: PathBuf,
-    identity: GioIdentity,
-}
+pub(super) use linux::{RestoreItem, restore};
 
 #[derive(Default)]
 pub(super) struct TrashListing {
@@ -42,191 +36,7 @@ fn output(command: &mut std::process::Command) -> io::Result<String> {
 
 #[cfg(target_os = "linux")]
 fn read_platform() -> io::Result<TrashListing> {
-    let rows =
-        super::desktop_command::command_output(Command::new("gio").env("LC_ALL", "C").args([
-            "list",
-            "-h",
-            "-u",
-            "-a",
-            RESTORE_ATTRIBUTES,
-            "trash:///",
-        ]))?;
-    let entries = rows
-        .split(|&byte| byte == b'\n')
-        .filter(|row| !row.is_empty())
-        .map(linux_trash_entry)
-        .collect::<io::Result<_>>()?;
-    Ok(TrashListing {
-        entries,
-        warnings: Vec::new(),
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn linux_trash_entry(row: &[u8]) -> io::Result<TrashEntry> {
-    let mut fields = row.splitn(4, |&byte| byte == b'\t');
-    let uri = std::str::from_utf8(fields.next().unwrap_or_default()).map_err(io::Error::other)?;
-    let fallback = trash_uri_name(uri)?;
-    let attributes = fields.nth(2).unwrap_or_default();
-    // GIO lists the id and time attributes before the Trash attributes. The
-    // original path is last and may contain spaces or attribute-like text.
-    let path_key = b"trash::orig-path=";
-    let (identity, original) = if let Some(path) = attributes.strip_prefix(path_key) {
-        (&[][..], path)
-    } else if let Some(index) = attributes
-        .windows(path_key.len() + 1)
-        .position(|part| part[0] == b' ' && &part[1..] == path_key)
-    {
-        (
-            &attributes[..index],
-            &attributes[index + path_key.len() + 1..],
-        )
-    } else {
-        return Ok(TrashEntry {
-            name: fallback,
-            restore: None,
-        });
-    };
-    let destination = gio_original_path(original);
-    let name = destination
-        .as_deref()
-        .and_then(std::path::Path::file_name)
-        .map_or(fallback, |name| name.to_string_lossy().into_owned());
-    let identity =
-        GioIdentity::from_attributes(identity.split(|&byte| byte == b' ').filter_map(|field| {
-            let at = field.iter().position(|&byte| byte == b'=')?;
-            Some((&field[..at], &field[at + 1..]))
-        }));
-    let restore = destination
-        .zip(identity)
-        .map(|(destination, identity)| RestoreItem {
-            uri: uri.to_owned(),
-            destination,
-            identity,
-        });
-    Ok(TrashEntry { name, restore })
-}
-
-#[cfg(target_os = "linux")]
-const RESTORE_ATTRIBUTES: &str =
-    "id::file,time::created,time::created-usec,time::created-nsec,trash::orig-path";
-
-#[cfg(target_os = "linux")]
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct GioIdentity {
-    file: Vec<u8>,
-    created: Option<Vec<u8>>,
-    created_usec: Option<Vec<u8>>,
-    created_nsec: Option<Vec<u8>>,
-}
-
-#[cfg(target_os = "linux")]
-impl GioIdentity {
-    fn from_attributes<'a>(attributes: impl Iterator<Item = (&'a [u8], &'a [u8])>) -> Option<Self> {
-        let (mut file, mut created, mut created_usec, mut created_nsec) = (None, None, None, None);
-        for (key, value) in attributes {
-            match key {
-                b"id::file" if !value.is_empty() => file = Some(value.to_vec()),
-                b"time::created" => created = Some(value.to_vec()),
-                b"time::created-usec" => created_usec = Some(value.to_vec()),
-                b"time::created-nsec" => created_nsec = Some(value.to_vec()),
-                _ => {}
-            }
-        }
-        Some(Self {
-            file: file?,
-            created,
-            created_usec,
-            created_nsec,
-        })
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn gio_original_path(raw: &[u8]) -> Option<PathBuf> {
-    let mut bytes = raw.iter().copied();
-    let mut decoded = Vec::with_capacity(raw.len());
-    while let Some(byte) = bytes.next() {
-        let value = if byte == b'\\' {
-            if bytes.next()? != b'x' {
-                return None;
-            }
-            let digit = |byte: u8| char::from(byte).to_digit(16).map(|digit| digit as u8);
-            bytes.next().and_then(digit)? * 16 + bytes.next().and_then(digit)?
-        } else {
-            byte
-        };
-        if value == 0 {
-            return None;
-        }
-        decoded.push(value);
-    }
-    let path = PathBuf::from(std::ffi::OsString::from_vec(decoded));
-    path.is_absolute().then_some(path)
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn restore(item: &RestoreItem) -> io::Result<()> {
-    let info =
-        super::desktop_command::command_output(Command::new("gio").env("LC_ALL", "C").args([
-            "info",
-            "-a",
-            RESTORE_ATTRIBUTES,
-            &item.uri,
-        ]))?;
-    let current = info
-        .split(|&byte| byte == b'\n')
-        .find_map(|line| line.strip_prefix(b"  trash::orig-path: "))
-        .and_then(gio_original_path);
-    let identity =
-        GioIdentity::from_attributes(info.split(|&byte| byte == b'\n').filter_map(|line| {
-            let line = line.strip_prefix(b"  ")?;
-            let at = line.windows(2).position(|part| part == b": ")?;
-            Some((&line[..at], &line[at + 2..]))
-        }));
-    if current.as_ref() != Some(&item.destination) || identity.as_ref() != Some(&item.identity) {
-        return Err(io::Error::other(
-            "The Trash item or its original location changed. Refresh the system Trash and try again.",
-        ));
-    }
-    match std::fs::symlink_metadata(&item.destination) {
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "The original location already contains an item with that name",
-            ));
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    super::desktop_command::command_output(Command::new("gio").args([
-        "trash",
-        "--restore",
-        &item.uri,
-    ]))?;
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn trash_uri_name(uri: &str) -> io::Result<String> {
-    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Invalid Trash item URI");
-    let name = uri
-        .strip_prefix("trash:///")
-        .filter(|name| !name.is_empty())
-        .ok_or_else(invalid)?;
-    let mut bytes = name.bytes();
-    let mut decoded = Vec::with_capacity(name.len());
-    while let Some(byte) = bytes.next() {
-        if byte == b'%' {
-            let digit = |byte: u8| char::from(byte).to_digit(16).map(|digit| digit as u8);
-            let high = bytes.next().and_then(digit).ok_or_else(invalid)?;
-            let low = bytes.next().and_then(digit).ok_or_else(invalid)?;
-            decoded.push(high * 16 + low);
-        } else {
-            decoded.push(byte);
-        }
-    }
-    Ok(String::from_utf8_lossy(&decoded).into_owned())
+    linux::read()
 }
 
 #[cfg(target_os = "macos")]
@@ -317,33 +127,10 @@ fn read_platform() -> io::Result<TrashListing> {
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::{empty_directory, list_directory, open_owned_trash};
-    #[cfg(target_os = "linux")]
-    use super::{linux_trash_entry, trash_uri_name};
     use std::{
         fs,
         os::unix::fs::{MetadataExt, symlink},
     };
-
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn trash_uris_keep_spaces_percent_signs_and_line_breaks_in_names() {
-        assert_eq!(trash_uri_name("trash:///a%20b%25%0Ac").unwrap(), "a b%\nc");
-        assert!(trash_uri_name("trash:///broken%2").is_err());
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn gio_listing_preserves_escaped_destination_bytes_and_requires_an_absolute_path() {
-        use std::os::unix::ffi::OsStrExt;
-        let row = b"trash:///report%0A%FF\t0\t(regular)\tid::file=l1:2 trash::orig-path=/tmp/report\\x0a\\xff";
-        let item = linux_trash_entry(row).unwrap().restore.unwrap();
-        assert_eq!(
-            item.destination.as_os_str().as_bytes(),
-            b"/tmp/report\n\xff"
-        );
-        let row = b"trash:///report\t0\t(regular)\ttrash::orig-path=relative";
-        assert!(linux_trash_entry(row).unwrap().restore.is_none());
-    }
 
     #[test]
     fn emptying_removes_nested_items_and_preserves_symlink_targets() {
@@ -420,9 +207,21 @@ fn empty_platform() -> io::Result<()> {
     }
 }
 
-#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn open_owned_trash(path: &std::path::Path, uid: u32) -> io::Result<rustix::fd::OwnedFd> {
-    use rustix::fs::{Mode, OFlags, fstat, open, openat};
+    let directory = open_trash_directory(path)?;
+    if rustix::fs::fstat(&directory)?.st_uid != uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Trash folder belongs to a different user",
+        ));
+    }
+    Ok(directory)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn open_trash_directory(path: &std::path::Path) -> io::Result<rustix::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags, open, openat};
     use std::path::Component;
 
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -442,12 +241,6 @@ fn open_owned_trash(path: &std::path::Path, uid: u32) -> io::Result<rustix::fd::
             ));
         };
         directory = openat(&directory, name, flags, Mode::empty())?;
-    }
-    if fstat(&directory)?.st_uid != uid {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Trash folder belongs to a different user",
-        ));
     }
     Ok(directory)
 }

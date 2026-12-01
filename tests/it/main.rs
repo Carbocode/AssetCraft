@@ -2306,6 +2306,8 @@ fn desktop_trash_gio_round_trip() {
             "/tmp",
             "--tmpfs",
             "/run",
+            "--tmpfs",
+            "/assetcraft-volume",
         ]);
         command
     };
@@ -2451,4 +2453,25 @@ fn exercise_isolated_gio_trash() {
     assert!(desktop_trash::read().unwrap().entries.is_empty());
     assert_eq!(fs::read(restored).unwrap(), b"first item");
     assert!(!second.exists());
+
+    let uid = fs::metadata(home).unwrap();
+    use std::os::unix::fs::MetadataExt;
+    let volume = Path::new("/assetcraft-volume");
+    let root = volume.join(format!(".Trash-{}", uid.uid()));
+    fs::create_dir_all(root.join("files")).unwrap();
+    fs::create_dir(root.join("info")).unwrap();
+    fs::write(root.join("files/stored"), b"volume fixture").unwrap();
+    fs::write(
+        root.join("info/stored.trashinfo"),
+        b"[Trash Info]\nPath=folder/restored%20item\nDeletionDate=2026-01-01T00:00:00\n",
+    )
+    .unwrap();
+    let listing = desktop_trash::read().unwrap();
+    let item = listing.entries[0].restore.as_ref().unwrap();
+    let destination = volume.join("folder/restored item");
+    assert_eq!(item.destination, destination);
+    desktop_trash::restore(item).unwrap();
+    assert_eq!(fs::read(destination).unwrap(), b"volume fixture");
+    assert!(!root.join("info/stored.trashinfo").exists());
+    assert!(desktop_trash::read().unwrap().entries.is_empty());
 }
