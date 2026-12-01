@@ -584,6 +584,86 @@ fn emptying_managed_trash_moves_only_managed_files_and_keeps_failures_for_retry(
 }
 
 #[test]
+fn conversion_replaces_its_interrupted_copy_after_the_original_changes() {
+    let fixture = Fixture::new();
+    fixture.write("logo.png", PNG);
+    let source = fixture.0.join("logo.png");
+    let package = fixture.0.join("Design.assetcraft");
+    fs::create_dir(&package).unwrap();
+
+    block_on(async {
+        let mut catalog = Catalog::create(&package.join(CATALOG), "Design")
+            .await
+            .unwrap();
+        catalog.add(std::slice::from_ref(&source)).await.unwrap();
+        let asset = catalog.find("").await.unwrap().remove(0);
+        let id = asset.id.simple().to_string();
+        let shard = package.join("originals").join(&id[..2]);
+        fs::create_dir_all(&shard).unwrap();
+        let copy = shard.join(format!("{id}.png"));
+        let marker = copy.with_extension("png.conversion-sha256");
+        // On interruption the verified copy and its ownership record survive, but the
+        // SQLite transaction rolls back. Recreate that on-disk state.
+        fs::write(&copy, PNG).unwrap();
+        fs::write(&marker, asset.sha256_at_import).unwrap();
+        let mut edited = PNG.to_vec();
+        edited.extend_from_slice(b"edited");
+        fs::write(&source, &edited).unwrap();
+
+        catalog.convert_to_managed().await.unwrap();
+        assert_eq!(catalog.library().kind, assetcraft::LibraryKind::Managed);
+        assert_eq!(fs::read(&copy).unwrap(), edited);
+        assert_eq!(fs::read(&source).unwrap(), edited);
+        assert!(!marker.exists());
+    });
+}
+
+#[test]
+fn a_model_with_external_resources_stays_linked() {
+    use assetcraft::Added;
+
+    let fixture = Fixture::new();
+    fixture.write(
+        "external.gltf",
+        br#"{"asset":{"version":"2.0"},"buffers":[{"uri":"geometry.bin","byteLength":4}]}"#,
+    );
+    fixture.write("embedded.gltf", br#"{"asset":{"version":"2.0"},"buffers":[{"uri":"data:application/octet-stream;base64,AAAAAA==","byteLength":4}]}"#);
+    fixture.write("geometry.bin", &[0; 4]);
+    let package = fixture.0.join("Design.assetcraft");
+    let managed = fixture.0.join("Managed.assetcraft");
+    fs::create_dir(&package).unwrap();
+    fs::create_dir(&managed).unwrap();
+    block_on(async {
+        let external = fixture.0.join("external.gltf");
+        let embedded = fixture.0.join("embedded.gltf");
+        let mut catalog = Catalog::create(&package.join(CATALOG), "Design")
+            .await
+            .unwrap();
+        catalog.add(std::slice::from_ref(&external)).await.unwrap();
+        let before = catalog.find("").await.unwrap();
+        assert_eq!(before.len(), 1);
+        let error = catalog.convert_to_managed().await.unwrap_err();
+        assert!(error.to_string().contains("external resources"));
+        assert_eq!(catalog.find("").await.unwrap(), before);
+        assert_eq!(catalog.library().kind, assetcraft::LibraryKind::Linked);
+
+        let mut target = Catalog::create_with_kind(
+            &managed.join(CATALOG),
+            "Managed",
+            &assetcraft::Appearance::default(),
+            assetcraft::LibraryKind::Managed,
+        )
+        .await
+        .unwrap();
+        let outcomes = target.add(&[external, embedded]).await.unwrap();
+        assert!(
+            matches!(&outcomes[..], [Added::Rejected { error, .. }, Added::Imported(_)] if error.to_string().contains("external resources"))
+        );
+        assert_eq!(target.find("").await.unwrap().len(), 1);
+    });
+}
+
+#[test]
 fn conversion_rejects_an_existing_copy_with_different_bytes_without_overwriting_it() {
     let fixture = Fixture::new();
     fixture.write("logo.png", PNG);
@@ -2702,6 +2782,55 @@ fn perspective_scales_geometry_by_depth() {
 #[cfg(feature = "desktop")]
 #[path = "../../src/desktop_movie_audio.rs"]
 mod desktop_movie_audio;
+
+#[cfg(feature = "desktop")]
+#[test]
+fn high_rate_audio_resamples_across_blocks_on_an_eight_channel_output() {
+    use craft::host::queue::Cancel;
+
+    let fixture = Fixture::new();
+    let rate = 192_000u32;
+    let frames = 24_000u32;
+    let bytes = frames * 2;
+    let mut wav = Vec::new();
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&[1, 0, 1, 0]);
+    wav.extend_from_slice(&rate.to_le_bytes());
+    wav.extend_from_slice(&(rate * 2).to_le_bytes());
+    wav.extend_from_slice(&[2, 0, 16, 0]);
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&bytes.to_le_bytes());
+    wav.extend_from_slice(&8192i16.to_le_bytes().repeat(frames as usize));
+    fixture.write("high-rate.wav", &wav);
+
+    let cancel = Cancel::new();
+    let source = desktop_sound::PcmSource::open(
+        &fixture.0.join("high-rate.wav"),
+        Format::Wav,
+        0,
+        0,
+        &cancel,
+    )
+    .unwrap();
+    let mut pcm = desktop_sound::ResampledPcm::new(source, 48_000, 8);
+    let mut rendered = 0usize;
+    while let Some(block) = pcm.next_block(&cancel).unwrap() {
+        let (output, remainder) = block.as_chunks::<8>();
+        assert!(remainder.is_empty());
+        for frame in output {
+            assert_eq!(frame[0], frame[1]);
+            assert!(frame[2..].iter().all(|sample| *sample == 0.0));
+            if rendered > 1024 && rendered < 5900 {
+                assert!((frame[0] - 0.25).abs() < 0.002);
+            }
+            rendered += 1;
+        }
+    }
+    assert!(rendered.abs_diff(6000usize) <= 1);
+}
 
 #[cfg(feature = "desktop")]
 #[test]

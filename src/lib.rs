@@ -589,13 +589,11 @@ impl Catalog {
         category: Option<Uuid>,
     ) -> Result<Vec<Added>, Error> {
         enum Candidate {
-            Existing(Asset),
+            Existing(PathBuf),
             New(Asset),
             Rejected { path: PathBuf, error: Error },
         }
 
-        let mut transaction = self.db.begin_with("BEGIN IMMEDIATE").await?;
-        managed::ensure_kind(&mut transaction, self.library.kind).await?;
         let mut candidates = Vec::with_capacity(paths.len());
         for path in paths {
             let resolved = match resolve_file(path) {
@@ -608,11 +606,16 @@ impl Catalog {
                     continue;
                 }
             };
-            if let Some(asset) =
-                find_path(&mut transaction, &resolved, self.managed_root.as_deref()).await?
-            {
-                candidates.push(Candidate::Existing(asset));
-                continue;
+            if let Some(path) = stored_path(&resolved, self.managed_root.as_deref()) {
+                let exists: bool =
+                    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM asset WHERE path = ?)")
+                        .bind(path)
+                        .fetch_one(&mut self.db)
+                        .await?;
+                if exists {
+                    candidates.push(Candidate::Existing(resolved));
+                    continue;
+                }
             }
             let inspected = inspect_file(resolved);
             candidates.push(match inspected {
@@ -624,14 +627,36 @@ impl Catalog {
             });
         }
 
+        let mut transaction = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        managed::ensure_kind(&mut transaction, self.library.kind).await?;
         let mut published = Vec::new();
         let result = async {
             let mut outcomes = Vec::with_capacity(candidates.len());
             for candidate in candidates {
                 outcomes.push(match candidate {
-                    Candidate::Existing(asset) => Added::Existing(asset),
+                    Candidate::Existing(path) => {
+                        match find_path(&mut transaction, &path, self.managed_root.as_deref())
+                            .await?
+                        {
+                            Some(current) => Added::Existing(current),
+                            None => Added::Rejected {
+                                path,
+                                error: io::Error::other(
+                                    "The catalog entry changed during import. Try again",
+                                )
+                                .into(),
+                            },
+                        }
+                    }
                     Candidate::Rejected { path, error } => Added::Rejected { path, error },
                     Candidate::New(mut asset) => {
+                        if let Some(current) =
+                            find_path(&mut transaction, &asset.path, self.managed_root.as_deref())
+                                .await?
+                        {
+                            outcomes.push(Added::Existing(current));
+                            continue;
+                        }
                         if let Some(root) = &self.managed_root {
                             match managed::copy_original(root, &asset) {
                                 Ok(path) => {

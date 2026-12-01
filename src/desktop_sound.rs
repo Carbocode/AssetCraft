@@ -152,13 +152,19 @@ impl PcmSource {
     fn pull(&mut self, start: i64, count: usize, cancel: &Cancel) -> Result<Vec<Vec<f32>>, String> {
         let mut planar = vec![vec![0.0; count]; self.channels];
         let leading = (start.min(0).unsigned_abs() as usize).min(count);
-        if start.max(0) as u64 != self.consumed && !self.eof {
-            return Err("Non-sequential audio read".into());
+        let start = start.max(0) as u64;
+        if self.eof {
+            return Ok(planar);
         }
-        let padded = self.silence.min((count - leading) as u64) as usize;
+        // Downsampling can advance past frames that the resampler will never request.
+        let gap = start
+            .checked_sub(self.consumed)
+            .ok_or("Non-sequential audio read")? as usize;
+        let span = gap + count - leading;
+        let padded = self.silence.min(span as u64) as usize;
         self.silence -= padded as u64;
         self.consumed += padded as u64;
-        for frame in leading + padded..count {
+        for frame in padded..span {
             if cancel.is_cancelled() || self.eof {
                 break;
             }
@@ -174,7 +180,10 @@ impl PcmSource {
                 self.samples.extend(self.decoded.iter().copied());
             }
             for channel in &mut planar {
-                channel[frame] = self.samples.pop_front().unwrap_or_default();
+                let sample = self.samples.pop_front().unwrap_or_default();
+                if frame >= gap {
+                    channel[leading + frame - gap] = sample;
+                }
             }
             self.consumed += 1;
         }
@@ -239,15 +248,15 @@ impl ResampledPcm {
         self.position += frames as i64;
         if self.channels != planar.len() {
             let layout = Layout::from_channels(self.channels);
-            if Layout::from_channels(planar.len()).channels() != planar.len()
-                || layout.channels() != self.channels
-            {
+            if Layout::from_channels(planar.len()).channels() != planar.len() {
                 return Err(format!(
                     "Cannot convert {} audio channels to {} without channel layout information",
                     planar.len(),
                     self.channels
                 ));
             }
+            // For an output with more channels than Craft can map, use the
+            // stereo front pair and leave the other device channels silent.
             planar = convert_owned(planar, layout, Mixdown::default());
         }
         let mut interleaved = Vec::with_capacity(frames * self.channels);

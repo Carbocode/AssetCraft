@@ -1768,10 +1768,24 @@ impl Desktop {
                 rows,
                 categories,
                 organization,
-                warnings,
+                mut warnings,
                 needs_reload,
                 recents,
             )) => {
+                match recents {
+                    Ok(recents) => self.recents = recents,
+                    Err(error) => {
+                        warnings.push(format!("Could not save libraries: {error}"));
+                        self.recents.retain(|entry| entry.path() != library.path);
+                        self.recents.push(RecentLibrary::from_catalog(
+                            library.path.clone(),
+                            &library.library,
+                        ));
+                        self.recents.sort_by_cached_key(|entry| {
+                            (entry.name.to_lowercase(), entry.path().to_path_buf())
+                        });
+                    }
+                }
                 self.browsing_files = false;
                 self.library_list_open = false;
                 self.sidebar_selection = SidebarSelection::View(AssetView::All);
@@ -1797,9 +1811,12 @@ impl Desktop {
                 self.category_draft = None;
                 self.replace_rows(rows);
                 self.announcement = Some(Word::plain("Library imported").english.to_owned());
-                self.receive_recents(recents);
                 if !warnings.is_empty() {
-                    self.set_status(Tone::Warn, "Library converted".to_owned(), warnings);
+                    self.set_status(
+                        Tone::Warn,
+                        "Library opened with warnings".to_owned(),
+                        warnings,
+                    );
                 }
             }
             Ok(Update::Found(browse, rows, categories, organization)) => {
@@ -5320,7 +5337,10 @@ fn main() -> eframe::Result {
     run(spec, move |ctx| {
         let mut desktop = Desktop::new(ctx);
         if let Some(catalog) = catalog {
-            if catalog.is_dir() && catalog.extension().is_some_and(|ext| ext == "assetcraft") {
+            if catalog.is_dir()
+                && catalog.extension().is_some_and(|ext| ext == "assetcraft")
+                && catalog.join(LIBRARY_CATALOG).is_file()
+            {
                 desktop.submit(
                     Operation::Open(catalog.join(LIBRARY_CATALOG)),
                     Word::plain("Opening library…"),

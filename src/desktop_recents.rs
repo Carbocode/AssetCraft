@@ -16,6 +16,15 @@ pub struct RecentLibrary {
 }
 
 impl RecentLibrary {
+    pub(super) fn from_catalog(path: PathBuf, library: &Library) -> Self {
+        Self {
+            name: library.name.clone(),
+            kind: library.kind,
+            appearance: library.appearance.clone(),
+            path,
+        }
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -36,12 +45,7 @@ impl DesktopSettings {
     fn remember(&mut self, path: PathBuf, library: &Library) {
         self.recent_appearances
             .insert(path_key(&path), library.appearance.clone());
-        let entry = RecentLibrary {
-            name: library.name.clone(),
-            kind: library.kind,
-            appearance: library.appearance.clone(),
-            path,
-        };
+        let entry = RecentLibrary::from_catalog(path, library);
         self.recent_libraries
             .retain(|saved| saved.path != entry.path);
         self.recent_libraries.insert(0, entry);
