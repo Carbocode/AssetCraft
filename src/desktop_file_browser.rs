@@ -435,7 +435,11 @@ impl Desktop {
             .show(ui)
             .clicked()
         {
-            self.show_file_browser();
+            if let Some(directory) = &self.files.directory {
+                self.browse_directory(directory.path.clone());
+            } else {
+                self.show_file_browser();
+            }
         }
         if chrome_icon("refresh", "Refresh system Trash")
             .enabled(self.idle())

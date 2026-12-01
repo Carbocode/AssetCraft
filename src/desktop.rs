@@ -4663,7 +4663,7 @@ impl ShellApp for Desktop {
             shell = shell.status(true, |ui, _, app| app.viewer_status(ui));
         } else if opened {
             shell = shell.status(true, |ui, _, app| app.status_strip(ui));
-        } else if self.browsing_files {
+        } else if self.browsing_files && self.sidebar_selection != SidebarSelection::Trash {
             shell = shell.status(true, |ui, _, app| app.file_status_strip(ui));
         }
         shell

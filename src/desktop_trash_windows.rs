@@ -180,7 +180,14 @@ pub(super) fn restore(expected: &RestoreItem) -> io::Result<()> {
                     PCWSTR(name.as_ptr()),
                     TSF_FAIL_EXIST.0 as u32,
                 )
-                .map_err(io::Error::other)?;
+                .map_err(|error| {
+                    if error.code() == windows::Win32::Foundation::E_NOINTERFACE {
+                        io::Error::new(io::ErrorKind::Unsupported,
+                            "Windows Shell could not move this item directly. The item was not restored. Use File Explorer to restore it.")
+                    } else {
+                        io::Error::other(error)
+                    }
+                })?;
         }
         found = true;
         Ok(false)

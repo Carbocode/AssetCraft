@@ -11,6 +11,7 @@ pub(super) use super::desktop_trash_windows::{RestoreItem, restore};
 pub(super) struct RestoreItem {
     uri: String,
     pub(super) destination: PathBuf,
+    identity: GioIdentity,
 }
 
 #[derive(Default)]
@@ -47,7 +48,7 @@ fn read_platform() -> io::Result<TrashListing> {
             "-h",
             "-u",
             "-a",
-            "trash::orig-path",
+            RESTORE_ATTRIBUTES,
             "trash:///",
         ]))?;
     let entries = rows
@@ -65,16 +66,80 @@ fn read_platform() -> io::Result<TrashListing> {
 fn linux_trash_entry(row: &[u8]) -> io::Result<TrashEntry> {
     let mut fields = row.splitn(4, |&byte| byte == b'\t');
     let uri = std::str::from_utf8(fields.next().unwrap_or_default()).map_err(io::Error::other)?;
-    let name = trash_uri_name(uri)?;
-    let restore = fields
-        .nth(2)
-        .and_then(|field| field.strip_prefix(b"trash::orig-path="))
-        .and_then(gio_original_path)
-        .map(|destination| RestoreItem {
+    let fallback = trash_uri_name(uri)?;
+    let attributes = fields.nth(2).unwrap_or_default();
+    // GIO lists the id and time attributes before the Trash attributes. The
+    // original path is last and may contain spaces or attribute-like text.
+    let path_key = b"trash::orig-path=";
+    let (identity, original) = if let Some(path) = attributes.strip_prefix(path_key) {
+        (&[][..], path)
+    } else if let Some(index) = attributes
+        .windows(path_key.len() + 1)
+        .position(|part| part[0] == b' ' && &part[1..] == path_key)
+    {
+        (
+            &attributes[..index],
+            &attributes[index + path_key.len() + 1..],
+        )
+    } else {
+        return Ok(TrashEntry {
+            name: fallback,
+            restore: None,
+        });
+    };
+    let destination = gio_original_path(original);
+    let name = destination
+        .as_deref()
+        .and_then(std::path::Path::file_name)
+        .map_or(fallback, |name| name.to_string_lossy().into_owned());
+    let identity =
+        GioIdentity::from_attributes(identity.split(|&byte| byte == b' ').filter_map(|field| {
+            let at = field.iter().position(|&byte| byte == b'=')?;
+            Some((&field[..at], &field[at + 1..]))
+        }));
+    let restore = destination
+        .zip(identity)
+        .map(|(destination, identity)| RestoreItem {
             uri: uri.to_owned(),
             destination,
+            identity,
         });
     Ok(TrashEntry { name, restore })
+}
+
+#[cfg(target_os = "linux")]
+const RESTORE_ATTRIBUTES: &str =
+    "id::file,time::created,time::created-usec,time::created-nsec,trash::orig-path";
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GioIdentity {
+    file: Vec<u8>,
+    created: Option<Vec<u8>>,
+    created_usec: Option<Vec<u8>>,
+    created_nsec: Option<Vec<u8>>,
+}
+
+#[cfg(target_os = "linux")]
+impl GioIdentity {
+    fn from_attributes<'a>(attributes: impl Iterator<Item = (&'a [u8], &'a [u8])>) -> Option<Self> {
+        let (mut file, mut created, mut created_usec, mut created_nsec) = (None, None, None, None);
+        for (key, value) in attributes {
+            match key {
+                b"id::file" if !value.is_empty() => file = Some(value.to_vec()),
+                b"time::created" => created = Some(value.to_vec()),
+                b"time::created-usec" => created_usec = Some(value.to_vec()),
+                b"time::created-nsec" => created_nsec = Some(value.to_vec()),
+                _ => {}
+            }
+        }
+        Some(Self {
+            file: file?,
+            created,
+            created_usec,
+            created_nsec,
+        })
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -106,16 +171,22 @@ pub(super) fn restore(item: &RestoreItem) -> io::Result<()> {
         super::desktop_command::command_output(Command::new("gio").env("LC_ALL", "C").args([
             "info",
             "-a",
-            "trash::orig-path",
+            RESTORE_ATTRIBUTES,
             &item.uri,
         ]))?;
     let current = info
         .split(|&byte| byte == b'\n')
         .find_map(|line| line.strip_prefix(b"  trash::orig-path: "))
         .and_then(gio_original_path);
-    if current.as_ref() != Some(&item.destination) {
+    let identity =
+        GioIdentity::from_attributes(info.split(|&byte| byte == b'\n').filter_map(|line| {
+            let line = line.strip_prefix(b"  ")?;
+            let at = line.windows(2).position(|part| part == b": ")?;
+            Some((&line[..at], &line[at + 2..]))
+        }));
+    if current.as_ref() != Some(&item.destination) || identity.as_ref() != Some(&item.identity) {
         return Err(io::Error::other(
-            "The original location is unavailable or changed. Refresh the system Trash and try again.",
+            "The Trash item or its original location changed. Refresh the system Trash and try again.",
         ));
     }
     match std::fs::symlink_metadata(&item.destination) {
@@ -191,25 +262,18 @@ fn mac_trash_folders() -> io::Result<(Vec<std::path::PathBuf>, u32, Vec<String>)
 
 #[cfg(target_os = "macos")]
 fn read_platform() -> io::Result<TrashListing> {
-    use std::fs;
-
-    let (folders, _, warnings) = mac_trash_folders()?;
+    let (folders, uid, warnings) = mac_trash_folders()?;
     let mut listing = TrashListing {
         entries: Vec::new(),
         warnings,
     };
     for folder in folders {
-        match fs::read_dir(&folder) {
-            Ok(entries) => {
-                for entry in entries {
-                    match entry {
-                        Ok(entry) => listing.entries.push(TrashEntry {
-                            name: entry.file_name().to_string_lossy().into_owned(),
-                        }),
-                        Err(error) => listing
-                            .warnings
-                            .push(format!("{}: {error}", folder.display())),
-                    }
+        match open_owned_trash(&folder, uid) {
+            Ok(directory) => {
+                if let Err(error) = list_directory(&directory, &mut listing) {
+                    listing
+                        .warnings
+                        .push(format!("{}: {error}", folder.display()));
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -219,6 +283,22 @@ fn read_platform() -> io::Result<TrashListing> {
         }
     }
     Ok(listing)
+}
+
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+fn list_directory(directory: &rustix::fd::OwnedFd, listing: &mut TrashListing) -> io::Result<()> {
+    for entry in rustix::fs::Dir::read_from(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !matches!(name.to_bytes(), b"." | b"..") {
+            listing.entries.push(TrashEntry {
+                name: name.to_string_lossy().into_owned(),
+                #[cfg(target_os = "linux")]
+                restore: None,
+            });
+        }
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
@@ -236,7 +316,7 @@ fn read_platform() -> io::Result<TrashListing> {
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
-    use super::{empty_directory, open_owned_trash};
+    use super::{empty_directory, list_directory, open_owned_trash};
     #[cfg(target_os = "linux")]
     use super::{linux_trash_entry, trash_uri_name};
     use std::{
@@ -255,7 +335,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn gio_listing_preserves_escaped_destination_bytes_and_requires_an_absolute_path() {
         use std::os::unix::ffi::OsStrExt;
-        let row = b"trash:///report%0A%FF\t0\t(regular)\ttrash::orig-path=/tmp/report\\x0a\\xff";
+        let row = b"trash:///report%0A%FF\t0\t(regular)\tid::file=l1:2 trash::orig-path=/tmp/report\\x0a\\xff";
         let item = linux_trash_entry(row).unwrap().restore.unwrap();
         assert_eq!(
             item.destination.as_os_str().as_bytes(),
@@ -286,6 +366,9 @@ mod tests {
             std::io::ErrorKind::PermissionDenied
         );
         let directory = open_owned_trash(&trash, uid).unwrap();
+        let mut listing = super::TrashListing::default();
+        list_directory(&directory, &mut listing).unwrap();
+        assert_eq!(listing.entries.len(), 2);
         assert!(empty_directory(&directory, 0).is_empty());
         assert!(empty_directory(&directory, 0).is_empty());
         assert!(fs::read_dir(trash).unwrap().next().is_none());

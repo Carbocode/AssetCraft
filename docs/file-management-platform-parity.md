@@ -15,7 +15,7 @@ AssetCraft's File Management workspace browses local files and the operating sys
 | Move a file to system Trash | Implemented | Missing | Missing | The file action uses GIO on Linux. macOS and Windows need their own move-to-Trash implementations. |
 | List and refresh system Trash | Implemented | Conditional | Implemented | Uses GIO and its Trash backend on Linux, direct access to the user's Trash folders on macOS, and Shell COM on Windows. macOS may require Full Disk Access. |
 | Empty system Trash | Implemented | Conditional | Implemented | Requires confirmation. Uses GIO on Linux, the readable per-user Trash folders on macOS, and `Clear-RecycleBin` on Windows. macOS requires access to the Trash folders. AssetCraft refreshes afterward and reports remaining entries or inspection errors. |
-| Restore to the original location | Implemented | Out of scope | Implemented, native verification pending | Linux runs the installed GIO command as a separate process and restores without overwrite. Windows uses the Recycle Bin's Shell COM item and rejects a conflicting destination. Both require original-location metadata. On macOS, Finder offers Put Back. |
+| Restore to the original location | Implemented | Out of scope | Implemented, native verification pending | Linux runs GIO as a separate process and rechecks the item identity and original location before invoking restore. Windows uses the Recycle Bin's Shell COM item and rejects a conflicting destination. If the Shell reports that it cannot move the item directly, use File Explorer. On macOS, Finder offers Put Back. |
 
 ## Verification
 

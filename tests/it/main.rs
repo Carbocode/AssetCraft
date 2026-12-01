@@ -2387,6 +2387,12 @@ fn exercise_isolated_gio_trash() {
     let listing = desktop_trash::read().unwrap();
     assert!(listing.warnings.is_empty());
     assert_eq!(listing.entries.len(), 2);
+    assert!(
+        listing
+            .entries
+            .iter()
+            .all(|entry| entry.name == name.to_string_lossy())
+    );
     let item = listing
         .entries
         .iter()
@@ -2428,8 +2434,21 @@ fn exercise_isolated_gio_trash() {
         second
     );
 
+    let restored = home.join("restored-copy");
+    fs::rename(&first, &restored).unwrap();
+    fs::write(&first, b"replacement").unwrap();
+    desktop_command::command_output(Command::new("gio").arg("trash").arg(&first)).unwrap();
+    let error = desktop_trash::restore(item).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("item or its original location changed")
+    );
+    assert!(!first.exists());
+    assert_eq!(desktop_trash::read().unwrap().entries.len(), 2);
+
     desktop_trash::empty().unwrap();
     assert!(desktop_trash::read().unwrap().entries.is_empty());
-    assert_eq!(fs::read(first).unwrap(), b"first item");
+    assert_eq!(fs::read(restored).unwrap(), b"first item");
     assert!(!second.exists());
 }
