@@ -2308,6 +2308,8 @@ fn desktop_trash_gio_round_trip() {
             "/run",
             "--tmpfs",
             "/assetcraft-volume",
+            "--tmpfs",
+            "/assetcraft-inaccessible",
         ]);
         command
     };
@@ -2364,6 +2366,8 @@ fn desktop_trash_gio_round_trip() {
 
 #[cfg(all(feature = "desktop", target_os = "linux"))]
 fn exercise_isolated_gio_trash() {
+    use std::os::unix::fs::PermissionsExt;
+
     let home = Path::new("/tmp/assetcraft-home");
     assert_eq!(std::env::var_os("HOME").as_deref(), Some(home.as_os_str()));
     assert_eq!(
@@ -2371,6 +2375,11 @@ fn exercise_isolated_gio_trash() {
         Some(home.join("data").as_os_str())
     );
     fs::create_dir(home).unwrap();
+    fs::set_permissions(
+        "/assetcraft-inaccessible",
+        fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
 
     let name = OsString::from_vec(b"fixture with tab\tnewline\nbackslash\\and byte\xff".to_vec());
     let first_folder = home.join("first");

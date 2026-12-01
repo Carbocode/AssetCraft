@@ -28,12 +28,6 @@ pub(super) fn read() -> io::Result<TrashListing> {
     Ok(listing)
 }
 
-#[cfg(target_os = "macos")]
-fn output(command: &mut std::process::Command) -> io::Result<String> {
-    String::from_utf8(super::desktop_command::command_output(command)?)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
-}
-
 #[cfg(target_os = "linux")]
 fn read_platform() -> io::Result<TrashListing> {
     linux::read()
@@ -46,8 +40,7 @@ fn mac_trash_folders() -> io::Result<(Vec<std::path::PathBuf>, u32, Vec<String>)
 
     let home = std::env::home_dir()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Home folder unavailable"))?;
-    let uid = output(std::process::Command::new("/usr/bin/id").arg("-u"))?;
-    let uid = uid.trim().parse::<u32>().map_err(io::Error::other)?;
+    let uid = rustix::process::geteuid().as_raw();
     let mut warnings = Vec::new();
     let mut folders = vec![home.canonicalize()?.join(".Trash")];
     let volumes = Path::new("/Volumes");

@@ -100,13 +100,7 @@ impl Root {
 }
 
 pub(super) fn read() -> io::Result<TrashListing> {
-    let uid = super::super::desktop_command::command_output(
-        std::process::Command::new("/usr/bin/id").arg("-u"),
-    )?;
-    let uid = String::from_utf8_lossy(&uid)
-        .trim()
-        .parse::<u32>()
-        .map_err(io::Error::other)?;
+    let uid = rustix::process::geteuid().as_raw();
     let data = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
@@ -137,6 +131,18 @@ pub(super) fn read() -> io::Result<TrashListing> {
                 .filter(|path| path.is_absolute() && path.is_dir())
                 .collect();
             for mount in paths {
+                // Inaccessible mount roots cannot contain a reachable user Trash.
+                // Still report rejection of a Trash directory on a traversable mount.
+                if rustix::fs::accessat(
+                    rustix::fs::CWD,
+                    &mount,
+                    rustix::fs::Access::EXEC_OK,
+                    AtFlags::EACCESS,
+                )
+                .is_err()
+                {
+                    continue;
+                }
                 let shared = mount.join(".Trash");
                 scan_root(
                     Root {
@@ -284,6 +290,14 @@ pub(crate) fn restore(item: &RestoreItem) -> io::Result<()> {
             io::Error::new(
                 io::ErrorKind::Unsupported,
                 "The original location is on a different filesystem. The item remains in Trash.",
+            )
+        } else if matches!(
+            error,
+            rustix::io::Errno::INVAL | rustix::io::Errno::NOTSUP | rustix::io::Errno::NOSYS
+        ) {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "This location does not support an atomic restore without replacement. The item remains in Trash.",
             )
         } else {
             error.into()
