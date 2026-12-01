@@ -1,57 +1,41 @@
-//! Play Craft-decoded PCM through the system PipeWire client when available.
+//! Stream Craft-decoded PCM to the default desktop audio device.
+#[path = "desktop_audio_output.rs"]
+mod output;
+
+use crate::desktop_movie_audio::MovieAudio;
 use assetcraft::{Format, local_file};
 use craft::audio::{DecodeOptions, Decoder, wav_range::WavRange};
+use craft::audio_dsp::{
+    channels::{Layout, Mixdown, convert_owned},
+    resample::StreamResampler,
+};
+use craft::host::{
+    Host, Wake,
+    queue::{Cancel, JobQueue, Priority, QueueOptions},
+};
 use craft::media::ReadSeekSource;
 use std::{
+    collections::VecDeque,
     fs::File,
     path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
     time::Instant,
 };
 
-use craft::host::{Host, Wake};
-
-#[cfg(target_os = "linux")]
-use std::{
-    io::{BufRead, BufReader, Write},
-    os::{fd::OwnedFd, unix::net::UnixStream},
-    process::{Child, Command, Stdio},
-    sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicU32, Ordering},
-        mpsc,
-    },
-    time::Duration,
-};
-
-#[cfg(target_os = "linux")]
-use craft::host::queue::{JobQueue, Priority, QueueOptions};
-
-use craft::host::queue::Cancel;
-
-#[cfg(target_os = "linux")]
-use crate::desktop_movie_audio::MovieAudio;
-
 pub struct Sound {
-    #[cfg(target_os = "linux")]
     jobs: JobQueue<u64, Result<(), String>>,
-    #[cfg(target_os = "linux")]
     key: u64,
-    #[cfg(target_os = "linux")]
-    child: Arc<Mutex<Option<(u64, Child)>>>,
-    #[cfg(target_os = "linux")]
     volume: Arc<AtomicU32>,
-    #[cfg(target_os = "linux")]
     started: Arc<Mutex<Option<(u64, Instant)>>>,
-    #[cfg(target_os = "linux")]
     wake: Wake,
 }
 
 impl Sound {
     pub fn new(host: &Host, wake: Wake) -> Self {
-        #[cfg(not(target_os = "linux"))]
-        let _ = (host, wake);
         Self {
-            #[cfg(target_os = "linux")]
             jobs: JobQueue::new(
                 host.jobs_shared().clone(),
                 wake.clone(),
@@ -61,186 +45,48 @@ impl Sound {
                     ..Default::default()
                 },
             ),
-            #[cfg(target_os = "linux")]
             key: 0,
-            #[cfg(target_os = "linux")]
-            child: Arc::new(Mutex::new(None)),
-            #[cfg(target_os = "linux")]
             volume: Arc::new(AtomicU32::new(1.0f32.to_bits())),
-            #[cfg(target_os = "linux")]
             started: Arc::new(Mutex::new(None)),
-            #[cfg(target_os = "linux")]
             wake,
         }
     }
 
-    pub fn available() -> bool {
-        cfg!(target_os = "linux")
-    }
-
     pub fn start(&mut self, path: PathBuf, format: Format, position: i64, offset: i64) {
         self.stop();
-        #[cfg(not(target_os = "linux"))]
-        let _ = (path, format, position, offset);
-        #[cfg(target_os = "linux")]
-        {
-            let key = self.key;
-            let started = Arc::clone(&self.started);
-            let wake = self.wake.clone();
-            let child = Arc::clone(&self.child);
-            let volume = Arc::clone(&self.volume);
-            self.jobs.submit(key, Priority::VISIBLE, move |cancel| {
-                let result = (|| {
-                    let mut decoder = AudioReader::open(&path, format, cancel)?;
-                    let (rate, channels, _) = decoder.info();
-                    if channels == 0 || channels > 8 || !(8_000..=192_000).contains(&rate) {
-                        return Err(String::from(
-                            "Audio channel count or sample rate is outside the playback range",
-                        ));
-                    }
-                    let relative = position.saturating_sub(offset);
-                    let frames =
-                        |ns: u64| (u128::from(ns) * u128::from(rate) / 1_000_000_000) as u64;
-                    if relative > 0 {
-                        decoder.seek(frames(relative as u64))?;
-                    }
-                    let mut silence = if relative < 0 {
-                        frames(relative.unsigned_abs())
-                    } else {
-                        0
-                    };
-                    let mut bytes = Vec::new();
-                    fill_pcm(&mut decoder, &mut bytes, &mut silence, channels, &volume)?;
-
-                    let (log, mut command) = pipewire_command(rate, channels)?;
-                    let mut stdin = {
-                        let mut active = child.lock().map_err(|e| e.to_string())?;
-                        if cancel.is_cancelled() {
-                            return Ok(());
-                        }
-                        let mut process = command.spawn().map_err(|error| {
-                            format!("PipeWire audio output is unavailable: {error}")
-                        })?;
-                        let stdin = process.stdin.take();
-                        *active = Some((key, process));
-                        stdin
-                            .ok_or_else(|| String::from("Could not open the system audio stream"))?
-                    };
-                    drop(command);
-                    let (streaming, ready) = mpsc::sync_channel(1);
-                    // Keep draining the client diagnostics while the stream plays.
-                    std::thread::Builder::new()
-                        .name("PipeWire preview status".into())
-                        .spawn(move || {
-                            let mut streaming = Some(streaming);
-                            let mut reader = BufReader::new(log);
-                            let mut line = String::new();
-                            while let Ok(size) = reader.read_line(&mut line) {
-                                if size == 0 {
-                                    break;
-                                }
-                                if line.trim_end().ends_with(" -> streaming")
-                                    && let Some(streaming) = streaming.take()
-                                {
-                                    let _ = streaming.send(());
-                                }
-                                line.clear();
-                            }
-                        })
-                        .map_err(|error| error.to_string())?;
-                    if !wait_for_stream(&ready, cancel)? {
-                        return Ok(());
-                    }
-                    let write = |stdin: &mut std::process::ChildStdin, bytes: &[u8]| {
-                        stdin
-                            .write_all(bytes)
-                            .map_err(|error| format!("Could not send samples to PipeWire: {error}"))
-                    };
-                    let first = bytes
-                        .len()
-                        .min((rate as usize / 100) * usize::from(channels) * 2);
-                    write(&mut stdin, &bytes[..first])?;
-                    if !cancel.is_cancelled() {
-                        *started.lock().map_err(|error| error.to_string())? =
-                            Some((key, Instant::now() + OUTPUT_LATENCY));
+        let key = self.key;
+        let started = Arc::clone(&self.started);
+        let wake = self.wake.clone();
+        let volume = Arc::clone(&self.volume);
+        self.jobs.submit(key, Priority::VISIBLE, move |cancel| {
+            let source = PcmSource::open(&path, format, position, offset, cancel)?;
+            let device = output::Device::open()?;
+            let mut pcm = ResampledPcm::new(source, device.rate(), device.channels());
+            device.play(
+                cancel,
+                volume,
+                || pcm.next_block(cancel),
+                |instant| {
+                    if let Ok(mut started) = started.lock() {
+                        *started = Some((key, instant));
                         wake.wake();
                     }
-                    write(&mut stdin, &bytes[first..])?;
-                    while !cancel.is_cancelled() {
-                        if !fill_pcm(&mut decoder, &mut bytes, &mut silence, channels, &volume)? {
-                            break;
-                        }
-                        write(&mut stdin, &bytes)?;
-                    }
-                    drop(stdin);
-                    Ok(())
-                })();
-                loop {
-                    let Ok(mut active) = child.lock() else {
-                        break;
-                    };
-                    let Some((running, process)) = active.as_mut() else {
-                        break;
-                    };
-                    if *running != key {
-                        break;
-                    }
-                    if cancel.is_cancelled() || result.is_err() {
-                        let _ = process.kill();
-                        let _ = process.wait();
-                        *active = None;
-                        break;
-                    }
-                    match process.try_wait() {
-                        Ok(Some(status)) => {
-                            *active = None;
-                            if !status.success() {
-                                return Err(String::from("The system audio stream stopped"));
-                            }
-                            break;
-                        }
-                        Err(error) => {
-                            let _ = process.kill();
-                            let _ = process.wait();
-                            *active = None;
-                            return Err(error.to_string());
-                        }
-                        Ok(None) => {}
-                    }
-                    drop(active);
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                result
-            });
-        }
+                },
+            )
+        });
     }
 
     pub fn stop(&mut self) {
-        #[cfg(target_os = "linux")]
-        {
-            self.key = self.key.wrapping_add(1);
-            self.jobs.reprioritize(|_, _| None);
-            if let Ok(mut active) = self.child.lock()
-                && let Some((_, mut child)) = active.take()
-            {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        }
+        self.key = self.key.wrapping_add(1);
+        self.jobs.reprioritize(|_, _| None);
     }
 
     pub fn set_volume(&self, volume: f64) {
-        #[cfg(not(target_os = "linux"))]
-        let _ = volume;
-        #[cfg(target_os = "linux")]
         self.volume
             .store((volume as f32).to_bits(), Ordering::Relaxed);
     }
 
     pub fn receive_start(&self) -> Option<Instant> {
-        #[cfg(not(target_os = "linux"))]
-        return None;
-        #[cfg(target_os = "linux")]
         self.started
             .lock()
             .ok()?
@@ -249,12 +95,9 @@ impl Sound {
     }
 
     pub fn receive_error(&self) -> Option<String> {
-        #[cfg(not(target_os = "linux"))]
-        return None;
-        #[cfg(target_os = "linux")]
         std::iter::from_fn(|| self.jobs.try_recv())
-            .find(|result| result.key == self.key)
-            .and_then(|result| result.result.err())
+            .filter(|result| result.key == self.key)
+            .find_map(|result| result.result.err())
     }
 }
 
@@ -264,97 +107,155 @@ impl Drop for Sound {
     }
 }
 
-#[cfg(target_os = "linux")]
-const OUTPUT_LATENCY: Duration = Duration::from_millis(50);
-
-#[cfg(target_os = "linux")]
-fn pipewire_command(rate: u32, channels: u16) -> Result<(UnixStream, Command), String> {
-    static RAW_FLAG: OnceLock<bool> = OnceLock::new();
-    let raw = if let Some(raw) = RAW_FLAG.get() {
-        *raw
-    } else {
-        let help = Command::new("pw-cat")
-            .arg("--help")
-            .output()
-            .map_err(|error| format!("PipeWire audio output is unavailable: {error}"))?;
-        let raw = [&help.stdout, &help.stderr]
-            .into_iter()
-            .any(|text| String::from_utf8_lossy(text).contains("--raw"));
-        let _ = RAW_FLAG.set(raw);
-        raw
-    };
-    let mut command = if raw {
-        let mut command = Command::new("pw-cat");
-        command.arg("--raw");
-        command
-    } else {
-        // PipeWire 1.0 uses raw stdin for "-", and reports stream state on stdout.
-        let mut command = Command::new("stdbuf");
-        command.args(["-oL", "pw-cat"]);
-        command
-    };
-    let (log, output) = UnixStream::pair().map_err(|error| error.to_string())?;
-    let stderr = output.try_clone().map_err(|error| error.to_string())?;
-    command
-        .args(["--verbose", "--playback", "--latency"])
-        .arg(format!("{}ms", OUTPUT_LATENCY.as_millis()))
-        .args(["--format", "s16", "--rate"])
-        .arg(rate.to_string())
-        .arg("--channels")
-        .arg(channels.to_string())
-        .arg("-")
-        .env("LC_ALL", "C")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::from(OwnedFd::from(output)))
-        .stderr(Stdio::from(OwnedFd::from(stderr)));
-    Ok((log, command))
+pub(super) struct PcmSource {
+    reader: AudioReader,
+    rate: u32,
+    channels: usize,
+    silence: u64,
+    decoded: Vec<f32>,
+    samples: VecDeque<f32>,
+    consumed: u64,
+    eof: bool,
 }
 
-#[cfg(target_os = "linux")]
-fn wait_for_stream(ready: &mpsc::Receiver<()>, cancel: &Cancel) -> Result<bool, String> {
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while !cancel.is_cancelled() {
-        match ready.recv_timeout(Duration::from_millis(20)) {
-            Ok(()) => return Ok(true),
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(String::from(
-                    "The system audio stream stopped before playback",
-                ));
+impl PcmSource {
+    pub(super) fn open(
+        path: &Path,
+        format: Format,
+        position: i64,
+        offset: i64,
+        cancel: &Cancel,
+    ) -> Result<Self, String> {
+        let mut reader = AudioReader::open(path, format, cancel)?;
+        let (rate, channels, _) = reader.info();
+        if channels == 0 || channels > 8 || !(8_000..=192_000).contains(&rate) {
+            return Err("Audio channel count or sample rate is outside the playback range".into());
+        }
+        let relative = position.saturating_sub(offset);
+        let frames =
+            (u128::from(relative.unsigned_abs()) * u128::from(rate) / 1_000_000_000) as u64;
+        if relative > 0 {
+            reader.seek(frames)?;
+        }
+        Ok(Self {
+            reader,
+            rate,
+            channels: usize::from(channels),
+            silence: if relative < 0 { frames } else { 0 },
+            decoded: Vec::new(),
+            samples: VecDeque::new(),
+            consumed: 0,
+            eof: false,
+        })
+    }
+
+    fn pull(&mut self, start: i64, count: usize, cancel: &Cancel) -> Result<Vec<Vec<f32>>, String> {
+        let mut planar = vec![vec![0.0; count]; self.channels];
+        let leading = (start.min(0).unsigned_abs() as usize).min(count);
+        if start.max(0) as u64 != self.consumed && !self.eof {
+            return Err("Non-sequential audio read".into());
+        }
+        let padded = self.silence.min((count - leading) as u64) as usize;
+        self.silence -= padded as u64;
+        self.consumed += padded as u64;
+        for frame in leading + padded..count {
+            if cancel.is_cancelled() || self.eof {
+                break;
             }
-            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() >= deadline => {
-                return Err(String::from("PipeWire did not start the audio stream"));
+            if self.samples.is_empty() {
+                self.decoded.clear();
+                if !self.reader.read_pcm(&mut self.decoded)? {
+                    self.eof = true;
+                    break;
+                }
+                if self.decoded.is_empty() || !self.decoded.len().is_multiple_of(self.channels) {
+                    return Err("The decoder returned an invalid audio block".into());
+                }
+                self.samples.extend(self.decoded.iter().copied());
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            for channel in &mut planar {
+                channel[frame] = self.samples.pop_front().unwrap_or_default();
+            }
+            self.consumed += 1;
+        }
+        Ok(planar)
+    }
+}
+
+pub(super) struct ResampledPcm {
+    source: PcmSource,
+    resampler: Option<StreamResampler>,
+    rate: u32,
+    channels: usize,
+    position: i64,
+}
+
+impl ResampledPcm {
+    pub(super) fn new(source: PcmSource, rate: u32, channels: usize) -> Self {
+        let resampler = (source.rate != rate).then(|| StreamResampler::new(source.rate, rate));
+        Self {
+            source,
+            resampler,
+            rate,
+            channels,
+            position: 0,
         }
     }
-    Ok(false)
-}
 
-#[cfg(target_os = "linux")]
-fn fill_pcm(
-    decoder: &mut AudioReader,
-    bytes: &mut Vec<u8>,
-    silence: &mut u64,
-    channels: u16,
-    volume: &AtomicU32,
-) -> Result<bool, String> {
-    bytes.clear();
-    if *silence > 0 {
-        let frames = (*silence).min(2048);
-        *silence -= frames;
-        bytes.resize(frames as usize * usize::from(channels) * 2, 0);
-        return Ok(true);
+    pub(super) fn next_block(&mut self, cancel: &Cancel) -> Result<Option<Vec<f32>>, String> {
+        const BLOCK: usize = 1024;
+        let mut planar = if let Some(resampler) = &mut self.resampler {
+            let mut error = None;
+            let block = resampler.process(self.position, BLOCK, |start, frames| {
+                match self.source.pull(start, frames, cancel) {
+                    Ok(samples) => samples,
+                    Err(failure) => {
+                        error = Some(failure);
+                        Vec::new()
+                    }
+                }
+            });
+            if let Some(error) = error {
+                return Err(error);
+            }
+            block
+        } else {
+            self.source.pull(self.position, BLOCK, cancel)?
+        };
+        let frames = if self.source.eof {
+            let source_frames = self.source.consumed
+                + u64::from(self.resampler.is_some() && self.source.consumed > 0);
+            let total = (u128::from(source_frames) * u128::from(self.rate))
+                .div_ceil(u128::from(self.source.rate));
+            total
+                .saturating_sub(self.position as u128)
+                .min(BLOCK as u128) as usize
+        } else {
+            BLOCK
+        };
+        if frames == 0 {
+            return Ok(None);
+        }
+        self.position += frames as i64;
+        if self.channels != planar.len() {
+            let layout = Layout::from_channels(self.channels);
+            planar = convert_owned(planar, layout, Mixdown::default());
+        }
+        let mut interleaved = Vec::with_capacity(frames * self.channels);
+        for frame in 0..frames {
+            for channel in 0..self.channels {
+                interleaved.push(planar.get(channel).map_or(0.0, |samples| samples[frame]));
+            }
+        }
+        Ok(Some(interleaved))
     }
-    decoder.read_pcm(bytes, f32::from_bits(volume.load(Ordering::Relaxed)))
 }
 
 enum AudioReader {
-    #[cfg(target_os = "linux")]
     Movie(Box<MovieAudio>),
     Decode(Box<Decoder<'static>>),
     Wav {
         wav: WavRange<ReadSeekSource<File>>,
-        #[cfg(target_os = "linux")]
         at: u64,
     },
 }
@@ -366,9 +267,6 @@ impl AudioReader {
         if !metadata.is_file() {
             return Err(String::from("Original unavailable"));
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = cancel;
-        #[cfg(target_os = "linux")]
         if matches!(format, Format::Mp4 | Format::Mov) {
             return Ok(Self::Movie(Box::new(MovieAudio::open(file, cancel)?)));
         }
@@ -379,11 +277,7 @@ impl AudioReader {
             }
             let source = ReadSeekSource::new(file).map_err(|e| e.to_string())?;
             let wav = WavRange::open(source, 8, 192_000).map_err(|e| e.to_string())?;
-            return Ok(Self::Wav {
-                wav,
-                #[cfg(target_os = "linux")]
-                at: 0,
-            });
+            return Ok(Self::Wav { wav, at: 0 });
         }
         Decoder::open(
             file,
@@ -404,13 +298,11 @@ impl AudioReader {
                     decoder.length_known().then_some(info.frames),
                 )
             }
-            #[cfg(target_os = "linux")]
             Self::Movie(movie) => movie.info(),
             Self::Wav { wav, .. } => (wav.rate, wav.channels, Some(wav.frames)),
         }
     }
 
-    #[cfg(target_os = "linux")]
     fn seek(&mut self, frame: u64) -> Result<(), String> {
         match self {
             Self::Movie(movie) => {
@@ -425,12 +317,8 @@ impl AudioReader {
         }
     }
 
-    #[cfg(target_os = "linux")]
-    fn read_pcm(&mut self, bytes: &mut Vec<u8>, volume: f32) -> Result<bool, String> {
-        let mut write = |sample: f32| {
-            let sample = ((sample * volume).clamp(-1.0, 1.0) * 32767.0).round() as i16;
-            bytes.extend_from_slice(&sample.to_le_bytes());
-        };
+    fn read_pcm(&mut self, samples: &mut Vec<f32>) -> Result<bool, String> {
+        let mut write = |sample: f32| samples.push(sample);
         match self {
             Self::Movie(movie) => return movie.read(&mut write),
             Self::Decode(decoder) => {

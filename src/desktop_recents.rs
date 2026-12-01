@@ -1,14 +1,14 @@
-use assetcraft::{Appearance, Library, local_file};
+use assetcraft::{Appearance, Library, LibraryKind, local_file};
 use craft::settings::{Location, MergeRule, Settings, SettingsError, SettingsStore};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-const LIMIT: usize = 256;
-
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecentLibrary {
     pub name: String,
+    #[serde(default)]
+    pub kind: LibraryKind,
     #[serde(default)]
     pub appearance: Appearance,
     #[serde(with = "recent_path")]
@@ -36,35 +36,26 @@ impl DesktopSettings {
     fn remember(&mut self, path: PathBuf, library: &Library) {
         self.recent_appearances
             .insert(path_key(&path), library.appearance.clone());
-        self.recent_libraries.retain(|entry| entry.path() != path);
-        self.recent_libraries.insert(
-            0,
-            RecentLibrary {
-                name: library.name.clone(),
-                appearance: library.appearance.clone(),
-                path,
-            },
-        );
-        self.recent_libraries.truncate(LIMIT);
-        self.recent_appearances.retain(|key, _| {
-            self.recent_libraries
-                .iter()
-                .any(|entry| path_key(entry.path()) == *key)
-        });
+        let entry = RecentLibrary {
+            name: library.name.clone(),
+            kind: library.kind,
+            appearance: library.appearance.clone(),
+            path,
+        };
+        self.recent_libraries
+            .retain(|saved| saved.path != entry.path);
+        self.recent_libraries.insert(0, entry);
     }
 
     fn resolved_recents(&self) -> Vec<RecentLibrary> {
-        self.recent_libraries
-            .iter()
-            .take(LIMIT)
-            .cloned()
-            .map(|mut entry| {
-                if let Some(appearance) = self.recent_appearances.get(&path_key(entry.path())) {
-                    entry.appearance = appearance.clone();
-                }
-                entry
-            })
-            .collect()
+        let mut libraries = self.recent_libraries.clone();
+        for entry in &mut libraries {
+            if let Some(appearance) = self.recent_appearances.get(&path_key(entry.path())) {
+                entry.appearance = appearance.clone();
+            }
+        }
+        libraries.sort_by_cached_key(|entry| (entry.name.to_lowercase(), entry.path.clone()));
+        libraries
     }
 }
 
@@ -75,7 +66,7 @@ impl Settings for DesktopSettings {
     fn merge_rule(path: &[&str]) -> MergeRule {
         match path {
             ["recent_libraries"] => MergeRule::Recent {
-                cap: LIMIT,
+                cap: usize::MAX,
                 key: |entry| {
                     entry
                         .as_inline_table()?
@@ -115,6 +106,26 @@ pub fn remember(path: &Path, library: &Library) -> Result<Vec<RecentLibrary>, Se
     Ok(store.get().resolved_recents())
 }
 
+pub fn replace(
+    old_path: &Path,
+    path: &Path,
+    library: &Library,
+) -> Result<Vec<RecentLibrary>, SettingsError> {
+    let path = path.canonicalize().or_else(|_| std::path::absolute(path))?;
+    let (mut store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    store.update(|settings| {
+        if old_path != path {
+            settings
+                .recent_libraries
+                .retain(|entry| entry.path() != old_path);
+            settings.recent_appearances.remove(&path_key(old_path));
+        }
+        settings.remember(path, library);
+    });
+    store.flush()?;
+    Ok(store.get().resolved_recents())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,6 +138,7 @@ mod tests {
         let second = dir.join("second.sqlite");
         let mut library = Library {
             id: Uuid::new_v4(),
+            kind: assetcraft::LibraryKind::Linked,
             name: "First".to_owned(),
             created_at_unix_ms: 0,
             appearance: Appearance::default(),
@@ -148,9 +160,9 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
 
         assert_eq!(recents.len(), 2);
-        assert_eq!(recents[0].path(), second);
-        assert_eq!(recents[1].path(), first);
-        assert_eq!(recents[1].appearance, library.appearance);
+        assert!(recents.iter().any(|entry| entry.path() == second));
+        let updated = recents.iter().find(|entry| entry.path() == first).unwrap();
+        assert_eq!(updated.appearance, library.appearance);
     }
 }
 

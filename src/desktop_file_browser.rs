@@ -694,15 +694,15 @@ impl Desktop {
             {
                 action = Some(FileMenuAction::Paste(path.clone(), *cut, folder));
             }
-            if let Some(entry) = entry
-                && MenuItem::new(Word::plain("Move to system trash"))
-                    .icon(IconSpec::svg(IconId::new("trash")))
-                    .enabled(idle)
-                    .show(ui)
-                    .ran
-            {
-                action = Some(FileMenuAction::Trash(entry.path.clone()));
-            }
+        }
+        if let Some(entry) = entry
+            && MenuItem::new(Word::plain("Move to system trash"))
+                .icon(IconSpec::svg(IconId::new("trash")))
+                .enabled(idle)
+                .show(ui)
+                .ran
+        {
+            action = Some(FileMenuAction::Trash(entry.path.clone()));
         }
 
         if !context || background {

@@ -19,7 +19,7 @@ use craft::theme::{
     variant::{Tone, Variant},
 };
 use craft::ui::contract::{Bind, Props, Show, ShowContainer, Sizing, Trigger};
-use craft::ui::display::{Elide, Shade, Text};
+use craft::ui::display::{Elide, Text};
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::runtime::{
     env::{Env, in_room},
@@ -259,7 +259,6 @@ impl Player {
 
     fn sound_toggle(&mut self) {
         if self.transport.playing()
-            && Sound::available()
             && let Some(offset) = self.clip.as_ref().and_then(|clip| clip.audio_offset)
             && let Some((path, format)) = self.source.clone()
         {
@@ -287,7 +286,6 @@ impl Player {
     fn show_media(&mut self, ui: &mut Ui, name: &str, audio: bool) -> Option<Id> {
         let real = !craft::ui::runtime::measure::active(ui.ctx());
         let duration = self.clip.as_ref().map_or(0, |clip| clip.duration);
-        let available = Sound::available();
         let has_audio = audio
             || self
                 .clip
@@ -370,11 +368,6 @@ impl Player {
                     .role(TypeRole::Caption)
                     .tone(Tone::Bad)
                     .elide(Elide::End)
-                    .show(ui);
-            } else if has_audio && !available && self.started {
-                Text::new(Word::plain("Audio output requires PipeWire"))
-                    .role(TypeRole::Caption)
-                    .shade(Shade::Muted)
                     .show(ui);
             }
         });
@@ -573,7 +566,7 @@ impl Player {
                 }
             });
         });
-        let can_play = duration > 0 && (!audio || available);
+        let can_play = duration > 0;
         let play = Rect::from_center_size(controls.center(), egui::Vec2::splat(32.0));
         ui.painter()
             .circle_filled(play.center(), 16.0, color(colors.state.selected));
@@ -598,7 +591,6 @@ impl Player {
                         .id(ui.scope_id().with("mute"))
                         .size(ControlSize::Sm)
                         .selected(self.muted)
-                        .enabled(available)
                         .show(ui)
                         .clicked()
                     {
@@ -612,7 +604,7 @@ impl Player {
                             .short(true)
                             .sizing(Sizing::FillWidth)
                             .size(ControlSize::Sm)
-                            .enabled(available && !self.muted)
+                            .enabled(!self.muted)
                             .show(ui);
                         self.volume_control = Some(output.response.id);
                     } else {

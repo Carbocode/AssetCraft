@@ -1,0 +1,240 @@
+//! Layout and verified publication of originals owned by a managed library.
+
+use crate::{
+    Asset, Catalog, Error, LibraryKind, ensure_same_file, inspect_file, local_file,
+    publish_catalog, read_asset, stored_path,
+};
+use craft::atomic::{AtomicFs, RealFs};
+use sha2::{Digest, Sha256};
+use sqlx::{Connection, SqliteConnection};
+use std::fs;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+impl Catalog {
+    /// Convert a package in place. Published files from an interrupted attempt can be reused.
+    pub async fn convert_to_managed(&mut self) -> Result<(), Error> {
+        let root = package_root(&self.path)?;
+        sqlx::query("PRAGMA synchronous = EXTRA")
+            .execute(&mut self.db)
+            .await?;
+        let mut transaction = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        ensure_kind(&mut transaction, LibraryKind::Linked).await?;
+        let rows = sqlx::query("SELECT * FROM asset ORDER BY path")
+            .fetch_all(&mut *transaction)
+            .await?;
+        for row in rows {
+            let asset = read_asset(&row, None)?;
+            let relative = conversion_path(&root, &asset)
+                .map_err(|error| io::Error::other(format!("{}: {error}", asset.path.display())))?;
+            sqlx::query("UPDATE asset SET path = ? WHERE id = ?")
+                .bind(relative)
+                .bind(asset.id.as_bytes().as_slice())
+                .execute(&mut *transaction)
+                .await?;
+        }
+        sqlx::query("UPDATE library SET kind = 'managed' WHERE singleton = 1")
+            .execute(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
+        self.managed_root = Some(root);
+        self.library.kind = LibraryKind::Managed;
+        Ok(())
+    }
+
+    /// Convert a consistent snapshot in a staging package while the source remains linked.
+    pub async fn stage_managed_copy(&mut self, destination: &Path) -> Result<(), Error> {
+        package_root(destination)?;
+        let mut snapshot = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        ensure_kind(&mut snapshot, LibraryKind::Linked).await?;
+        let bytes = snapshot.serialize(None).await?;
+        publish_catalog(destination, &bytes)?;
+        let mut staged = Self::open(destination).await?;
+        staged.convert_to_managed().await?;
+        staged.close().await?;
+        snapshot.commit().await?;
+        Ok(())
+    }
+}
+
+pub(super) async fn ensure_kind(
+    db: &mut SqliteConnection,
+    expected: LibraryKind,
+) -> Result<(), Error> {
+    let kind: String = sqlx::query_scalar("SELECT kind FROM library WHERE singleton = 1")
+        .fetch_one(db)
+        .await?;
+    if kind == expected.as_str() {
+        Ok(())
+    } else {
+        Err(io::Error::other("The library type changed. Reopen the library and try again").into())
+    }
+}
+
+fn conversion_path(root: &Path, asset: &Asset) -> Result<Vec<u8>, Error> {
+    let mut current = inspect_file(asset.path.clone())?;
+    if current.format != asset.format {
+        return Err(Error::FileChanged);
+    }
+    current.id = asset.id;
+    let path = publish_original(root, &current, true)?;
+    stored_path(&path, Some(root)).ok_or(Error::InvalidRecord("managed path"))
+}
+
+pub(super) fn package_root(catalog: &Path) -> Result<PathBuf, Error> {
+    let path = catalog
+        .parent()
+        .filter(|root| root.extension().is_some_and(|ext| ext == "assetcraft"))
+        .filter(|_| {
+            catalog
+                .file_name()
+                .is_some_and(|name| name == "catalog.sqlite")
+        })
+        .ok_or(Error::InvalidRecord("managed library package"))?;
+    Ok(path.canonicalize()?)
+}
+
+fn extension_valid(extension: &str) -> bool {
+    !extension.is_empty()
+        && extension.len() <= 16
+        && extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+fn relative_path(id: Uuid, extension: &str) -> String {
+    let id = id.simple().to_string();
+    format!("originals/{}/{id}.{extension}", &id[..2])
+}
+
+pub(super) fn resolve_path(root: &Path, id: Uuid, bytes: &[u8]) -> Result<PathBuf, Error> {
+    let relative = std::str::from_utf8(bytes).map_err(|_| Error::InvalidRecord("managed path"))?;
+    let extension = relative
+        .rsplit_once('.')
+        .map(|(_, extension)| extension)
+        .filter(|extension| extension_valid(extension))
+        .ok_or(Error::InvalidRecord("managed path"))?;
+    if relative != relative_path(id, extension) {
+        return Err(Error::InvalidRecord("managed path"));
+    }
+    Ok(root.join(relative))
+}
+
+pub(super) fn trash_original(
+    root: &Path,
+    path: &Path,
+    system_trash: &mut impl FnMut(&Path) -> io::Result<()>,
+) -> Result<(), Error> {
+    let metadata = match path.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if !metadata.is_file()
+        || !path.starts_with(root.join("originals"))
+        || path.canonicalize()? != path
+    {
+        return Err(Error::InvalidRecord("managed original location"));
+    }
+    system_trash(path)?;
+    match path.symlink_metadata() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+        Ok(_) => Err(
+            io::Error::other("The file is still in the library after moving it to trash").into(),
+        ),
+    }
+}
+
+pub(super) fn copy_original(root: &Path, asset: &Asset) -> Result<PathBuf, Error> {
+    publish_original(root, asset, false)
+}
+
+fn publish_original(root: &Path, asset: &Asset, resume: bool) -> Result<PathBuf, Error> {
+    let extension = asset
+        .path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .filter(|extension| extension_valid(extension))
+        .unwrap_or_else(|| asset.format.as_str());
+    let destination = root.join(relative_path(asset.id, extension));
+    let originals = root.join("originals");
+    let shard = destination
+        .parent()
+        .ok_or(Error::InvalidRecord("managed path"))?;
+    ensure_directory(&originals)?;
+    ensure_directory(shard)?;
+
+    if resume && destination.symlink_metadata().is_ok() {
+        verify_published(&destination, asset.sha256_at_import)?;
+        sync_original_directories(root, &originals, shard)?;
+        return Ok(destination);
+    }
+
+    let source = local_file::open_read(&asset.path)?;
+    let before = source.metadata()?;
+    if !before.is_file() {
+        return Err(Error::NotARegularFile);
+    }
+    let mut stage = tempfile::NamedTempFile::with_prefix_in(".incoming-", shard)?;
+    let mut source = source.take(before.len());
+    io::copy(&mut source, stage.as_file_mut())?;
+    if source.limit() != 0 {
+        return Err(Error::FileChanged);
+    }
+    ensure_same_file(&asset.path, &before)?;
+    RealFs.sync(stage.as_file())?;
+
+    stage.as_file_mut().seek(SeekFrom::Start(0))?;
+    let mut digest = Sha256::new();
+    io::copy(stage.as_file_mut(), &mut digest)?;
+    let copied: [u8; 32] = digest.finalize().into();
+    if copied != asset.sha256_at_import {
+        return Err(Error::FileChanged);
+    }
+    drop(
+        stage
+            .persist_noclobber(&destination)
+            .map_err(|error| error.error)?,
+    );
+    sync_original_directories(root, &originals, shard)?;
+    Ok(destination)
+}
+
+fn sync_original_directories(root: &Path, originals: &Path, shard: &Path) -> io::Result<()> {
+    RealFs.sync_dir(shard)?;
+    RealFs.sync_dir(originals)?;
+    RealFs.sync_dir(root)
+}
+
+fn verify_published(path: &Path, expected: [u8; 32]) -> Result<(), Error> {
+    if !path.symlink_metadata()?.is_file() {
+        return Err(Error::NotARegularFile);
+    }
+    let file = local_file::open_read(path)?;
+    let before = file.metadata()?;
+    let mut reader = file.take(before.len());
+    let mut digest = Sha256::new();
+    io::copy(&mut reader, &mut digest)?;
+    let actual: [u8; 32] = digest.finalize().into();
+    ensure_same_file(path, &before)?;
+    if reader.limit() != 0 || actual != expected {
+        return Err(
+            io::Error::other("A previous conversion copy differs from the original").into(),
+        );
+    }
+    Ok(())
+}
+
+fn ensure_directory(path: &Path) -> io::Result<()> {
+    match fs::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            if fs::symlink_metadata(path)?.is_dir() {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        }
+        Err(error) => Err(error),
+    }
+}

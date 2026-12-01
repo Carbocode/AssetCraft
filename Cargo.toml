@@ -18,7 +18,7 @@ required-features = ["desktop"]
 
 [features]
 desktop = [
-    "dep:rustix",
+    "dep:rustix", "dep:win-desktop-utils", "dep:cpal", "craft/audio-dsp",
     "craft/ui-app", "craft/platform", "craft/color", "craft/dialogs", "craft/image-codecs-avif-decode",
     "craft/image-codecs-heif", "craft/image-codecs-jxl", "craft/settings", "craft/window",
     "craft/svg-tree-render-system-fonts", "craft/pdf-raster", "craft/font-catalog",
@@ -39,6 +39,7 @@ desktop = [
 ]
 
 [dependencies]
+cpal = { version = "=0.18.2", default-features = false, optional = true }
 cap-primitives = { version = "=4.0.3", optional = true }
 basisu = { version = "=0.1.0", optional = true }
 ktx2 = { version = "=0.5.0", optional = true }
@@ -59,6 +60,9 @@ wuff = { version = "=0.2.10", optional = true, default-features = false, feature
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 rustix = { version = "=1.1.6", features = ["fs"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+win-desktop-utils = { version = "=0.5.7", optional = true, default-features = false, features = ["recycle-bin"] }
 
 [[test]]
 name = "integration"
