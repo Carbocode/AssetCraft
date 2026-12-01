@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 pub(super) struct Device {
     device: cpal::Device,
     config: SupportedStreamConfig,
+    _host: cpal::Host,
 }
 
 enum Event {
@@ -34,7 +35,20 @@ struct Callback {
 
 impl Device {
     pub(super) fn open() -> Result<Self, String> {
-        let device = cpal::default_host()
+        let host = cpal::default_host();
+        #[cfg(target_os = "linux")]
+        if host.id() == cpal::HostId::PipeWire {
+            return Self::from_host(host).or_else(|_| {
+                let alsa =
+                    cpal::host_from_id(cpal::HostId::Alsa).map_err(|error| error.to_string())?;
+                Self::from_host(alsa)
+            });
+        }
+        Self::from_host(host)
+    }
+
+    fn from_host(host: cpal::Host) -> Result<Self, String> {
+        let device = host
             .default_output_device()
             .ok_or_else(|| String::from("No default audio output device is available"))?;
         let config = device
@@ -45,7 +59,11 @@ impl Device {
         {
             return Err("The default audio device has an unsupported output configuration".into());
         }
-        Ok(Self { device, config })
+        Ok(Self {
+            device,
+            config,
+            _host: host,
+        })
     }
 
     pub(super) fn rate(&self) -> u32 {
@@ -107,14 +125,15 @@ impl Device {
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return Err("The audio output stream stopped".into());
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if !started && Instant::now() >= start_deadline {
+                        return Err("The audio device did not start playback".into());
+                    }
+                }
             }
             let now = Instant::now();
             if started && drained.is_some_and(|end| now >= end) {
                 break;
-            }
-            if !started && now >= start_deadline {
-                return Err("The audio device did not start playback".into());
             }
         }
         Ok(())
@@ -206,6 +225,7 @@ impl Callback {
         let playback = now.checked_add(latency).unwrap_or(now);
         let volume = f32::from_bits(self.volume.load(Ordering::Relaxed)).clamp(0.0, 1.0);
         let mut written = 0;
+        let mut drained = None;
         while written < output.len() {
             if self.block.len() == 0 {
                 match self.audio.try_recv() {
@@ -216,8 +236,7 @@ impl Callback {
                             (written / self.channels) as f64 / f64::from(self.rate),
                         );
                         let end = playback.checked_add(time).unwrap_or(playback);
-                        let _ = self.events.send(Event::Drained(end));
-                        self.drained = true;
+                        drained = Some(end);
                         break;
                     }
                 }
@@ -235,6 +254,10 @@ impl Callback {
         if written > 0 && !self.started {
             let _ = self.events.send(Event::Started(playback));
             self.started = true;
+        }
+        if let Some(end) = drained {
+            let _ = self.events.send(Event::Drained(end));
+            self.drained = true;
         }
     }
 }

@@ -68,7 +68,7 @@ These captures show the Linux desktop preview with a selection from the format t
 
 Pre-release archives are available for Linux x64, macOS Apple Silicon and Windows x64 on the [Releases page](https://github.com/Carbocode/AssetCraft/releases). Extract the archive and run `assetcraft-desktop` from the extracted directory (`assetcraft-desktop.exe` on Windows). The archives contain unsigned preview builds.
 
-To build from source, install Rust 1.95 or newer and the platform C toolchain. On Linux, also install the native windowing and ALSA development libraries listed in the [Linux CI workflow](.github/workflows/ci.yml).
+To build from source, install Rust 1.95 or newer and the platform C toolchain. On Linux, also install the native windowing, ALSA and PipeWire build dependencies listed in the [Linux CI workflow](.github/workflows/ci.yml).
 
 ```sh
 cargo run --locked --features desktop --bin assetcraft-desktop

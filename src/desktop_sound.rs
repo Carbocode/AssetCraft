@@ -239,6 +239,15 @@ impl ResampledPcm {
         self.position += frames as i64;
         if self.channels != planar.len() {
             let layout = Layout::from_channels(self.channels);
+            if Layout::from_channels(planar.len()).channels() != planar.len()
+                || layout.channels() != self.channels
+            {
+                return Err(format!(
+                    "Cannot convert {} audio channels to {} without channel layout information",
+                    planar.len(),
+                    self.channels
+                ));
+            }
             planar = convert_owned(planar, layout, Mixdown::default());
         }
         let mut interleaved = Vec::with_capacity(frames * self.channels);

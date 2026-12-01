@@ -112,7 +112,7 @@ enum Operation {
     Create(LibraryDraft),
     ShowLibraryFolder(PathBuf),
     Add(PathBuf, Vec<PathBuf>, Browse),
-    CheckRelink(PathBuf, PathBuf, PathBuf, Browse),
+    CheckRelink(PathBuf, PathBuf, PathBuf),
     ApplyRelink(PathBuf, RelinkPlan, Browse),
     Find(PathBuf, Browse),
     CreateCategory(PathBuf, Category),
@@ -842,6 +842,8 @@ enum Update {
         Vec<Row>,
         Vec<Category>,
         Organization,
+        Vec<String>,
+        bool,
         Result<Vec<RecentLibrary>, craft::settings::SettingsError>,
     ),
     Found(Browse, Vec<Row>, Vec<Category>, Organization),
@@ -927,6 +929,8 @@ impl Operation {
                     rows,
                     categories,
                     organization,
+                    Vec::new(),
+                    false,
                     recents,
                 ))
             }
@@ -945,18 +949,31 @@ impl Operation {
                 Ok(Update::TrashEmptied(outcome, rows))
             }
             Self::ConvertLibrary(source) => {
-                let (path, mut catalog) = convert_library(&source).await?;
-                let library = catalog.library().clone();
-                let rows = lookup(&mut catalog, &Browse::default()).await?;
-                let categories = catalog.categories().await?;
-                let organization = catalog.organization().await?;
-                catalog.close().await?;
+                let (path, library, mut warnings) = convert_library(&source).await?;
+                let refreshed = async {
+                    let mut catalog = Catalog::open(&path).await?;
+                    let browse = Browse::default();
+                    let (assets, categories, organization) = catalog
+                        .browse_snapshot(browse.view.clone(), "", None, true)
+                        .await?;
+                    Ok::<_, Error>((browse_rows(assets, &browse), categories, organization))
+                }
+                .await;
+                let needs_reload = refreshed.is_err();
+                let (rows, categories, organization) = refreshed.unwrap_or_else(|error| {
+                    warnings.push(format!(
+                        "Could not refresh the library. Reopen it from Libraries: {error}"
+                    ));
+                    Default::default()
+                });
                 let recents = desktop_recents::replace(&source, &path, &library);
                 Ok(Update::Opened(
                     OpenLibrary { path, library },
                     rows,
                     categories,
                     organization,
+                    warnings,
+                    needs_reload,
                     recents,
                 ))
             }
@@ -971,6 +988,8 @@ impl Operation {
                     Vec::new(),
                     Vec::new(),
                     Organization::default(),
+                    Vec::new(),
+                    false,
                     recents,
                 ))
             }
@@ -981,18 +1000,14 @@ impl Operation {
                 catalog.close().await?;
                 Ok(Update::Added(outcomes, rows))
             }
-            Self::CheckRelink(path, source, destination, browse) => {
+            Self::CheckRelink(path, source, destination) => {
                 let mut catalog = Catalog::open(&path).await?;
                 let plan = catalog.plan_relink(&source, &destination).await?;
-                if plan.issues().is_empty() {
-                    finish_relink(&mut catalog, plan, &browse).await
-                } else {
-                    Ok(Update::RelinkReview(RelinkReview {
-                        catalog: path,
-                        source,
-                        plan,
-                    }))
-                }
+                Ok(Update::RelinkReview(RelinkReview {
+                    catalog: path,
+                    source,
+                    plan,
+                }))
             }
             Self::ApplyRelink(path, plan, browse) => {
                 let mut catalog = Catalog::open(&path).await?;
@@ -1157,13 +1172,15 @@ fn library_package_folder(path: &std::path::Path) -> Option<&std::path::Path> {
         .filter(|folder| folder.extension().is_some_and(|ext| ext == "assetcraft"))
 }
 
-async fn convert_library(source: &std::path::Path) -> Result<(PathBuf, Catalog), Error> {
+async fn convert_library(
+    source: &std::path::Path,
+) -> Result<(PathBuf, Library, Vec<String>), Error> {
     use craft::atomic::{AtomicFs, RealFs};
 
     let mut catalog = Catalog::open(source).await?;
     if library_package_folder(source).is_some() {
         catalog.convert_to_managed().await?;
-        return Ok((source.to_path_buf(), catalog));
+        return Ok((source.to_path_buf(), catalog.library().clone(), Vec::new()));
     }
     let parent = source
         .parent()
@@ -1191,11 +1208,19 @@ async fn convert_library(source: &std::path::Path) -> Result<(PathBuf, Catalog),
     let staged_catalog = stage.path().join(LIBRARY_CATALOG);
     catalog.stage_managed_copy(&staged_catalog).await?;
     catalog.close().await?;
+    let staged = Catalog::open(&staged_catalog).await?;
+    let library = staged.library().clone();
+    staged.close().await?;
     RealFs.sync_dir(stage.path())?;
     desktop_files::publish_library_folder(stage.path(), &destination)?;
-    RealFs.sync_dir(parent)?;
-    let path = destination.join(LIBRARY_CATALOG);
-    Ok((path.clone(), Catalog::open(&path).await?))
+    let mut warnings = Vec::new();
+    if let Err(error) = RealFs.sync_dir(parent) {
+        warnings.push(format!(
+            "The library was published at {}, but the parent directory could not be synced: {error}",
+            destination.display()
+        ));
+    }
+    Ok((destination.join(LIBRARY_CATALOG), library, warnings))
 }
 
 fn default_library_location() -> Option<PathBuf> {
@@ -1444,6 +1469,7 @@ struct Desktop {
     relink_review: Option<RelinkReview>,
     work: Option<Word>,
     library: Option<OpenLibrary>,
+    library_needs_reload: bool,
     library_draft: Option<LibraryDraft>,
     library_list_open: bool,
     recents: Vec<RecentLibrary>,
@@ -1520,6 +1546,7 @@ impl Desktop {
             relink_review: None,
             work: None,
             library: None,
+            library_needs_reload: false,
             library_draft: None,
             library_list_open: true,
             recents: desktop_recents::load(),
@@ -1633,12 +1660,7 @@ impl Desktop {
                     if let (Some(destination), Some(library)) = (picked.first_path(), &self.library)
                     {
                         self.submit(
-                            Operation::CheckRelink(
-                                library.path.clone(),
-                                source,
-                                destination,
-                                self.browse.clone(),
-                            ),
+                            Operation::CheckRelink(library.path.clone(), source, destination),
                             Word::plain("Verifying originals…"),
                         );
                     }
@@ -1741,13 +1763,22 @@ impl Desktop {
                     self.announcement = Some(entry.name.clone());
                 }
             }
-            Ok(Update::Opened(library, rows, categories, organization, recents)) => {
+            Ok(Update::Opened(
+                library,
+                rows,
+                categories,
+                organization,
+                warnings,
+                needs_reload,
+                recents,
+            )) => {
                 self.browsing_files = false;
                 self.library_list_open = false;
                 self.sidebar_selection = SidebarSelection::View(AssetView::All);
                 self.files.open_file = None;
                 self.files.context_menu = None;
                 self.library = Some(library);
+                self.library_needs_reload = needs_reload;
                 self.previews.clear();
                 self.viewer.close();
                 self.restore_grid_focus = false;
@@ -1767,6 +1798,9 @@ impl Desktop {
                 self.replace_rows(rows);
                 self.announcement = Some(Word::plain("Library imported").english.to_owned());
                 self.receive_recents(recents);
+                if !warnings.is_empty() {
+                    self.set_status(Tone::Warn, "Library converted".to_owned(), warnings);
+                }
             }
             Ok(Update::Found(browse, rows, categories, organization)) => {
                 self.browsing_files = false;
@@ -3753,10 +3787,11 @@ impl Desktop {
         if !self.idle() {
             return;
         }
-        if self
-            .library
-            .as_ref()
-            .is_some_and(|library| library.path == path)
+        if !self.library_needs_reload
+            && self
+                .library
+                .as_ref()
+                .is_some_and(|library| library.path == path)
         {
             self.close_file_viewer();
             self.browsing_files = false;

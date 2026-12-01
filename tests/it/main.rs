@@ -126,6 +126,16 @@ fn relinking_a_moved_folder_preserves_metadata_and_only_applies_verified_files()
             .unwrap();
 
         fs::rename(&source, &destination).unwrap();
+        #[cfg(unix)]
+        {
+            fs::create_dir(&source).unwrap();
+            let alias = fixture.0.join("originals-alias");
+            std::os::unix::fs::symlink(&source, &alias).unwrap();
+            let plan = catalog.plan_relink(&alias, &destination).await.unwrap();
+            assert_eq!(plan.verified_count(), before.len());
+            assert!(plan.issues().is_empty());
+            fs::remove_dir(&source).unwrap();
+        }
         let stale = catalog.plan_relink(&source, &destination).await.unwrap();
         assert!(stale.issues().is_empty());
         fs::write(destination.join("other.png"), JPEG).unwrap();
@@ -251,7 +261,69 @@ fn a_version_thirteen_catalog_becomes_linked_when_reopened() {
 }
 
 #[test]
-fn linked_conversion_reuses_verified_copies_and_commits_all_paths_together() {
+fn a_failed_catalog_migration_preserves_the_previous_version() {
+    let fixture = Fixture::new();
+    fixture.create();
+    block_on(async {
+        fixture.execute_sql(
+            "ALTER TABLE library DROP COLUMN kind; DELETE FROM library; PRAGMA user_version = 13",
+        ).await;
+        let path = fixture.0.join(CATALOG);
+        assert!(matches!(
+            Catalog::open(&path).await,
+            Err(assetcraft::Error::InvalidRecord("library"))
+        ));
+        let mut connection =
+            SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
+                .await
+                .unwrap();
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(version, 13);
+    });
+}
+
+#[test]
+fn a_rolled_back_managed_import_removes_its_copies() {
+    let fixture = Fixture::new();
+    fixture.write("logo.png", PNG);
+    let source = fixture.0.join("logo.png");
+    let package = fixture.0.join("Design.assetcraft");
+    fs::create_dir(&package).unwrap();
+    block_on(async {
+        let mut catalog = Catalog::create_with_kind(
+            &package.join(CATALOG),
+            "Design",
+            &assetcraft::Appearance::default(),
+            assetcraft::LibraryKind::Managed,
+        )
+        .await
+        .unwrap();
+        let category = catalog.create_category(None, "Temporary").await.unwrap();
+        catalog.delete_category(category).await.unwrap();
+        assert!(
+            catalog
+                .add_to_category(std::slice::from_ref(&source), Some(category))
+                .await
+                .is_err()
+        );
+        assert!(catalog.find("").await.unwrap().is_empty());
+        for shard in fs::read_dir(package.join("originals")).unwrap() {
+            assert!(
+                fs::read_dir(shard.unwrap().path())
+                    .unwrap()
+                    .next()
+                    .is_none()
+            );
+        }
+        assert_eq!(fs::read(&source).unwrap(), PNG);
+    });
+}
+
+#[test]
+fn linked_conversion_recovers_after_a_failed_copy_and_commits_all_paths_together() {
     use assetcraft::{Appearance, LibraryKind, MetadataEdit};
 
     let fixture = Fixture::new();
@@ -284,19 +356,31 @@ fn linked_conversion_reuses_verified_copies_and_commits_all_paths_together() {
         assert_eq!(catalog.library().kind, LibraryKind::Linked);
         assert_eq!(catalog.find("").await.unwrap(), before);
         fs::write(&last, PNG).unwrap();
+        let mut edited = PNG.to_vec();
+        edited.extend_from_slice(b"edited");
+        fs::write(&first, &edited).unwrap();
         catalog.convert_to_managed().await.unwrap();
         assert_eq!(catalog.library().kind, LibraryKind::Managed);
         for (converted, original) in catalog.find("").await.unwrap().iter().zip(&before) {
             assert_eq!(converted.id, original.id);
             assert!(converted.path.starts_with(package.join("originals")));
-            assert_eq!(fs::read(&converted.path).unwrap(), PNG);
-            assert_eq!(fs::read(&original.path).unwrap(), PNG);
+            assert_eq!(
+                fs::read(&converted.path).unwrap(),
+                fs::read(&original.path).unwrap()
+            );
         }
         assert_eq!(
             catalog.organization().await.unwrap().assets[&id].notes,
             "Keep this note"
         );
 
+        assert!(stale.find("").await.is_err());
+        assert!(
+            stale
+                .browse_snapshot(AssetView::All, "", None, false)
+                .await
+                .is_err()
+        );
         fixture.write("later.png", PNG);
         assert!(stale.add(&[fixture.0.join("later.png")]).await.is_err());
         assert_eq!(catalog.find("").await.unwrap().len(), before.len());
@@ -478,11 +562,11 @@ fn emptying_managed_trash_moves_only_managed_files_and_keeps_failures_for_retry(
         for name in ["first.png", "retry.png", "keep.png"] {
             assert_eq!(fs::read(fixture.0.join(name)).unwrap(), PNG);
         }
+        // A system-trash move may succeed before the catalog transaction rolls back.
+        fs::rename(&retry.path, bin.join(retry.path.file_name().unwrap())).unwrap();
+        assert!(catalog.set_trashed(retry.id, false).await.is_err());
         let outcome = catalog
-            .empty_trash(|path| {
-                assert_eq!(path, retry.path);
-                fs::rename(path, bin.join(path.file_name().unwrap()))
-            })
+            .empty_trash(|_| panic!("the managed original was already moved"))
             .await
             .unwrap();
         assert_eq!(outcome.removed, 1);
@@ -2728,7 +2812,9 @@ fn large_movie_keeps_its_audio_edit_and_can_seek_to_pcm() {
             .iter()
             .all(|sample| (*sample - 0.5).abs() < 0.001)
     );
-    assert!(samples.chunks_exact(2).all(|frame| frame[0] == frame[1]));
+    let (frames, remainder) = samples.as_chunks::<2>();
+    assert!(remainder.is_empty());
+    assert!(frames.iter().all(|frame| frame[0] == frame[1]));
     assert!(samples.len().abs_diff(240_000) <= 16);
     let seeked = preview_pcm_for_test(&path, Format::Mov, 3_000_000_000, 2_000_000_000).unwrap();
     assert!(seeked.len().abs_diff(96_000) <= 16);

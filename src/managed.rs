@@ -21,23 +21,46 @@ impl Catalog {
             .await?;
         let mut transaction = self.db.begin_with("BEGIN IMMEDIATE").await?;
         ensure_kind(&mut transaction, LibraryKind::Linked).await?;
-        let rows = sqlx::query("SELECT * FROM asset ORDER BY path")
-            .fetch_all(&mut *transaction)
-            .await?;
-        for row in rows {
-            let asset = read_asset(&row, None)?;
-            let relative = conversion_path(&root, &asset)
-                .map_err(|error| io::Error::other(format!("{}: {error}", asset.path.display())))?;
-            sqlx::query("UPDATE asset SET path = ? WHERE id = ?")
-                .bind(relative)
-                .bind(asset.id.as_bytes().as_slice())
+        let mut published = Vec::new();
+        let converted = async {
+            let rows = sqlx::query("SELECT * FROM asset ORDER BY path")
+                .fetch_all(&mut *transaction)
+                .await?;
+            for row in rows {
+                let asset = read_asset(&row, None)?;
+                let relative = conversion_path(&root, &asset, &mut published).map_err(|error| {
+                    io::Error::other(format!("{}: {error}", asset.path.display()))
+                })?;
+                sqlx::query("UPDATE asset SET path = ? WHERE id = ?")
+                    .bind(relative)
+                    .bind(asset.id.as_bytes().as_slice())
+                    .execute(&mut *transaction)
+                    .await?;
+            }
+            sqlx::query("UPDATE library SET kind = 'managed' WHERE singleton = 1")
                 .execute(&mut *transaction)
                 .await?;
+            Ok::<_, Error>(())
         }
-        sqlx::query("UPDATE library SET kind = 'managed' WHERE singleton = 1")
-            .execute(&mut *transaction)
-            .await?;
-        transaction.commit().await?;
+        .await;
+        let result = match converted {
+            Ok(()) => transaction.commit().await.map_err(Error::from),
+            Err(error) => {
+                transaction.rollback().await?;
+                Err(error)
+            }
+        };
+        if result.is_err() && !published.is_empty() {
+            let mut snapshot = self.db.begin_with("BEGIN IMMEDIATE").await?;
+            let library = Self::read_library(&mut snapshot).await?;
+            if library.kind == LibraryKind::Linked {
+                for path in published {
+                    remove_uncommitted_original(&path)?;
+                }
+            }
+            snapshot.commit().await?;
+        }
+        result?;
         self.managed_root = Some(root);
         self.library.kind = LibraryKind::Managed;
         Ok(())
@@ -72,13 +95,20 @@ pub(super) async fn ensure_kind(
     }
 }
 
-fn conversion_path(root: &Path, asset: &Asset) -> Result<Vec<u8>, Error> {
+fn conversion_path(
+    root: &Path,
+    asset: &Asset,
+    published: &mut Vec<PathBuf>,
+) -> Result<Vec<u8>, Error> {
     let mut current = inspect_file(asset.path.clone())?;
     if current.format != asset.format {
         return Err(Error::FileChanged);
     }
     current.id = asset.id;
-    let path = publish_original(root, &current, true)?;
+    let (path, created) = publish_original(root, &current, true)?;
+    if created {
+        published.push(path.clone());
+    }
     stored_path(&path, Some(root)).ok_or(Error::InvalidRecord("managed path"))
 }
 
@@ -146,10 +176,10 @@ pub(super) fn trash_original(
 }
 
 pub(super) fn copy_original(root: &Path, asset: &Asset) -> Result<PathBuf, Error> {
-    publish_original(root, asset, false)
+    publish_original(root, asset, false).map(|(path, _)| path)
 }
 
-fn publish_original(root: &Path, asset: &Asset, resume: bool) -> Result<PathBuf, Error> {
+fn publish_original(root: &Path, asset: &Asset, resume: bool) -> Result<(PathBuf, bool), Error> {
     let extension = asset
         .path
         .extension()
@@ -167,7 +197,7 @@ fn publish_original(root: &Path, asset: &Asset, resume: bool) -> Result<PathBuf,
     if resume && destination.symlink_metadata().is_ok() {
         verify_published(&destination, asset.sha256_at_import)?;
         sync_original_directories(root, &originals, shard)?;
-        return Ok(destination);
+        return Ok((destination, false));
     }
 
     let source = local_file::open_read(&asset.path)?;
@@ -196,8 +226,18 @@ fn publish_original(root: &Path, asset: &Asset, resume: bool) -> Result<PathBuf,
             .persist_noclobber(&destination)
             .map_err(|error| error.error)?,
     );
-    sync_original_directories(root, &originals, shard)?;
-    Ok(destination)
+    if let Err(error) = sync_original_directories(root, &originals, shard) {
+        remove_uncommitted_original(&destination)?;
+        return Err(error.into());
+    }
+    Ok((destination, true))
+}
+
+pub(super) fn remove_uncommitted_original(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 fn sync_original_directories(root: &Path, originals: &Path, shard: &Path) -> io::Result<()> {

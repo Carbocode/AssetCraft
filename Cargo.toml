@@ -61,6 +61,9 @@ wuff = { version = "=0.2.10", optional = true, default-features = false, feature
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 rustix = { version = "=1.1.6", features = ["fs"], optional = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+cpal = { version = "=0.18.2", default-features = false, features = ["pipewire"], optional = true }
+
 [target.'cfg(windows)'.dependencies]
 win-desktop-utils = { version = "=0.5.7", optional = true, default-features = false, features = ["recycle-bin"] }
 

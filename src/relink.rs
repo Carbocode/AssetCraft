@@ -2,6 +2,9 @@ use crate::{Catalog, Error, ensure_same_file, local_file, read_asset, resolve_fi
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, Row};
 use std::collections::HashSet;
+#[cfg(windows)]
+use std::fs::File;
+use std::fs::Metadata;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -39,6 +42,13 @@ struct RelinkChange {
     digest: [u8; 32],
 }
 
+struct VerifiedPath {
+    path: PathBuf,
+    metadata: Metadata,
+    #[cfg(windows)]
+    _handle: File,
+}
+
 impl Catalog {
     /// Check matching relative paths against the fingerprints recorded at import.
     pub async fn plan_relink(
@@ -56,15 +66,20 @@ impl Catalog {
                 "Choose an absolute original folder path".into(),
             ));
         }
+        let canonical_source = source.canonicalize().ok();
+        let source = canonical_source.as_deref().unwrap_or(source);
         let destination = destination.canonicalize()?;
         if !destination.is_dir() || destination == source {
             return Err(Error::Relink(
                 "Choose a different destination folder".into(),
             ));
         }
+        let mut snapshot = self.db.begin().await?;
+        crate::managed::ensure_kind(&mut snapshot, crate::LibraryKind::Linked).await?;
         let rows = sqlx::query("SELECT * FROM asset ORDER BY path")
-            .fetch_all(&mut self.db)
+            .fetch_all(&mut *snapshot)
             .await?;
+        snapshot.commit().await?;
         let mut occupied = HashSet::with_capacity(rows.len());
         let mut assets = Vec::new();
         let destination_is_subfolder = destination.starts_with(source);
@@ -97,7 +112,7 @@ impl Catalog {
                 .map_err(|_| Error::InvalidRecord("asset path"))?
                 .to_path_buf();
             let result = verified_path(&plan.destination, &relative_path, asset.sha256_at_import)
-                .and_then(|path| {
+                .and_then(|VerifiedPath { path, .. }| {
                     if occupied.insert(path.clone()) {
                         Ok(path)
                     } else {
@@ -130,14 +145,18 @@ impl Catalog {
                 "The library changed. Verify the folder again".into(),
             ));
         }
-        for change in &plan.changes {
-            match verified_path(&plan.destination, &change.relative_path, change.digest) {
-                Ok(path) if path == change.new_path => {}
-                _ => return Err(relink_changed(&change.relative_path)),
-            }
-        }
         let mut transaction = self.db.begin_with("BEGIN IMMEDIATE").await?;
         crate::managed::ensure_kind(&mut transaction, crate::LibraryKind::Linked).await?;
+        let verified = plan
+            .changes
+            .iter()
+            .map(|change| {
+                match verified_path(&plan.destination, &change.relative_path, change.digest) {
+                    Ok(file) if file.path == change.new_path => Ok(file),
+                    _ => Err(relink_changed(&change.relative_path)),
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         for change in &plan.changes {
             let changed = sqlx::query(
                 "UPDATE asset SET path = ? WHERE id = ? AND path = ? AND sha256_at_import = ?
@@ -155,7 +174,18 @@ impl Catalog {
                 return Err(relink_changed(&change.relative_path));
             }
         }
+        for (change, file) in plan.changes.iter().zip(&verified) {
+            if ensure_same_file(&change.new_path, &file.metadata).is_err()
+                || resolve_file(&plan.destination.join(&change.relative_path))
+                    .ok()
+                    .as_ref()
+                    != Some(&change.new_path)
+            {
+                return Err(relink_changed(&change.relative_path));
+            }
+        }
         transaction.commit().await?;
+        drop(verified);
         Ok(plan.changes.len())
     }
 }
@@ -171,7 +201,7 @@ fn verified_path(
     destination: &Path,
     relative: &Path,
     expected: [u8; 32],
-) -> Result<PathBuf, Error> {
+) -> Result<VerifiedPath, Error> {
     let path = resolve_file(&destination.join(relative)).map_err(|error| match error {
         Error::Io(error) if error.kind() == io::ErrorKind::NotFound => {
             Error::Relink("File missing from the chosen folder".into())
@@ -188,7 +218,7 @@ fn verified_path(
     if !before.is_file() {
         return Err(Error::NotARegularFile);
     }
-    let mut original = file.take(before.len());
+    let mut original = (&file).take(before.len());
     let mut digest = Sha256::new();
     io::copy(&mut original, &mut digest)?;
     if original.limit() != 0 {
@@ -201,5 +231,10 @@ fn verified_path(
             "The file differs from the imported original".into(),
         ));
     }
-    Ok(path)
+    Ok(VerifiedPath {
+        path,
+        metadata: before,
+        #[cfg(windows)]
+        _handle: file,
+    })
 }
