@@ -2474,4 +2474,17 @@ fn exercise_isolated_gio_trash() {
     assert_eq!(fs::read(destination).unwrap(), b"volume fixture");
     assert!(!root.join("info/stored.trashinfo").exists());
     assert!(desktop_trash::read().unwrap().entries.is_empty());
+
+    let target = home.join("link-target");
+    let link = home.join("restore-link");
+    fs::write(&target, b"target").unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    desktop_command::command_output(Command::new("gio").arg("trash").arg(&link)).unwrap();
+    let listing = desktop_trash::read().unwrap();
+    let item = listing.entries[0].restore.as_ref().unwrap();
+    assert_eq!(item.destination, link);
+    fs::remove_file(&target).unwrap();
+    desktop_trash::restore(item).unwrap();
+    assert_eq!(fs::read_link(link).unwrap(), target);
+    assert!(desktop_trash::read().unwrap().entries.is_empty());
 }
