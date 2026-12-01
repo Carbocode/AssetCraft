@@ -95,7 +95,7 @@ Create a catalog at an unused destination. The CLI uses the same format identifi
 
 ## Under the hood
 
-The Rust CLI and desktop share the SQLx catalog. The desktop uses the Craft Framework for the application shell, theme, dialogs, and shared browsing components. The current catalog schema is version 14. AssetCraft upgrades supported catalogs from versions 6 through 13 on open. Existing libraries open as Linked libraries. The migration from older public formats preserves point-comment IDs and prevents their reuse after deletion.
+The Rust CLI and desktop share the SQLx catalog. The desktop uses the Craft Framework for the application shell, theme, dialogs, and shared browsing components. The current catalog schema is version 14. AssetCraft upgrades supported catalogs from versions 6 through 13 on open. Existing libraries open as Linked libraries. Catalogs upgraded to version 14 require a version of AssetCraft that supports that schema. The migration from older public formats preserves point-comment IDs and prevents their reuse after deletion.
 
 Use **Convert to Managed…** from a Linked library's menu to copy its assets into its package. AssetCraft verifies the copies before switching the catalog. For a standalone catalog, it creates a sibling `.assetcraft` package and retains the original database. The source asset files stay in place in both cases. glTF, GLB and OBJ models that reference external resources must stay in a Linked library until those resources are embedded or the model is exported as a self-contained file.
 

@@ -29,12 +29,13 @@ impl Catalog {
                 .await?;
             for row in rows {
                 let asset = read_asset(&row, None)?;
-                let relative = conversion_path(&root, &asset, &mut published, &mut markers)
-                    .map_err(|error| {
-                        io::Error::other(format!("{}: {error}", asset.path.display()))
-                    })?;
-                sqlx::query("UPDATE asset SET path = ? WHERE id = ?")
+                let (relative, digest) =
+                    conversion_path(&root, &asset, &mut published, &mut markers).map_err(
+                        |error| io::Error::other(format!("{}: {error}", asset.path.display())),
+                    )?;
+                sqlx::query("UPDATE asset SET path = ?, sha256_at_import = ? WHERE id = ?")
                     .bind(relative)
+                    .bind(digest.as_slice())
                     .bind(asset.id.as_bytes().as_slice())
                     .execute(&mut *transaction)
                     .await?;
@@ -105,7 +106,7 @@ fn conversion_path(
     asset: &Asset,
     published: &mut Vec<PathBuf>,
     markers: &mut Vec<PathBuf>,
-) -> Result<Vec<u8>, Error> {
+) -> Result<(Vec<u8>, [u8; 32]), Error> {
     let mut current = inspect_file(asset.path.clone())?;
     if current.format != asset.format {
         return Err(Error::FileChanged);
@@ -116,7 +117,8 @@ fn conversion_path(
     if created {
         published.push(path.clone());
     }
-    stored_path(&path, Some(root)).ok_or(Error::InvalidRecord("managed path"))
+    let relative = stored_path(&path, Some(root)).ok_or(Error::InvalidRecord("managed path"))?;
+    Ok((relative, current.sha256_at_import))
 }
 
 pub(super) fn package_root(catalog: &Path) -> Result<PathBuf, Error> {

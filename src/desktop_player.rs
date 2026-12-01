@@ -182,17 +182,31 @@ impl Player {
         {
             self.transport.begin(start);
         }
-        if let Some(error) = self.sound.receive_error() {
-            self.audio_error = Some(error);
-            if self
-                .clip
-                .as_ref()
-                .is_some_and(|clip| clip.session.is_none())
-            {
-                self.transport.pause();
-            } else if self.transport.waiting() {
-                self.transport.begin(Instant::now());
+        match self.sound.receive_completion() {
+            Some(Ok(())) => {
+                if let Some(clip) = self.clip.as_ref().filter(|clip| clip.session.is_none()) {
+                    if self.transport.looping && self.transport.playing() {
+                        self.transport.seek(0);
+                        self.sound_toggle();
+                    } else {
+                        self.transport.position = clip.duration;
+                        self.transport.pause();
+                    }
+                }
             }
+            Some(Err(error)) => {
+                self.audio_error = Some(error);
+                if self
+                    .clip
+                    .as_ref()
+                    .is_some_and(|clip| clip.session.is_none())
+                {
+                    self.transport.pause();
+                } else if self.transport.waiting() {
+                    self.transport.begin(Instant::now());
+                }
+            }
+            None => {}
         }
         let mut announcement = None;
         while let Some(job) = self.jobs.try_recv() {
@@ -297,7 +311,10 @@ impl Player {
             .as_ref()
             .map_or_else(|| Arc::from([]), |clip| Arc::clone(&clip.marks));
         let wrapped = if audio {
-            real && self.transport.advance(ui, duration)
+            if real {
+                self.transport.advance_audio(ui, duration);
+            }
+            false
         } else {
             real && self.transport.advance_at_frames(ui, duration, &marks)
         };

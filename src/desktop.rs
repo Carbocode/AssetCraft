@@ -1059,7 +1059,7 @@ impl Operation {
                 Ok(Update::LibraryForgotten(path, false, recents))
             }
             Self::DeleteLibrary(path) => {
-                Catalog::open(&path).await?.close().await?;
+                Catalog::validate_for_trash(&path).await?;
                 let target = library_package_folder(&path).unwrap_or(&path);
                 desktop_files::move_to_system_trash(target)?;
                 let recents = desktop_recents::forget(&path);
@@ -1468,6 +1468,7 @@ struct Desktop {
     relink_original: Option<PathBuf>,
     relink_review: Option<RelinkReview>,
     work: Option<Word>,
+    library_lifecycle: Option<PathBuf>,
     library: Option<OpenLibrary>,
     library_needs_reload: bool,
     library_draft: Option<LibraryDraft>,
@@ -1545,6 +1546,7 @@ impl Desktop {
             relink_original: None,
             relink_review: None,
             work: None,
+            library_lifecycle: None,
             library: None,
             library_needs_reload: false,
             library_draft: None,
@@ -1604,6 +1606,10 @@ impl Desktop {
         self.status = None;
         self.announcement = Some(text.english.to_owned());
         self.work = Some(text);
+        self.library_lifecycle = match &operation {
+            Operation::ConvertLibrary(path) | Operation::DeleteLibrary(path) => Some(path.clone()),
+            _ => None,
+        };
         let alert = operation.error_alert();
         self.queue
             .submit(alert, Priority::VISIBLE, move |_| block_on(operation.run()));
@@ -1674,6 +1680,7 @@ impl Desktop {
             return;
         };
         self.work = None;
+        self.library_lifecycle = None;
         match finished.result {
             Ok(Update::DirectoryRead(directory, position)) => {
                 if let Some(position) = position {
@@ -3105,6 +3112,9 @@ impl Desktop {
         let Some(library) = &self.library else {
             return;
         };
+        let editable = self.browse.view != AssetView::Trash
+            && !self.closing
+            && self.library_lifecycle.as_ref() != Some(&library.path);
         let key = (library.path.clone(), id);
         if self
             .notes_draft
@@ -3139,9 +3149,9 @@ impl Desktop {
         .lines(3)
         .max_lines(5)
         .sizing(Sizing::FillWidth)
-        .enabled(self.browse.view != AssetView::Trash && !self.closing)
+        .enabled(editable)
         .show(ui);
-        if *draft != previous {
+        if editable && *draft != previous {
             self.pending_notes.insert(
                 key,
                 PendingNote {

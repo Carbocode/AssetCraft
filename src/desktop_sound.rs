@@ -94,10 +94,10 @@ impl Sound {
             .and_then(|(key, at)| (self.key == key).then_some(at))
     }
 
-    pub fn receive_error(&self) -> Option<String> {
+    pub fn receive_completion(&self) -> Option<Result<(), String>> {
         std::iter::from_fn(|| self.jobs.try_recv())
-            .filter(|result| result.key == self.key)
-            .find_map(|result| result.result.err())
+            .find(|result| result.key == self.key)
+            .map(|result| result.result)
     }
 }
 

@@ -252,7 +252,18 @@ fn a_version_thirteen_catalog_becomes_linked_when_reopened() {
         fixture
             .execute_sql("ALTER TABLE library DROP COLUMN kind; PRAGMA user_version = 13")
             .await;
-        let mut catalog = Catalog::open(&fixture.0.join(CATALOG)).await.unwrap();
+        let path = fixture.0.join(CATALOG);
+        Catalog::validate_for_trash(&path).await.unwrap();
+        let mut db = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
+            .await
+            .unwrap();
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(version, 13);
+        db.close().await.unwrap();
+        let mut catalog = Catalog::open(&path).await.unwrap();
         assert_eq!(catalog.library().kind, assetcraft::LibraryKind::Linked);
         let assets = catalog.find("logo").await.unwrap();
         assert_eq!(assets[0].path, fixture.0.join("logo.png"));
@@ -614,6 +625,9 @@ fn conversion_replaces_its_interrupted_copy_after_the_original_changes() {
         assert_eq!(catalog.library().kind, assetcraft::LibraryKind::Managed);
         assert_eq!(fs::read(&copy).unwrap(), edited);
         assert_eq!(fs::read(&source).unwrap(), edited);
+        let converted = catalog.find("").await.unwrap().remove(0);
+        let digest: [u8; 32] = Sha256::digest(&edited).into();
+        assert_eq!(converted.sha256_at_import, digest);
         assert!(!marker.exists());
     });
 }
