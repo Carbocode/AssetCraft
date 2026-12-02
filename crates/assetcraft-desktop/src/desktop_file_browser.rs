@@ -1452,18 +1452,64 @@ impl Desktop {
         let env = Env::of(ui);
         let rail = env.tokens.size.rail.width;
         let gap = env.tokens.space.gap.section;
-        let side_width = (room.width() - rail * 3.0).max(0.0) / 2.0;
-        let modes = Rect::from_min_max(
-            craft::egui::pos2(room.left() + side_width, room.top()),
-            craft::egui::pos2(room.right() - side_width, room.bottom()),
+        if trash {
+            let side_width = (room.width() - rail * 3.0).max(0.0) / 2.0;
+            let modes = Rect::from_min_max(
+                craft::egui::pos2(room.left() + side_width, room.top()),
+                craft::egui::pos2(room.right() - side_width, room.bottom()),
+            );
+            let left = Rect::from_min_max(
+                room.min,
+                craft::egui::pos2((modes.left() - gap).max(room.left()), room.bottom()),
+            );
+            let right = Rect::from_min_max(
+                craft::egui::pos2((modes.right() + gap).min(room.right()), room.top()),
+                room.max,
+            );
+            ui.scope_builder(
+                UiBuilder::new()
+                    .id_salt("file-location")
+                    .max_rect(left)
+                    .layout(Layout::left_to_right(Align::Center)),
+                |ui| {
+                    ui.set_clip_rect(ui.clip_rect().intersect(left));
+                    ui.add_space(f32::from(panel_padding(ui)));
+                    self.trash_location(ui);
+                },
+            );
+            ui.scope_builder(
+                UiBuilder::new()
+                    .id_salt("file-view-mode")
+                    .max_rect(modes)
+                    .layout(Layout::left_to_right(Align::Center)),
+                |ui| {
+                    ui.set_clip_rect(ui.clip_rect().intersect(modes));
+                    self.display_control(ui);
+                },
+            );
+            ui.scope_builder(
+                UiBuilder::new()
+                    .id_salt("file-filter")
+                    .max_rect(right)
+                    .layout(Layout::right_to_left(Align::Center)),
+                |ui| {
+                    ui.set_clip_rect(ui.clip_rect().intersect(right));
+                    self.trash_actions(ui);
+                },
+            );
+            return;
+        }
+
+        // Give the path/breadcrumbs widget the majority of the header bar,
+        // grouping view mode, filter, sort, and file actions cleanly on the right.
+        let right_width = (rail * 6.5).min((room.width() * 0.44).max(0.0));
+        let right = Rect::from_min_max(
+            craft::egui::pos2((room.right() - right_width).max(room.left()), room.top()),
+            room.max,
         );
         let left = Rect::from_min_max(
             room.min,
-            craft::egui::pos2((modes.left() - gap).max(room.left()), room.bottom()),
-        );
-        let right = Rect::from_min_max(
-            craft::egui::pos2((modes.right() + gap).min(room.right()), room.top()),
-            room.max,
+            craft::egui::pos2((right.left() - gap).max(room.left()), room.bottom()),
         );
 
         ui.scope_builder(
@@ -1474,27 +1520,12 @@ impl Desktop {
             |ui| {
                 ui.set_clip_rect(ui.clip_rect().intersect(left));
                 ui.add_space(f32::from(panel_padding(ui)));
-                if trash {
-                    self.trash_location(ui);
-                } else {
-                    if self.navigation_hidden {
-                        self.sidebar_button(ui, Sidebar::Navigation);
-                    }
-                    self.file_location(ui);
-                    ui.add_space(gap);
-                    self.file_address_bar(ui);
+                if self.navigation_hidden {
+                    self.sidebar_button(ui, Sidebar::Navigation);
                 }
-            },
-        );
-
-        ui.scope_builder(
-            UiBuilder::new()
-                .id_salt("file-view-mode")
-                .max_rect(modes)
-                .layout(Layout::top_down(Align::Center)),
-            |ui| {
-                ui.set_width(modes.width());
-                self.display_control(ui);
+                self.file_location(ui);
+                ui.add_space(gap);
+                self.file_address_bar(ui);
             },
         );
 
@@ -1505,13 +1536,10 @@ impl Desktop {
                 .layout(Layout::right_to_left(Align::Center)),
             |ui| {
                 ui.set_clip_rect(ui.clip_rect().intersect(right));
-                if trash {
-                    self.trash_actions(ui);
-                } else {
-                    self.file_actions(ui);
-                    self.file_sort_controls(ui);
-                    self.file_filter(ui);
-                }
+                self.file_actions(ui);
+                self.file_sort_controls(ui);
+                self.display_control(ui);
+                self.file_filter(ui);
             },
         );
     }
@@ -1621,9 +1649,9 @@ impl Desktop {
             let total = segments.len();
             let last = total.saturating_sub(1);
             let mut navigate = None;
-            let collapsed = total > 4;
+            let collapsed = total > 5;
             for (index, (label, target)) in segments.into_iter().enumerate() {
-                if collapsed && index > 0 && index < total - 3 {
+                if collapsed && index > 0 && index < total - 4 {
                     if index == 1 {
                         Text::new("›").shade(Shade::Muted).show(ui);
                         Text::new("…").shade(Shade::Muted).show(ui);
@@ -1676,7 +1704,7 @@ impl Desktop {
         if room < rail {
             return;
         }
-        let width = room.min(rail * 3.0);
+        let width = room.min(rail * 2.2);
         let mut filter = self.files.file_filter.clone();
         ui.allocate_ui_with_layout(
             Vec2::new(width, sizes.control.md),
