@@ -338,7 +338,6 @@ fn library_dropdown(
         _ => IconSpec::svg(IconId::new("bookmark")),
     };
     let opener = chrome_icon_with(icon, "Library actions")
-        .enabled(idle)
         .popup(PopupKind::Menu)
         .popup_mark(PopupMark::Menu)
         .show(ui);
@@ -374,6 +373,7 @@ fn library_dropdown(
             }
             if let Some(folder) = reveal_folder
                 && MenuItem::new(SHOW_IN_FILE_MANAGER)
+                    .enabled(idle)
                     .icon(IconSpec::svg(IconId::new("folder_open")))
                     .show(ui)
                     .ran
@@ -3514,10 +3514,10 @@ impl Desktop {
         let _ = Section::new(Word::plain("Categories"))
             .id_salt("sidebar-categories")
             .controls(|ui, _| {
-                add = chrome_icon("plus", label).enabled(idle).show(ui).clicked();
+                add = chrome_icon("plus", label).show(ui).clicked();
             })
             .show(ui, |ui, _| self.category_tree(ui));
-        if add {
+        if add && idle {
             self.start_category(parent);
         }
     }

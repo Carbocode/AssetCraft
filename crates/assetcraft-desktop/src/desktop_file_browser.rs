@@ -1111,7 +1111,6 @@ impl Desktop {
         let opener = chrome_icon("more", "File actions")
             .popup(PopupKind::Menu)
             .popup_mark(PopupMark::Menu)
-            .enabled(self.file_manager_idle())
             .show(ui);
         let mut action = None;
         let _ = Menu::new(Word::plain("File actions"))
@@ -1539,9 +1538,10 @@ impl Desktop {
         ] {
             let path = position.and_then(|index| self.files.directory_history.get(index));
             if chrome_icon(icon, label)
-                .enabled(idle && path.is_some())
+                .enabled(path.is_some())
                 .show(ui)
                 .clicked()
+                && idle
                 && let Some(path) = path
             {
                 destination = Some((path.clone(), position));
@@ -1549,24 +1549,22 @@ impl Desktop {
         }
         let parent = current.as_deref().and_then(Path::parent);
         if chrome_icon("arrow_up", "Parent folder")
-            .enabled(idle && parent.is_some())
+            .enabled(parent.is_some())
             .show(ui)
             .clicked()
+            && idle
             && let Some(parent) = parent
         {
             destination = Some((parent.to_path_buf(), None));
         }
-        if chrome_icon("home", "Home folder")
-            .enabled(idle)
-            .show(ui)
-            .clicked()
-        {
+        if chrome_icon("home", "Home folder").show(ui).clicked() && idle {
             destination = Some((desktop_files::home(), None));
         }
         if chrome_icon("refresh", "Refresh folder")
-            .enabled(idle && current.is_some())
+            .enabled(current.is_some())
             .show(ui)
             .clicked()
+            && idle
             && let Some(path) = &current
         {
             destination = Some((path.clone(), Some(self.files.directory_position)));
@@ -1583,9 +1581,7 @@ impl Desktop {
             .directory
             .as_ref()
             .map(|directory| directory.path.clone());
-        let edit = chrome_icon("pencil", "Edit folder path")
-            .enabled(idle)
-            .show(ui);
+        let edit = chrome_icon("pencil", "Edit folder path").show(ui);
         let focus_address = idle
             && (ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::L))
                 || edit.clicked());
@@ -1642,9 +1638,9 @@ impl Desktop {
                 } else if Button::new(label)
                     .variant(Variant::GHOST)
                     .size(ControlSize::Sm)
-                    .enabled(idle)
                     .show(ui)
                     .clicked()
+                    && idle
                 {
                     navigate = Some(target);
                 }
@@ -1681,7 +1677,6 @@ impl Desktop {
             return;
         }
         let width = room.min(rail * 3.0);
-        let idle = self.file_manager_idle();
         let mut filter = self.files.file_filter.clone();
         ui.allocate_ui_with_layout(
             Vec2::new(width, sizes.control.md),
@@ -1691,7 +1686,6 @@ impl Desktop {
                     .placeholder(Word::plain("Filter"))
                     .sizing(Sizing::FillWidth)
                     .clear_button(true)
-                    .enabled(idle)
                     .show(ui);
             },
         );
@@ -1939,18 +1933,16 @@ impl FileCollectionRender<'_> {
         let list_thumb = super::thumb_size_for_zoom(zoom_value);
         let current_sort = self.sort.clone();
         let selected: HashSet<usize> = self.selection.items.iter().copied().collect();
-        let (activated, sort, dropped, background, menu, response) = ui
-            .add_enabled_ui(idle, |ui| {
-                let source = keyed(visible, |(index, _)| *index)
-                    .with_text(|(_, entry)| Cow::Borrowed(entry.name.as_str()));
-                if display != DisplayMode::List {
-                        let mut zoom = zoom_value;
-                        let drag_paths: Vec<PathBuf> = entries
-                            .iter()
-                            .map(|entry| entry.path.clone())
-                            .collect();
-                        let drops = self.allow_transfers;
-                        let mut grid = TileGrid::new(Word::plain("Files and folders"))
+        let (activated, sort, dropped, background, menu, response) = {
+            let source = keyed(visible, |(index, _)| *index)
+                .with_text(|(_, entry)| Cow::Borrowed(entry.name.as_str()));
+            let _ = idle;
+            if display != DisplayMode::List {
+                let mut zoom = zoom_value;
+                let drag_paths: Vec<PathBuf> =
+                    entries.iter().map(|entry| entry.path.clone()).collect();
+                let drops = self.allow_transfers;
+                let mut grid = TileGrid::new(Word::plain("Files and folders"))
                             .select(self.select)
                             .activate(ActivateOn::DoubleClick)
                             .selection(Bind::bound(&mut *self.selection))
@@ -1970,84 +1962,77 @@ impl FileCollectionRender<'_> {
                                 },
                             ))
                             .zoom(GridZoom::Bound(Bind::bound(&mut zoom), zoom_spec));
-                        grid = if display == DisplayMode::Justified {
-                            grid.justified()
-                        } else {
-                            grid.aspect(4.0 / 3.0).fill_row()
-                        };
-                        let collection = grid
-                            .show_items(ui, &source, &mut |&index, _| {
-                                let entry = &entries[index];
-                                let tile = Tile::new(entry.name.clone()).flat_thumbnail();
-                                if let Some(stat) = entry.stat {
-                                    self.previews.observe(&entry.path, Some(stat), None);
-                                    let is_selected = selected.contains(&index);
-                                    let previews = &self.previews;
-                                    let path = entry.path.clone();
-                                    tile.thumb(ThumbAspect::SQUARE, move |cx, rect| {
-                                        if !previews.paint(
-                                            cx,
-                                            rect,
-                                            &path,
-                                            PreviewSurface::Grid,
-                                        ) {
-                                            paint_file_icon(cx, rect, &path);
-                                        }
-                                        if is_selected {
-                                            paint_selection_ring(cx, rect);
-                                        }
-                                    })
-                                } else if entry.directory {
-                                    let is_selected = selected.contains(&index);
-                                    tile.thumb(ThumbAspect::SQUARE, move |cx, rect| {
-                                        paint_folder_tile(cx, rect);
-                                        if is_selected {
-                                            paint_selection_ring(cx, rect);
-                                        }
-                                    })
-                                } else {
-                                    tile.thumb(ThumbAspect::SQUARE, |cx, rect| paint_file_icon(cx, rect, &entry.path))
+                grid = if display == DisplayMode::Justified {
+                    grid.justified()
+                } else {
+                    grid.aspect(4.0 / 3.0).fill_row()
+                };
+                let collection = grid
+                    .show_items(ui, &source, &mut |&index, _| {
+                        let entry = &entries[index];
+                        let tile = Tile::new(entry.name.clone()).flat_thumbnail();
+                        if let Some(stat) = entry.stat {
+                            self.previews.observe(&entry.path, Some(stat), None);
+                            let is_selected = selected.contains(&index);
+                            let previews = &self.previews;
+                            let path = entry.path.clone();
+                            tile.thumb(ThumbAspect::SQUARE, move |cx, rect| {
+                                if !previews.paint(cx, rect, &path, PreviewSurface::Grid) {
+                                    paint_file_icon(cx, rect, &path);
+                                }
+                                if is_selected {
+                                    paint_selection_ring(cx, rect);
                                 }
                             })
-                            .response;
-                        zoom_value = zoom;
-                        let background = collection
-                            .events
-                            .iter()
-                            .any(|event| matches!(event, CollectionEvent::EmptyContextMenu { .. }));
-                        let sort = sort_change(&collection.events, &current_sort);
-                        let dropped = dropped_into(&collection.events, entries);
-                        (
-                            activated_index(collection.events),
-                            sort,
-                            dropped,
-                            background,
-                            collection.menu.map(|request| request.key),
-                            collection.response,
-                        )
-                    } else {
-                        let columns = vec![
-                            ColumnSpec::new(NAME, Word::plain("Name"), ColumnWidth::fill(2.0))
-                                .sortable()
-                                .resizable()
-                                .movable(),
-                            ColumnSpec::new(SIZE, Word::plain("Size"), ColumnWidth::fill(1.0))
-                                .numeric()
-                                .sortable()
-                                .resizable()
-                                .movable()
-                                .hideable(),
-                            ColumnSpec::new(
-                                MODIFIED,
-                                Word::plain("Modified"),
-                                ColumnWidth::fill(1.3),
-                            )
-                            .sortable()
-                            .resizable()
-                            .movable()
-                            .hideable(),
-                        ];
-                        let collection = Table::new(Word::plain("Files and folders"), columns)
+                        } else if entry.directory {
+                            let is_selected = selected.contains(&index);
+                            tile.thumb(ThumbAspect::SQUARE, move |cx, rect| {
+                                paint_folder_tile(cx, rect);
+                                if is_selected {
+                                    paint_selection_ring(cx, rect);
+                                }
+                            })
+                        } else {
+                            tile.thumb(ThumbAspect::SQUARE, |cx, rect| {
+                                paint_file_icon(cx, rect, &entry.path)
+                            })
+                        }
+                    })
+                    .response;
+                zoom_value = zoom;
+                let background = collection
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, CollectionEvent::EmptyContextMenu { .. }));
+                let sort = sort_change(&collection.events, &current_sort);
+                let dropped = dropped_into(&collection.events, entries);
+                (
+                    activated_index(collection.events),
+                    sort,
+                    dropped,
+                    background,
+                    collection.menu.map(|request| request.key),
+                    collection.response,
+                )
+            } else {
+                let columns = vec![
+                    ColumnSpec::new(NAME, Word::plain("Name"), ColumnWidth::fill(2.0))
+                        .sortable()
+                        .resizable()
+                        .movable(),
+                    ColumnSpec::new(SIZE, Word::plain("Size"), ColumnWidth::fill(1.0))
+                        .numeric()
+                        .sortable()
+                        .resizable()
+                        .movable()
+                        .hideable(),
+                    ColumnSpec::new(MODIFIED, Word::plain("Modified"), ColumnWidth::fill(1.3))
+                        .sortable()
+                        .resizable()
+                        .movable()
+                        .hideable(),
+                ];
+                let collection = Table::new(Word::plain("Files and folders"), columns)
                             .select(self.select)
                             .activate(ActivateOn::DoubleClick)
                             .selection(Bind::bound(&mut *self.selection))
@@ -2101,23 +2086,22 @@ impl FileCollectionRender<'_> {
                                     row.thumb(list_thumb, |cx, rect| paint_file_icon(cx, rect, &entry.path))
                                 }
                             });
-                        let background = collection
-                            .events
-                            .iter()
-                            .any(|event| matches!(event, CollectionEvent::EmptyContextMenu { .. }));
-                        let sort = sort_change(&collection.events, &current_sort);
-                        let dropped = dropped_into(&collection.events, entries);
-                        (
-                            activated_index(collection.events),
-                            sort,
-                            dropped,
-                            background,
-                            collection.menu.map(|request| request.key),
-                            collection.response,
-                        )
-                }
-            })
-            .inner;
+                let background = collection
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, CollectionEvent::EmptyContextMenu { .. }));
+                let sort = sort_change(&collection.events, &current_sort);
+                let dropped = dropped_into(&collection.events, entries);
+                (
+                    activated_index(collection.events),
+                    sort,
+                    dropped,
+                    background,
+                    collection.menu.map(|request| request.key),
+                    collection.response,
+                )
+            }
+        };
         *self.zoom = zoom_value;
         if let Some(sort) = sort {
             *self.sort = sort;
