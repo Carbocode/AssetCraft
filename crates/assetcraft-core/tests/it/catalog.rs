@@ -1,0 +1,188 @@
+#![allow(unused_imports)]
+use crate::common::{CATALOG, Fixture, JPEG, PNG};
+use assetcraft::{AssetView, Catalog, Format};
+use futures_executor::block_on;
+use sha2::{Digest, Sha256};
+use sqlx::Connection;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+use std::ffi::OsString;
+use std::fs;
+#[cfg(target_os = "linux")]
+use std::os::unix::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
+use std::thread;
+use uuid::Uuid;
+
+#[test]
+fn migrating_version_eight_preserves_asset_associations_and_delete_cascades() {
+    let fixture = Fixture::new();
+    let baseline = fixture.0.join("version8.sqlite");
+    let original = fixture.0.join("legacy.png");
+    fixture.write("legacy.png", PNG);
+    let asset = Uuid::new_v4();
+    let category = Uuid::new_v4();
+    block_on(async {
+        let options = SqliteConnectOptions::new()
+            .filename(&baseline)
+            .create_if_missing(true);
+        let mut db = SqliteConnection::connect_with(&options).await.unwrap();
+        for schema in [
+            include_str!("../../migrations/schema.sql"),
+            include_str!("../../migrations/schema_7.sql"),
+            include_str!("../../migrations/schema_8.sql"),
+        ] {
+            sqlx::raw_sql(schema).execute(&mut db).await.unwrap();
+        }
+        sqlx::query("INSERT INTO library VALUES (1, ?, 'Legacy catalog', 0, 'category', NULL)")
+            .bind(Uuid::new_v4().as_bytes().as_slice())
+            .execute(&mut db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO asset VALUES (?, ?, 'legacy.png', 'png', ?, 0)")
+            .bind(asset.as_bytes().as_slice())
+            .bind(assetcraft::local_file::encode_path(&original))
+            .bind(Sha256::digest(PNG).as_slice())
+            .execute(&mut db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO folder (id, name) VALUES (?, 'Textures')")
+            .bind(category.as_bytes().as_slice())
+            .execute(&mut db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO folder_asset VALUES (?, ?)")
+            .bind(category.as_bytes().as_slice())
+            .bind(asset.as_bytes().as_slice())
+            .execute(&mut db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO library_tag VALUES ('Approved')")
+            .execute(&mut db)
+            .await
+            .unwrap();
+        for query in [
+            "INSERT INTO asset_state VALUES (?, 1, 1)",
+            "INSERT INTO asset_details VALUES (?, 4, 'Keep this')",
+            "INSERT INTO asset_tag VALUES (?, 'Approved')",
+            "INSERT INTO asset_comment VALUES (42, ?, 0.25, 0.75, 'Existing comment')",
+        ] {
+            sqlx::query(query)
+                .bind(asset.as_bytes().as_slice())
+                .execute(&mut db)
+                .await
+                .unwrap();
+        }
+        db.close().await.unwrap();
+    });
+    let baseline_bytes = fs::read(&baseline).unwrap();
+    let upgraded = fixture.0.join(CATALOG);
+    fs::copy(&baseline, &upgraded).unwrap();
+    block_on(async {
+        let mut catalog = Catalog::open(&upgraded).await.unwrap();
+        let organization = catalog.organization().await.unwrap();
+        let details = &organization.assets[&asset];
+        assert_eq!(details.categories, [category]);
+        assert_eq!(details.tags, ["Approved"]);
+        assert_eq!(details.rating, 4);
+        assert_eq!(details.notes, "Keep this");
+        let trash = catalog
+            .find_filtered(AssetView::Trash, "", None, false)
+            .await
+            .unwrap();
+        assert_eq!(trash[0].0.id, asset);
+        assert!(trash[0].1.favorite);
+        assert_eq!(catalog.point_comments(asset).await.unwrap()[0].id, 42);
+        catalog.close().await.unwrap();
+
+        let mut db = SqliteConnection::connect_with(
+            &SqliteConnectOptions::new()
+                .filename(upgraded)
+                .foreign_keys(true),
+        )
+        .await
+        .unwrap();
+        let version: u32 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(version, 18);
+        sqlx::query("DELETE FROM asset WHERE id = ?")
+            .bind(asset.as_bytes().as_slice())
+            .execute(&mut db)
+            .await
+            .unwrap();
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM folder_asset) + (SELECT count(*) FROM asset_state)
+             + (SELECT count(*) FROM asset_details) + (SELECT count(*) FROM asset_tag)
+             + (SELECT count(*) FROM asset_comment)",
+        )
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+        assert_eq!(rows, 0);
+        db.close().await.unwrap();
+    });
+    assert_eq!(fs::read(baseline).unwrap(), baseline_bytes);
+    assert_eq!(fs::read(original).unwrap(), PNG);
+}
+
+#[test]
+fn concurrent_catalog_creation_keeps_the_winner() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join(CATALOG);
+    let barrier = std::sync::Barrier::new(2);
+    let results = thread::scope(|scope| {
+        ["First library", "Second library"]
+            .map(|name| {
+                let path = &path;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    block_on(async {
+                        let catalog = Catalog::create(path, name).await?;
+                        catalog.close().await?;
+                        Ok::<_, assetcraft::Error>(name)
+                    })
+                })
+            })
+            .map(|thread| thread.join().unwrap())
+    });
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+    let winner = results.into_iter().find_map(Result::ok).unwrap();
+    block_on(async {
+        let catalog = Catalog::open(&path).await.unwrap();
+        assert_eq!(catalog.library().name, winner);
+        catalog.close().await.unwrap();
+    });
+    assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_invalid_catalog_directory_leaves_no_destination_file() {
+    let fixture = Fixture::new();
+    let directory = fixture.0.join(OsString::from_vec(b"catalog-\xff".to_vec()));
+    fs::create_dir(&directory).unwrap();
+    let path = directory.join(CATALOG);
+    assert!(block_on(Catalog::create(&path, "Library")).is_err());
+    assert!(fs::read_dir(directory).unwrap().next().is_none());
+}
+
+#[test]
+fn truncated_unknown_file_is_rejected_instead_of_misclassified_as_jpeg() {
+    let fixture = Fixture::new();
+    // 2 bytes starting with RIFF prefix (incomplete header that asks for more bytes).
+    fixture.write("truncated.bin", b"RI");
+    let source = fixture.0.join("truncated.bin");
+    let catalog_path = fixture.0.join(CATALOG);
+
+    block_on(async {
+        let mut catalog = Catalog::create(&catalog_path, "Detect").await.unwrap();
+        let outcomes = catalog.add(std::slice::from_ref(&source)).await.unwrap();
+        assert!(
+            matches!(&outcomes[..], [assetcraft::Added::Rejected { .. }]),
+            "truncated file must be rejected, got: {outcomes:?}"
+        );
+        catalog.close().await.unwrap();
+    });
+}

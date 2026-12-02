@@ -19,6 +19,6 @@ jobs:
       tools: ""
       command: |
         set -e
-        cargo clippy --locked --features desktop --all-targets -- -D warnings
-        cargo test --locked --features desktop
-        cargo build --locked --features desktop --bins
+        cargo clippy --locked --workspace --all-targets -- -D warnings
+        cargo test --locked --workspace
+        cargo build --locked --workspace --bins

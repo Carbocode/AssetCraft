@@ -1,0 +1,99 @@
+[package]
+name = "assetcraft-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "assetcraft-desktop"
+path = "src/main.rs"
+
+[dependencies]
+assetcraft-core = { workspace = true, features = ["serde"] }
+basisu.workspace = true
+chrono.workspace = true
+cpal.workspace = true
+craft = { workspace = true, features = [
+    "audio-dsp",
+    "ui-app",
+    "platform",
+    "color",
+    "dialogs",
+    "image-codecs-avif-decode",
+    "image-codecs-heif",
+    "image-codecs-jxl",
+    "settings",
+    "window",
+    "svg-tree-render-system-fonts",
+    "pdf-raster",
+    "font-catalog",
+    "raw-cr3",
+    "psd",
+    "designcraft-format",
+    "pcraft-format",
+    "media-isobmff",
+    "media-matroska",
+    "video-h264-decode",
+    "video-prores",
+    "video-vp9-decode",
+    "mesh-abc",
+    "mesh-dae",
+    "mesh-ply",
+    "mesh-stl",
+    "mesh-threemf",
+    "xcf",
+    "palette",
+    "materialx",
+    "lottie",
+    "sketch",
+    "audio-decode",
+    "audio-flac-decode",
+    "audio-mp3-decode",
+    "audio-aac-decode",
+    "audio-alac-decode",
+    "audio-opus-decode",
+    "audio-vorbis-decode",
+    "media-avi",
+    "media-mxf",
+    "media-mpegts",
+    "video-hevc-decode",
+    "video-av1-decode",
+    "video-vp8-decode",
+    "video-dnx",
+    "video-mjpeg",
+    "video-mpeg2-decode",
+] }
+eframe.workspace = true
+flate2.workspace = true
+futures-executor.workspace = true
+harfrust.workspace = true
+ktx2.workspace = true
+notify.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+skrifa.workspace = true
+sqlx.workspace = true
+tempfile.workspace = true
+uuid.workspace = true
+wuff.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+cpal = { workspace = true, features = ["pipewire"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-foundation.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+atomicwrites.workspace = true
+windows.workspace = true
+
+[[test]]
+name = "integration"
+path = "tests/it/main.rs"

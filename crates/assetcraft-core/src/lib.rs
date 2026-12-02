@@ -1,0 +1,1651 @@
+#![forbid(unsafe_code)]
+
+mod formats;
+#[doc(hidden)]
+pub mod local_file;
+mod managed;
+mod managed_content;
+mod managed_resources;
+mod relink;
+pub use formats::Format;
+pub use managed::VerifiedOriginals;
+pub use managed_content::{CompactedManaged, ManagedAssetFile, ManagedDependent};
+pub use relink::{RelinkIssue, RelinkPlan};
+
+use chrono::Utc;
+use craft::atomic::{AtomicFs, RealFs};
+use craft::image_codecs::{Detection, Format as ImageCodec, PrefixDetector};
+use craft::sniff::HEAD;
+use sha2::{Digest, Sha256};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqliteSynchronous};
+use sqlx::{Connection, Row};
+use std::collections::{BTreeMap, HashMap};
+use std::error::Error as StdError;
+use std::fmt;
+use std::fs;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+const APPLICATION_ID: u32 = 0x5354_4346;
+const SCHEMA_BASELINE: u32 = 6;
+const COMMENT_IDS_VERSION: u32 = 8;
+const RASTER_VERSION: u32 = 9;
+const DOCUMENT_VERSION: u32 = 10;
+const VIDEO_VERSION: u32 = 11;
+const MODEL_VERSION: u32 = 12;
+const EXTENDED_ASSET_VERSION: u32 = 13;
+const LIBRARY_KIND_VERSION: u32 = 14;
+const MANAGED_CONTENT_VERSION: u32 = 15;
+const SHARED_PRIMARY_VERSION: u32 = 16;
+const LIBRARY_FORMAT_SCHEMA_VERSION: u32 = 17;
+const SCHEMA_VERSION: u32 = 18;
+const LIBRARY_FORMAT_VERSION: u32 = 1;
+const CONTENT_LIBRARY_FORMAT: u32 = 2;
+const CONTENT_LIBRARY_SCHEMA: &str = include_str!("../migrations/schema_18.sql");
+const SCHEMA: &str = include_str!("../migrations/schema.sql");
+const POINT_COMMENTS_SCHEMA: &str = include_str!("../migrations/schema_7.sql");
+const COMMENT_IDS_SCHEMA: &str = include_str!("../migrations/schema_8.sql");
+const RASTER_SCHEMA: &str = include_str!("../migrations/schema_9.sql");
+const DOCUMENT_SCHEMA: &str = include_str!("../migrations/schema_10.sql");
+const VIDEO_SCHEMA: &str = include_str!("../migrations/schema_11.sql");
+const MODEL_SCHEMA: &str = include_str!("../migrations/schema_12.sql");
+const EXTENDED_ASSET_SCHEMA: &str = include_str!("../migrations/schema_13.sql");
+const LIBRARY_KIND_SCHEMA: &str = include_str!("../migrations/schema_14.sql");
+const LIBRARY_FORMAT_SCHEMA: &str = include_str!("../migrations/schema_17.sql");
+const SHARED_PRIMARY_SCHEMA: &str = include_str!("../migrations/schema_16.sql");
+const MANAGED_CONTENT_SCHEMA: &str = include_str!("../migrations/schema_15.sql");
+
+#[derive(Debug)]
+pub enum Error {
+    Io(io::Error),
+    Database(sqlx::Error),
+    EmptyName,
+    EmptyCategoryName,
+    CategoryNameExists,
+    CategoryMissing,
+    InvalidRating,
+    InvalidCommentPoint,
+    InvalidCommentText,
+    CommentMissing,
+    EmptyTagName,
+    TagExists,
+    UnknownTag,
+    UnrecognizedCatalog,
+    UnsupportedSchema(u32),
+    UnsupportedLibraryFormat(u32),
+    InvalidRecord(&'static str),
+    UnexpectedJournal(String),
+    NotARegularFile,
+    UnsupportedImage,
+    FileChanged,
+    Relink(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(out, "{error}"),
+            Self::Database(error) => write!(out, "{error}"),
+            Self::EmptyName => out.write_str("The library name is empty"),
+            Self::EmptyCategoryName => out.write_str("Enter a category name"),
+            Self::CategoryNameExists => {
+                out.write_str("A category with that name already exists here")
+            }
+            Self::EmptyTagName => out.write_str("Enter a tag name"),
+            Self::TagExists => out.write_str("That tag already exists"),
+            Self::UnknownTag => out.write_str("Create the tag in the library before assigning it"),
+            Self::InvalidRating => out.write_str("Choose a rating from zero to five stars"),
+            Self::CommentMissing => out.write_str("This comment no longer exists on the image"),
+            Self::InvalidCommentPoint => out.write_str("Choose a point inside the image"),
+            Self::InvalidCommentText => {
+                out.write_str("Enter a comment of 1 to 4096 characters without null characters")
+            }
+            Self::CategoryMissing => out.write_str("This category no longer exists"),
+            Self::UnrecognizedCatalog => out.write_str("This file is not an AssetCraft catalog"),
+            Self::UnsupportedSchema(version) => {
+                write!(out, "AssetCraft catalog version {version} is unsupported")
+            }
+            Self::UnsupportedLibraryFormat(version) => {
+                write!(out, "AssetCraft library format {version} is unsupported")
+            }
+            Self::InvalidRecord(field) => write!(out, "Invalid catalog field {field}"),
+            Self::UnexpectedJournal(mode) => write!(out, "Unsupported catalog journal mode {mode}"),
+            Self::NotARegularFile => out.write_str("Choose a regular file"),
+            Self::UnsupportedImage => out.write_str("Expected a recognized creative asset"),
+            Self::FileChanged => out.write_str("The original changed while it was being read"),
+            Self::Relink(message) => out.write_str(message),
+        }
+    }
+}
+
+impl StdError for Error {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Database(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<sqlx::Error> for Error {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Database(error)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
+pub enum LibraryKind {
+    #[default]
+    Linked,
+    Managed,
+}
+
+impl LibraryKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Linked => "linked",
+            Self::Managed => "managed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Library {
+    pub id: Uuid,
+    pub kind: LibraryKind,
+    pub name: String,
+    pub created_at_unix_ms: i64,
+    pub appearance: Appearance,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asset {
+    pub id: Uuid,
+    pub path: PathBuf,
+    pub managed_compound: bool,
+    pub display_name: String,
+    pub format: Format,
+    pub sha256_at_import: [u8; 32],
+    pub imported_at_unix_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub enum AssetView {
+    #[default]
+    All,
+    Random,
+    Recent,
+    Favorites,
+    Untagged,
+    Trash,
+    Category(Uuid),
+    Tag(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Category {
+    pub id: Uuid,
+    pub parent: Option<Uuid>,
+    pub name: String,
+    pub appearance: CategoryAppearance,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+pub struct Appearance {
+    pub icon: String,
+    pub color: Option<String>,
+}
+
+pub type CategoryAppearance = Appearance;
+
+impl Default for Appearance {
+    fn default() -> Self {
+        Self {
+            icon: "folder".to_owned(),
+            color: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AssetState {
+    pub favorite: bool,
+    pub trashed: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct AssetDetails {
+    pub rating: u8,
+    pub notes: String,
+    pub tags: Vec<String>,
+    pub categories: Vec<Uuid>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PointComment {
+    pub id: i64,
+    /// Relative to the image, from its top-left to its bottom-right.
+    pub point: [f64; 2],
+    pub body: String,
+}
+
+#[derive(Debug, Default)]
+pub struct Organization {
+    pub assets: HashMap<Uuid, AssetDetails>,
+    pub counts: HashMap<AssetView, u64>,
+    pub tags: BTreeMap<String, u64>,
+}
+
+#[derive(Debug)]
+pub enum MetadataEdit {
+    Tags {
+        add: Vec<String>,
+        remove: Vec<String>,
+    },
+    Category {
+        id: Uuid,
+        linked: bool,
+    },
+    Rating(u8),
+    Notes(String),
+}
+
+#[derive(Debug)]
+pub enum Added {
+    Imported(Asset),
+    Existing(Asset),
+    Rejected { path: PathBuf, error: Error },
+}
+
+#[derive(Debug, Default)]
+pub struct EmptyTrash {
+    pub removed: u64,
+    pub failures: Vec<(PathBuf, Error)>,
+}
+
+pub struct Catalog {
+    library_format_version: u32,
+    path: PathBuf,
+    db: SqliteConnection,
+    library: Library,
+    managed_root: Option<PathBuf>,
+}
+
+impl Catalog {
+    pub async fn create(path: &Path, name: &str) -> Result<Self, Error> {
+        Self::create_with_appearance(path, name, &Appearance::default()).await
+    }
+
+    pub async fn create_with_appearance(
+        path: &Path,
+        name: &str,
+        appearance: &Appearance,
+    ) -> Result<Self, Error> {
+        Self::create_with_kind(path, name, appearance, LibraryKind::Linked).await
+    }
+
+    pub async fn create_with_kind(
+        path: &Path,
+        name: &str,
+        appearance: &Appearance,
+        kind: LibraryKind,
+    ) -> Result<Self, Error> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(Error::EmptyName);
+        }
+        let path = database_path(path)?;
+        ensure_catalog_destination_unused(&path)?;
+        if kind == LibraryKind::Managed {
+            managed::package_root(&path)?;
+        }
+        // Initialize privately so a failed SQL operation leaves no destination behind.
+        let mut db =
+            SqliteConnection::connect_with(&catalog_options().filename(":memory:").in_memory(true))
+                .await?;
+        let library = Library {
+            id: Uuid::new_v4(),
+            kind,
+            name: name.to_owned(),
+            created_at_unix_ms: Utc::now().timestamp_millis(),
+            appearance: appearance.clone(),
+        };
+        sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(&mut db)
+            .await?;
+        let mut transaction = db.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::raw_sql(SCHEMA).execute(&mut *transaction).await?;
+        apply_migrations(&mut transaction, SCHEMA_BASELINE).await?;
+        if kind == LibraryKind::Managed {
+            managed_content::mark_content_layout(&mut transaction).await?;
+        }
+        sqlx::query("INSERT INTO library (singleton, id, name, created_at_unix_ms, icon, color, kind) VALUES (1, ?, ?, ?, ?, ?, ?)")
+            .bind(library.id.as_bytes().as_slice())
+            .bind(&library.name)
+            .bind(library.created_at_unix_ms)
+            .bind(&appearance.icon)
+            .bind(appearance.color.as_deref())
+            .bind(kind.as_str())
+            .execute(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
+        sqlx::query("PRAGMA foreign_keys = ON")
+            .execute(&mut db)
+            .await?;
+        let bytes = db.serialize(None).await?;
+        db.close().await?;
+        publish_catalog(&path, &bytes)?;
+        Self::open(&path).await
+    }
+
+    async fn read_library(db: &mut SqliteConnection) -> Result<Library, Error> {
+        let row = sqlx::query(
+            "SELECT id, name, created_at_unix_ms, icon, color, kind FROM library WHERE singleton = 1",
+        )
+        .fetch_optional(db)
+        .await?
+        .ok_or(Error::InvalidRecord("library"))?;
+        Ok(Library {
+            id: read_id(&row)?,
+            kind: match row.try_get::<&str, _>("kind")? {
+                "linked" => LibraryKind::Linked,
+                "managed" => LibraryKind::Managed,
+                _ => return Err(Error::InvalidRecord("library kind")),
+            },
+            name: row.try_get("name")?,
+            created_at_unix_ms: row.try_get("created_at_unix_ms")?,
+            appearance: Appearance {
+                icon: row.try_get("icon")?,
+                color: row.try_get("color")?,
+            },
+        })
+    }
+
+    /// Identify a catalog before moving it to trash without opening it for migration.
+    pub async fn validate_for_trash(path: &Path) -> Result<(), Error> {
+        let path = database_path(path)?;
+        check_header(&path)?;
+        let result = async {
+            let mut db =
+                SqliteConnection::connect_with(&catalog_options().filename(&path).read_only(true))
+                    .await?;
+            let row: Option<Vec<u8>> =
+                sqlx::query_scalar("SELECT id FROM library WHERE singleton = 1")
+                    .fetch_optional(&mut db)
+                    .await?;
+            Uuid::from_slice(row.as_deref().ok_or(Error::InvalidRecord("library"))?)
+                .map_err(|_| Error::InvalidRecord("library"))?;
+            db.close().await?;
+            Ok::<(), Error>(())
+        }
+        .await;
+        match result {
+            // SQLITE_READONLY_ROLLBACK: a hot journal needs a writable connection.
+            Err(Error::Database(sqlx::Error::Database(error)))
+                if error.code().as_deref() == Some("776") =>
+            {
+                Err(io::Error::other(
+                    "This catalog needs SQLite recovery. Open the library, then try moving it to the trash again.",
+                ).into())
+            }
+            result => result,
+        }
+    }
+
+    pub async fn open(path: &Path) -> Result<Self, Error> {
+        let path = database_path(path)?;
+        // Reject unrelated SQLite databases before SQLite can recover one of their journals.
+        check_header(&path)?;
+        let mut db = SqliteConnection::connect_with(&catalog_options().filename(&path)).await?;
+        let application_id: u32 = sqlx::query_scalar("PRAGMA application_id")
+            .fetch_one(&mut db)
+            .await?;
+        let schema: u32 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&mut db)
+            .await?;
+        check_version(application_id, schema)?;
+        let journal: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&mut db)
+            .await?;
+        if journal != "delete" {
+            return Err(Error::UnexpectedJournal(journal));
+        }
+        if schema < SCHEMA_VERSION {
+            // Rebuilding the parent table must not fire the asset deletion cascades.
+            sqlx::query("PRAGMA foreign_keys = OFF")
+                .execute(&mut db)
+                .await?;
+            let mut transaction = db.begin_with("BEGIN IMMEDIATE").await?;
+            // Another process may have upgraded the catalog while we waited for the lock.
+            let current = sqlx::query_scalar("PRAGMA user_version")
+                .fetch_one(&mut *transaction)
+                .await?;
+            check_version(application_id, current)?;
+            apply_migrations(&mut transaction, current).await?;
+            Self::read_library(&mut transaction).await?;
+            transaction.commit().await?;
+            sqlx::query("PRAGMA foreign_keys = ON")
+                .execute(&mut db)
+                .await?;
+        }
+        let library = Self::read_library(&mut db).await?;
+        let managed_root = (library.kind == LibraryKind::Managed)
+            .then(|| managed::package_root(&path))
+            .transpose()?;
+        let library_format_version: u32 =
+            sqlx::query_scalar("SELECT version FROM library_format WHERE singleton = 1")
+                .fetch_one(&mut db)
+                .await?;
+        if library_format_version != LIBRARY_FORMAT_VERSION
+            && !(library.kind == LibraryKind::Managed
+                && library_format_version == CONTENT_LIBRARY_FORMAT)
+        {
+            return Err(Error::UnsupportedLibraryFormat(library_format_version));
+        }
+        Ok(Self {
+            library_format_version,
+            path,
+            db,
+            library,
+            managed_root,
+        })
+    }
+
+    /// Version of the Linked or Managed library layout, independent of SQLite's schema.
+    pub fn library_format_version(&self) -> u32 {
+        self.library_format_version
+    }
+
+    pub fn library(&self) -> &Library {
+        &self.library
+    }
+
+    pub async fn point_comments(&mut self, asset: Uuid) -> Result<Vec<PointComment>, Error> {
+        sqlx::query("SELECT id, x, y, body FROM asset_comment WHERE asset_id = ? ORDER BY id")
+            .bind(asset.as_bytes().as_slice())
+            .try_map(|row: sqlx::sqlite::SqliteRow| {
+                Ok(PointComment {
+                    id: row.try_get("id")?,
+                    point: [row.try_get("x")?, row.try_get("y")?],
+                    body: row.try_get("body")?,
+                })
+            })
+            .fetch_all(&mut self.db)
+            .await
+            .map_err(Error::from)
+    }
+
+    pub async fn add_point_comment(
+        &mut self,
+        asset: Uuid,
+        point: [f64; 2],
+        body: &str,
+    ) -> Result<PointComment, Error> {
+        let body = comment_text(body)?;
+        validate_comment_point(point)?;
+        // Drain RETURNING through statement completion so a failed implicit commit is reported.
+        let id = sqlx::query_scalar(
+            "INSERT INTO asset_comment (asset_id, x, y, body) VALUES (?, ?, ?, ?) RETURNING id",
+        )
+        .bind(asset.as_bytes().as_slice())
+        .bind(point[0])
+        .bind(point[1])
+        .bind(body)
+        .fetch_all(&mut self.db)
+        .await?
+        .pop()
+        .ok_or(Error::InvalidRecord("new comment"))?;
+        Ok(PointComment {
+            id,
+            point,
+            body: body.to_owned(),
+        })
+    }
+
+    pub async fn edit_point_comment(
+        &mut self,
+        asset: Uuid,
+        id: i64,
+        body: &str,
+    ) -> Result<PointComment, Error> {
+        let body = comment_text(body)?;
+        let (x, y) = sqlx::query_as(
+            "UPDATE asset_comment SET body = ? WHERE asset_id = ? AND id = ? RETURNING x, y",
+        )
+        .bind(body)
+        .bind(asset.as_bytes().as_slice())
+        .bind(id)
+        .fetch_all(&mut self.db)
+        .await?
+        .pop()
+        .ok_or(Error::CommentMissing)?;
+        Ok(PointComment {
+            id,
+            point: [x, y],
+            body: body.to_owned(),
+        })
+    }
+
+    pub async fn move_point_comment(
+        &mut self,
+        asset: Uuid,
+        id: i64,
+        point: [f64; 2],
+    ) -> Result<PointComment, Error> {
+        validate_comment_point(point)?;
+        let body = sqlx::query_scalar(
+            "UPDATE asset_comment SET x = ?, y = ? WHERE asset_id = ? AND id = ? RETURNING body",
+        )
+        .bind(point[0])
+        .bind(point[1])
+        .bind(asset.as_bytes().as_slice())
+        .bind(id)
+        .fetch_all(&mut self.db)
+        .await?
+        .pop()
+        .ok_or(Error::CommentMissing)?;
+        Ok(PointComment { id, point, body })
+    }
+
+    pub async fn delete_point_comment(&mut self, asset: Uuid, id: i64) -> Result<(), Error> {
+        let deleted = sqlx::query("DELETE FROM asset_comment WHERE asset_id = ? AND id = ?")
+            .bind(asset.as_bytes().as_slice())
+            .bind(id)
+            .execute(&mut self.db)
+            .await?;
+        if deleted.rows_affected() == 0 {
+            return Err(Error::CommentMissing);
+        }
+        Ok(())
+    }
+
+    pub async fn set_library_appearance(&mut self, appearance: Appearance) -> Result<(), Error> {
+        let result = sqlx::query("UPDATE library SET icon = ?, color = ? WHERE singleton = 1")
+            .bind(&appearance.icon)
+            .bind(appearance.color.as_deref())
+            .execute(&mut self.db)
+            .await?;
+        if result.rows_affected() == 0 {
+            return Err(Error::InvalidRecord("library"));
+        }
+        self.library.appearance = appearance;
+        Ok(())
+    }
+
+    /// Reads originals with blocking file I/O. A graphical caller should run this off its UI thread.
+    pub async fn add(&mut self, paths: &[PathBuf]) -> Result<Vec<Added>, Error> {
+        self.add_to_category(paths, None).await
+    }
+
+    pub async fn add_to_category(
+        &mut self,
+        paths: &[PathBuf],
+        category: Option<Uuid>,
+    ) -> Result<Vec<Added>, Error> {
+        self.add_to_category_tracking_originals(paths, category)
+            .await
+            .map(|(outcomes, _)| outcomes)
+    }
+
+    /// Import files and return the originals of newly committed managed copies.
+    pub async fn add_to_category_tracking_originals(
+        &mut self,
+        paths: &[PathBuf],
+        category: Option<Uuid>,
+    ) -> Result<(Vec<Added>, VerifiedOriginals), Error> {
+        enum Candidate {
+            Existing(PathBuf),
+            New(Asset, PathBuf),
+            Rejected { path: PathBuf, error: Error },
+        }
+
+        let mut candidates = Vec::with_capacity(paths.len());
+        for path in paths {
+            let resolved = match resolve_file(path) {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    candidates.push(Candidate::Rejected {
+                        path: path.clone(),
+                        error,
+                    });
+                    continue;
+                }
+            };
+            if find_path(&mut self.db, &resolved, self.managed_root.as_deref())
+                .await?
+                .is_some()
+            {
+                candidates.push(Candidate::Existing(resolved));
+                continue;
+            }
+            let inspected = inspect_file(resolved);
+            candidates.push(match inspected {
+                Ok(asset) => Candidate::New(asset, path.clone()),
+                Err(error) => Candidate::Rejected {
+                    path: path.clone(),
+                    error,
+                },
+            });
+        }
+
+        let mut transaction = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        managed::ensure_kind(&mut transaction, self.library.kind).await?;
+        let mut published = Vec::new();
+        let mut staged_originals = Vec::new();
+        let mut created_blobs = Vec::new();
+        let mut originals = VerifiedOriginals::default();
+        let result = async {
+            let mut outcomes = Vec::with_capacity(candidates.len());
+            for candidate in candidates {
+                outcomes.push(match candidate {
+                    Candidate::Existing(path) => {
+                        match find_path(&mut transaction, &path, self.managed_root.as_deref())
+                            .await?
+                        {
+                            Some(current) => Added::Existing(current),
+                            None => Added::Rejected {
+                                path,
+                                error: io::Error::other(
+                                    "The catalog entry changed during import. Try again",
+                                )
+                                .into(),
+                            },
+                        }
+                    }
+                    Candidate::Rejected { path, error } => Added::Rejected { path, error },
+                    Candidate::New(mut asset, original) => {
+                        if let Some(current) =
+                            find_path(&mut transaction, &asset.path, self.managed_root.as_deref())
+                                .await?
+                        {
+                            outcomes.push(Added::Existing(current));
+                            continue;
+                        }
+                        let mut managed_copy = None;
+                        if let Some(root) = &self.managed_root {
+                            match managed::copy_original(root, &asset) {
+                                Ok(copy) => {
+                                    published.push((asset.id, copy.path.clone()));
+                                    asset.path = copy.path.clone();
+                                    managed_copy = Some(copy);
+                                }
+                                Err(error) => {
+                                    outcomes.push(Added::Rejected {
+                                        path: asset.path,
+                                        error,
+                                    });
+                                    continue;
+                                }
+                            }
+                        }
+                        let inserted = sqlx::query(
+                        "INSERT INTO asset VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(path) DO NOTHING",
+                    )
+                    .bind(asset.id.as_bytes().as_slice())
+                    .bind(
+                        match (&self.managed_root, &managed_copy) {
+                            (Some(root), Some(copy)) => managed::catalog_location(root, &asset, copy)?,
+                            _ => local_file::encode_path(&asset.path),
+                        },
+                    )
+                    .bind(&asset.display_name)
+                    .bind(asset.format.as_str())
+                    .bind(asset.sha256_at_import.as_slice())
+                    .bind(asset.imported_at_unix_ms)
+                    .execute(&mut *transaction)
+                    .await?
+                    .rows_affected();
+                        if inserted == 1 {
+                            if let (Some(root), Some(copy)) = (&self.managed_root, managed_copy) {
+                                let blobs =
+                                    managed_content::register(&mut transaction, root, &asset, &copy)
+                                        .await?;
+                                created_blobs.extend(blobs);
+                                managed_content::mark_content_layout(&mut transaction).await?;
+                                staged_originals.push(copy.path.clone());
+                                managed::use_shared_primary(root, &mut asset, &copy);
+                                let relative = asset
+                                    .path
+                                    .strip_prefix(root)
+                                    .map_err(|_| Error::InvalidRecord("managed path"))?;
+                                originals.record(
+                                    original,
+                                    relative.to_path_buf(),
+                                    asset.sha256_at_import,
+                                    asset.format,
+                                    copy,
+                                );
+                            } else if let Ok(missing) =
+                                managed_resources::missing_for_linked(&asset)
+                            {
+                                originals.warn_missing(&original, &missing, false);
+                            }
+                            Added::Imported(asset)
+                        } else {
+                            let existing = find_path(
+                                &mut transaction,
+                                &asset.path,
+                                self.managed_root.as_deref(),
+                            )
+                            .await?
+                            .ok_or(Error::InvalidRecord("conflicting asset"))?;
+                            Added::Existing(existing)
+                        }
+                    }
+                });
+            }
+            if let Some(category) = category {
+                for outcome in &outcomes {
+                    let asset = match outcome {
+                        Added::Imported(asset) | Added::Existing(asset) => asset,
+                        Added::Rejected { .. } => continue,
+                    };
+                    sqlx::query("INSERT INTO folder_asset VALUES (?, ?) ON CONFLICT DO NOTHING")
+                        .bind(category.as_bytes().as_slice())
+                        .bind(asset.id.as_bytes().as_slice())
+                        .execute(&mut *transaction)
+                        .await?;
+                }
+            }
+            Ok::<_, Error>(outcomes)
+        }
+        .await;
+        let result = match result {
+            Ok(outcomes) => transaction
+                .commit()
+                .await
+                .map(|()| outcomes)
+                .map_err(Error::from),
+            Err(error) => {
+                let _ = transaction.rollback().await;
+                Err(error)
+            }
+        };
+        if result.is_err() && (!published.is_empty() || !created_blobs.is_empty()) {
+            // A failed commit can have an ambiguous outcome. Check under the write lock
+            // before removing anything that this import published.
+            if let Some(root) = self.managed_root.as_deref()
+                && let Ok(mut snapshot) = self.db.begin_with("BEGIN IMMEDIATE").await
+            {
+                for (id, path) in &published {
+                    let exists: bool =
+                        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM asset WHERE id = ?)")
+                            .bind(id.as_bytes().as_slice())
+                            .fetch_one(&mut *snapshot)
+                            .await
+                            .unwrap_or(true);
+                    if !exists {
+                        let _ = managed::discard_original(root, path);
+                    }
+                }
+                managed_content::cleanup_unreferenced_blobs(&mut snapshot, root, &created_blobs)
+                    .await;
+                let _ = snapshot.commit().await;
+            }
+        }
+        result.map(|outcomes| {
+            if let Some(root) = &self.managed_root {
+                for path in staged_originals {
+                    let _ = managed::discard_original(root, &path);
+                }
+                if outcomes
+                    .iter()
+                    .any(|outcome| matches!(outcome, Added::Imported(_)))
+                {
+                    self.library_format_version = CONTENT_LIBRARY_FORMAT;
+                    let _ = managed_content::prune_empty_originals(root);
+                }
+            }
+            (outcomes, originals)
+        })
+    }
+
+    pub async fn categories(&mut self) -> Result<Vec<Category>, Error> {
+        Self::read_categories(&mut self.db).await
+    }
+
+    async fn read_categories(db: &mut SqliteConnection) -> Result<Vec<Category>, Error> {
+        let rows =
+            sqlx::query("SELECT id, parent_id, name, icon, color FROM folder ORDER BY name, id")
+                .fetch_all(db)
+                .await?;
+        rows.iter()
+            .map(|row| {
+                let parent: Option<Vec<u8>> = row.try_get("parent_id")?;
+                Ok(Category {
+                    id: read_id(row)?,
+                    parent: parent
+                        .map(|bytes| Uuid::from_slice(&bytes))
+                        .transpose()
+                        .map_err(|_| Error::InvalidRecord("parent category"))?,
+                    name: row.try_get("name")?,
+                    appearance: CategoryAppearance {
+                        icon: row.try_get("icon")?,
+                        color: row.try_get("color")?,
+                    },
+                })
+            })
+            .collect()
+    }
+
+    pub async fn create_category(
+        &mut self,
+        parent: Option<Uuid>,
+        name: &str,
+    ) -> Result<Uuid, Error> {
+        self.create_category_with_appearance(parent, name, &CategoryAppearance::default())
+            .await
+    }
+
+    pub async fn create_category_with_appearance(
+        &mut self,
+        parent: Option<Uuid>,
+        name: &str,
+        appearance: &CategoryAppearance,
+    ) -> Result<Uuid, Error> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(Error::EmptyCategoryName);
+        }
+        let id = Uuid::new_v4();
+        let result = sqlx::query("INSERT INTO folder (id, parent_id, name, icon, color) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING")
+            .bind(id.as_bytes().as_slice())
+            .bind(parent.as_ref().map(|value| value.as_bytes().as_slice()))
+            .bind(name)
+            .bind(&appearance.icon)
+            .bind(appearance.color.as_deref())
+            .execute(&mut self.db)
+            .await?;
+        if result.rows_affected() == 0 {
+            return Err(Error::CategoryNameExists);
+        }
+        Ok(id)
+    }
+
+    pub async fn set_category_appearance(
+        &mut self,
+        id: Uuid,
+        appearance: &CategoryAppearance,
+    ) -> Result<(), Error> {
+        let result = sqlx::query("UPDATE folder SET icon = ?, color = ? WHERE id = ?")
+            .bind(&appearance.icon)
+            .bind(appearance.color.as_deref())
+            .bind(id.as_bytes().as_slice())
+            .execute(&mut self.db)
+            .await?;
+        if result.rows_affected() == 0 {
+            return Err(Error::CategoryMissing);
+        }
+        Ok(())
+    }
+
+    pub async fn delete_category(&mut self, id: Uuid) -> Result<(), Error> {
+        let result = sqlx::query("DELETE FROM folder WHERE id = ?")
+            .bind(id.as_bytes().as_slice())
+            .execute(&mut self.db)
+            .await?;
+        if result.rows_affected() == 0 {
+            return Err(Error::CategoryMissing);
+        }
+        Ok(())
+    }
+
+    pub async fn set_favorite(&mut self, id: Uuid, value: bool) -> Result<(), Error> {
+        sqlx::query(
+            "INSERT INTO asset_state (asset_id, favorite) VALUES (?, ?)
+                     ON CONFLICT(asset_id) DO UPDATE SET favorite = excluded.favorite",
+        )
+        .bind(id.as_bytes().as_slice())
+        .bind(value)
+        .execute(&mut self.db)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_trashed(&mut self, id: Uuid, value: bool) -> Result<(), Error> {
+        let mut transaction = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        managed::ensure_kind(&mut transaction, self.library.kind).await?;
+        if !value && let Some(root) = &self.managed_root {
+            let row = sqlx::query("SELECT * FROM asset WHERE id = ?")
+                .bind(id.as_bytes().as_slice())
+                .fetch_optional(&mut *transaction)
+                .await?;
+            if let Some(row) = row {
+                // A missing managed file may already be in the system trash even if
+                // the database commit failed. Preserve the trashed row for purge retry.
+                let path = read_asset(&row, Some(root))?.path;
+                match path.symlink_metadata() {
+                    Ok(metadata) if metadata.is_file() && path.canonicalize()? == path => {}
+                    Ok(_) => return Err(Error::InvalidRecord("managed original location")),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        return Err(io::Error::other(
+                            "The managed original is missing and cannot be restored",
+                        )
+                        .into());
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        sqlx::query(
+            "INSERT INTO asset_state (asset_id, trashed) VALUES (?, ?)
+                     ON CONFLICT(asset_id) DO UPDATE SET trashed = excluded.trashed",
+        )
+        .bind(id.as_bytes().as_slice())
+        .bind(value)
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    /// Purge all trashed entries. Managed files must first be accepted by the system trash.
+    /// Missing managed files can be purged on retry if they were moved before a failed commit.
+    pub async fn empty_trash(
+        &mut self,
+        mut system_trash: impl FnMut(&Path) -> io::Result<()>,
+    ) -> Result<EmptyTrash, Error> {
+        let mut transaction = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        managed::ensure_kind(&mut transaction, self.library.kind).await?;
+        let mut outcome = EmptyTrash::default();
+
+        if let Some(root) = &self.managed_root {
+            let rows = sqlx::query(
+                "SELECT asset.* FROM asset JOIN asset_state ON asset.id = asset_state.asset_id
+                 WHERE trashed = 1 ORDER BY asset.path",
+            )
+            .fetch_all(&mut *transaction)
+            .await?;
+            // Validate every record before making filesystem changes.
+            let assets = rows
+                .iter()
+                .map(|row| read_asset(row, Some(root)))
+                .collect::<Result<Vec<_>, _>>()?;
+            for asset in assets {
+                if !asset.path.starts_with(root.join("content"))
+                    && let Err(error) =
+                        managed::trash_original(root, &asset.path, &mut system_trash)
+                {
+                    outcome.failures.push((asset.path, error));
+                    continue;
+                }
+                outcome.removed += sqlx::query("DELETE FROM asset WHERE id = ?")
+                    .bind(asset.id.as_bytes().as_slice())
+                    .execute(&mut *transaction)
+                    .await?
+                    .rows_affected();
+            }
+        } else {
+            outcome.removed = sqlx::query(
+                "DELETE FROM asset WHERE id IN (SELECT asset_id FROM asset_state WHERE trashed = 1)",
+            )
+            .execute(&mut *transaction)
+            .await?
+            .rows_affected();
+        }
+
+        transaction.commit().await?;
+        Ok(outcome)
+    }
+
+    pub async fn find(&mut self, needle: &str) -> Result<Vec<Asset>, Error> {
+        Ok(self
+            .find_in(AssetView::All, needle)
+            .await?
+            .into_iter()
+            .map(|(asset, _)| asset)
+            .collect())
+    }
+
+    pub async fn find_in(
+        &mut self,
+        view: AssetView,
+        needle: &str,
+    ) -> Result<Vec<(Asset, AssetState)>, Error> {
+        self.find_filtered(view, needle, None, false).await
+    }
+
+    pub async fn find_filtered(
+        &mut self,
+        view: AssetView,
+        needle: &str,
+        tag: Option<&str>,
+        include_subcategories: bool,
+    ) -> Result<Vec<(Asset, AssetState)>, Error> {
+        let mut snapshot = self.db.begin().await?;
+        managed::ensure_kind(&mut snapshot, self.library.kind).await?;
+        let rows = Self::read_filtered(
+            &mut snapshot,
+            self.managed_root.as_deref(),
+            view,
+            needle,
+            tag,
+            include_subcategories,
+        )
+        .await?;
+        snapshot.commit().await?;
+        Ok(rows)
+    }
+
+    /// Read search results, categories and their memberships from one catalog snapshot.
+    pub async fn browse_snapshot(
+        &mut self,
+        view: AssetView,
+        needle: &str,
+        tag: Option<&str>,
+        include_subcategories: bool,
+    ) -> Result<(Vec<(Asset, AssetState)>, Vec<Category>, Organization), Error> {
+        let mut snapshot = self.db.begin().await?;
+        managed::ensure_kind(&mut snapshot, self.library.kind).await?;
+        let rows = Self::read_filtered(
+            &mut snapshot,
+            self.managed_root.as_deref(),
+            view,
+            needle,
+            tag,
+            include_subcategories,
+        )
+        .await?;
+        let categories = Self::read_categories(&mut snapshot).await?;
+        let organization = Self::read_organization(&mut snapshot).await?;
+        snapshot.commit().await?;
+        Ok((rows, categories, organization))
+    }
+
+    async fn read_filtered(
+        db: &mut SqliteConnection,
+        managed_root: Option<&Path>,
+        view: AssetView,
+        needle: &str,
+        tag: Option<&str>,
+        include_subcategories: bool,
+    ) -> Result<Vec<(Asset, AssetState)>, Error> {
+        let mut query = sqlx::QueryBuilder::new(
+            "SELECT asset.*, COALESCE(favorite, 0) AS favorite, COALESCE(trashed, 0) AS trashed
+             FROM asset LEFT JOIN asset_state ON asset_state.asset_id = asset.id
+             WHERE COALESCE(trashed, 0) = ",
+        );
+        query
+            .push_bind(view == AssetView::Trash)
+            .push(" AND (instr(display_name, ")
+            .push_bind(needle)
+            .push(") > 0 OR EXISTS (SELECT 1 FROM asset_tag WHERE asset_tag.asset_id = asset.id AND instr(tag, ")
+            .push_bind(needle)
+            .push(") > 0))");
+        match &view {
+            AssetView::Recent => {
+                let cutoff = Utc::now() - chrono::Duration::days(30);
+                query
+                    .push(" AND imported_at_unix_ms >= ")
+                    .push_bind(cutoff.timestamp_millis());
+            }
+            AssetView::Favorites => {
+                query.push(" AND favorite = 1");
+            }
+            AssetView::Untagged => {
+                query.push(
+                    " AND NOT EXISTS (SELECT 1 FROM asset_tag WHERE asset_tag.asset_id = asset.id)",
+                );
+            }
+            AssetView::Category(id) => {
+                query.push(" AND EXISTS (SELECT 1 FROM folder_asset WHERE folder_asset.asset_id = asset.id AND ");
+                if include_subcategories {
+                    query.push("folder_id IN (WITH RECURSIVE descendants(id) AS (SELECT ")
+                        .push_bind(id.as_bytes().to_vec())
+                        .push(" UNION SELECT folder.id FROM folder JOIN descendants ON folder.parent_id = descendants.id) SELECT id FROM descendants))");
+                } else {
+                    query
+                        .push("folder_id = ")
+                        .push_bind(id.as_bytes().to_vec())
+                        .push(")");
+                }
+            }
+            AssetView::Tag(tag) => {
+                query.push(" AND EXISTS (SELECT 1 FROM asset_tag WHERE asset_tag.asset_id = asset.id AND tag = ")
+                    .push_bind(tag).push(")");
+            }
+            AssetView::All | AssetView::Random | AssetView::Trash => {}
+        }
+        if let Some(tag) = tag {
+            query.push(" AND EXISTS (SELECT 1 FROM asset_tag WHERE asset_tag.asset_id = asset.id AND tag = ")
+                .push_bind(tag).push(")");
+        }
+        if view == AssetView::Recent {
+            query.push(" ORDER BY imported_at_unix_ms DESC, display_name, path");
+        } else {
+            query.push(" ORDER BY display_name, path");
+        }
+        let rows = query.build().fetch_all(db).await?;
+        rows.iter()
+            .map(|row| {
+                Ok((
+                    read_asset(row, managed_root)?,
+                    AssetState {
+                        favorite: row.try_get("favorite")?,
+                        trashed: row.try_get("trashed")?,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    pub async fn organization(&mut self) -> Result<Organization, Error> {
+        let mut snapshot = self.db.begin().await?;
+        let result = Self::read_organization(&mut snapshot).await?;
+        snapshot.commit().await?;
+        Ok(result)
+    }
+
+    async fn read_organization(db: &mut SqliteConnection) -> Result<Organization, Error> {
+        let mut result = Organization::default();
+        let cutoff = Utc::now() - chrono::Duration::days(30);
+        let totals = sqlx::query(
+            "WITH active AS (
+                 SELECT a.id, a.imported_at_unix_ms, s.favorite
+                 FROM asset a LEFT JOIN asset_state s ON s.asset_id = a.id
+                 WHERE COALESCE(s.trashed, 0) = 0
+             )
+             SELECT COUNT(*) AS total,
+                COUNT(CASE WHEN imported_at_unix_ms >= ? THEN 1 END) AS recent,
+                COUNT(CASE WHEN favorite = 1 THEN 1 END) AS favorites,
+                COUNT(CASE WHEN NOT EXISTS (SELECT 1 FROM asset_tag t WHERE t.asset_id = active.id) THEN 1 END) AS untagged,
+                (SELECT COUNT(*) FROM asset_state WHERE trashed = 1) AS trash
+             FROM active",
+        ).bind(cutoff.timestamp_millis()).fetch_one(&mut *db).await?;
+        for (view, field) in [
+            (AssetView::All, "total"),
+            (AssetView::Recent, "recent"),
+            (AssetView::Favorites, "favorites"),
+            (AssetView::Untagged, "untagged"),
+            (AssetView::Trash, "trash"),
+        ] {
+            result
+                .counts
+                .insert(view, totals.try_get::<i64, _>(field)? as u64);
+        }
+        let details = sqlx::query("SELECT asset_id AS id, rating, notes FROM asset_details")
+            .fetch_all(&mut *db)
+            .await?;
+        for row in details {
+            result.assets.insert(
+                read_id(&row)?,
+                AssetDetails {
+                    rating: row.try_get("rating")?,
+                    notes: row.try_get("notes")?,
+                    ..AssetDetails::default()
+                },
+            );
+        }
+        let names = sqlx::query_scalar::<_, String>("SELECT name FROM library_tag")
+            .fetch_all(&mut *db)
+            .await?;
+        result.tags.extend(names.into_iter().map(|tag| (tag, 0)));
+        let tags = sqlx::query(
+            "SELECT t.asset_id AS id, tag, COALESCE(s.trashed, 0) AS trashed FROM asset_tag t
+            LEFT JOIN asset_state s ON s.asset_id = t.asset_id ORDER BY tag",
+        )
+        .fetch_all(&mut *db)
+        .await?;
+        for row in tags {
+            let tag: String = row.try_get("tag")?;
+            let count = result.tags.entry(tag.clone()).or_default();
+            *count += u64::from(!row.try_get::<bool, _>("trashed")?);
+            result
+                .assets
+                .entry(read_id(&row)?)
+                .or_default()
+                .tags
+                .push(tag);
+        }
+        let categories = sqlx::query("SELECT f.asset_id AS id, folder_id, COALESCE(s.trashed, 0) AS trashed FROM folder_asset f
+            LEFT JOIN asset_state s ON s.asset_id = f.asset_id")
+            .fetch_all(&mut *db).await?;
+        for row in categories {
+            let bytes: Vec<u8> = row.try_get("folder_id")?;
+            let category =
+                Uuid::from_slice(&bytes).map_err(|_| Error::InvalidRecord("category ID"))?;
+            if !row.try_get::<bool, _>("trashed")? {
+                *result
+                    .counts
+                    .entry(AssetView::Category(category))
+                    .or_default() += 1;
+            }
+            result
+                .assets
+                .entry(read_id(&row)?)
+                .or_default()
+                .categories
+                .push(category);
+        }
+        Ok(result)
+    }
+
+    pub async fn create_tag(&mut self, name: &str) -> Result<(), Error> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(Error::EmptyTagName);
+        }
+        let result =
+            sqlx::query("INSERT INTO library_tag (name) VALUES (?) ON CONFLICT DO NOTHING")
+                .bind(name)
+                .execute(&mut self.db)
+                .await?;
+        if result.rows_affected() == 0 {
+            return Err(Error::TagExists);
+        }
+        Ok(())
+    }
+
+    pub async fn edit_metadata(
+        &mut self,
+        assets: &[Uuid],
+        edit: &MetadataEdit,
+    ) -> Result<(), Error> {
+        if matches!(edit, MetadataEdit::Rating(rating) if *rating > 5) {
+            return Err(Error::InvalidRating);
+        }
+        let mut transaction = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        if let MetadataEdit::Tags { add, .. } = edit {
+            for tag in add
+                .iter()
+                .map(|tag| tag.trim())
+                .filter(|tag| !tag.is_empty())
+            {
+                let exists: bool =
+                    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM library_tag WHERE name = ?)")
+                        .bind(tag)
+                        .fetch_one(&mut *transaction)
+                        .await?;
+                if !exists {
+                    return Err(Error::UnknownTag);
+                }
+            }
+        }
+        for id in assets {
+            let id = id.as_bytes().as_slice();
+            match edit {
+                MetadataEdit::Tags { add, remove } => {
+                    for tag in remove {
+                        sqlx::query("DELETE FROM asset_tag WHERE asset_id = ? AND tag = ?")
+                            .bind(id)
+                            .bind(tag.trim())
+                            .execute(&mut *transaction)
+                            .await?;
+                    }
+                    for tag in add
+                        .iter()
+                        .map(|tag| tag.trim())
+                        .filter(|tag| !tag.is_empty())
+                    {
+                        sqlx::query("INSERT INTO asset_tag VALUES (?, ?) ON CONFLICT DO NOTHING")
+                            .bind(id)
+                            .bind(tag)
+                            .execute(&mut *transaction)
+                            .await?;
+                    }
+                }
+                MetadataEdit::Category {
+                    id: category,
+                    linked,
+                } => {
+                    let sql = if *linked {
+                        "INSERT INTO folder_asset VALUES (?, ?) ON CONFLICT DO NOTHING"
+                    } else {
+                        "DELETE FROM folder_asset WHERE folder_id = ? AND asset_id = ?"
+                    };
+                    sqlx::query(sql)
+                        .bind(category.as_bytes().as_slice())
+                        .bind(id)
+                        .execute(&mut *transaction)
+                        .await?;
+                }
+                MetadataEdit::Rating(rating) => {
+                    sqlx::query("INSERT INTO asset_details (asset_id, rating) VALUES (?, ?) ON CONFLICT(asset_id) DO UPDATE SET rating = excluded.rating")
+                        .bind(id).bind(rating).execute(&mut *transaction).await?;
+                }
+                MetadataEdit::Notes(notes) => {
+                    sqlx::query("INSERT INTO asset_details (asset_id, notes) VALUES (?, ?) ON CONFLICT(asset_id) DO UPDATE SET notes = excluded.notes")
+                        .bind(id).bind(notes).execute(&mut *transaction).await?;
+                }
+            }
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    pub async fn close(self) -> Result<(), Error> {
+        self.db.close().await?;
+        Ok(())
+    }
+}
+
+fn comment_text(body: &str) -> Result<&str, Error> {
+    let body = body.trim();
+    if body.is_empty() || body.contains('\0') || body.chars().count() > 4096 {
+        return Err(Error::InvalidCommentText);
+    }
+    Ok(body)
+}
+
+fn validate_comment_point(point: [f64; 2]) -> Result<(), Error> {
+    if !point.iter().all(|value| (0.0..=1.0).contains(value)) {
+        return Err(Error::InvalidCommentPoint);
+    }
+    Ok(())
+}
+
+fn catalog_options() -> SqliteConnectOptions {
+    SqliteConnectOptions::new()
+        .foreign_keys(true)
+        .synchronous(SqliteSynchronous::Full)
+        .pragma("trusted_schema", "OFF")
+}
+
+fn database_path(path: &Path) -> Result<PathBuf, Error> {
+    let path = std::path::absolute(path)?;
+    if path.to_str().is_none() {
+        return Err(
+            io::Error::new(io::ErrorKind::InvalidInput, "Catalog paths must be UTF-8").into(),
+        );
+    }
+    Ok(path)
+}
+
+fn ensure_catalog_destination_unused(path: &Path) -> io::Result<()> {
+    for suffix in ["", "-journal", "-wal", "-shm"] {
+        let mut candidate = path.as_os_str().to_os_string();
+        candidate.push(suffix);
+        let candidate = Path::new(&candidate);
+        match fs::symlink_metadata(candidate) {
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "Catalog destination or SQLite sidecar already exists: {}",
+                        candidate.display()
+                    ),
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn publish_catalog(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let mut stage = tempfile::NamedTempFile::with_prefix_in(".assetcraft-", parent)?;
+    stage.write_all(bytes)?;
+    RealFs.sync(stage.as_file())?;
+    ensure_catalog_destination_unused(path)?;
+    drop(stage.persist_noclobber(path)?);
+    // Publication has completed. A directory sync is best effort, as in craft-atomic.
+    let _ = RealFs.sync_dir(parent);
+    Ok(())
+}
+
+fn check_header(path: &Path) -> Result<(), Error> {
+    let mut file = local_file::open_catalog_header(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(Error::NotARegularFile);
+    }
+    let mut header = [0; 72];
+    match file.read_exact(&mut header) {
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+            return Err(Error::UnrecognizedCatalog);
+        }
+        result => result?,
+    }
+    if &header[..16] != b"SQLite format 3\0" {
+        return Err(Error::UnrecognizedCatalog);
+    }
+    // The database header stores user_version at byte 60 and application_id at byte 68.
+    let word = |offset| u32::from_be_bytes(std::array::from_fn(|byte| header[offset + byte]));
+    check_version(word(68), word(60))
+}
+
+fn check_version(application_id: u32, schema: u32) -> Result<(), Error> {
+    if application_id != APPLICATION_ID {
+        return Err(Error::UnrecognizedCatalog);
+    }
+    if !(SCHEMA_BASELINE..=SCHEMA_VERSION).contains(&schema) {
+        return Err(Error::UnsupportedSchema(schema));
+    }
+    Ok(())
+}
+
+async fn apply_migrations(db: &mut SqliteConnection, from_version: u32) -> Result<(), Error> {
+    const MIGRATIONS: &[(u32, &str, bool)] = &[
+        (SCHEMA_BASELINE + 1, POINT_COMMENTS_SCHEMA, false),
+        (COMMENT_IDS_VERSION, COMMENT_IDS_SCHEMA, false),
+        (RASTER_VERSION, RASTER_SCHEMA, true),
+        (DOCUMENT_VERSION, DOCUMENT_SCHEMA, false),
+        (VIDEO_VERSION, VIDEO_SCHEMA, false),
+        (MODEL_VERSION, MODEL_SCHEMA, false),
+        (EXTENDED_ASSET_VERSION, EXTENDED_ASSET_SCHEMA, false),
+        (LIBRARY_KIND_VERSION, LIBRARY_KIND_SCHEMA, false),
+        (MANAGED_CONTENT_VERSION, MANAGED_CONTENT_SCHEMA, false),
+        (SHARED_PRIMARY_VERSION, SHARED_PRIMARY_SCHEMA, false),
+        (LIBRARY_FORMAT_SCHEMA_VERSION, LIBRARY_FORMAT_SCHEMA, false),
+        (SCHEMA_VERSION, CONTENT_LIBRARY_SCHEMA, false),
+    ];
+    for &(target_version, sql, check_foreign_keys) in MIGRATIONS {
+        if from_version < target_version {
+            sqlx::raw_sql(sql).execute(&mut *db).await?;
+            if check_foreign_keys
+                && sqlx::query("PRAGMA foreign_key_check")
+                    .fetch_optional(&mut *db)
+                    .await?
+                    .is_some()
+            {
+                return Err(Error::InvalidRecord("foreign keys"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_file(path: &Path) -> Result<PathBuf, Error> {
+    let path = fs::canonicalize(path)?;
+    if !fs::metadata(&path)?.is_file() {
+        return Err(Error::NotARegularFile);
+    }
+    Ok(path)
+}
+
+fn inspect_file(path: PathBuf) -> Result<Asset, Error> {
+    let mut file = local_file::open_read(&path)?;
+    let before = file.metadata()?;
+    if !before.is_file() {
+        return Err(Error::NotARegularFile);
+    }
+    let mut original = (&mut file).take(before.len());
+    let mut head = Vec::with_capacity(HEAD);
+    (&mut original).take(HEAD as u64).read_to_end(&mut head)?;
+    let mut detector = PrefixDetector::new();
+    let detected = Format::document(&path, &head)
+        .or_else(|| Format::additional(&path, &head))
+        .or_else(|| Format::video(&head))
+        .or_else(|| Format::model(&path, &head, before.len()));
+    let detected = if detected.is_none() && Format::lottie_name(&path) {
+        let mut probe = head.clone();
+        (&mut original)
+            .take((Format::LOTTIE_JSON_PROBE_BYTES - probe.len()) as u64)
+            .read_to_end(&mut probe)?;
+        original.set_limit(before.len() - head.len() as u64);
+        original
+            .get_mut()
+            .seek(SeekFrom::Start(head.len() as u64))?;
+        Format::lottie_json(&path, &probe)
+    } else {
+        detected
+    };
+    let format = if let Some(format) = detected {
+        format
+    } else {
+        loop {
+            match detector.detect(&head) {
+                Detection::NeedBytes(next)
+                    if next > head.len()
+                        && next <= (1024 * 1024)
+                        && next as u64 <= before.len() =>
+                {
+                    let additional = next - head.len();
+                    (&mut original)
+                        .take(additional as u64)
+                        .read_to_end(&mut head)?;
+                    if head.len() < next {
+                        return Err(Error::FileChanged);
+                    }
+                }
+                Detection::NeedBytes(_) => return Err(Error::UnsupportedImage),
+                Detection::Format(codec) => {
+                    const TGA_FOOTER: &[u8; 18] = b"TRUEVISION-XFILE.\0";
+                    if codec == ImageCodec::Tga && before.len() >= TGA_FOOTER.len() as u64 {
+                        let mut footer = [0; TGA_FOOTER.len()];
+                        let source = original.get_mut();
+                        source.seek(SeekFrom::End(-(TGA_FOOTER.len() as i64)))?;
+                        source.read_exact(&mut footer)?;
+                        source.seek(SeekFrom::Start(head.len() as u64))?;
+                        if &footer == TGA_FOOTER {
+                            break Format::Tga;
+                        }
+                    }
+                    break Format::from_prefix(&path, &head, codec)
+                        .ok_or(Error::UnsupportedImage)?;
+                }
+                Detection::Unknown => {
+                    let format = Format::bundle(&path, &head, original.get_mut())
+                        .ok_or(Error::UnsupportedImage)?;
+                    original
+                        .get_mut()
+                        .seek(SeekFrom::Start(head.len() as u64))?;
+                    break format;
+                }
+            }
+        }
+    };
+    let mut digest = Sha256::new();
+    digest.update(head);
+    io::copy(&mut original, &mut digest)?;
+    if original.limit() != 0 {
+        return Err(Error::FileChanged);
+    }
+    ensure_same_file(&path, &before)?;
+    let display_name = path
+        .file_name()
+        .ok_or(Error::NotARegularFile)?
+        .to_string_lossy()
+        .into_owned();
+    Ok(Asset {
+        id: Uuid::new_v4(),
+        path,
+        managed_compound: false,
+        display_name,
+        format,
+        sha256_at_import: digest.finalize().into(),
+        imported_at_unix_ms: Utc::now().timestamp_millis(),
+    })
+}
+
+fn ensure_same_file(path: &Path, before: &fs::Metadata) -> Result<(), Error> {
+    let after = fs::metadata(path)?;
+    if !after.is_file() || before.len() != after.len() || before.modified()? != after.modified()? {
+        return Err(Error::FileChanged);
+    }
+    #[cfg(unix)]
+    if before.dev() != after.dev()
+        || before.ino() != after.ino()
+        || before.ctime() != after.ctime()
+        || before.ctime_nsec() != after.ctime_nsec()
+    {
+        return Err(Error::FileChanged);
+    }
+    Ok(())
+}
+
+fn stored_path(path: &Path, managed_root: Option<&Path>) -> Option<Vec<u8>> {
+    match managed_root {
+        Some(root) => {
+            let relative = path.strip_prefix(root).ok()?;
+            Some(
+                relative
+                    .to_str()?
+                    .replace(std::path::MAIN_SEPARATOR, "/")
+                    .into_bytes(),
+            )
+        }
+        None => Some(local_file::encode_path(path)),
+    }
+}
+
+async fn find_path(
+    db: &mut SqliteConnection,
+    path: &Path,
+    managed_root: Option<&Path>,
+) -> Result<Option<Asset>, Error> {
+    let Some(stored) = stored_path(path, managed_root) else {
+        return Ok(None);
+    };
+    sqlx::query(
+        "SELECT id, path, display_name, format, sha256_at_import, imported_at_unix_ms
+         FROM asset WHERE path = ?
+            OR ((substr(CAST(path AS TEXT), 1, 15) = 'content-assets/' OR substr(CAST(path AS TEXT), 1, 14) = 'bundle-assets/')
+                AND lower(hex(sha256_at_import)) = ?)
+         ORDER BY (substr(CAST(path AS TEXT), 1, 14) = 'bundle-assets/'), path LIMIT 1",
+    )
+    .bind(&stored)
+    .bind(managed_root.and_then(|root| {
+        let path = path.strip_prefix(root.join("content/sha256")).ok()?;
+        let name = path.file_name()?.to_str()?;
+        let shard = path.parent()?.to_str()?;
+        (name.len() == 64 && name.get(..2) == Some(shard)).then_some(name)
+    }))
+    .fetch_optional(db)
+    .await?
+    .as_ref()
+    .map(|row| read_asset(row, managed_root))
+    .transpose()
+}
+
+fn read_id(row: &sqlx::sqlite::SqliteRow) -> Result<Uuid, Error> {
+    Uuid::from_slice(row.try_get::<&[u8], _>("id")?).map_err(|_| Error::InvalidRecord("id"))
+}
+
+fn read_asset(row: &sqlx::sqlite::SqliteRow, managed_root: Option<&Path>) -> Result<Asset, Error> {
+    let format = Format::from_id(row.try_get("format")?).ok_or(Error::InvalidRecord("format"))?;
+    let bytes: Vec<u8> = row.try_get("path")?;
+    let id = read_id(row)?;
+    let digest = row
+        .try_get::<&[u8], _>("sha256_at_import")?
+        .try_into()
+        .map_err(|_| Error::InvalidRecord("sha256_at_import"))?;
+    let managed_compound = managed_root.is_some() && bytes.starts_with(b"bundle-assets/");
+    let path = match managed_root {
+        Some(root) => managed::resolve_path(root, id, &bytes, digest)?,
+        None => local_file::decode_path(bytes).ok_or(Error::InvalidRecord("path"))?,
+    };
+    Ok(Asset {
+        id,
+        path,
+        managed_compound,
+        display_name: row.try_get("display_name")?,
+        format,
+        sha256_at_import: digest,
+        imported_at_unix_ms: row.try_get("imported_at_unix_ms")?,
+    })
+}

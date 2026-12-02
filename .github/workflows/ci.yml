@@ -24,5 +24,5 @@ jobs:
       command: |
         set -e
         cargo fmt --all -- --check
-        cargo clippy --locked --features desktop --all-targets -- -D warnings
-        cargo test --locked --features desktop
+        cargo clippy --locked --workspace --all-targets -- -D warnings
+        cargo test --locked --workspace

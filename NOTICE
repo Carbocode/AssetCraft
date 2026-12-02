@@ -10,7 +10,6 @@ AssetCraft uses the Microsoft windows crate 0.62.2 under the Apache License, Ver
 AssetCraft uses rustix 1.1.6 under the Apache License, Version 2.0.
 Copyrights in the rustix project are retained by their contributors.
 
-AssetCraft uses win-desktop-utils 0.5.7 under the Apache License, Version 2.0.
 
 AssetCraft uses CPAL 0.18.2 under the Apache License, Version 2.0.
 
@@ -681,3 +680,5 @@ PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
 LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
 NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+AssetCraft uses notify 8.2.0 under CC0-1.0, objc2-foundation 0.3.2 under MIT or Apache-2.0, and atomicwrites 0.4.4 under MIT.

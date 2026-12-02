@@ -95,11 +95,15 @@ Create a catalog at an unused destination. The CLI uses the same format identifi
 
 ## Under the hood
 
-The Rust CLI and desktop share the SQLx catalog. The desktop uses the Craft Framework for the application shell, theme, dialogs, and shared browsing components. The current catalog schema is version 14. AssetCraft upgrades supported catalogs from versions 6 through 13 on open. Existing libraries open as Linked libraries. Catalogs upgraded to version 14 require a version of AssetCraft that supports that schema. The migration from older public formats preserves point-comment IDs and prevents their reuse after deletion.
+The Rust CLI and desktop share the SQLx catalog. The current SQLite schema is version 18, with migrations from versions 6 through 17. Catalogs from before version 14 open as Linked. The Library Format version describes the layout on disk independently of the SQLite schema.
 
-Use **Convert to Managed…** from a Linked library's menu to copy its assets into its package. AssetCraft verifies the copies before switching the catalog. For a standalone catalog, it creates a sibling `.assetcraft` package and retains the original database. The source asset files stay in place in both cases. glTF, GLB and OBJ models that reference external resources must stay in a Linked library until those resources are embedded or the model is exported as a self-contained file.
+Linked libraries use Library Format 1 and reference files in place. New Managed libraries use Format 2 and store each verified file once in `content/sha256`. AssetCraft reconstructs dependency folders in temporary storage for previews, exports and external opening. Opening an older Managed library in the desktop migrates the verified files. The CLI equivalent is `assetcraft-cli compact-managed <catalog>`. Modified or unverified copies are kept and reported.
+
+Use **Convert to Managed…** from a Linked library's menu to create a separate `.assetcraft` package in the default libraries folder or a folder you choose. AssetCraft verifies the copied files before switching the recent-library entry to the new catalog. Original files stay in place unless you choose to move them to system Trash. Missing dependencies are reported and AssetCraft retains the affected originals.
 
 In the image viewer, switch on **Add point comment** in the toolbar, click a point on the image, and write and save your comment in the popup. The tool stays active so you can annotate more points. Numbered bubbles follow the creation order on each image. Click a bubble to read, edit, or delete the comment, or drag it to move the anchor. The numbers close up after a deletion. From the CLI, `comment-add <catalog> <asset-id> <relative-x> <relative-y> <text>` adds a point comment, and `comments <catalog> <asset-id>` lists the saved comments. Use the ID returned by that list with `comment-edit`, `comment-move`, and `comment-delete`. Coordinates run from 0 to 1, starting from the top-left of the image.
+
+[Desktop architecture decisions](docs/decisions/adr/desktop-file-management-and-jobs.md) · [File Management platform parity](docs/file-management-platform-parity.md)
 
 ## Contributing
 
