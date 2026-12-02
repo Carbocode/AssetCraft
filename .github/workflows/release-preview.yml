@@ -7,6 +7,7 @@ on:
     paths:
       - ".github/workflows/release-preview.yml"
       - ".github/scripts/render-branding.sh"
+      - ".github/scripts/gallery/**"
       - "assets/icon.png"
   workflow_dispatch:
 
@@ -93,9 +94,41 @@ jobs:
           path: release-branding/
           if-no-files-found: error
 
+  capture-gallery:
+    needs: preview-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: assetcraft-preview-ubuntu-24.04
+          path: release-linux
+      - name: Install gallery capture tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            at-spi2-core dbus-x11 ffmpeg fontconfig fonts-open-sans imagemagick \
+            libasound2t64 libglib2.0-bin libpipewire-0.3-0t64 libvulkan1 libxkbcommon-x11-0 \
+            mesa-vulkan-drivers python3-pil python3-pyatspi xauth xdotool xvfb
+      - name: Capture the Linux release package and compose the gallery
+        run: |
+          set -euo pipefail
+          mkdir linux-package
+          tar -xzf release-linux/assetcraft-linux-x86_64.tar.gz -C linux-package
+          version=$(awk -F '"' '/^version = / { print $2; exit }' Cargo.toml)
+          bash .github/scripts/gallery/session.sh linux-package "v$version" release-gallery
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: assetcraft-gallery
+          path: release-gallery/
+          if-no-files-found: error
+
   publish-release:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [preview-build, render-branding]
+    needs: [preview-build, render-branding, capture-gallery]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -109,6 +142,10 @@ jobs:
         with:
           name: assetcraft-branding
           path: release-assets
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: assetcraft-gallery
+          path: release-assets
       - name: Publish the verified tag, archives and branding
         shell: bash
         working-directory: release-assets
@@ -119,9 +156,10 @@ jobs:
         run: |
           set -euo pipefail
           assets=(assetcraft-linux-x86_64.tar.gz assetcraft-macos-aarch64.tar.gz assetcraft-windows-x86_64.zip
-                  assetcraft-icon.png assetcraft-social-preview.png)
+                  assetcraft-icon.png assetcraft-social-preview.png assetcraft-promo.png assetcraft-library.png
+                  assetcraft-3d.png assetcraft-media-and-fonts.png assetcraft-preview-gallery.zip)
           sha256sum "${assets[@]}" > SHA256SUMS
           gh release create "$TAG" --verify-tag --title "AssetCraft $TAG" \
             --generate-notes \
-            --notes 'Unsigned builds for Linux x64, macOS Apple Silicon, and Windows x64. Each archive contains the desktop app, CLI, and license notices. Extract the archive before running a binary. SHA256SUMS covers the archives and branding images.' \
+            --notes 'Unsigned builds for Linux x64, macOS Apple Silicon, and Windows x64. Each archive contains the desktop app, CLI, and license notices. Extract the archive before running a binary. SHA256SUMS covers the archives, branding and screenshot gallery.' \
             "${assets[@]}" SHA256SUMS
