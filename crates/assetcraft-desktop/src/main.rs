@@ -112,6 +112,7 @@ use std::time::{Duration, Instant, SystemTime};
 use uuid::Uuid;
 
 const APP_ID: &str = "assetcraft";
+const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon.png");
 const LIBRARY_CATALOG: &str = "catalog.sqlite";
 
 enum Pick {
@@ -1109,6 +1110,7 @@ struct AddTagsDraft {
 const NOTE_DELAY: Duration = Duration::from_millis(400);
 
 struct Desktop {
+    app_icon: Option<craft::egui::TextureHandle>,
     host: Arc<Host>,
     environment: RootEnv,
     panels: FilePanels,
@@ -1203,6 +1205,26 @@ impl Desktop {
         };
         #[cfg(not(target_os = "linux"))]
         let startup_error = None;
+        let app_icon = craft::image_codecs::decode(APP_ICON_PNG).ok().map(|image| {
+            let (width, height) = image.dimensions();
+            let rgba = image.to_rgba8();
+            let texture = ctx.load_texture(
+                "AssetCraft icon",
+                craft::egui::ColorImage::from_rgba_unmultiplied(
+                    [width as usize, height as usize],
+                    &rgba,
+                ),
+                craft::egui::TextureOptions::LINEAR,
+            );
+            ctx.send_viewport_cmd(ViewportCommand::Icon(Some(Arc::new(
+                craft::egui::IconData {
+                    rgba,
+                    width,
+                    height,
+                },
+            ))));
+            texture
+        });
         let previews = Previews::new(ctx);
         let ctx = ctx.clone();
         let wake = Wake::new(move || ctx.request_repaint());
@@ -1224,6 +1246,7 @@ impl Desktop {
         let catalog_queue = JobQueue::new(host.jobs_shared().clone(), wake.clone(), options);
         let viewer = Viewer::new(&host, wake);
         Self {
+            app_icon,
             host,
             environment: RootEnv::default().mode(ModeChoice::System).theme(
                 ThemeId::parse("craft.graphite").unwrap_or_else(|_| ThemeId::suite_default()),
@@ -3292,7 +3315,9 @@ impl Desktop {
 
     fn workspace_header(&mut self, ui: &mut Ui) {
         let available = ui.available_rect_before_wrap();
-        let control = Env::of(ui).tokens.size.control.md;
+        let env = Env::of(ui);
+        let control = env.tokens.size.control.md;
+        let icon_side = env.tokens.size.icon.sm;
         let spacing = ui.spacing().item_spacing.x;
         let viewed = if self.browsing_files {
             None
@@ -3301,7 +3326,8 @@ impl Desktop {
         };
         let file_viewing = self.browsing_files && self.files.open_file.is_some();
 
-        let nav_right = (available.left() + control).min(available.right());
+        let icon_width = self.app_icon.as_ref().map_or(0.0, |_| icon_side + spacing);
+        let nav_right = (available.left() + icon_width + control).min(available.right());
         let nav_rect = Rect::from_min_max(
             available.min,
             craft::egui::pos2(nav_right, available.bottom()),
@@ -3312,6 +3338,16 @@ impl Desktop {
                 .max_rect(nav_rect)
                 .layout(Layout::left_to_right(Align::Center)),
             |ui| {
+                if let Some(icon) = &self.app_icon {
+                    let (rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(icon_side), craft::egui::Sense::hover());
+                    ui.painter().image(
+                        icon.id(),
+                        rect,
+                        Rect::from_min_max(craft::egui::Pos2::ZERO, craft::egui::pos2(1.0, 1.0)),
+                        craft::egui::Color32::WHITE,
+                    );
+                }
                 self.sidebar_button(ui, Sidebar::Navigation);
             },
         );
