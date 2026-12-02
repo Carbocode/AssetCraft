@@ -375,6 +375,9 @@ fn read_packet(
 }
 
 fn ticks_to_frames(ticks: u64, scale: u32, rate: u32) -> u64 {
+    if scale == 0 {
+        return 0;
+    }
     u64::try_from(u128::from(ticks) * u128::from(rate) / u128::from(scale)).unwrap_or(u64::MAX)
 }
 

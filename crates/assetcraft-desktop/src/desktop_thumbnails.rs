@@ -39,12 +39,12 @@ const LIMITS: Limits = Limits {
     max_alloc: 512 * 1024 * 1024,
 };
 
+type CachedBundle = std::sync::Arc<(tempfile::TempDir, PathBuf)>;
+
 #[derive(Default)]
 struct ImageDecoder {
     originals: Mutex<HashMap<PathBuf, Original>>,
-    bundles: Mutex<
-        std::collections::VecDeque<(ManagedPreview, std::sync::Arc<(tempfile::TempDir, PathBuf)>)>,
-    >,
+    bundles: Mutex<std::collections::VecDeque<(ManagedPreview, CachedBundle)>>,
 }
 
 impl ImageDecoder {
@@ -52,7 +52,7 @@ impl ImageDecoder {
         &self,
         preview: ManagedPreview,
         cancel: &Cancel,
-    ) -> Result<std::sync::Arc<(tempfile::TempDir, PathBuf)>, ThumbError> {
+    ) -> Result<CachedBundle, ThumbError> {
         if cancel.is_cancelled() {
             return Err(ThumbError::Cancelled);
         }

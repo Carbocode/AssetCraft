@@ -11,6 +11,7 @@ pub(super) struct DirectoryWatch {
     path: Option<PathBuf>,
     watcher: Option<RecommendedWatcher>,
     dirty: Arc<AtomicBool>,
+    forced: AtomicBool,
     last_taken: Option<Instant>,
 }
 
@@ -22,6 +23,7 @@ impl DirectoryWatch {
         self.watcher = None;
         self.path = None;
         self.dirty = Arc::default();
+        self.forced.store(false, Ordering::Release);
         self.last_taken = None;
         let Some(path) = path else { return };
         let dirty = self.dirty.clone();
@@ -42,14 +44,21 @@ impl DirectoryWatch {
         if let Ok(watcher) = watcher {
             self.watcher = Some(watcher);
             self.path = Some(path.to_path_buf());
+            self.dirty.store(true, Ordering::Release);
+            self.forced.store(true, Ordering::Release);
         }
     }
 
     pub(super) fn mark_changed(&self) {
         self.dirty.store(true, Ordering::Release);
+        self.forced.store(true, Ordering::Release);
     }
 
     pub(super) fn take_changed(&mut self) -> bool {
+        if self.forced.swap(false, Ordering::AcqRel) {
+            self.dirty.store(false, Ordering::Release);
+            return true;
+        }
         if !self.dirty.load(Ordering::Acquire) {
             return false;
         }

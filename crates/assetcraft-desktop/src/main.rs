@@ -3985,6 +3985,7 @@ impl Desktop {
                         .show(ui);
                     ui.with_layout(Layout::right_to_left(craft::egui::Align::Center), |ui| {
                         self.zoom_controls(ui);
+                        self.file_labels_button(ui);
                     });
                 });
             });
@@ -4115,7 +4116,6 @@ impl Desktop {
                         Frame::new()
                             .inner_margin(Margin::same(panel_padding(ui)))
                             .show(ui, |ui| {
-                                self.file_address_bar(ui);
                                 self.file_browser_contents(ui);
                             });
                     }

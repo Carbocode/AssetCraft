@@ -10,7 +10,7 @@ use crate::desktop_thumbnails::{
 use crate::desktop_trash::TrashListing;
 use crate::desktop_viewer::ViewerAction;
 use craft::behavior::{ColumnKey, ColumnWidth, IconId, keyed, selection::Selection};
-use craft::egui::{Align, Key, Layout, Modifiers, Rect, ScrollArea, Sense, Ui, UiBuilder, Vec2};
+use craft::egui::{Align, Key, Layout, Modifiers, Rect, Sense, Ui, UiBuilder, Vec2};
 use craft::i18n::Word;
 use craft::theme::variant::{Tone, Variant};
 use craft::theme::{ControlSize, TypeRole};
@@ -1468,6 +1468,8 @@ impl Desktop {
                         self.sidebar_button(ui, Sidebar::Navigation);
                     }
                     self.file_location(ui);
+                    ui.add_space(gap);
+                    self.file_address_bar(ui);
                 }
             },
         );
@@ -1494,7 +1496,6 @@ impl Desktop {
                     self.trash_actions(ui);
                 } else {
                     self.file_actions(ui);
-                    self.file_labels_button(ui);
                     self.file_sort_controls(ui);
                     self.file_filter(ui);
                 }
@@ -1561,85 +1562,86 @@ impl Desktop {
         }
     }
 
-    pub(super) fn file_address_bar(&mut self, ui: &mut Ui) {
+    fn file_address_bar(&mut self, ui: &mut Ui) {
         let idle = self.file_manager_idle();
         let current = self
             .files
             .directory
             .as_ref()
             .map(|directory| directory.path.clone());
-        ui.horizontal_top(|ui| {
-            let edit = chrome_icon("pencil", "Edit folder path")
-                .enabled(idle)
-                .show(ui);
-            let focus_address = idle
-                && (ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::L))
-                    || edit.clicked());
-            if focus_address && !self.files.editing_directory_address {
-                self.files.directory_address = current
-                    .as_deref()
-                    .map_or_else(String::new, |path| path.display().to_string());
-                self.files.editing_directory_address = true;
+        let edit = chrome_icon("pencil", "Edit folder path")
+            .enabled(idle)
+            .show(ui);
+        let focus_address = idle
+            && (ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::L))
+                || edit.clicked());
+        if focus_address && !self.files.editing_directory_address {
+            self.files.directory_address = current
+                .as_deref()
+                .map_or_else(String::new, |path| path.display().to_string());
+            self.files.editing_directory_address = true;
+        }
+        if self.files.editing_directory_address || current.is_none() {
+            let mut field = TextField::new(
+                Word::plain("Folder path"),
+                Bind::bound(&mut self.files.directory_address),
+            )
+            .placeholder(Word::plain("Enter a folder path"))
+            .sizing(Sizing::FillWidth)
+            .enabled(idle)
+            .submits();
+            if focus_address {
+                field = field.request_focus(FocusRequest::Take);
             }
-            if self.files.editing_directory_address || current.is_none() {
-                let mut field = TextField::new(
-                    Word::plain("Folder path"),
-                    Bind::bound(&mut self.files.directory_address),
-                )
-                .placeholder(Word::plain("Enter a folder path"))
-                .sizing(Sizing::FillWidth)
-                .enabled(idle)
-                .submits();
-                if focus_address {
-                    field = field.request_focus(FocusRequest::Take);
+            let output = field.show(ui);
+            if output.escaped {
+                self.files.editing_directory_address = false;
+                edit.response.request_focus();
+            } else if output.submitted && !self.files.directory_address.is_empty() {
+                let path = PathBuf::from(&self.files.directory_address);
+                let path = if path.is_absolute() {
+                    path
+                } else {
+                    current.unwrap_or_else(desktop_files::home).join(path)
+                };
+                self.read_directory(path, None);
+            }
+        } else if let Some(path) = current {
+            let segments = path_breadcrumbs(&path);
+            let total = segments.len();
+            let last = total.saturating_sub(1);
+            let mut navigate = None;
+            let collapsed = total > 4;
+            for (index, (label, target)) in segments.into_iter().enumerate() {
+                if collapsed && index > 0 && index < total - 3 {
+                    if index == 1 {
+                        Text::new("›").shade(Shade::Muted).show(ui);
+                        Text::new("…").shade(Shade::Muted).show(ui);
+                    }
+                    continue;
                 }
-                let output = field.show(ui);
-                if output.escaped {
-                    self.files.editing_directory_address = false;
-                    edit.response.request_focus();
-                } else if output.submitted && !self.files.directory_address.is_empty() {
-                    let path = PathBuf::from(&self.files.directory_address);
-                    let path = if path.is_absolute() {
-                        path
-                    } else {
-                        current.unwrap_or_else(desktop_files::home).join(path)
-                    };
-                    self.read_directory(path, None);
+                if index > 0 {
+                    Text::new("›").shade(Shade::Muted).show(ui);
                 }
-            } else if let Some(path) = current {
-                let segments = path_breadcrumbs(&path);
-                let last = segments.len().saturating_sub(1);
-                let mut navigate = None;
-                ScrollArea::horizontal()
-                    .id_salt("file-breadcrumbs")
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            for (index, (label, target)) in segments.into_iter().enumerate() {
-                                if index > 0 {
-                                    Text::new("›").shade(Shade::Muted).show(ui);
-                                }
-                                if index == last {
-                                    Text::new(label).role(TypeRole::BodyStrong).show(ui);
-                                } else if Button::new(label)
-                                    .variant(Variant::GHOST)
-                                    .size(ControlSize::Sm)
-                                    .enabled(idle)
-                                    .show(ui)
-                                    .clicked()
-                                {
-                                    navigate = Some(target);
-                                }
-                            }
-                        });
-                    });
-                if let Some(target) = navigate {
-                    self.read_directory(target, None);
+                if index == last {
+                    Text::new(label).role(TypeRole::BodyStrong).show(ui);
+                } else if Button::new(label)
+                    .variant(Variant::GHOST)
+                    .size(ControlSize::Sm)
+                    .enabled(idle)
+                    .show(ui)
+                    .clicked()
+                {
+                    navigate = Some(target);
                 }
             }
-        });
+            if let Some(target) = navigate {
+                self.read_directory(target, None);
+            }
+        }
     }
 
-    fn file_labels_button(&mut self, ui: &mut Ui) {
+    pub(super) fn file_labels_button(&mut self, ui: &mut Ui) {
         if self.display == DisplayMode::List {
             return;
         }
