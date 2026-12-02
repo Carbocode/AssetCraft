@@ -7,7 +7,10 @@ Use the [Craft repository agent rules](https://github.com/storytold/craft-contri
 ## This repository
 
 - Agree every technical or visual choice with the user before implementing it; never follow an unapproved idea. Prefer reuse of existing components and visual consistency.
-- `src/lib.rs` owns catalog behavior shared by the CLI in `src/main.rs` and the Linux desktop in `src/desktop.rs`. Desktop-only settings and previews live in sibling modules.
-- `src/schema.sql` is the public version 6 catalog baseline. Keep original files in place and test future migrations with a copy of the prior public format.
-- Run `cargo fmt --all -- --check`, `cargo clippy --locked --features desktop --all-targets -- -D warnings`, and `cargo test --locked --features desktop`. Keep integration cases in `tests/it/main.rs`.
+- Read [docs/ai-development-guide.md](docs/ai-development-guide.md) before making architectural or cross-platform changes.
+- **Managed and Linked libraries are strictly equal first-class citizens.** Never degrade, skip, or special-case away functionality for one library kind compared to the other (import, preview, reveal/open, trash/restore, compaction, relink/diagnostics, background jobs).
+- `crates/assetcraft-core` (lib `assetcraft`) owns catalog behavior shared by the CLI (`crates/assetcraft-cli`) and the desktop app (`crates/assetcraft-desktop`).
+- Desktop `unsafe` is limited to Windows Shell COM calls in `crates/assetcraft-desktop/src/desktop_trash_windows.rs`. Document the safety conditions for every block.
+- `crates/assetcraft-core/migrations/schema.sql` is the public version 6 catalog baseline. Keep original files in place and test future migrations with a copy of the prior public format.
+- Run `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, and `cargo test --locked --workspace`. Keep integration tests modular under each crate's `tests/it/`.
 - Use original or appropriately licensed fixtures. Record third-party licences and notices in `ATTRIBUTION.md` and `NOTICE`. Keep private catalogs, access logs, and local screenshots out of the repository.

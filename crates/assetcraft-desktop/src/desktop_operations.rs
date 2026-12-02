@@ -1,0 +1,820 @@
+use super::*;
+
+impl Operation {
+    pub(super) fn file_manager_operation(&self) -> bool {
+        match self {
+            Self::ReadDirectory(..)
+            | Self::RefreshDirectory(_)
+            | Self::ReadTrash
+            | Self::MoveInto(..)
+            | Self::OpenFile(_)
+            | Self::InspectFile(..)
+            | Self::PrepareManagedPreview(_, true)
+            | Self::EditDisk(..)
+            | Self::BatchDiskEdit(..) => true,
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            Self::EmptySystemTrash | Self::RestoreTrash(_) => true,
+            _ => false,
+        }
+    }
+
+    pub(super) fn record_file_job(&self) -> bool {
+        match self {
+            Self::MoveInto(..) | Self::EditDisk(..) | Self::BatchDiskEdit(..) => true,
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            Self::EmptySystemTrash | Self::RestoreTrash(_) => true,
+            _ => false,
+        }
+    }
+
+    pub(super) fn background_catalog(&self) -> Option<&PathBuf> {
+        match self {
+            Self::Add(import, _) => Some(&import.catalog),
+            Self::ConvertLibrary(path, ..)
+            | Self::ApplyRelink(path, ..)
+            | Self::OpenManagedAsset(path, ..)
+            | Self::EmptyTrash(path, ..) => Some(path),
+            _ => None,
+        }
+    }
+
+    pub(super) fn error_alert(&self) -> Option<&'static str> {
+        match self {
+            Self::Open(_) | Self::Upgrade(..) => Some("Could not import library"),
+            Self::Create(..) => Some("Could not create library"),
+            Self::ConvertLibrary(..) => Some("Could not convert library"),
+            Self::EmptyTrash(..) => Some("Could not empty trash"),
+            Self::CheckRelink(..) | Self::ApplyRelink(..) => Some("Could not relink folder"),
+            _ => None,
+        }
+    }
+
+    pub(super) async fn run(self, transfer: Option<&FileTransfer>) -> Result<Update, Error> {
+        let progress = |bytes| transfer.map_or(Ok(()), |transfer| transfer.advance(bytes));
+        let edit_disk = |edit: FileEdit, target: &std::path::Path| {
+            edit.apply(
+                target,
+                &progress,
+                #[cfg(target_os = "linux")]
+                transfer,
+            )
+        };
+        let upgrade = matches!(&self, Self::Upgrade(..));
+        let copy = matches!(&self, Self::Upgrade(_, true));
+        match self {
+            Self::ReadTrash => Ok(Update::TrashRead(desktop_trash::read())),
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            Self::EmptySystemTrash => Ok(Update::SystemTrashEmptied(
+                desktop_trash::empty(),
+                desktop_trash::read(),
+            )),
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            Self::RestoreTrash(item) => Ok(Update::TrashRestored(
+                desktop_trash::restore(&item),
+                desktop_trash::read(),
+            )),
+            Self::RefreshDirectory(path) => Ok(Update::DirectoryRefreshed(Directory::read(path))),
+            Self::ReadDirectory(path, history, reveal) => Ok(Update::DirectoryRead(
+                Directory::read(path)?,
+                history,
+                reveal,
+            )),
+            Self::MoveInto(sources, target, current) => {
+                let mut moved = 0;
+                let mut failures = Vec::new();
+                for source in sources {
+                    match edit_disk(FileEdit::Move(source.clone()), &target) {
+                        Ok((_, warning)) => {
+                            moved += 1;
+                            failures.extend(warning);
+                        }
+                        Err(error) => {
+                            failures.push(format!("{}: {error}", source.display()));
+                            if transfer.is_some_and(|job| job.cancel.is_cancelled()) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Ok(Update::FilesMoved(
+                    moved,
+                    Directory::read(current),
+                    failures,
+                ))
+            }
+            Self::EditDisk(category, edit) => {
+                let (moved, warning) = edit_disk(edit, &category)?;
+                Ok(Update::DiskEdited(
+                    moved,
+                    Directory::read(category),
+                    warning,
+                ))
+            }
+            Self::BatchDiskEdit(target, current, edits, summary) => {
+                let mut succeeded = 0;
+                let mut any_moved = false;
+                let mut failures = Vec::new();
+                for edit in edits {
+                    let label = match &edit {
+                        FileEdit::Copy(path)
+                        | FileEdit::Move(path)
+                        | FileEdit::Trash(path)
+                        | FileEdit::Extract(path)
+                        | FileEdit::Rename(path, _) => path.display().to_string(),
+                        FileEdit::NewFolder(name) => name.clone(),
+                    };
+                    match edit_disk(edit, &target) {
+                        Ok((moved, warning)) => {
+                            failures.extend(warning);
+                            succeeded += 1;
+                            any_moved |= moved;
+                        }
+                        Err(error) => {
+                            failures.push(format!("{label}: {error}"));
+                            if transfer.is_some_and(|job| job.cancel.is_cancelled()) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Ok(Update::DiskBatchEdited {
+                    summary,
+                    succeeded,
+                    moved: any_moved,
+                    directory: Directory::read(current),
+                    failures,
+                })
+            }
+            Self::InspectFile(path, index) => {
+                let format = desktop_files::preview_format(&path)?;
+                Ok(Update::FileInspected(path, index, format))
+            }
+            Self::OpenFile(path) => {
+                desktop_files::open_file(&path)?;
+                Ok(Update::FileOpened)
+            }
+            Self::PrepareManagedPreview(preview, reveal) => {
+                let id = preview.asset;
+                let (folder, path) = preview.prepare().await?;
+                Ok(Update::ManagedPreviewReady(id, folder, path, reveal))
+            }
+            Self::OpenManagedAsset(catalog_path, id, original) => {
+                let mut catalog = Catalog::open(&catalog_path).await?;
+                let folder = tempfile::Builder::new()
+                    .prefix("assetcraft-open-")
+                    .tempdir()?;
+                let materialized = catalog
+                    .materialize_managed_asset(id, &folder.path().join("asset"))
+                    .await?;
+                catalog.close().await?;
+                if let Some(path) = materialized {
+                    desktop_files::open_file(&path)?;
+                    // Keep the TempDir alive until AssetCraft exits (or eviction) instead of leaking forever.
+                    Ok(Update::ManagedAssetOpened(folder))
+                } else {
+                    desktop_files::open_file(&original)?;
+                    Ok(Update::FileOpened)
+                }
+            }
+            Self::ReadManagedResources(path, id, digest) => {
+                let mut catalog = Catalog::open(&path).await?;
+                let files = catalog.managed_asset_files(id).await?;
+                let dependents = catalog.managed_dependents(digest).await?;
+                catalog.close().await?;
+                Ok(Update::ManagedResourcesRead(ManagedResources {
+                    files,
+                    dependents,
+                }))
+            }
+            Self::Open(path) | Self::Upgrade(path, _) => {
+                let path = path.canonicalize().map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::NotFound {
+                        std::io::Error::new(error.kind(), format!(
+                            "The library is no longer at {}. Restore its folder if it is in the system Trash, or import it from its current location.",
+                            path.display(),
+                        ))
+                    } else {
+                        error
+                    }
+                })?;
+                if !upgrade && Catalog::needs_upgrade(&path).await? {
+                    return Ok(Update::UpgradeRequired(path));
+                }
+                let (path, mut warnings) = if copy {
+                    copy_library_for_upgrade(&path).await?
+                } else {
+                    (path, Vec::new())
+                };
+                let mut catalog = Catalog::open(&path).await?;
+                let library = catalog.library().clone();
+                warnings.extend(upgrade_layout(&mut catalog).await?);
+                let rows = lookup(&mut catalog, &Browse::default()).await?;
+                let categories = catalog.categories().await?;
+                let organization = catalog.organization().await?;
+                catalog.close().await?;
+                let recents = desktop_recents::remember(&path, &library);
+                Ok(Update::Opened(
+                    OpenLibrary { path, library },
+                    rows,
+                    categories,
+                    organization,
+                    warnings,
+                    false,
+                    recents,
+                ))
+            }
+            Self::EmptyTrash(path, kind, browse) => {
+                let mut catalog = Catalog::open(&path).await?;
+                if catalog.library().kind != kind {
+                    return Err(std::io::Error::other(
+                        "The library type changed. Reopen it and try again",
+                    )
+                    .into());
+                }
+                let outcome = catalog
+                    .empty_trash(desktop_files::move_to_system_trash)
+                    .await?;
+                let rows = refresh(&mut catalog, &browse).await;
+                let _ = catalog.close().await;
+                Ok(Update::TrashEmptied(outcome, rows))
+            }
+            Self::ConvertLibrary(source, location, trash_originals) => {
+                let (path, library, mut warnings) =
+                    convert_library(&source, &location, trash_originals).await?;
+                let refreshed = async {
+                    let mut catalog = Catalog::open(&path).await?;
+                    let browse = Browse::default();
+                    let (assets, categories, organization) = catalog
+                        .browse_snapshot(browse.view.clone(), "", None, true)
+                        .await?;
+                    let _ = catalog.close().await;
+                    Ok::<_, Error>((browse_rows(assets, &browse), categories, organization))
+                }
+                .await;
+                let needs_reload = refreshed.is_err();
+                let (rows, categories, organization) = refreshed.unwrap_or_else(|error| {
+                    warnings.push(format!(
+                        "Could not refresh the library. Reopen it from Libraries: {error}"
+                    ));
+                    Default::default()
+                });
+                let recents = desktop_recents::replace(&source, &path, &library);
+                Ok(Update::Opened(
+                    OpenLibrary { path, library },
+                    rows,
+                    categories,
+                    organization,
+                    warnings,
+                    needs_reload,
+                    recents,
+                ))
+            }
+            Self::Create(draft) => {
+                let (path, catalog) = create_library_folder(&draft).await?;
+                let path = path.canonicalize().unwrap_or(path);
+                let library = catalog.library().clone();
+                catalog.close().await?;
+                let recents = desktop_recents::remember(&path, &library);
+                Ok(Update::Opened(
+                    OpenLibrary { path, library },
+                    Vec::new(),
+                    Vec::new(),
+                    Organization::default(),
+                    Vec::new(),
+                    false,
+                    recents,
+                ))
+            }
+            Self::Add(import, trash_originals) => {
+                let mut catalog = Catalog::open(&import.catalog).await?;
+                let (outcomes, originals) = catalog
+                    .add_to_category_tracking_originals(&import.paths, import.browse.category())
+                    .await?;
+                let warnings = if trash_originals && catalog.library().kind == LibraryKind::Managed
+                {
+                    originals
+                        .trash_verified(&import.catalog, desktop_files::trash_verified_original)
+                } else {
+                    originals.into_warnings()
+                };
+                let rows = refresh(&mut catalog, &import.browse).await;
+                catalog.close().await?;
+                Ok(Update::Added(outcomes, rows, warnings))
+            }
+            Self::CheckRelink(path, source, destination) => {
+                let mut catalog = Catalog::open(&path).await?;
+                let plan = catalog.plan_relink(&source, &destination).await?;
+                let _ = catalog.close().await;
+                Ok(Update::RelinkReview(RelinkReview {
+                    catalog: path,
+                    source,
+                    plan,
+                }))
+            }
+            Self::ApplyRelink(path, plan, browse) => {
+                let mut catalog = Catalog::open(&path).await?;
+                let outcome = finish_relink(&mut catalog, plan, &browse).await;
+                let _ = catalog.close().await;
+                outcome
+            }
+            Self::Find(path, browse) => {
+                let mut catalog = Catalog::open(&path).await?;
+                let (assets, categories, organization) = catalog
+                    .browse_snapshot(
+                        browse.view.clone(),
+                        &browse.query,
+                        browse.filters.tag.as_deref(),
+                        !browse.hide_subcategories,
+                    )
+                    .await?;
+                catalog.close().await?;
+                let rows = browse_rows(assets, &browse);
+                Ok(Update::Found(browse, rows, categories, organization))
+            }
+            Self::CreateCategory(path, category) => {
+                let mut catalog = Catalog::open(&path).await?;
+                let id = catalog
+                    .create_category_with_appearance(
+                        category.parent,
+                        &category.name,
+                        &category.appearance,
+                    )
+                    .await?;
+                let categories = catalog.categories().await?;
+                catalog.close().await?;
+                Ok(Update::CategoryCreated(id, category.parent, categories))
+            }
+            Self::SetCategoryAppearance(path, id, appearance) => {
+                let mut catalog = Catalog::open(&path).await?;
+                catalog.set_category_appearance(id, &appearance).await?;
+                catalog.close().await?;
+                Ok(Update::CategoryAppearanceChanged(id, appearance))
+            }
+            Self::SetLibraryAppearance(path, appearance) => {
+                let mut catalog = Catalog::open(&path).await?;
+                catalog.set_library_appearance(appearance).await?;
+                let library = catalog.library().clone();
+                catalog.close().await?;
+                let recents = desktop_recents::remember(&path, &library);
+                Ok(Update::LibraryAppearanceChanged(path, library, recents))
+            }
+            Self::ForgetLibrary(path) => {
+                let recents = desktop_recents::forget(&path);
+                Ok(Update::LibraryForgotten(path, false, recents))
+            }
+            Self::DeleteLibrary(path) => {
+                Catalog::validate_for_trash(&path).await?;
+                let target = library_package_folder(&path).unwrap_or(&path);
+                desktop_files::move_to_system_trash(target)?;
+                let recents = desktop_recents::forget(&path);
+                Ok(Update::LibraryForgotten(path, true, recents))
+            }
+            Self::CreateTag(path, name) => {
+                let mut catalog = Catalog::open(&path).await?;
+                catalog.create_tag(&name).await?;
+                let organization = catalog.organization().await?;
+                catalog.close().await?;
+                Ok(Update::TagCreated(organization))
+            }
+            Self::SaveNote(path, id, text) => {
+                let result = async {
+                    let mut catalog = Catalog::open(&path).await?;
+                    catalog
+                        .edit_metadata(&[id], &MetadataEdit::Notes(text.clone()))
+                        .await?;
+                    catalog.close().await
+                }
+                .await;
+                Ok(Update::NoteSaved(path, id, text, result))
+            }
+            Self::EditComment(path, asset, edit) => {
+                let retry = match &edit {
+                    CommentEdit::Move(id, _) => Some(*id),
+                    _ => None,
+                };
+                let result = async {
+                    let mut catalog = Catalog::open(&path).await?;
+                    let change = match edit {
+                        CommentEdit::Add(point, body) => CommentChange::Upsert(
+                            catalog.add_point_comment(asset, point, &body).await?,
+                        ),
+                        CommentEdit::Text(id, body) => CommentChange::Upsert(
+                            catalog.edit_point_comment(asset, id, &body).await?,
+                        ),
+                        CommentEdit::Move(id, point) => CommentChange::Upsert(
+                            catalog.move_point_comment(asset, id, point).await?,
+                        ),
+                        CommentEdit::Delete(id) => {
+                            catalog.delete_point_comment(asset, id).await?;
+                            CommentChange::Deleted(id)
+                        }
+                    };
+                    let _ = catalog.close().await;
+                    Ok(change)
+                }
+                .await;
+                Ok(Update::CommentChanged(asset, retry, result))
+            }
+            Self::Metadata(path, assets, edit, browse) => {
+                let mut catalog = Catalog::open(&path).await?;
+                catalog.edit_metadata(&assets, &edit).await?;
+                let result = refresh(&mut catalog, &browse).await;
+                catalog.close().await?;
+                Ok(Update::Edited("Asset details saved", result))
+            }
+            Self::DeleteCategory(path, id, mut browse) => {
+                let mut catalog = Catalog::open(&path).await?;
+                catalog.delete_category(id).await?;
+                let categories = catalog.categories().await?;
+                if let Some(id) = browse.category()
+                    && !categories.iter().any(|category| category.id == id)
+                {
+                    browse.view = AssetView::All;
+                    browse.query.clear();
+                }
+                let (rows, organization) = refresh(&mut catalog, &browse).await?;
+                catalog.close().await?;
+                Ok(Update::CategoryDeleted(
+                    categories,
+                    browse,
+                    rows,
+                    organization,
+                ))
+            }
+            Self::Edit(path, id, edit, browse) => {
+                let mut catalog = Catalog::open(&path).await?;
+                let message = match edit {
+                    AssetEdit::Favorite(value) => {
+                        catalog.set_favorite(id, value).await?;
+                        if value {
+                            "Added to favorites"
+                        } else {
+                            "Removed from favorites"
+                        }
+                    }
+                    AssetEdit::Trash(value) => {
+                        catalog.set_trashed(id, value).await?;
+                        if value {
+                            "Moved to trash"
+                        } else {
+                            "Restored from trash"
+                        }
+                    }
+                };
+                let rows = refresh(&mut catalog, &browse).await;
+                catalog.close().await?;
+                Ok(Update::Edited(message, rows))
+            }
+        }
+    }
+}
+
+pub(super) fn library_package_folder(path: &std::path::Path) -> Option<&std::path::Path> {
+    if path.file_name()? != LIBRARY_CATALOG {
+        return None;
+    }
+    path.parent()
+        .filter(|folder| folder.extension().is_some_and(|ext| ext == "assetcraft"))
+}
+
+pub(super) fn publish_converted_library(
+    stage: &std::path::Path,
+    parent: &std::path::Path,
+    stem: &std::ffi::OsStr,
+) -> std::io::Result<PathBuf> {
+    use std::io::{Error, ErrorKind};
+
+    for attempt in 0..1000 {
+        let mut name = stem.to_os_string();
+        match attempt {
+            0 => {}
+            1 => name.push(" - Managed"),
+            _ => name.push(format!(" - Managed ({attempt})")),
+        }
+        name.push(".assetcraft");
+        let destination = parent.join(name);
+        match destination.symlink_metadata() {
+            Ok(_) => continue,
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        match desktop_files::publish_library_folder(stage, &destination) {
+            Ok(()) => return Ok(destination),
+            Err(error)
+                if error.kind() == ErrorKind::AlreadyExists
+                    || destination.symlink_metadata().is_ok() => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(Error::new(
+        ErrorKind::AlreadyExists,
+        "No available name for the managed library",
+    ))
+}
+
+async fn upgrade_layout(catalog: &mut Catalog) -> Result<Vec<String>, Error> {
+    if catalog.library().kind == LibraryKind::Managed && catalog.library_format_version() == 1 {
+        Ok(catalog.compact_managed().await?.warnings)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+async fn copy_library_for_upgrade(
+    source: &std::path::Path,
+) -> Result<(PathBuf, Vec<String>), Error> {
+    let package = library_package_folder(source);
+    let original = package.unwrap_or(source);
+    let parent = original
+        .parent()
+        .ok_or(Error::InvalidRecord("library parent"))?;
+    let mut stem = original
+        .file_stem()
+        .ok_or(Error::InvalidRecord("library name"))?
+        .to_owned();
+    stem.push(" - Upgraded");
+    let stage = tempfile::Builder::new()
+        .prefix(".upgrade-")
+        .suffix(".assetcraft")
+        .tempdir_in(parent)?;
+    Catalog::copy_before_upgrade(source, &stage.path().join(LIBRARY_CATALOG), || {
+        if let Some(package) = package {
+            for entry in std::fs::read_dir(package)? {
+                let entry = entry?;
+                if matches!(
+                    entry.file_name().to_str(),
+                    Some(
+                        "catalog.sqlite"
+                            | "catalog.sqlite-journal"
+                            | "catalog.sqlite-wal"
+                            | "catalog.sqlite-shm"
+                    )
+                ) {
+                    continue;
+                }
+                desktop_files::copy_package_entry(
+                    &entry.path(),
+                    &stage.path().join(entry.file_name()),
+                )?;
+            }
+        }
+        Ok(())
+    })
+    .await?;
+    let mut staged = Catalog::open(&stage.path().join(LIBRARY_CATALOG)).await?;
+    let result = upgrade_layout(&mut staged).await;
+    let closed = staged.close().await;
+    let mut warnings = result?;
+    closed?;
+    use craft::atomic::{AtomicFs, RealFs};
+    RealFs.sync_dir(stage.path())?;
+    let folder = publish_converted_library(stage.path(), parent, &stem)?;
+    if let Err(error) = RealFs.sync_dir(parent) {
+        warnings.push(format!(
+            "Upgrade copy published at {}. Could not sync parent: {error}",
+            folder.display()
+        ));
+    }
+    Ok((folder.join(LIBRARY_CATALOG), warnings))
+}
+
+pub(super) async fn convert_library(
+    source: &std::path::Path,
+    location: &std::path::Path,
+    trash_originals: bool,
+) -> Result<(PathBuf, Library, Vec<String>), Error> {
+    use craft::atomic::{AtomicFs, RealFs};
+
+    let stem = library_package_folder(source)
+        .unwrap_or(source)
+        .file_stem()
+        .ok_or(Error::InvalidRecord("library file name"))?;
+    std::fs::create_dir_all(location)?;
+    let parent = &location.canonicalize()?;
+    let stage = tempfile::Builder::new()
+        .prefix(".conversion-")
+        .suffix(".assetcraft")
+        .tempdir_in(parent)?;
+    let staged_catalog = stage.path().join(LIBRARY_CATALOG);
+    let originals = Catalog::stage_linked_catalog(source, &staged_catalog).await?;
+    let staged = Catalog::open(&staged_catalog).await?;
+    let library = staged.library().clone();
+    staged.close().await?;
+    RealFs.sync_dir(stage.path())?;
+    let destination = publish_converted_library(stage.path(), parent, stem)?;
+    let mut warnings = Vec::new();
+    if let Err(error) = RealFs.sync_dir(parent) {
+        warnings.extend(originals.into_warnings());
+        warnings.push(format!(
+            "The library was published at {}, but the parent directory could not be synced: {error}",
+            destination.display()
+        ));
+        if trash_originals {
+            warnings.push(
+                "Original files were kept because the package publication could not be synced."
+                    .to_owned(),
+            );
+        }
+    } else if trash_originals {
+        warnings.extend(originals.trash_verified(
+            &destination.join(LIBRARY_CATALOG),
+            desktop_files::trash_verified_original,
+        ));
+    } else {
+        warnings.extend(originals.into_warnings());
+    }
+    Ok((destination.join(LIBRARY_CATALOG), library, warnings))
+}
+
+pub(super) fn default_library_location() -> Option<PathBuf> {
+    craft::settings::paths::data_dir(APP_ID).map(|path| path.join("libraries"))
+}
+
+pub(super) async fn create_library_folder(
+    draft: &LibraryDraft,
+) -> Result<(PathBuf, Catalog), Error> {
+    let name = draft.name.trim();
+    if name.is_empty() {
+        return Err(Error::EmptyName);
+    }
+    let location = draft
+        .location
+        .clone()
+        .or_else(default_library_location)
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "Choose a location for the library",
+            )
+        })?;
+    // Validate the name before appending the suffix so "." and ".." are rejected too.
+    desktop_files::child(&location, name)?;
+    let folder = desktop_files::child(&location, &format!("{name}.assetcraft"))?;
+    if draft.location.is_none() {
+        std::fs::create_dir_all(&location)?;
+    }
+    std::fs::create_dir(&folder).map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!("Could not create {}: {error}", folder.display()),
+        )
+    })?;
+    let path = folder.join(LIBRARY_CATALOG);
+    match Catalog::create_with_kind(&path, name, &draft.appearance, draft.kind).await {
+        Ok(catalog) => Ok((path, catalog)),
+        Err(error) => {
+            // Only an empty folder created by this operation may be removed.
+            let _ = std::fs::remove_dir(&folder);
+            Err(error)
+        }
+    }
+}
+
+pub(super) async fn finish_relink(
+    catalog: &mut Catalog,
+    plan: RelinkPlan,
+    browse: &Browse,
+) -> Result<Update, Error> {
+    let count = catalog.apply_relink(plan).await?;
+    Ok(Update::Relinked(count, refresh(catalog, browse).await))
+}
+
+pub(super) async fn refresh(
+    catalog: &mut Catalog,
+    browse: &Browse,
+) -> Result<(Vec<Row>, Organization), Error> {
+    Ok((
+        lookup(catalog, browse).await?,
+        catalog.organization().await?,
+    ))
+}
+
+pub(super) async fn lookup(catalog: &mut Catalog, browse: &Browse) -> Result<Vec<Row>, Error> {
+    let assets = catalog
+        .find_filtered(
+            browse.view.clone(),
+            &browse.query,
+            browse.filters.tag.as_deref(),
+            !browse.hide_subcategories,
+        )
+        .await?;
+    Ok(browse_rows(assets, browse))
+}
+
+pub(super) fn browse_rows(assets: Vec<(Asset, AssetState)>, browse: &Browse) -> Vec<Row> {
+    let mut rows: Vec<_> = assets
+        .into_iter()
+        .filter(|(asset, _)| {
+            browse
+                .filters
+                .format
+                .is_none_or(|filter| filter.matches(asset.format))
+        })
+        .map(|(asset, state)| {
+            let file = std::fs::metadata(&asset.path)
+                .ok()
+                .filter(|file| file.is_file())
+                .map(|file| FileInfo {
+                    bytes: file.len(),
+                    created: file.created().ok(),
+                    modified: file.modified().ok(),
+                });
+            let preview_path = if asset.managed_compound {
+                asset.path.with_file_name(format!(
+                    "{}.{}",
+                    asset.id.simple(),
+                    asset.format.as_str()
+                ))
+            } else {
+                asset.path.clone()
+            };
+            Row {
+                preview_path,
+                available: file.is_some(),
+                file,
+                state,
+                asset,
+            }
+        })
+        .filter(|row| {
+            browse
+                .filters
+                .available
+                .is_none_or(|available| available == row.available)
+        })
+        .collect();
+    match browse.order {
+        AssetOrder::ViewDefault if browse.view == AssetView::Random => {
+            rows.sort_by_cached_key(|row| {
+                let mut hash = std::collections::hash_map::DefaultHasher::new();
+                (browse.shuffle, row.asset.id).hash(&mut hash);
+                (hash.finish(), row.asset.id)
+            });
+        }
+        AssetOrder::ViewDefault => {}
+        AssetOrder::Name => rows.sort_by(|a, b| a.asset.display_name.cmp(&b.asset.display_name)),
+        AssetOrder::NameDescending => {
+            rows.sort_by(|a, b| b.asset.display_name.cmp(&a.asset.display_name))
+        }
+        AssetOrder::Newest => {
+            rows.sort_by_key(|row| std::cmp::Reverse(row.asset.imported_at_unix_ms))
+        }
+        AssetOrder::Oldest => rows.sort_by_key(|row| row.asset.imported_at_unix_ms),
+    }
+    rows
+}
+
+#[cfg(test)]
+mod upgrade_tests {
+    use super::*;
+    use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
+
+    #[test]
+    fn upgrading_a_copy_keeps_the_old_catalog_and_package_files() {
+        block_on(async {
+            let fixture = tempfile::tempdir().unwrap();
+            for kind in [LibraryKind::Linked, LibraryKind::Managed] {
+                let package = fixture.path().join(format!("{kind:?}.assetcraft"));
+                std::fs::create_dir(&package).unwrap();
+                let path = package.join(LIBRARY_CATALOG);
+                Catalog::create_with_kind(&path, "Legacy", &Appearance::default(), kind)
+                    .await
+                    .unwrap()
+                    .close()
+                    .await
+                    .unwrap();
+                let mut db =
+                    SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
+                        .await
+                        .unwrap();
+                sqlx::query("PRAGMA user_version=18")
+                    .execute(&mut db)
+                    .await
+                    .unwrap();
+                if kind == LibraryKind::Managed {
+                    sqlx::query("UPDATE library_format SET version=1")
+                        .execute(&mut db)
+                        .await
+                        .unwrap();
+                }
+                db.close().await.unwrap();
+                std::fs::write(package.join("extra.txt"), b"package data").unwrap();
+                let before = std::fs::read(&path).unwrap();
+                assert!(matches!(
+                    Operation::Open(path.clone()).run(None).await.unwrap(),
+                    Update::UpgradeRequired(_)
+                ));
+                let (copy, _) = copy_library_for_upgrade(&path).await.unwrap();
+                assert_eq!(std::fs::read(path).unwrap(), before);
+                assert_eq!(
+                    std::fs::read(copy.parent().unwrap().join("extra.txt")).unwrap(),
+                    b"package data"
+                );
+                assert!(!Catalog::needs_upgrade(&copy).await.unwrap());
+                let catalog = Catalog::open(&copy).await.unwrap();
+                assert_eq!(catalog.library().kind, kind);
+                catalog.close().await.unwrap();
+            }
+        });
+    }
+}

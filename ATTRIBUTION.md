@@ -1,5 +1,7 @@
 # Third-party attribution
 
+AssetCraft uses `windows` 0.62.2 under Apache-2.0 for Windows Shell COM calls. [Published crate source and licence files](https://docs.rs/crate/windows/0.62.2/source/)
+
 `jpeg-encoder` 0.6.1 is included through Craft Image Codecs under `(MIT OR Apache-2.0) AND IJG`. Copyright (c) 2021 Volker Ströbel. This software is based in part on the work of the Independent JPEG Group. [Published crate source and licence files](https://docs.rs/crate/jpeg-encoder/0.6.1/source/)
 
 `tempfile` 3.27.0 stages new catalogs for publication. AssetCraft uses it under Apache-2.0. [Published crate source and licence files](https://docs.rs/crate/tempfile/3.27.0/source/)
@@ -26,11 +28,10 @@ The interactive-viewer integration tests generate original ProRes luminance fram
 
 WOFF2 preview uses the MIT-licensed `wuff` 0.2.10 decoder that Craft also uses. Its licence and copyright notices are in `NOTICE`. [Exact upstream source](https://github.com/nicoburns/wuff/tree/0bb77cb3448100b8f560abf796014c8b85d75e23)
 
-Model companion files use capability-relative opens from `cap-primitives` 4.0.3. AssetCraft uses the crate under MIT. [Published crate and licence files](https://docs.rs/crate/cap-primitives/4.0.3/source/)
+Preview and managed-library companion files use capability-relative opens from `cap-primitives` 4.0.3. AssetCraft uses the crate under MIT. [Published crate and licence files](https://docs.rs/crate/cap-primitives/4.0.3/source/)
 
 Atomic file renames on Linux and macOS use `rustix` 1.1.6 under Apache-2.0. [Published crate source and licence files](https://docs.rs/crate/rustix/1.1.6/source/)
 
-The Windows Recycle Bin integration uses `win-desktop-utils` 0.5.7 under Apache-2.0. [Published source and licences](https://docs.rs/crate/win-desktop-utils/0.5.7/source/)
 
 Desktop audio output uses CPAL 0.18.2 under Apache-2.0. [Published source and licence](https://docs.rs/crate/cpal/0.18.2/source/)
 
@@ -47,3 +48,5 @@ The images under `docs/screenshots/` use window captures of AssetCraft v0.2.0 on
 | `creative-library.webp`, `assetcraft-020.webp` | [OpenEXR Images](https://github.com/AcademySoftwareFoundation/openexr-images), Blobbies and ColorCodedLevels, BSD-3-Clause. The notice is in `NOTICE`. The colored FBX triangles come from the [Craft mesh test fixtures at `90e1437`](https://github.com/storytold/craft-libs/tree/90e14375a4a461fb42eba802846250b2473366f7/crates/mesh/src/tests), ArtCraft Team and contributors, MIT or Apache-2.0. |
 | `material.webp` and the library overviews | [MaterialX gold sample at `4d5a884`](https://github.com/KhronosGroup/MaterialX/blob/4d5a884441f39ea6fca85b5c9c01a04d61dafa96/resources/Materials/Examples/StandardSurface/standard_surface_gold.mtlx), MaterialX contributors, Apache-2.0. AssetCraft renders its constant base color. |
 | `vector.webp`, `texture.webp`, `lottie.webp`, `audio.webp` and the featured overviews | Orbital SVG illustration, Woven copper KTX, Orbit swatches Lottie and Orbital signal WAV are original generated demo material, Apache-2.0. |
+
+Directory watching uses notify 8.2.0 under CC0-1.0. Native transfers use objc2-foundation 0.3.2 under MIT or Apache-2.0 and atomicwrites 0.4.4 under MIT. [notify](https://docs.rs/crate/notify/8.2.0/source/) · [objc2-foundation](https://docs.rs/crate/objc2-foundation/0.3.2/source/) · [atomicwrites](https://docs.rs/crate/atomicwrites/0.4.4/source/)

@@ -38,10 +38,10 @@ jobs:
         if [[ "$RUNNER_OS" == Windows ]]; then
           target=x86_64-pc-windows-msvc
           RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-feature=+crt-static" \
-            cargo build --release --locked --features desktop --bins --target "$target"
+            cargo build --release --locked --workspace --bins --target "$target"
           build_dir="$target/release"
         else
-          cargo build --release --locked --features desktop --bins
+          cargo build --release --locked --workspace --bins
         fi
         mkdir -p target/release-preview/{staging,packages}
         cd target/release-preview
