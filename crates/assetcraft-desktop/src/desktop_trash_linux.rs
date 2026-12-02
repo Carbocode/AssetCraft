@@ -212,6 +212,7 @@ fn scan_root(root: Root, seen: &mut BTreeSet<(i128, u64)>, listing: &mut TrashLi
             Ok(claims) if fstat(&claims)?.st_uid == root.uid => {
                 let folder = root.directory.join(claims_name);
                 for name in trash_names(&claims, &folder, &mut listing.warnings)? {
+                    listing.pending_cleanup = true;
                     let claim = folder.join(OsStr::from_bytes(name.to_bytes()));
                     listing.warnings.push(format!(
                         "Pending Trash cleanup at {}. Retry Empty Trash or inspect the retained files there.",

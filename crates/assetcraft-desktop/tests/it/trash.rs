@@ -251,6 +251,7 @@ fn exercise_isolated_gio_trash() {
     fs::write(&sidecar, b"saved metadata").unwrap();
     fs::write(conflict.join("entry"), b"replacement").unwrap();
     assert!(desktop_trash::empty().is_err());
+    assert!(desktop_trash::read().unwrap().pending_cleanup);
     assert!(
         desktop_trash::read()
             .unwrap()

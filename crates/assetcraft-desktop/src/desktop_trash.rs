@@ -15,6 +15,8 @@ pub(super) use linux::{RestoreItem, restore, trash};
 
 #[derive(Default)]
 pub(super) struct TrashListing {
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(super) pending_cleanup: bool,
     pub(super) entries: Vec<TrashEntry>,
     pub(super) warnings: Vec<String>,
 }

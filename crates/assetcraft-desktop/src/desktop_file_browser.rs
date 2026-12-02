@@ -548,7 +548,7 @@ impl Desktop {
         self.file_manager_idle()
             && self.browsing_files
             && self.sidebar_selection == SidebarSelection::Trash
-            && matches!(&self.files.trash_listing, Some(Ok(listing)) if !listing.entries.is_empty())
+            && matches!(&self.files.trash_listing, Some(Ok(listing)) if listing.pending_cleanup || !listing.entries.is_empty())
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]

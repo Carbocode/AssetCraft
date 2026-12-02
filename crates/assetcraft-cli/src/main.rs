@@ -69,8 +69,10 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
         }
         [command, path] if command == "compact-managed" => {
             let mut catalog = Catalog::open(Path::new(path)).await?;
-            let compacted = catalog.compact_managed().await?;
-            catalog.close().await?;
+            let compacted = catalog.compact_managed().await;
+            let closed = catalog.close().await;
+            let compacted = compacted?;
+            closed?;
             for warning in compacted.warnings {
                 eprintln!("assetcraft: {warning}");
             }
