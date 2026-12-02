@@ -13,7 +13,7 @@ This guide documents the architectural invariants, module boundaries, cross-plat
 
 2. **Three first-class desktop platforms: Linux, macOS, Windows.**
    - Do not assume POSIX path separators, symlinks, or `canonicalize()` behavior work identically on Windows.
-   - All `unsafe` code is restricted to Windows Shell COM calls in `src/desktop_trash_windows.rs`, with an explicit `// SAFETY:` comment on every block.
+   - All `unsafe` code is restricted to Windows Shell COM calls in `crates/assetcraft-desktop/src/desktop_trash_windows.rs`, with an explicit `// SAFETY:` comment on every block.
 
 3. **Zero silent data loss, zero permanent leaks.**
    - Never leave unreferenced blobs, temp directories (`TempDir::keep()` without a cleanup owner), or `.conversion-sha256` markers behind on error or normal usage.
@@ -56,7 +56,7 @@ The repository is organized as a standard Rust Cargo Workspace (`Cargo.toml` roo
 ## 3. Critical Technical Rules & Pitfalls
 
 ### SQLite & Migrations
-- **Single migration runner**: All schema upgrades go through `apply_migrations()` in `src/lib.rs`. Always run migrations with `PRAGMA foreign_keys = OFF` and restore `ON` afterward.
+- **Single migration runner**: All schema upgrades go through `apply_migrations()` in `crates/assetcraft-core/src/lib.rs`. Always run migrations with `PRAGMA foreign_keys = OFF` and restore `ON` afterward.
 - **Restore `PRAGMA synchronous`**: Any function that raises `PRAGMA synchronous = EXTRA` must restore `PRAGMA synchronous = FULL` on both `Ok` and `Err` paths.
 - **Close connections explicitly**: Always call `catalog.close().await` in async operations and CLI subcommands.
 - **Defer destructive filesystem steps until post-commit**: Never delete staged `originals/` before `transaction.commit().await` succeeds. On rollback, clean up newly created `content/sha256/` blobs and `.conversion-sha256` markers.
@@ -68,7 +68,7 @@ The repository is organized as a standard Rust Cargo Workspace (`Cargo.toml` roo
   - Never pass a slash-joined string like `"originals/ab/file.png"` directly to `root.join(relative)` — always use `local_file::join_slash_path(root, relative)`.
   - For UI display and sidebar equality (`Directory::read`, `places`, `volumes`), normalize paths consistently so `\\?\C:\...` matches `C:\...`.
   - When matching deleted/moved folders (e.g. `plan_relink`), use `local_file::normalize_prefix(source)` so the longest existing ancestor is canonicalized.
-- **Windows COM (`src/desktop_trash_windows.rs`)**:
+- **Windows COM (`crates/assetcraft-desktop/src/desktop_trash_windows.rs`)**:
   - `Apartment` must remain `!Send + !Sync` (`PhantomData<*const ()>`).
   - Never use flags that can spawn modal Shell UI on background worker threads (`FOF_NO_UI`).
   - Keep `BindToHandler` inside `windows::core::Result` so `E_NOINTERFACE` falls back to staged copy instead of short-circuiting.
@@ -77,7 +77,7 @@ The repository is organized as a standard Rust Cargo Workspace (`Cargo.toml` roo
   - In `desktop_trash_linux::empty()`, never abort the entire Trash root on one failing entry; `chmod u+rwx` read-only directories before unlinking children; clean up `.assetcraft-empty-*` staging dirs.
 
 ### Real-Time Audio & Untrusted Media Safety
-- **CPAL audio callback (`src/desktop_audio_output.rs`)**:
+- **CPAL audio callback (`crates/assetcraft-desktop/src/desktop_audio_output.rs`)**:
   - Never allocate or deallocate (`Vec` drop) on the real-time audio thread; send spent buffers back to the worker over a bounded `SyncSender`.
   - Never use unbounded `mpsc::Sender::send()` from the audio callback; use bounded `SyncSender::try_send()`.
 - **Untrusted file headers & decompression**:
