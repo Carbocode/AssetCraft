@@ -105,7 +105,7 @@ fn migrating_version_eight_preserves_asset_associations_and_delete_cascades() {
             .fetch_one(&mut db)
             .await
             .unwrap();
-        assert_eq!(version, 18);
+        assert_eq!(version, 19);
         sqlx::query("DELETE FROM asset WHERE id = ?")
             .bind(asset.as_bytes().as_slice())
             .execute(&mut db)
@@ -182,6 +182,44 @@ fn truncated_unknown_file_is_rejected_instead_of_misclassified_as_jpeg() {
         assert!(
             matches!(&outcomes[..], [assetcraft::Added::Rejected { .. }]),
             "truncated file must be rejected, got: {outcomes:?}"
+        );
+        catalog.close().await.unwrap();
+    });
+}
+
+#[test]
+fn find_by_formats_filters_using_indexed_formats_and_excludes_trashed() {
+    let fixture = Fixture::new();
+    fixture.write("a.png", PNG);
+    fixture.write("b.jpg", JPEG);
+    let png = fixture.0.join("a.png");
+    let jpg = fixture.0.join("b.jpg");
+    let catalog_path = fixture.0.join(CATALOG);
+
+    block_on(async {
+        let mut catalog = Catalog::create(&catalog_path, "Formats").await.unwrap();
+        let outcomes = catalog.add(&[png, jpg]).await.unwrap();
+        assert_eq!(outcomes.len(), 2);
+
+        let pngs = catalog.find_by_formats(&[Format::Png]).await.unwrap();
+        assert_eq!(pngs.len(), 1);
+        assert_eq!(pngs[0].format, Format::Png);
+
+        catalog.set_trashed(pngs[0].id, true).await.unwrap();
+        assert!(
+            catalog
+                .find_by_formats(&[Format::Png])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            catalog
+                .find_by_formats(&[Format::Jpeg])
+                .await
+                .unwrap()
+                .len(),
+            1
         );
         catalog.close().await.unwrap();
     });

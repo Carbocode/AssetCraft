@@ -49,7 +49,7 @@ struct Sample {
 }
 
 pub struct Video {
-    file: File,
+    stream: ReadSeekSource<File>,
     container: Container,
     track: usize,
     rotation: u8,
@@ -86,7 +86,8 @@ impl Video {
         if !file.metadata().map_err(failed)?.is_file() {
             return Err(ThumbError::Missing);
         }
-        let src = source(&file, cancel)?;
+        let stream = ReadSeekSource::new(file.try_clone().map_err(failed)?).map_err(failed)?;
+        let src = frame_source(&stream, cancel);
         let container = match format {
             Format::Mp4 | Format::Mov => Container::Mp4(open_movie(&file, cancel)?),
             Format::WebM | Format::Mkv => {
@@ -165,7 +166,7 @@ impl Video {
         let params = container.params(track, samples[sorted_keys[0].1].entry);
         let large = params.width.unwrap_or(0).max(params.height.unwrap_or(0)) > STILL_EDGE;
         Ok(Self {
-            file,
+            stream,
             container,
             track,
             rotation,
@@ -205,7 +206,11 @@ impl Video {
         cancel: &Cancel,
     ) -> Result<FrameUpdate, ThumbError> {
         let target = target.clamp(self.timeline[0], self.duration.saturating_sub(1));
-        let draft = self.large && quality == Quality::Playback;
+        let draft = if self.decoder.is_some() && !seek {
+            self.draft
+        } else {
+            self.large && quality == Quality::Playback
+        };
         if seek
             || self.decoder.is_none()
             || self.draft != draft
@@ -227,7 +232,7 @@ impl Video {
             self.drained = false;
             self.draft = draft;
         }
-        let src = source(&self.file, cancel)?;
+        let src = frame_source(&self.stream, cancel);
         let mut batches = 0;
         loop {
             if cancel.is_cancelled() {
@@ -299,13 +304,41 @@ impl Video {
     }
 }
 
-fn source<'a>(file: &File, cancel: &'a Cancel) -> Result<Source<'a>, ThumbError> {
-    Ok(Source {
-        stream: ReadSeekSource::new(file.try_clone().map_err(failed)?).map_err(failed)?,
+struct FrameSource<'a> {
+    stream: &'a ReadSeekSource<File>,
+    bytes_left: std::cell::Cell<usize>,
+    reads_left: std::cell::Cell<usize>,
+    cancel: &'a Cancel,
+}
+
+impl ByteSource for FrameSource<'_> {
+    fn len(&self) -> u64 {
+        self.stream.len()
+    }
+
+    fn read_at(&self, offset: u64, bytes: &mut [u8]) -> io::Result<()> {
+        if self.cancel.is_cancelled() {
+            return Err(io::Error::other("Video preview cancelled"));
+        }
+        let (Some(remaining), Some(reads)) = (
+            self.bytes_left.get().checked_sub(bytes.len()),
+            self.reads_left.get().checked_sub(1),
+        ) else {
+            return Err(io::Error::other("Video preview exceeded the read limit"));
+        };
+        self.bytes_left.set(remaining);
+        self.reads_left.set(reads);
+        self.stream.read_at(offset, bytes)
+    }
+}
+
+fn frame_source<'a>(stream: &'a ReadSeekSource<File>, cancel: &'a Cancel) -> FrameSource<'a> {
+    FrameSource {
+        stream,
         bytes_left: std::cell::Cell::new(VIDEO_READ_BYTES),
         reads_left: std::cell::Cell::new(300_000),
         cancel,
-    })
+    }
 }
 
 fn ticks_ns(ticks: i64, scale: u32) -> i64 {
@@ -480,7 +513,12 @@ impl Container {
         Ok((samples, rotation, duration))
     }
 
-    fn packet(&self, source: &Source<'_>, track: usize, i: usize) -> Result<Vec<u8>, ThumbError> {
+    fn packet(
+        &self,
+        source: &FrameSource<'_>,
+        track: usize,
+        i: usize,
+    ) -> Result<Vec<u8>, ThumbError> {
         match self {
             Self::Mp4(file) => file.read_sample(source, track, i).map_err(failed),
             Self::Mkv(file) => file.read_sample(source, track, i).map_err(failed),

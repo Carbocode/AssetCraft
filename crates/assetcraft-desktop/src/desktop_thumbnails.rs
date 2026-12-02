@@ -42,6 +42,44 @@ const LIMITS: Limits = Limits {
 #[derive(Default)]
 struct ImageDecoder {
     originals: Mutex<HashMap<PathBuf, Original>>,
+    bundles: Mutex<
+        std::collections::VecDeque<(ManagedPreview, std::sync::Arc<(tempfile::TempDir, PathBuf)>)>,
+    >,
+}
+
+impl ImageDecoder {
+    fn materialized_bundle(
+        &self,
+        preview: ManagedPreview,
+        cancel: &Cancel,
+    ) -> Result<std::sync::Arc<(tempfile::TempDir, PathBuf)>, ThumbError> {
+        if cancel.is_cancelled() {
+            return Err(ThumbError::Cancelled);
+        }
+        if let Ok(mut bundles) = self.bundles.lock()
+            && let Some(pos) = bundles.iter().position(|(key, _)| *key == preview)
+            && let Some((key, entry)) = bundles.remove(pos)
+        {
+            let hit = std::sync::Arc::clone(&entry);
+            bundles.push_back((key, entry));
+            return Ok(hit);
+        }
+        if cancel.is_cancelled() {
+            return Err(ThumbError::Cancelled);
+        }
+        let prepared = std::sync::Arc::new(
+            futures_executor::block_on(preview.clone().prepare())
+                .map_err(|error| ThumbError::Failed(error.to_string()))?,
+        );
+        if let Ok(mut bundles) = self.bundles.lock() {
+            const MAX_CACHED_BUNDLES: usize = 16;
+            if bundles.len() >= MAX_CACHED_BUNDLES {
+                bundles.pop_front();
+            }
+            bundles.push_back((preview, std::sync::Arc::clone(&prepared)));
+        }
+        Ok(prepared)
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -102,12 +140,11 @@ impl ThumbDecoder for ImageDecoder {
             })
             .unwrap_or_default();
         let working = managed
-            .map(|preview| futures_executor::block_on(preview.prepare()))
-            .transpose()
-            .map_err(|error| ThumbError::Failed(error.to_string()))?;
+            .map(|preview| self.materialized_bundle(preview, cancel))
+            .transpose()?;
         let source_path = working
             .as_ref()
-            .map_or(path.as_path(), |(_, path)| path.as_path());
+            .map_or(path.as_path(), |entry| entry.1.as_path());
         let (source, opened_stat) = read_asset_source(source_path, format, cancel)?;
         let edge = request.side.clamp(1, desktop_documents::VIEWER_EDGE);
         let stat = FileStat {
@@ -530,6 +567,9 @@ impl Previews {
         self.files.clear();
         if let Ok(mut originals) = self.decoder.originals.lock() {
             originals.clear();
+        }
+        if let Ok(mut bundles) = self.decoder.bundles.lock() {
+            bundles.clear();
         }
     }
 

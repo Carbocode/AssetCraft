@@ -41,9 +41,11 @@ const LIBRARY_KIND_VERSION: u32 = 14;
 const MANAGED_CONTENT_VERSION: u32 = 15;
 const SHARED_PRIMARY_VERSION: u32 = 16;
 const LIBRARY_FORMAT_SCHEMA_VERSION: u32 = 17;
-const SCHEMA_VERSION: u32 = 18;
+const CONTENT_LIBRARY_VERSION: u32 = 18;
+const SCHEMA_VERSION: u32 = 19;
 const LIBRARY_FORMAT_VERSION: u32 = 1;
 const CONTENT_LIBRARY_FORMAT: u32 = 2;
+const PERFORMANCE_INDEXES_SCHEMA: &str = include_str!("../migrations/schema_19.sql");
 const CONTENT_LIBRARY_SCHEMA: &str = include_str!("../migrations/schema_18.sql");
 const SCHEMA: &str = include_str!("../migrations/schema.sql");
 const POINT_COMMENTS_SCHEMA: &str = include_str!("../migrations/schema_7.sql");
@@ -608,11 +610,12 @@ impl Catalog {
     ) -> Result<(Vec<Added>, VerifiedOriginals), Error> {
         enum Candidate {
             Existing(PathBuf),
-            New(Asset, PathBuf),
+            New(Asset, PathBuf, Vec<PathBuf>),
             Rejected { path: PathBuf, error: Error },
         }
 
         let mut candidates = Vec::with_capacity(paths.len());
+        let is_linked = self.managed_root.is_none();
         for path in paths {
             let resolved = match resolve_file(path) {
                 Ok(resolved) => resolved,
@@ -633,7 +636,16 @@ impl Catalog {
             }
             let inspected = inspect_file(resolved);
             candidates.push(match inspected {
-                Ok(asset) => Candidate::New(asset, path.clone()),
+                Ok(asset) => {
+                    // Run linked dependency discovery outside BEGIN IMMEDIATE so DWG workers
+                    // and disk reads never hold the SQLite write lock.
+                    let missing = if is_linked {
+                        managed_resources::missing_for_linked(&asset).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    Candidate::New(asset, path.clone(), missing)
+                }
                 Err(error) => Candidate::Rejected {
                     path: path.clone(),
                     error,
@@ -666,7 +678,7 @@ impl Catalog {
                         }
                     }
                     Candidate::Rejected { path, error } => Added::Rejected { path, error },
-                    Candidate::New(mut asset, original) => {
+                    Candidate::New(mut asset, original, linked_missing) => {
                         if let Some(current) =
                             find_path(&mut transaction, &asset.path, self.managed_root.as_deref())
                                 .await?
@@ -678,7 +690,9 @@ impl Catalog {
                         if let Some(root) = &self.managed_root {
                             match managed::copy_original(root, &asset) {
                                 Ok(copy) => {
-                                    published.push((asset.id, copy.path.clone()));
+                                    if copy.created {
+                                        published.push((asset.id, copy.path.clone()));
+                                    }
                                     asset.path = copy.path.clone();
                                     managed_copy = Some(copy);
                                 }
@@ -715,7 +729,9 @@ impl Catalog {
                                         .await?;
                                 created_blobs.extend(blobs);
                                 managed_content::mark_content_layout(&mut transaction).await?;
-                                staged_originals.push(copy.path.clone());
+                                if copy.created {
+                                    staged_originals.push(copy.path.clone());
+                                }
                                 managed::use_shared_primary(root, &mut asset, &copy);
                                 let relative = asset
                                     .path
@@ -728,10 +744,8 @@ impl Catalog {
                                     asset.format,
                                     copy,
                                 );
-                            } else if let Ok(missing) =
-                                managed_resources::missing_for_linked(&asset)
-                            {
-                                originals.warn_missing(&original, &missing, false);
+                            } else if !linked_missing.is_empty() {
+                                originals.warn_missing(&original, &linked_missing, false);
                             }
                             Added::Imported(asset)
                         } else {
@@ -1008,6 +1022,27 @@ impl Catalog {
             .into_iter()
             .map(|(asset, _)| asset)
             .collect())
+    }
+
+    /// Return non-trashed assets matching any of `formats` using the indexed `asset.format` column.
+    pub async fn find_by_formats(&mut self, formats: &[Format]) -> Result<Vec<Asset>, Error> {
+        if formats.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "SELECT asset.* FROM asset
+             LEFT JOIN asset_state ON asset.id = asset_state.asset_id
+             WHERE COALESCE(asset_state.trashed, 0) = 0 AND asset.format IN (",
+        );
+        let mut separated = query.separated(", ");
+        for format in formats {
+            separated.push_bind(format.as_str());
+        }
+        query.push(") ORDER BY asset.display_name, asset.path");
+        let rows = query.build().fetch_all(&mut self.db).await?;
+        rows.iter()
+            .map(|row| read_asset(row, self.managed_root.as_deref()))
+            .collect()
     }
 
     pub async fn find_in(
@@ -1352,6 +1387,8 @@ fn catalog_options() -> SqliteConnectOptions {
         .foreign_keys(true)
         .synchronous(SqliteSynchronous::Full)
         .pragma("trusted_schema", "OFF")
+        .pragma("cache_size", "-16000")
+        .pragma("temp_store", "MEMORY")
 }
 
 fn database_path(path: &Path) -> Result<PathBuf, Error> {
@@ -1441,7 +1478,8 @@ async fn apply_migrations(db: &mut SqliteConnection, from_version: u32) -> Resul
         (MANAGED_CONTENT_VERSION, MANAGED_CONTENT_SCHEMA, false),
         (SHARED_PRIMARY_VERSION, SHARED_PRIMARY_SCHEMA, false),
         (LIBRARY_FORMAT_SCHEMA_VERSION, LIBRARY_FORMAT_SCHEMA, false),
-        (SCHEMA_VERSION, CONTENT_LIBRARY_SCHEMA, false),
+        (CONTENT_LIBRARY_VERSION, CONTENT_LIBRARY_SCHEMA, false),
+        (SCHEMA_VERSION, PERFORMANCE_INDEXES_SCHEMA, false),
     ];
     for &(target_version, sql, check_foreign_keys) in MIGRATIONS {
         if from_version < target_version {

@@ -788,19 +788,20 @@ fn publish_content(root: &Path, source: &Path, digest: [u8; 32]) -> Result<(u64,
     }
     let mut reader = input.take(before.len());
     let mut temp = tempfile::NamedTempFile::with_prefix_in(".incoming-", shard)?;
-    io::copy(&mut reader, temp.as_file_mut())?;
+    let mut hash = Sha256::new();
+    let mut writer = HashingWriter {
+        inner: temp.as_file_mut(),
+        hash: &mut hash,
+    };
+    io::copy(&mut reader, &mut writer)?;
     if reader.limit() != 0 {
         return Err(Error::FileChanged);
     }
     crate::ensure_same_file(source, &before)?;
     RealFs.sync(temp.as_file())?;
-    let mut hash = Sha256::new();
-    let mut staged = local_file::open_read(temp.path())?;
-    io::copy(&mut staged, &mut hash)?;
     if <[u8; 32]>::from(hash.finalize()) != digest {
         return Err(Error::FileChanged);
     }
-    drop(staged);
     let created = match temp.persist_noclobber(&target) {
         Ok(file) => {
             drop(file);
@@ -816,4 +817,21 @@ fn publish_content(root: &Path, source: &Path, digest: [u8; 32]) -> Result<(u64,
         RealFs.sync_dir(directory)?;
     }
     Ok((before.len(), created))
+}
+
+struct HashingWriter<'a, W> {
+    inner: &'a mut W,
+    hash: &'a mut Sha256,
+}
+
+impl<W: io::Write> io::Write for HashingWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.hash.update(&buf[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
 }

@@ -8,7 +8,7 @@ use craft::atomic::{AtomicFs, RealFs};
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, SqliteConnection};
 use std::fs;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -366,7 +366,8 @@ pub(super) fn catalog_location(
         .path
         .extension()
         .and_then(|ext| ext.to_str())
-        .ok_or(Error::InvalidRecord("managed extension"))?;
+        .filter(|ext| extension_valid(ext))
+        .unwrap_or_else(|| asset.format.as_str());
     let location = if bundle_directory(root, &copy.path).is_some() {
         compound_location(asset.id, extension)
     } else {
@@ -448,7 +449,7 @@ pub(super) fn trash_original(
 
 pub(super) struct PublishedOriginal {
     pub path: PathBuf,
-    created: bool,
+    pub(super) created: bool,
     pub missing: Vec<PathBuf>,
     pub resources: Vec<(PathBuf, [u8; 32])>,
 }
@@ -518,8 +519,6 @@ fn publish_original(root: &Path, asset: &Asset, resume: bool) -> Result<Publishe
     let shard = destination
         .parent()
         .ok_or(Error::InvalidRecord("managed path"))?;
-    ensure_directory(&originals)?;
-    ensure_directory(shard)?;
 
     let mut source = local_file::open_read(&asset.path)?;
     let before = source.metadata()?;
@@ -534,8 +533,31 @@ fn publish_original(root: &Path, asset: &Asset, resume: bool) -> Result<Publishe
         crate::managed_resources::discover(asset.format, &mut source, source_directory)?;
     source.rewind()?;
     if !resources.local.is_empty() || !resources.unresolved.is_empty() {
+        ensure_directory(&originals)?;
+        ensure_directory(shard)?;
         return publish_bundle(root, shard, asset, source, &before, extension, &resources);
     }
+    if !resume {
+        // Standalone managed imports stream directly into `content/sha256/` inside
+        // `managed_content::register`, avoiding a redundant copy through `originals/`.
+        if let Ok(meta) = originals.symlink_metadata()
+            && !meta.is_dir()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("Expected a folder at {}", originals.display()),
+            )
+            .into());
+        }
+        return Ok(PublishedOriginal {
+            path: asset.path.clone(),
+            created: false,
+            missing: Vec::new(),
+            resources: Vec::new(),
+        });
+    }
+    ensure_directory(&originals)?;
+    ensure_directory(shard)?;
     let marker = resume.then(|| conversion_marker(&destination));
     let existing = match destination.symlink_metadata() {
         Ok(_) => true,
@@ -562,16 +584,33 @@ fn publish_original(root: &Path, asset: &Asset, resume: bool) -> Result<Publishe
 
     let mut stage = tempfile::NamedTempFile::with_prefix_in(".incoming-", shard)?;
     let mut source = source.take(before.len());
-    io::copy(&mut source, stage.as_file_mut())?;
+    let mut digest = Sha256::new();
+    {
+        struct HashingWriter<'a, W> {
+            inner: &'a mut W,
+            hash: &'a mut Sha256,
+        }
+        impl<W: io::Write> io::Write for HashingWriter<'_, W> {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let written = self.inner.write(buf)?;
+                self.hash.update(&buf[..written]);
+                Ok(written)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.inner.flush()
+            }
+        }
+        let mut writer = HashingWriter {
+            inner: stage.as_file_mut(),
+            hash: &mut digest,
+        };
+        io::copy(&mut source, &mut writer)?;
+    }
     if source.limit() != 0 {
         return Err(Error::FileChanged);
     }
     ensure_same_file(&asset.path, &before)?;
     RealFs.sync(stage.as_file())?;
-
-    stage.as_file_mut().seek(SeekFrom::Start(0))?;
-    let mut digest = Sha256::new();
-    io::copy(stage.as_file_mut(), &mut digest)?;
     let copied: [u8; 32] = digest.finalize().into();
     if copied != asset.sha256_at_import {
         return Err(Error::FileChanged);

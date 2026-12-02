@@ -455,7 +455,7 @@ fn project_scene(
 pub(crate) struct Poster {
     edge: usize,
     pub(crate) color: Vec<u8>,
-    depth: Vec<f64>,
+    depth: Vec<f32>,
     work_left: usize,
 }
 
@@ -469,13 +469,14 @@ impl Poster {
         Self {
             edge,
             color: background.repeat(edge * edge),
-            depth: vec![f64::NEG_INFINITY; edge * edge],
+            depth: vec![f32::NEG_INFINITY; edge * edge],
             work_left,
         }
     }
 
     pub(crate) fn pixel(&mut self, x: usize, y: usize, depth: f64, rgb: [u8; 3]) {
         let i = y * self.edge + x;
+        let depth = depth as f32;
         if self.depth[i] < depth {
             self.depth[i] = depth;
             self.color[i * 4..i * 4 + 3].copy_from_slice(&rgb);

@@ -131,13 +131,20 @@ fn a_rolled_back_managed_import_removes_its_copies() {
                 .is_err()
         );
         assert!(catalog.find("").await.unwrap().is_empty());
-        for shard in fs::read_dir(package.join("originals")).unwrap() {
-            assert!(
-                fs::read_dir(shard.unwrap().path())
-                    .unwrap()
-                    .next()
-                    .is_none()
-            );
+        for dir in [
+            package.join("originals"),
+            package.join("content").join("sha256"),
+        ] {
+            if dir.exists() {
+                for shard in fs::read_dir(dir).unwrap() {
+                    assert!(
+                        fs::read_dir(shard.unwrap().path())
+                            .unwrap()
+                            .next()
+                            .is_none()
+                    );
+                }
+            }
         }
         assert_eq!(fs::read(&source).unwrap(), PNG);
     });

@@ -33,9 +33,16 @@ use crate::desktop_documents::woff::{self, MAX_FONT_BYTES};
 const MAX_TEXT_CHARS: usize = 768;
 const SAMPLE: &str = "Sphinx of black quartz,\njudge my vow.\n0123456789 & @ ? !";
 
+enum FontJob {
+    Loaded(Result<FontFile, String>),
+    Shaped(u64, Option<Specimen>),
+}
+
 pub(super) struct FontViewer {
-    jobs: JobQueue<u64, Result<FontFile, String>>,
+    jobs: JobQueue<u64, FontJob>,
     key: u64,
+    shape_key: u64,
+    shaping: bool,
     state: Option<Result<FontFile, String>>,
     selected: Option<(usize, usize)>,
     variations: Vec<f64>,
@@ -43,11 +50,12 @@ pub(super) struct FontViewer {
     characters: bool,
     size: f64,
     drawing: Option<Specimen>,
+    rendered: std::cell::RefCell<Option<(Color32, egui::Vec2, std::sync::Arc<Mesh>)>>,
     controls: Vec<Id>,
 }
 
 struct FontFile {
-    data: Vec<u8>,
+    data: std::sync::Arc<Vec<u8>>,
     faces: Vec<Face>,
     format: Format,
 }
@@ -80,7 +88,6 @@ struct Specimen {
     missing: usize,
     omitted: usize,
     pixels_per_point: f32,
-    rendered: std::cell::RefCell<Option<(egui::Color32, egui::Vec2, std::sync::Arc<Mesh>)>>,
 }
 
 impl FontViewer {
@@ -96,6 +103,8 @@ impl FontViewer {
                 },
             ),
             key: 0,
+            shape_key: 0,
+            shaping: false,
             state: None,
             selected: None,
             variations: Vec::new(),
@@ -103,6 +112,7 @@ impl FontViewer {
             characters: false,
             size: 48.0,
             drawing: None,
+            rendered: std::cell::RefCell::new(None),
             controls: Vec::new(),
         }
     }
@@ -112,15 +122,17 @@ impl FontViewer {
         self.jobs
             .submit(self.key, Priority::VISIBLE, move |cancel| {
                 if cancel.is_cancelled() {
-                    return Err("Font preview cancelled".to_owned());
+                    return FontJob::Loaded(Err("Font preview cancelled".to_owned()));
                 }
-                FontFile::open(&path, format)
+                FontJob::Loaded(FontFile::open(&path, format))
             });
     }
 
     pub(super) fn close(&mut self) {
         self.jobs.reprioritize(|_, _| None);
         self.key = self.key.wrapping_add(1);
+        self.shape_key = self.shape_key.wrapping_add(1);
+        self.shaping = false;
         self.state = None;
         self.selected = None;
         self.variations.clear();
@@ -128,24 +140,37 @@ impl FontViewer {
         self.characters = false;
         self.size = 48.0;
         self.drawing = None;
+        *self.rendered.borrow_mut() = None;
         self.controls.clear();
     }
 
     pub(super) fn receive(&mut self) -> Option<Word> {
         let mut announcement = None;
         while let Some(job) = self.jobs.try_recv() {
-            if job.key == self.key {
-                announcement = Some(Word::plain(if job.result.is_ok() {
-                    "Font preview ready"
-                } else {
-                    "Font preview unavailable"
-                }));
-                if let Ok(file) = &job.result {
-                    self.selected = Some((0, 0));
-                    self.variations
-                        .clone_from(&file.faces[0].styles[0].coordinates);
+            if job.key != self.key {
+                continue;
+            }
+            match job.result {
+                FontJob::Loaded(result) => {
+                    announcement = Some(Word::plain(if result.is_ok() {
+                        "Font preview ready"
+                    } else {
+                        "Font preview unavailable"
+                    }));
+                    if let Ok(file) = &result {
+                        self.selected = Some((0, 0));
+                        self.variations
+                            .clone_from(&file.faces[0].styles[0].coordinates);
+                    }
+                    self.state = Some(result);
                 }
-                self.state = Some(job.result);
+                FontJob::Shaped(shape_key, specimen) => {
+                    if shape_key == self.shape_key {
+                        self.shaping = false;
+                        self.drawing = specimen;
+                        *self.rendered.borrow_mut() = None;
+                    }
+                }
             }
         }
         announcement
@@ -398,20 +423,36 @@ impl FontViewer {
             &sample
         };
         let pixels_per_point = ui.ctx().pixels_per_point();
-        if changed
+        let needs_shape = changed
+            || (self.drawing.is_none() && !self.shaping)
             || self
                 .drawing
                 .as_ref()
-                .is_none_or(|drawing| drawing.pixels_per_point != pixels_per_point)
-        {
-            self.drawing = Specimen::shape(
-                file,
-                face,
-                &self.variations,
-                self.size,
-                sample,
-                pixels_per_point,
-            );
+                .is_some_and(|drawing| drawing.pixels_per_point != pixels_per_point);
+        if needs_shape {
+            self.shape_key = self.shape_key.wrapping_add(1);
+            let shape_key = self.shape_key;
+            self.shaping = true;
+            let data = std::sync::Arc::clone(&file.data);
+            let face_index = face.index;
+            let settings: Vec<_> = face
+                .axes
+                .iter()
+                .zip(&self.variations)
+                .map(|(axis, &value)| (axis.tag, value as f32))
+                .collect();
+            let size = self.size;
+            let text = sample.to_owned();
+            let key = self.key;
+            self.jobs.reprioritize(|_, _| None);
+            self.jobs.submit(key, Priority::VISIBLE, move |cancel| {
+                if cancel.is_cancelled() {
+                    return FontJob::Shaped(shape_key, None);
+                }
+                let specimen =
+                    Specimen::shape(&data, face_index, &settings, size, &text, pixels_per_point);
+                FontJob::Shaped(shape_key, specimen)
+            });
         }
         let canvas = band(sizes.bottom() + 4.0, editor.top() - 8.0);
         if canvas.height() > 10.0 {
@@ -424,7 +465,10 @@ impl FontViewer {
                 egui::StrokeKind::Inside,
             );
             in_room(ui, canvas.shrink(1.0), |ui| match &self.drawing {
-                Some(specimen) => specimen.show(ui, sample),
+                Some(specimen) => specimen.show(ui, sample, &self.rendered),
+                None if self.shaping => {
+                    Text::new(Word::plain("Rendering font preview…")).show(ui);
+                }
                 None => {
                     Text::new(Word::plain("Could not draw the selected face")).show(ui);
                 }
@@ -487,7 +531,7 @@ impl FontFile {
             return Err("No readable OpenType faces in this file".into());
         }
         Ok(Self {
-            data,
+            data: std::sync::Arc::new(data),
             faces,
             format,
         })
@@ -573,21 +617,15 @@ impl Face {
 
 impl Specimen {
     fn shape(
-        file: &FontFile,
-        face: &Face,
-        values: &[f64],
+        file_data: &[u8],
+        face_index: u32,
+        settings: &[([u8; 4], f32)],
         size: f64,
         text: &str,
         pixels_per_point: f32,
     ) -> Option<Self> {
-        let settings: Vec<_> = face
-            .axes
-            .iter()
-            .zip(values)
-            .map(|(axis, &value)| (axis.tag, value as f32))
-            .collect();
-        let outline = FontOutline::from_bytes(&file.data, face.index, &settings).ok()?;
-        let font = harfrust::FontRef::from_index(&file.data, face.index).ok()?;
+        let outline = FontOutline::from_bytes(file_data, face_index, settings).ok()?;
+        let font = harfrust::FontRef::from_index(file_data, face_index).ok()?;
         let data = ShaperData::new(&font);
         let instance = ShaperInstance::from_variations(
             &font,
@@ -666,11 +704,15 @@ impl Specimen {
             missing,
             omitted,
             pixels_per_point,
-            rendered: std::cell::RefCell::new(None),
         })
     }
 
-    fn show(&self, ui: &mut Ui, sample: &str) {
+    fn show(
+        &self,
+        ui: &mut Ui,
+        sample: &str,
+        rendered: &std::cell::RefCell<Option<(egui::Color32, egui::Vec2, std::sync::Arc<Mesh>)>>,
+    ) {
         if sample.trim().is_empty() {
             Text::new(Word::plain("Enter sample text to preview it in this font.")).show(ui);
             return;
@@ -706,7 +748,7 @@ impl Specimen {
                                 padding - self.bounds.x0 as f32,
                                 padding - self.bounds.y0 as f32,
                             );
-                        let mut cached = self.rendered.borrow_mut();
+                        let mut cached = rendered.borrow_mut();
                         let mesh = match cached.as_ref() {
                             Some((c, o, mesh)) if *c == color && *o == offset => {
                                 std::sync::Arc::clone(mesh)

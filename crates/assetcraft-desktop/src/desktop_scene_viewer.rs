@@ -104,13 +104,11 @@ impl SceneViewer {
             {
                 futures_executor::block_on(async {
                     let mut catalog = Catalog::open(&catalog).await?;
-                    let mut sources = catalog.find("").await?;
+                    let mut sources = catalog
+                        .find_by_formats(&[Format::Hdr, Format::OpenExr])
+                        .await?;
                     let _ = catalog.close().await;
-                    sources.retain(|asset| {
-                        !cancel.is_cancelled()
-                            && matches!(asset.format, Format::Hdr | Format::OpenExr)
-                            && asset.path.is_file()
-                    });
+                    sources.retain(|asset| !cancel.is_cancelled() && asset.path.is_file());
                     Ok::<_, assetcraft::Error>(sources)
                 })
                 .unwrap_or_default()
@@ -293,6 +291,9 @@ impl SceneViewer {
         let (now, scroll) = ui.input(|input| (input.time, input.smooth_scroll_delta.y));
         if response.hovered() && scroll != 0.0 {
             self.view.zoom = (self.view.zoom * f64::from(scroll * 0.006).exp()).clamp(0.2, 8.0);
+            self.settle_until = now + 0.12;
+        }
+        if self.view != original {
             self.settle_until = now + 0.12;
         }
         let settling = self.settle_until > now;
