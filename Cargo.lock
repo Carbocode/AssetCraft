@@ -315,7 +315,7 @@ dependencies = [
 
 [[package]]
 name = "assetcraft-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "assetcraft-core",
  "craft",
@@ -328,7 +328,7 @@ dependencies = [
 
 [[package]]
 name = "assetcraft-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cap-primitives",
  "chrono",
@@ -345,7 +345,7 @@ dependencies = [
 
 [[package]]
 name = "assetcraft-desktop"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "assetcraft-core",
  "atomicwrites",
