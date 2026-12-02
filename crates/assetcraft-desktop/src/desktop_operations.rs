@@ -40,7 +40,7 @@ impl Operation {
 
     pub(super) fn error_alert(&self) -> Option<&'static str> {
         match self {
-            Self::Open(_) => Some("Could not import library"),
+            Self::Open(_) | Self::Upgrade(..) => Some("Could not import library"),
             Self::Create(..) => Some("Could not create library"),
             Self::ConvertLibrary(..) => Some("Could not convert library"),
             Self::EmptyTrash(..) => Some("Could not empty trash"),
@@ -51,6 +51,16 @@ impl Operation {
 
     pub(super) async fn run(self, transfer: Option<&FileTransfer>) -> Result<Update, Error> {
         let progress = |bytes| transfer.map_or(Ok(()), |transfer| transfer.advance(bytes));
+        let edit_disk = |edit: FileEdit, target: &std::path::Path| {
+            edit.apply(
+                target,
+                &progress,
+                #[cfg(target_os = "linux")]
+                transfer,
+            )
+        };
+        let upgrade = matches!(&self, Self::Upgrade(..));
+        let copy = matches!(&self, Self::Upgrade(_, true));
         match self {
             Self::ReadTrash => Ok(Update::TrashRead(desktop_trash::read())),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -73,7 +83,7 @@ impl Operation {
                 let mut moved = 0;
                 let mut failures = Vec::new();
                 for source in sources {
-                    match FileEdit::Move(source.clone()).apply(&target, &progress) {
+                    match edit_disk(FileEdit::Move(source.clone()), &target) {
                         Ok((_, warning)) => {
                             moved += 1;
                             failures.extend(warning);
@@ -93,7 +103,7 @@ impl Operation {
                 ))
             }
             Self::EditDisk(category, edit) => {
-                let (moved, warning) = edit.apply(&category, &progress)?;
+                let (moved, warning) = edit_disk(edit, &category)?;
                 Ok(Update::DiskEdited(
                     moved,
                     Directory::read(category),
@@ -113,7 +123,7 @@ impl Operation {
                         | FileEdit::Rename(path, _) => path.display().to_string(),
                         FileEdit::NewFolder(name) => name.clone(),
                     };
-                    match edit.apply(&target, &progress) {
+                    match edit_disk(edit, &target) {
                         Ok((moved, warning)) => {
                             failures.extend(warning);
                             succeeded += 1;
@@ -176,7 +186,7 @@ impl Operation {
                     dependents,
                 }))
             }
-            Self::Open(path) => {
+            Self::Open(path) | Self::Upgrade(path, _) => {
                 let path = path.canonicalize().map_err(|error| {
                     if error.kind() == std::io::ErrorKind::NotFound {
                         std::io::Error::new(error.kind(), format!(
@@ -187,15 +197,17 @@ impl Operation {
                         error
                     }
                 })?;
+                if !upgrade && Catalog::needs_upgrade(&path).await? {
+                    return Ok(Update::UpgradeRequired(path));
+                }
+                let (path, mut warnings) = if copy {
+                    copy_library_for_upgrade(&path).await?
+                } else {
+                    (path, Vec::new())
+                };
                 let mut catalog = Catalog::open(&path).await?;
                 let library = catalog.library().clone();
-                let warnings = if library.kind == LibraryKind::Managed
-                    && catalog.library_format_version() == 1
-                {
-                    catalog.compact_managed().await?.warnings
-                } else {
-                    Vec::new()
-                };
+                warnings.extend(upgrade_layout(&mut catalog).await?);
                 let rows = lookup(&mut catalog, &Browse::default()).await?;
                 let categories = catalog.categories().await?;
                 let organization = catalog.organization().await?;
@@ -280,7 +292,8 @@ impl Operation {
                     .await?;
                 let warnings = if trash_originals && catalog.library().kind == LibraryKind::Managed
                 {
-                    originals.trash_verified(&import.catalog, desktop_files::move_to_system_trash)
+                    originals
+                        .trash_verified(&import.catalog, desktop_files::trash_verified_original)
                 } else {
                     originals.into_warnings()
                 };
@@ -499,6 +512,72 @@ pub(super) fn publish_converted_library(
     ))
 }
 
+async fn upgrade_layout(catalog: &mut Catalog) -> Result<Vec<String>, Error> {
+    if catalog.library().kind == LibraryKind::Managed && catalog.library_format_version() == 1 {
+        Ok(catalog.compact_managed().await?.warnings)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+async fn copy_library_for_upgrade(
+    source: &std::path::Path,
+) -> Result<(PathBuf, Vec<String>), Error> {
+    let package = library_package_folder(source);
+    let original = package.unwrap_or(source);
+    let parent = original
+        .parent()
+        .ok_or(Error::InvalidRecord("library parent"))?;
+    let mut stem = original
+        .file_stem()
+        .ok_or(Error::InvalidRecord("library name"))?
+        .to_owned();
+    stem.push(" - Upgraded");
+    let stage = tempfile::Builder::new()
+        .prefix(".upgrade-")
+        .suffix(".assetcraft")
+        .tempdir_in(parent)?;
+    Catalog::copy_before_upgrade(source, &stage.path().join(LIBRARY_CATALOG), || {
+        if let Some(package) = package {
+            for entry in std::fs::read_dir(package)? {
+                let entry = entry?;
+                if matches!(
+                    entry.file_name().to_str(),
+                    Some(
+                        "catalog.sqlite"
+                            | "catalog.sqlite-journal"
+                            | "catalog.sqlite-wal"
+                            | "catalog.sqlite-shm"
+                    )
+                ) {
+                    continue;
+                }
+                desktop_files::copy_package_entry(
+                    &entry.path(),
+                    &stage.path().join(entry.file_name()),
+                )?;
+            }
+        }
+        Ok(())
+    })
+    .await?;
+    let mut staged = Catalog::open(&stage.path().join(LIBRARY_CATALOG)).await?;
+    let result = upgrade_layout(&mut staged).await;
+    let closed = staged.close().await;
+    let mut warnings = result?;
+    closed?;
+    use craft::atomic::{AtomicFs, RealFs};
+    RealFs.sync_dir(stage.path())?;
+    let folder = publish_converted_library(stage.path(), parent, &stem)?;
+    if let Err(error) = RealFs.sync_dir(parent) {
+        warnings.push(format!(
+            "Upgrade copy published at {}. Could not sync parent: {error}",
+            folder.display()
+        ));
+    }
+    Ok((folder.join(LIBRARY_CATALOG), warnings))
+}
+
 pub(super) async fn convert_library(
     source: &std::path::Path,
     location: &std::path::Path,
@@ -506,7 +585,6 @@ pub(super) async fn convert_library(
 ) -> Result<(PathBuf, Library, Vec<String>), Error> {
     use craft::atomic::{AtomicFs, RealFs};
 
-    let mut catalog = Catalog::open(source).await?;
     let stem = library_package_folder(source)
         .unwrap_or(source)
         .file_stem()
@@ -518,10 +596,7 @@ pub(super) async fn convert_library(
         .suffix(".assetcraft")
         .tempdir_in(parent)?;
     let staged_catalog = stage.path().join(LIBRARY_CATALOG);
-    let originals = catalog
-        .stage_managed_copy_tracking_originals(&staged_catalog)
-        .await?;
-    catalog.close().await?;
+    let originals = Catalog::stage_linked_catalog(source, &staged_catalog).await?;
     let staged = Catalog::open(&staged_catalog).await?;
     let library = staged.library().clone();
     staged.close().await?;
@@ -543,7 +618,7 @@ pub(super) async fn convert_library(
     } else if trash_originals {
         warnings.extend(originals.trash_verified(
             &destination.join(LIBRARY_CATALOG),
-            desktop_files::move_to_system_trash,
+            desktop_files::trash_verified_original,
         ));
     } else {
         warnings.extend(originals.into_warnings());
@@ -687,4 +762,59 @@ pub(super) fn browse_rows(assets: Vec<(Asset, AssetState)>, browse: &Browse) -> 
         AssetOrder::Oldest => rows.sort_by_key(|row| row.asset.imported_at_unix_ms),
     }
     rows
+}
+
+#[cfg(test)]
+mod upgrade_tests {
+    use super::*;
+    use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
+
+    #[test]
+    fn upgrading_a_copy_keeps_the_old_catalog_and_package_files() {
+        block_on(async {
+            let fixture = tempfile::tempdir().unwrap();
+            for kind in [LibraryKind::Linked, LibraryKind::Managed] {
+                let package = fixture.path().join(format!("{kind:?}.assetcraft"));
+                std::fs::create_dir(&package).unwrap();
+                let path = package.join(LIBRARY_CATALOG);
+                Catalog::create_with_kind(&path, "Legacy", &Appearance::default(), kind)
+                    .await
+                    .unwrap()
+                    .close()
+                    .await
+                    .unwrap();
+                let mut db =
+                    SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
+                        .await
+                        .unwrap();
+                sqlx::query("PRAGMA user_version=18")
+                    .execute(&mut db)
+                    .await
+                    .unwrap();
+                if kind == LibraryKind::Managed {
+                    sqlx::query("UPDATE library_format SET version=1")
+                        .execute(&mut db)
+                        .await
+                        .unwrap();
+                }
+                db.close().await.unwrap();
+                std::fs::write(package.join("extra.txt"), b"package data").unwrap();
+                let before = std::fs::read(&path).unwrap();
+                assert!(matches!(
+                    Operation::Open(path.clone()).run(None).await.unwrap(),
+                    Update::UpgradeRequired(_)
+                ));
+                let (copy, _) = copy_library_for_upgrade(&path).await.unwrap();
+                assert_eq!(std::fs::read(path).unwrap(), before);
+                assert_eq!(
+                    std::fs::read(copy.parent().unwrap().join("extra.txt")).unwrap(),
+                    b"package data"
+                );
+                assert!(!Catalog::needs_upgrade(&copy).await.unwrap());
+                let catalog = Catalog::open(&copy).await.unwrap();
+                assert_eq!(catalog.library().kind, kind);
+                catalog.close().await.unwrap();
+            }
+        });
+    }
 }

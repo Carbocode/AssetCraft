@@ -109,6 +109,15 @@ fn desktop_cross_filesystem_move_keeps_the_original_on_failure() {
         eprintln!("Cross-filesystem fixture requires two distinct filesystems");
         return;
     }
+    let registry = tempfile::tempdir().unwrap();
+    let move_item = |source: &Path, dest: &Path, progress: &dyn Fn(u64) -> std::io::Result<()>| {
+        desktop_file_transfer_linux::move_with_registry(
+            source,
+            dest,
+            progress,
+            Some(registry.path()),
+        )
+    };
     let source = fixture.path().join("source");
     let destination = other_device.path().join("destination");
     fs::create_dir(&source).unwrap();
@@ -116,7 +125,7 @@ fn desktop_cross_filesystem_move_keeps_the_original_on_failure() {
 
     fs::write(&destination, b"existing").unwrap();
     assert_eq!(
-        desktop_file_transfer_linux::move_item(&source, &destination, &|_| Ok(()))
+        move_item(&source, &destination, &|_| Ok(()))
             .unwrap_err()
             .kind(),
         std::io::ErrorKind::AlreadyExists
@@ -135,7 +144,7 @@ fn desktop_cross_filesystem_move_keeps_the_original_on_failure() {
     )
     .unwrap();
     assert_eq!(
-        desktop_file_transfer_linux::move_item(&source, &destination, &|_| Ok(()))
+        move_item(&source, &destination, &|_| Ok(()))
             .unwrap_err()
             .kind(),
         std::io::ErrorKind::Unsupported
@@ -155,7 +164,7 @@ fn desktop_cross_filesystem_move_keeps_the_original_on_failure() {
         }
     };
     assert_eq!(
-        desktop_file_transfer_linux::move_item(&source, &destination, &cancel_after_copying)
+        move_item(&source, &destination, &cancel_after_copying)
             .unwrap_err()
             .kind(),
         std::io::ErrorKind::Interrupted
@@ -172,12 +181,7 @@ fn desktop_cross_filesystem_move_keeps_the_original_on_failure() {
         fs::write(source.join("new"), b"replacement")?;
         Err(std::io::ErrorKind::Interrupted.into())
     };
-    let error = desktop_file_transfer_linux::move_item(
-        &source,
-        &destination,
-        &cancel_after_reusing_original_path,
-    )
-    .unwrap_err();
+    let error = move_item(&source, &destination, &cancel_after_reusing_original_path).unwrap_err();
     let recovery = fs::read_dir(fixture.path())
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -196,9 +200,10 @@ fn desktop_cross_filesystem_move_keeps_the_original_on_failure() {
         .append(true)
         .open(source.join("file"))
         .unwrap();
-    let warning = desktop_file_transfer_linux::move_item(&source, &destination, &|_| Ok(()))
+    let (warning, receipt) = move_item(&source, &destination, &|_| Ok(()))
         .unwrap()
         .unwrap();
+    drop(receipt);
     std::io::Write::write_all(&mut writer, b" late edit").unwrap();
     let recovery = fs::read_dir(fixture.path())
         .unwrap()
@@ -220,6 +225,17 @@ fn desktop_cross_filesystem_move_keeps_the_original_on_failure() {
     assert_eq!(fs::read(destination.join("file")).unwrap(), b"original");
     assert_eq!(fs::read_dir(fixture.path()).unwrap().count(), 1);
     assert_eq!(fs::read_dir(other_device.path()).unwrap().count(), 1);
+    let notice = desktop_file_transfer_linux::recovery::read(registry.path())
+        .unwrap()
+        .unwrap();
+    assert!(notice.message.contains("Published copy found"));
+    assert!(notice.message.contains(&recovery.display().to_string()));
+    notice.acknowledge().unwrap();
+    assert!(
+        desktop_file_transfer_linux::recovery::read(registry.path())
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]

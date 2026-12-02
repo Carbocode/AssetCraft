@@ -231,6 +231,7 @@ impl Edit {
         self,
         folder: &Path,
         progress: &dyn Fn(u64) -> io::Result<()>,
+        #[cfg(target_os = "linux")] transfer: Option<&super::FileTransfer>,
     ) -> io::Result<(bool, Option<String>)> {
         match self {
             Self::NewFolder(name) => fs::create_dir(child(folder, &name)?).map(|()| (false, None)),
@@ -255,6 +256,17 @@ impl Edit {
             Self::Move(source) => {
                 let destination = paste_destination(folder, &source)?;
                 let warning = move_entry(&source, &destination, progress)?;
+                #[cfg(target_os = "linux")]
+                let warning = warning.map(|(message, record)| {
+                    if let Some(transfer) = transfer {
+                        transfer
+                            .recovery
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(record);
+                    }
+                    message
+                });
                 Ok((true, warning))
             }
             Self::Trash(source) => {
@@ -501,8 +513,25 @@ fn rename_entry(_source: &Path, _destination: &Path) -> io::Result<()> {
     ))
 }
 
+pub(super) fn copy_package_entry(source: &Path, destination: &Path) -> io::Result<()> {
+    copy_entry(source, destination, &|_| Ok(()))
+}
+
 pub(super) fn publish_library_folder(source: &Path, destination: &Path) -> io::Result<()> {
     rename_entry(source, destination)
+}
+
+pub(super) fn trash_verified_original(path: &Path, verified: &fs::File) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    return super::desktop_trash::trash_verified(path, verified);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (path, verified);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "System Trash cannot guarantee the verified file identity on this platform",
+        ))
+    }
 }
 
 pub(super) fn move_to_system_trash(path: &Path) -> io::Result<()> {

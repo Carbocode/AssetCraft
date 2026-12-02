@@ -411,6 +411,48 @@ impl Catalog {
         Self::open_catalog(path, false).await
     }
 
+    /// Inspect the on-disk versions before the desktop requests a writable open.
+    pub async fn needs_upgrade(path: &Path) -> Result<bool, Error> {
+        let path = database_path(path)?;
+        check_header(&path)?;
+        let mut db =
+            SqliteConnection::connect_with(&catalog_options().filename(&path).read_only(true))
+                .await?;
+        let schema: u32 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&mut db)
+            .await?;
+        let needs = if schema == SCHEMA_VERSION {
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM library, library_format WHERE kind = 'managed' AND version = 1)").fetch_one(&mut db).await?
+        } else {
+            true
+        };
+        db.close().await?;
+        Ok(needs)
+    }
+
+    /// Copy the SQLite snapshot and the associated package files under a shared catalog lock.
+    pub async fn copy_before_upgrade(
+        path: &Path,
+        destination: &Path,
+        copy_files: impl FnOnce() -> io::Result<()>,
+    ) -> Result<(), Error> {
+        let path = database_path(path)?;
+        check_header(&path)?;
+        let mut db =
+            SqliteConnection::connect_with(&catalog_options().filename(&path).read_only(true))
+                .await?;
+        let mut tx = db.begin().await?;
+        sqlx::query("SELECT id FROM library")
+            .fetch_one(&mut *tx)
+            .await?;
+        let bytes = tx.serialize(None).await?;
+        publish_catalog(destination, &bytes)?;
+        copy_files()?;
+        tx.commit().await?;
+        db.close().await?;
+        Ok(())
+    }
+
     /// Search without migrating the database on disk.
     pub async fn find_at(path: &Path, needle: &str) -> Result<Vec<Asset>, Error> {
         let mut catalog = Self::open_catalog(path, true).await?;

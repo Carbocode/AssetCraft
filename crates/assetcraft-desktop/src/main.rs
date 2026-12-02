@@ -140,6 +140,7 @@ enum Operation {
     EditDisk(PathBuf, FileEdit),
     BatchDiskEdit(PathBuf, PathBuf, Vec<FileEdit>, &'static str),
     Open(PathBuf),
+    Upgrade(PathBuf, bool),
     Create(LibraryDraft),
     Add(ImportDraft, bool),
     CheckRelink(PathBuf, PathBuf, PathBuf),
@@ -891,6 +892,7 @@ struct RelinkReview {
 }
 
 enum Update {
+    UpgradeRequired(PathBuf),
     DirectoryRead(Directory, Option<usize>, Option<std::ffi::OsString>),
     DirectoryRefreshed(std::io::Result<Directory>),
     TrashRead(std::io::Result<desktop_trash::TrashListing>),
@@ -957,6 +959,8 @@ enum Update {
 
 #[derive(Default)]
 struct FileTransfer {
+    #[cfg(target_os = "linux")]
+    recovery: std::sync::Mutex<Vec<desktop_file_transfer_linux::recovery::MoveRecord>>,
     cancel: craft::host::queue::Cancel,
     bytes: AtomicU64,
     preview: Vec<(PathBuf, bool)>,
@@ -1160,6 +1164,9 @@ struct Desktop {
     library_menu_target: Option<PathBuf>,
     status: Option<Status>,
     alert: Option<Alert>,
+    upgrade: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    recovery_notice: Option<desktop_file_transfer_linux::recovery::RecoveryNotice>,
     announcement: Option<String>,
     previews: Previews,
     viewer: Viewer,
@@ -1180,6 +1187,22 @@ struct Desktop {
 
 impl Desktop {
     fn new(ctx: &Context) -> Self {
+        #[cfg(target_os = "linux")]
+        let (recovery_notice, startup_error) = {
+            use desktop_file_transfer_linux::recovery;
+            match recovery::registry().and_then(|dir| recovery::read(&dir)) {
+                Ok(notice) => (notice, None),
+                Err(error) => (
+                    None,
+                    Some(Alert {
+                        title: "Could not read move recovery records",
+                        message: error.to_string(),
+                    }),
+                ),
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let startup_error = None;
         let previews = Previews::new(ctx);
         let ctx = ctx.clone();
         let wake = Wake::new(move || ctx.request_repaint());
@@ -1257,7 +1280,10 @@ impl Desktop {
             asset_menu_target: None,
             library_menu_target: None,
             status: None,
-            alert: None,
+            alert: startup_error,
+            upgrade: None,
+            #[cfg(target_os = "linux")]
+            recovery_notice,
             announcement: None,
             previews,
             viewer,
@@ -1299,8 +1325,13 @@ impl Desktop {
     }
 
     fn any_modal_open(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.recovery_notice.is_some() {
+            return true;
+        }
         self.files.modal_open()
             || self.library_draft.is_some()
+            || self.upgrade.is_some()
             || self.alert.is_some()
             || self.delete_category.is_some()
             || self.delete_library.is_some()
@@ -1498,6 +1529,22 @@ impl Desktop {
         let Some(finished) = self.queue.try_recv() else {
             return;
         };
+        #[cfg(target_os = "linux")]
+        let acknowledged = if matches!(
+            &finished.result,
+            Ok(Update::FilesMoved(..) | Update::DiskEdited(..) | Update::DiskBatchEdited { .. })
+        ) {
+            self.file_transfer
+                .as_ref()
+                .map(|transfer| {
+                    std::mem::take(
+                        &mut *transfer.recovery.lock().unwrap_or_else(|e| e.into_inner()),
+                    )
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let mut job_title = None;
         if !matches!(&finished.result, Ok(Update::DirectoryRefreshed(_))) {
             if std::mem::take(&mut self.record_file_job) {
@@ -1509,6 +1556,10 @@ impl Desktop {
         }
         let failed = finished.result.as_ref().err().map(ToString::to_string);
         self.apply_work(finished.result, finished.key, None);
+        #[cfg(target_os = "linux")]
+        for record in acknowledged {
+            record.discard();
+        }
         if let Some(title) = job_title {
             let status = if let Some(error) = failed {
                 self.status.take();
@@ -1612,6 +1663,7 @@ impl Desktop {
                     self.directory_watch.mark_changed();
                 }
             }
+            Ok(Update::UpgradeRequired(path)) => self.upgrade = Some(path),
             Ok(Update::FileOpened) => {}
             Ok(Update::ManagedAssetOpened(folder)) => {
                 const MAX_OPENED_BUNDLES: usize = 16;
@@ -5044,6 +5096,9 @@ impl ShellApp for Desktop {
         #[cfg(target_os = "macos")]
         self.trash_access_intro(ui);
         self.create_library_dialog(ui);
+        #[cfg(target_os = "linux")]
+        self.move_recovery_dialog(ui);
+        self.upgrade_dialog(ui);
         self.alert_dialog(ui);
         self.category_delete_dialog(ui);
         self.library_delete_dialog(ui);

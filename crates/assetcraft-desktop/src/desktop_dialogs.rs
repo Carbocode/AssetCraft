@@ -469,6 +469,60 @@ impl Desktop {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn move_recovery_dialog(&mut self, ui: &mut Ui) {
+        let Some(notice) = &self.recovery_notice else {
+            return;
+        };
+        let mut open = true;
+        let shown = Dialog::prompt(Word::plain("Review retained move originals"))
+            .opened(Bind::bound(&mut open))
+            .buttons([FooterButton::new(Word::plain("Remind me next time"), DialogRole::Cancel),
+                      FooterButton::new(Word::plain("Acknowledge"), DialogRole::Accept)])
+            .show(ui, |ui, _| {
+                Text::new(notice.message.clone()).show(ui);
+                Text::new(Word::plain("Inspect the files before choosing which copy to keep. Acknowledging dismisses this reminder and keeps both copies.")).show(ui);
+            });
+        if shown.output.picked == Some(1) {
+            if let Some(notice) = self.recovery_notice.take()
+                && let Err(error) = notice.acknowledge()
+            {
+                self.alert = Some(Alert {
+                    title: "Could not dismiss move reminder",
+                    message: error.to_string(),
+                });
+            }
+        } else if shown.output.closed.is_some() || shown.output.picked.is_some() {
+            self.recovery_notice = None;
+        }
+    }
+
+    pub(super) fn upgrade_dialog(&mut self, ui: &mut Ui) {
+        let Some(path) = self.upgrade.as_ref() else {
+            return;
+        };
+        let mut open = true;
+        let shown = Dialog::prompt(Word::plain("Upgrade library?")).opened(Bind::bound(&mut open))
+            .close_on_enter(false)
+            .buttons([
+                FooterButton::new(Word::plain("Cancel"), DialogRole::Cancel),
+                FooterButton::new(Word::plain("Upgrade original"), DialogRole::Destructive),
+                FooterButton::new(Word::plain("Upgrade a copy"), DialogRole::Accept),
+            ]).show(ui, |ui, _| {
+                Text::new(format!("{} needs an upgrade. Earlier versions cannot open the upgraded library. Upgrading a copy creates a separate library alongside the original. Linked files stay in place.", path.display())).show(ui);
+            });
+        if let Some(choice @ (1 | 2)) = shown.output.picked {
+            if let Some(path) = self.upgrade.take() {
+                self.submit(
+                    Operation::Upgrade(path, choice == 2),
+                    Word::plain("Upgrading library…"),
+                );
+            }
+        } else if shown.output.closed.is_some() || shown.output.picked.is_some() {
+            self.upgrade = None;
+        }
+    }
+
     pub(super) fn alert_dialog(&mut self, ui: &mut Ui) {
         let Some(title) = self.alert.as_ref().map(|alert| alert.title) else {
             return;

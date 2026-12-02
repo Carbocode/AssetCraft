@@ -11,7 +11,7 @@ pub(super) fn restore(item: &RestoreItem) -> io::Result<Option<io::Error>> {
     super::desktop_trash_windows::restore(item)
 }
 #[cfg(target_os = "linux")]
-pub(super) use linux::{RestoreItem, restore, trash};
+pub(super) use linux::{RestoreItem, restore, trash, trash_verified};
 
 #[derive(Default)]
 pub(super) struct TrashListing {

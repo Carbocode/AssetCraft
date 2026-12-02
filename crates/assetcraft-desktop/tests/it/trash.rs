@@ -280,6 +280,16 @@ fn exercise_isolated_gio_trash() {
     desktop_trash::empty().unwrap();
     assert!(!orphan.exists());
 
+    let verify_path = home.join("verified-file");
+    fs::write(&verify_path, b"verified").unwrap();
+    let verified = fs::File::open(&verify_path).unwrap();
+    fs::rename(&verify_path, home.join("previous-file")).unwrap();
+    fs::write(&verify_path, b"replacement").unwrap();
+    assert!(desktop_trash::trash_verified(&verify_path, &verified).is_err());
+    assert_eq!(fs::read(&verify_path).unwrap(), b"replacement");
+    let replacement = fs::File::open(&verify_path).unwrap();
+    desktop_trash::trash_verified(&verify_path, &replacement).unwrap();
+    desktop_trash::empty().unwrap();
     let target = home.join("link-target");
     let link = home.join("restore-link");
     fs::write(&target, b"target").unwrap();

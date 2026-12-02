@@ -379,7 +379,7 @@ fn managed_models_copy_available_resources_and_report_incomplete_assets() {
             .stage_managed_copy_tracking_originals(&staged_catalog)
             .await
             .unwrap();
-        let warnings = originals.trash_verified(&staged_catalog, |_| {
+        let warnings = originals.trash_verified(&staged_catalog, |_, _verified| {
             panic!("Incomplete originals must be kept")
         });
         assert!(warnings[0].contains("geometry.bin"));
@@ -557,7 +557,7 @@ fn conversion_trashes_only_originals_with_verified_managed_copies() {
             assert_eq!(files[0].digest, Some(copy.sha256_at_import));
             fs::write(&copy.path, JPEG).unwrap();
             fs::write(&edited, JPEG).unwrap();
-            let warnings = originals.trash_verified(&published, |original| {
+            let warnings = originals.trash_verified(&published, |original, _verified| {
                 fs::rename(original, trash.join(original.file_name().unwrap()))
             });
             assert_eq!(warnings.len(), 2);
@@ -621,7 +621,7 @@ fn managed_import_trashes_only_newly_imported_and_still_verified_originals() {
         ));
         assert!(unchanged.exists());
         fs::write(&edited, JPEG).unwrap();
-        let warnings = originals.trash_verified(&path, |source| {
+        let warnings = originals.trash_verified(&path, |source, _verified| {
             fs::rename(source, trash.join(source.file_name().unwrap()))
         });
         assert_eq!(warnings.len(), 1);
@@ -893,7 +893,7 @@ fn managed_after_effects_copies_relative_footage_and_preserves_unresolved_links(
             .convert_to_managed_tracking_originals()
             .await
             .unwrap();
-        let warnings = originals.trash_verified(&path, |source| {
+        let warnings = originals.trash_verified(&path, |source, _verified| {
             assert_ne!(source, sources[1]);
             Ok(())
         });

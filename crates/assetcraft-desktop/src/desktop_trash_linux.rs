@@ -475,6 +475,14 @@ impl Root {
 }
 
 pub(crate) fn trash(path: &std::path::Path) -> io::Result<()> {
+    trash_file(path, None)
+}
+
+pub(crate) fn trash_verified(path: &std::path::Path, verified: &std::fs::File) -> io::Result<()> {
+    trash_file(path, Some(verified))
+}
+
+fn trash_file(path: &std::path::Path, verified: Option<&std::fs::File>) -> io::Result<()> {
     use rustix::io::Errno;
     use std::io::Write;
 
@@ -560,13 +568,17 @@ pub(crate) fn trash(path: &std::path::Path) -> io::Result<()> {
                     "[Trash Info]\nPath={encoded}\nDeletionDate={deletion_date}"
                 )?;
                 file.sync_all()?;
-                renameat_with(
-                    &source,
-                    name,
-                    &directories.files,
-                    &item,
-                    RenameFlags::NOREPLACE,
-                )?;
+                if let Some(verified) = verified {
+                    claim_verified(&source, name, verified, &directories.files, &item)?;
+                } else {
+                    renameat_with(
+                        &source,
+                        name,
+                        &directories.files,
+                        &item,
+                        RenameFlags::NOREPLACE,
+                    )?;
+                }
                 Ok(())
             })();
             match result {
@@ -586,6 +598,55 @@ pub(crate) fn trash(path: &std::path::Path) -> io::Result<()> {
         }
     }
     Err(failure)
+}
+
+// Claim into a private directory on the same volume before checking the pinned inode.
+fn claim_verified(
+    source: &OwnedFd,
+    name: &OsStr,
+    verified: &std::fs::File,
+    trash: &OwnedFd,
+    item: &OsStr,
+) -> io::Result<()> {
+    use rustix::fd::AsRawFd;
+    let expected = fstat(verified)?;
+    let matches = |s: Stat| s.st_dev == expected.st_dev && s.st_ino == expected.st_ino;
+    if !matches(statat(source, name, AtFlags::SYMLINK_NOFOLLOW)?) {
+        return Err(io::Error::other("Source was replaced after verification"));
+    }
+    let base = std::fs::read_link(format!("/proc/self/fd/{}", source.as_raw_fd()))?;
+    let stage = tempfile::Builder::new()
+        .prefix("AssetCraft cleanup-")
+        .tempdir_in(format!("/proc/self/fd/{}", source.as_raw_fd()))?;
+    let held = open(stage.path(), DIRECTORY_FLAGS, Mode::empty())?;
+    let recovery = base
+        .join(stage.path().file_name().expect("temporary directory name"))
+        .join(name);
+    let stage = stage.keep();
+    let result = (|| -> io::Result<()> {
+        renameat_with(source, name, &held, name, RenameFlags::NOREPLACE)?;
+        let publish = (|| -> io::Result<()> {
+            if !matches(statat(&held, name, AtFlags::SYMLINK_NOFOLLOW)?) {
+                return Err(io::Error::other("Source was replaced during cleanup"));
+            }
+            renameat_with(&held, name, trash, item, RenameFlags::NOREPLACE)?;
+            Ok(())
+        })();
+        if let Err(error) = publish {
+            renameat_with(&held, name, source, name, RenameFlags::NOREPLACE).map_err(
+                |restore| {
+                    io::Error::other(format!(
+                        "{error}. Restore failed: {restore}. File retained at {}",
+                        recovery.display()
+                    ))
+                },
+            )?;
+            return Err(error);
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir(stage);
+    result
 }
 
 pub(super) fn empty() -> io::Result<()> {

@@ -88,7 +88,7 @@ impl VerifiedOriginals {
     pub fn trash_verified(
         self,
         catalog: &Path,
-        mut trash: impl FnMut(&Path) -> io::Result<()>,
+        mut trash: impl FnMut(&Path, &fs::File) -> io::Result<()>,
     ) -> Vec<String> {
         let mut warnings = self.warnings;
         if self.files.is_empty() {
@@ -122,11 +122,11 @@ impl VerifiedOriginals {
                 }
                 let managed = root.join(relative);
                 verify_published(&managed, digest)?;
-                verify_published(&original, digest)?;
+                let verified = verified_file(&original, digest)?;
                 if !resources.is_empty() {
                     verify_source_resources(format, &original, &root, &resources)?;
                 }
-                trash(&original)?;
+                trash(&original, &verified)?;
                 Ok(())
             })();
             if let Err(error) = result {
@@ -267,6 +267,20 @@ impl Catalog {
             .map(|_| ())
     }
 
+    pub async fn stage_linked_catalog(
+        source: &Path,
+        destination: &Path,
+    ) -> Result<VerifiedOriginals, Error> {
+        let mut catalog = Self::open_catalog(source, true).await?;
+        let result = catalog
+            .stage_managed_copy_tracking_originals(destination)
+            .await;
+        let closed = catalog.close().await;
+        let originals = result?;
+        closed?;
+        Ok(originals)
+    }
+
     pub async fn stage_managed_copy_tracking_originals(
         &mut self,
         destination: &Path,
@@ -285,7 +299,7 @@ impl Catalog {
                 Err(error) => return Err(error.into()),
             }
         }
-        let mut snapshot = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        let mut snapshot = self.db.begin().await?;
         ensure_kind(&mut snapshot, LibraryKind::Linked).await?;
         let bytes = snapshot.serialize(None).await?;
         snapshot.commit().await?;
@@ -867,6 +881,10 @@ fn sync_original_directories(root: &Path, originals: &Path, shard: &Path) -> io:
 }
 
 pub(super) fn verify_published(path: &Path, expected: [u8; 32]) -> Result<(), Error> {
+    verified_file(path, expected).map(drop)
+}
+
+fn verified_file(path: &Path, expected: [u8; 32]) -> Result<fs::File, Error> {
     if !path.symlink_metadata()?.is_file() {
         return Err(Error::NotARegularFile);
     }
@@ -882,7 +900,7 @@ pub(super) fn verify_published(path: &Path, expected: [u8; 32]) -> Result<(), Er
             io::Error::other("A previous conversion copy differs from the original").into(),
         );
     }
-    Ok(())
+    Ok(reader.into_inner())
 }
 
 pub(super) fn ensure_directory(path: &Path) -> io::Result<()> {

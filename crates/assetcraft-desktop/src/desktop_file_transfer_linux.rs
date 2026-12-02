@@ -1,3 +1,5 @@
+#[path = "desktop_move_recovery.rs"]
+pub(crate) mod recovery;
 use rustix::fd::AsFd;
 use rustix::fs::{
     self as sys, AtFlags, CWD, Dir, FileType, Mode, OFlags, RenameFlags, Stat, Timestamps,
@@ -34,7 +36,16 @@ pub(super) fn move_item(
     source: &Path,
     destination: &Path,
     progress: &dyn Fn(u64) -> io::Result<()>,
-) -> io::Result<Option<String>> {
+) -> io::Result<Option<(String, recovery::MoveRecord)>> {
+    move_with_registry(source, destination, progress, None)
+}
+
+pub(crate) fn move_with_registry(
+    source: &Path,
+    destination: &Path,
+    progress: &dyn Fn(u64) -> io::Result<()>,
+    registry: Option<&Path>,
+) -> io::Result<Option<(String, recovery::MoveRecord)>> {
     progress(0)?;
     let (source_parent, source_name) = parent_and_name(source)?;
     let (destination_parent, destination_name) = parent_and_name(destination)?;
@@ -76,6 +87,16 @@ pub(super) fn move_item(
         "This folder preserves the original, including later edits. If the destination matches the device and inode recorded below, the copy was published. Verify its contents before removing the original."
     )?;
     record.sync_all()?;
+    let registry = match registry {
+        Some(path) => path.to_owned(),
+        None => recovery::registry()?,
+    };
+    let mut tracking = recovery::MoveRecord::create(
+        &registry,
+        &fs::read_link(fd_path(&parent))?.join(source_name),
+        &fs::read_link(fd_path(&held))?.join(source_name),
+        &fs::read_link(fd_path(&target))?.join(destination_name),
+    )?;
     let held_path = hold.keep();
     if let Err(error) = sys::renameat_with(
         &parent,
@@ -84,6 +105,7 @@ pub(super) fn move_item(
         source_name,
         RenameFlags::NOREPLACE,
     ) {
+        tracking.discard();
         let _ = sys::unlinkat(&held, record_name, AtFlags::empty());
         let _ = fs::remove_dir(&held_path);
         return Err(error.into());
@@ -98,7 +120,7 @@ pub(super) fn move_item(
             &held,
             source_name,
             &target_path,
-            Some(&mut record),
+            Some((&mut record, &mut tracking)),
             progress,
         )
     })();
@@ -115,6 +137,7 @@ pub(super) fn move_item(
                 recovery_location(&held, source_name)
             )));
         }
+        tracking.discard();
         let _ = sys::unlinkat(&held, record_name, AtFlags::empty());
         let _ = fs::remove_dir(&held_path);
         return Err(error);
@@ -128,7 +151,7 @@ pub(super) fn move_item(
     if let Some(detail) = result? {
         warning.push_str(&format!(" {detail}"));
     }
-    Ok(Some(warning))
+    Ok(Some((warning, tracking)))
 }
 
 fn recovery_location(held: &impl AsFd, name: &OsStr) -> String {
@@ -161,7 +184,7 @@ fn copy_and_publish(
     parent: &impl AsFd,
     name: &OsStr,
     destination: &Path,
-    recovery_record: Option<&mut File>,
+    recovery_record: Option<(&mut File, &mut recovery::MoveRecord)>,
     progress: &dyn Fn(u64) -> io::Result<()>,
 ) -> io::Result<Option<String>> {
     progress(0)?;
@@ -192,7 +215,7 @@ fn copy_and_publish(
         copier.copy_entry(parent, name, &source, &staged, 0)?;
         copier.verify_source(&source_path, &staged)?;
         progress(0)?;
-        if let Some(record) = recovery_record {
+        if let Some((record, tracking)) = recovery_record {
             let staged_info = sys::statat(CWD, &staged, AtFlags::SYMLINK_NOFOLLOW)?;
             writeln!(
                 record,
@@ -200,6 +223,7 @@ fn copy_and_publish(
                 staged_info.st_dev, staged_info.st_ino
             )?;
             record.sync_all()?;
+            tracking.candidate(staged_info.st_dev, staged_info.st_ino)?;
         }
         sys::renameat_with(
             CWD,
