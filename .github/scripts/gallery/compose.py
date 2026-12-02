@@ -19,12 +19,11 @@ def font(style, size):
 
 
 def canvas(height):
-    image = Image.new("RGB", (1600, height), "#101b2a")
-    draw = ImageDraw.Draw(image)
-    for y in range(height):
-        offset = y * 10 // height
-        draw.line((0, y, image.width, y), fill=(24 - offset, 27 + offset // 2, 48 - offset // 2))
-    return image
+    # Project each pixel onto a diagonal from violet to midnight blue.
+    palette = ((41, 32, 74), (21, 28, 54), (8, 21, 38))
+    diagonal = Image.linear_gradient("L").rotate(-34, resample=Image.Resampling.BICUBIC)
+    diagonal = ImageOps.autocontrast(diagonal.crop((55, 55, 201, 201))).resize((1600, height))
+    return ImageOps.colorize(diagonal, *palette[::2], mid=palette[1])
 
 
 def title(image, heading, subtitle):

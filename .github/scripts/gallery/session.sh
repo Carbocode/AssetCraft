@@ -33,7 +33,7 @@ capture_session() {
     fi
     "$launcher" --launch-immediately &
     launcher_pid=$!
-    trap 'kill "$launcher_pid" "${registry_pid:-}" 2>/dev/null || true' EXIT
+    trap 'kill "$launcher_pid" "${registry_pid:-}" "${appearance_pid:-}" 2>/dev/null || true' EXIT
     local bus=(gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus --timeout 5)
     local address="" attempt
     for attempt in {1..20}; do
@@ -51,11 +51,15 @@ capture_session() {
     "${bus[@]}" --method org.freedesktop.DBus.Properties.Set org.a11y.Status IsEnabled '<true>'
     "$(dirname "$launcher")/at-spi2-registryd" &
     registry_pid=$!
+    python3 "$1" &
+    appearance_pid=$!
+    gdbus wait --session --timeout 8 org.freedesktop.portal.Desktop
+    shift
     python3 "$@"
 }
 export -f capture_session
 xvfb-run -a -s '-screen 0 1440x960x24 -nolisten tcp' dbus-run-session -- \
     bash -euo pipefail -c 'capture_session "$@"' _ \
-    "$tools/capture.py" "$app_dir/assetcraft-desktop" "$scratch/demo" "$scratch/library.sqlite" "$scratch/captures"
+    "$tools/appearance.py" "$tools/capture.py" "$app_dir/assetcraft-desktop" "$scratch/demo" "$scratch/library.sqlite" "$scratch/captures"
 
 python3 "$tools/compose.py" "$tag" "$project/assets/icon.png" "$scratch/captures" "$output"

@@ -8,6 +8,7 @@ import time
 
 import pyatspi
 from gi.repository import GLib
+from PIL import Image
 
 
 SAMPLES = {
@@ -104,7 +105,15 @@ class Capture:
         time.sleep(0.65)
         tree = "\n".join(f"{node.getRoleName()}\t{node.name}" for node in nodes(self.application))
         (self.output / "accessibility" / f"{name}.txt").write_text(tree, encoding="utf-8")
-        run("import", "-window", self.window, str(self.output / f"{name}.png"))
+        path = self.output / f"{name}.png"
+
+        def capture_dark_window():
+            run("import", "-window", self.window, str(path))
+            with Image.open(path) as image:
+                # The left edge is the sidebar background in all these scenes.
+                return max(image.convert("RGB").getpixel((4, image.height // 2))) < 96
+
+        wait_for(f"{name} in dark mode", capture_dark_window, self.process)
 
 
 def with_app(executable, path, output, render):
