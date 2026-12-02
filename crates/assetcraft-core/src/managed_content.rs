@@ -103,14 +103,26 @@ impl Catalog {
         sqlx::query("PRAGMA synchronous = EXTRA")
             .execute(&mut self.db)
             .await?;
-        let outcome = self.compact_managed_inner(&root).await;
+        let mut journal = Vec::new();
+        let outcome = self.compact_managed_inner(&root, &mut journal).await;
+        if outcome.is_err()
+            && !journal.is_empty()
+            && let Ok(mut tx) = self.db.begin_with("BEGIN IMMEDIATE").await
+        {
+            cleanup_unreferenced_blobs(&mut tx, &root, &journal).await;
+            let _ = tx.commit().await;
+        }
         let _ = sqlx::query("PRAGMA synchronous = FULL")
             .execute(&mut self.db)
             .await;
         outcome
     }
 
-    async fn compact_managed_inner(&mut self, root: &Path) -> Result<CompactedManaged, Error> {
+    async fn compact_managed_inner(
+        &mut self,
+        root: &Path,
+        journal: &mut Vec<[u8; 32]>,
+    ) -> Result<CompactedManaged, Error> {
         let mut transaction = self.db.begin_with("BEGIN IMMEDIATE").await?;
         crate::managed::ensure_kind(&mut transaction, crate::LibraryKind::Managed).await?;
         let mut result = CompactedManaged::default();
@@ -125,7 +137,7 @@ impl Catalog {
             let asset = crate::read_asset(&row, Some(root))?;
             match crate::managed::verify_legacy_original(root, &asset) {
                 Ok(copy) => {
-                    register(&mut transaction, root, &asset, &copy).await?;
+                    register(&mut transaction, root, &asset, &copy, journal).await?;
                 }
                 Err(error) => result
                     .warnings
@@ -319,17 +331,10 @@ impl Catalog {
                 .try_into()
                 .map_err(|_| Error::InvalidRecord("content digest"))?;
             let blob = content_path(root, digest);
-            match blob.symlink_metadata() {
-                Ok(meta) => {
-                    if let Err(error) = std::fs::remove_file(&blob) {
-                        warnings.push(format!(
-                            "Unreferenced blob kept at {}: {error}",
-                            blob.display()
-                        ));
-                        continue;
-                    }
+            match unlink_blob(root, digest) {
+                Ok(bytes) => {
                     removed_copies += 1;
-                    removed_bytes += meta.len();
+                    removed_bytes += bytes;
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => {
@@ -346,7 +351,7 @@ impl Catalog {
                 .await?;
         }
         transaction.commit().await?;
-        prune_empty_content_shards(root);
+
         Ok((removed_copies, removed_bytes, warnings))
     }
 
@@ -628,28 +633,33 @@ pub(super) async fn register(
     root: &Path,
     asset: &Asset,
     copy: &PublishedOriginal,
-) -> Result<Vec<[u8; 32]>, Error> {
+    journal: &mut Vec<[u8; 32]>,
+) -> Result<(), Error> {
     let parent = copy
         .path
         .parent()
         .ok_or(Error::InvalidRecord("managed original location"))?;
-    let mut created_blobs = Vec::new();
-    if register_file(db, root, asset.id, "", &copy.path, asset.sha256_at_import).await? {
-        created_blobs.push(asset.sha256_at_import);
-    }
+    register_file(
+        db,
+        root,
+        asset.id,
+        "",
+        &copy.path,
+        asset.sha256_at_import,
+        journal,
+    )
+    .await?;
     for (relative, digest) in &copy.resources {
-        if register_file(
+        register_file(
             db,
             root,
             asset.id,
             &catalog_path(relative)?,
             &parent.join(relative),
             *digest,
+            journal,
         )
-        .await?
-        {
-            created_blobs.push(*digest);
-        }
+        .await?;
     }
     for relative in &copy.missing {
         // Unresolved labels are display-only and never joined to a filesystem path.
@@ -667,7 +677,7 @@ pub(super) async fn register(
         .execute(&mut *db)
         .await?;
     }
-    Ok(created_blobs)
+    Ok(())
 }
 
 /// Remove newly-written content blobs that are not referenced after a rolled-back transaction.
@@ -687,24 +697,32 @@ pub(super) async fn cleanup_unreferenced_blobs(
         .await
         .unwrap_or(true);
         if !referenced {
-            let blob = content_path(root, digest);
-            let _ = std::fs::remove_file(&blob);
-            if let Some(shard) = blob.parent() {
-                let _ = std::fs::remove_dir(shard);
-            }
+            let _ = unlink_blob(root, digest);
         }
     }
 }
 
-pub(super) fn prune_empty_content_shards(root: &Path) {
-    let sha256 = root.join("content").join("sha256");
-    if let Ok(entries) = std::fs::read_dir(&sha256) {
-        for entry in entries.flatten() {
-            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                let _ = std::fs::remove_dir(entry.path());
-            }
-        }
+fn unlink_blob(root: &Path, digest: [u8; 32]) -> io::Result<u64> {
+    use cap_primitives::fs as cap;
+    let package = cap::open_ambient_dir(root, cap_primitives::ambient_authority())?;
+    let content = cap::open_dir_nofollow(&package, Path::new("content"))?;
+    let algorithm = cap::open_dir_nofollow(&content, Path::new("sha256"))?;
+    let path = content_path(Path::new(""), digest);
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .expect("hex digest");
+    let prefix = Path::new(&name[..2]);
+    let shard = cap::open_dir_nofollow(&algorithm, prefix)?;
+    let name = Path::new(name);
+    let meta = cap::stat(&shard, name, cap::FollowSymlinks::No)?;
+    if !meta.is_file() {
+        return Err(io::Error::other("Unexpected managed blob type"));
     }
+    cap::remove_file(&shard, name)?;
+    drop(shard);
+    let _ = cap::remove_dir(&algorithm, prefix);
+    Ok(meta.len())
 }
 
 fn catalog_path(path: &Path) -> Result<String, Error> {
@@ -727,8 +745,9 @@ async fn register_file(
     relative: &str,
     source: &Path,
     digest: [u8; 32],
-) -> Result<bool, Error> {
-    let (bytes, created) = publish_content(root, source, digest)?;
+    journal: &mut Vec<[u8; 32]>,
+) -> Result<(), Error> {
+    let bytes = publish_content(root, source, digest, journal)?;
     sqlx::query(
         "INSERT INTO managed_content (digest, bytes) VALUES (?, ?) ON CONFLICT(digest) DO NOTHING",
     )
@@ -744,7 +763,7 @@ async fn register_file(
     .bind(digest.as_slice())
     .execute(&mut *db)
     .await?;
-    Ok(created)
+    Ok(())
 }
 
 pub(super) fn content_path(root: &Path, digest: [u8; 32]) -> PathBuf {
@@ -758,7 +777,12 @@ pub(super) fn content_path(root: &Path, digest: [u8; 32]) -> PathBuf {
         .join(&name)
 }
 
-fn publish_content(root: &Path, source: &Path, digest: [u8; 32]) -> Result<(u64, bool), Error> {
+fn publish_content(
+    root: &Path,
+    source: &Path,
+    digest: [u8; 32],
+    journal: &mut Vec<[u8; 32]>,
+) -> Result<u64, Error> {
     let target = content_path(root, digest);
     let store = root.join("content");
     let algorithm = store.join("sha256");
@@ -775,7 +799,7 @@ fn publish_content(root: &Path, source: &Path, digest: [u8; 32]) -> Result<(u64,
             for directory in [shard, &algorithm, &store, root] {
                 RealFs.sync_dir(directory)?;
             }
-            return Ok((info.len(), false));
+            return Ok(info.len());
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
@@ -802,21 +826,20 @@ fn publish_content(root: &Path, source: &Path, digest: [u8; 32]) -> Result<(u64,
     if <[u8; 32]>::from(hash.finalize()) != digest {
         return Err(Error::FileChanged);
     }
-    let created = match temp.persist_noclobber(&target) {
+    match temp.persist_noclobber(&target) {
         Ok(file) => {
+            journal.push(digest);
             drop(file);
-            true
         }
         Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
             verify_published(&target, digest)?;
-            false
         }
         Err(error) => return Err(error.error.into()),
     };
     for directory in [shard, &algorithm, &store, root] {
         RealFs.sync_dir(directory)?;
     }
-    Ok((before.len(), created))
+    Ok(before.len())
 }
 
 struct HashingWriter<'a, W> {

@@ -62,7 +62,7 @@ const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC);
 
 impl Root {
-    fn open(&self) -> io::Result<TrashDirectories> {
+    fn open_files(&self) -> io::Result<(OwnedFd, OwnedFd)> {
         if let Some(shared) = &self.shared {
             let directory = open_trash_directory(shared)?;
             let mode = Mode::from_raw_mode(fstat(&directory)?.st_mode);
@@ -75,14 +75,28 @@ impl Root {
         }
         let root = open_owned_trash(&self.directory, self.uid)?;
         let files = openat(&root, "files", DIRECTORY_FLAGS, Mode::empty())?;
-        let info = openat(&root, "info", DIRECTORY_FLAGS, Mode::empty())?;
-        if fstat(&files)?.st_uid != self.uid || fstat(&info)?.st_uid != self.uid {
+        if fstat(&files)?.st_uid != self.uid {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "Trash contents belong to a different user",
             ));
         }
+        Ok((root, files))
+    }
+    fn open(&self) -> io::Result<TrashDirectories> {
+        let (root, files) = self.open_files()?;
+        let info = self.open_info(&root)?;
         Ok(TrashDirectories { files, info })
+    }
+    fn open_info(&self, root: &OwnedFd) -> io::Result<OwnedFd> {
+        let info = openat(root, "info", DIRECTORY_FLAGS, Mode::empty())?;
+        if fstat(&info)?.st_uid != self.uid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Trash contents belong to a different user",
+            ));
+        }
+        Ok(info)
     }
 
     fn destination(&self, encoded: &[u8]) -> io::Result<PathBuf> {
@@ -187,20 +201,33 @@ pub(super) fn read() -> io::Result<TrashListing> {
 
 fn scan_root(root: Root, seen: &mut BTreeSet<(i128, u64)>, listing: &mut TrashListing) {
     let mut scan = || -> io::Result<()> {
-        let directories = root.open()?;
-        let stat = fstat(&directories.files)?;
+        let (directory, files) = root.open_files()?;
+        let info = root.open_info(&directory);
+        let stat = fstat(&files)?;
         if !seen.insert((i128::from(stat.st_dev), stat.st_ino)) {
             return Ok(());
         }
-        for entry in Dir::read_from(&directories.files)? {
-            let entry = entry?;
+        for entry in Dir::read_from(&files)? {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    listing
+                        .warnings
+                        .push(format!("{}: {error}", root.directory.display()));
+                    continue;
+                }
+            };
             let bytes = entry.file_name().to_bytes();
             if matches!(bytes, b"." | b"..") {
                 continue;
             }
             let name = OsStr::from_bytes(bytes);
             let file = local_trash_file(root.directory.join("files").join(name));
-            match load_item(&root, &directories, name) {
+            match info
+                .as_ref()
+                .map_err(|error| io::Error::new(error.kind(), error.to_string()))
+                .and_then(|info| load_item_at(&root, &files, info, name))
+            {
                 Ok(item) => listing.entries.push(TrashEntry {
                     name: item
                         .destination
@@ -244,8 +271,17 @@ fn info_name(name: &OsStr) -> OsString {
 }
 
 fn load_item(root: &Root, directories: &TrashDirectories, name: &OsStr) -> io::Result<RestoreItem> {
+    load_item_at(root, &directories.files, &directories.info, name)
+}
+
+fn load_item_at(
+    root: &Root,
+    files: &OwnedFd,
+    info: &OwnedFd,
+    name: &OsStr,
+) -> io::Result<RestoreItem> {
     let info_fd = openat(
-        &directories.info,
+        info,
         info_name(name),
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
@@ -275,7 +311,7 @@ fn load_item(root: &Root, directories: &TrashDirectories, name: &OsStr) -> io::R
         root: root.clone(),
         name: name.to_os_string(),
         destination: root.destination(encoded)?,
-        file: statat(&directories.files, name, AtFlags::SYMLINK_NOFOLLOW)?.into(),
+        file: statat(files, name, AtFlags::SYMLINK_NOFOLLOW)?.into(),
         info: info_stat.into(),
     })
 }
@@ -532,26 +568,60 @@ pub(super) fn empty() -> io::Result<()> {
     use rustix::io::Errno;
     use std::path::Path;
 
-    let roots = std::iter::once(home_root()?).chain(mounted_roots().unwrap_or_default());
     let mut failures = Vec::new();
+    let mut roots = Vec::new();
+    match home_root() {
+        Ok(root) => roots.push(root),
+        Err(e) => failures.push(e.to_string()),
+    }
+    match mounted_roots() {
+        Ok(mounted) => roots.extend(mounted),
+        Err(e) => failures.push(format!("Could not enumerate mounted volumes: {e}")),
+    }
     let mut seen = BTreeSet::new();
     for root in roots {
         let result = (|| -> io::Result<()> {
-            let directories = root.open()?;
+            let (directory, files) = root.open_files()?;
+            let info = root.open_info(&directory).map_err(|error| {
+                io::Error::other(format!("Could not open Trash metadata: {error}"))
+            })?;
+            let directories = TrashDirectories { files, info };
             let stat = fstat(&directories.files)?;
             if !seen.insert((i128::from(stat.st_dev), stat.st_ino)) {
                 return Ok(());
             }
+            rustix::fs::flock(
+                &directories.files,
+                rustix::fs::FlockOperation::NonBlockingLockExclusive,
+            )?;
             // Claim each item by rename. A concurrent restore either wins this rename
             // or sees the item as missing; deletion never follows the restored path.
-            let entries = Dir::read_from(&directories.files)?.collect::<Result<Vec<_>, _>>()?;
+            let mut entries = Vec::new();
+            for entry in Dir::read_from(&directories.files)? {
+                match entry {
+                    Ok(entry) => entries.push(entry),
+                    Err(e) => failures.push(format!(
+                        "Could not enumerate {}: {e}",
+                        root.directory.display()
+                    )),
+                }
+            }
             for entry in entries {
                 let name = entry.file_name();
                 if matches!(name.to_bytes(), b"." | b"..") {
                     continue;
                 }
-                if name.to_bytes().starts_with(b".assetcraft-empty-") {
-                    if let Err(error) = delete_claimed(&directories.files, name, 0) {
+                if name.to_bytes().starts_with(b".assetcraft-empty-")
+                    && matches!(
+                        statat(
+                            &directories.info,
+                            info_name(OsStr::from_bytes(name.to_bytes())),
+                            AtFlags::SYMLINK_NOFOLLOW
+                        ),
+                        Err(Errno::NOENT)
+                    )
+                {
+                    if let Err(error) = finish_empty_claim(&directories, name) {
                         failures.push(format!(
                             "Could not clean up {}: {error}",
                             root.directory
@@ -569,6 +639,20 @@ pub(super) fn empty() -> io::Result<()> {
                         .prefix(".assetcraft-empty-")
                         .tempdir_in(&folder)?;
                     let stage_fd = open(stage.path(), DIRECTORY_FLAGS, Mode::empty())?;
+                    // Pin the original info inode and its name before the payload leaves files/.
+                    rustix::fs::mkdirat(&stage_fd, "metadata", Mode::RWXU)?;
+                    let marker = openat(&stage_fd, "metadata", DIRECTORY_FLAGS, Mode::empty())?;
+                    let info = info_name(OsStr::from_bytes(name.to_bytes()));
+                    match rustix::fs::linkat(
+                        &directories.info,
+                        &info,
+                        &marker,
+                        &info,
+                        AtFlags::empty(),
+                    ) {
+                        Ok(()) | Err(Errno::NOENT) => {}
+                        Err(e) => return Err(e.into()),
+                    }
                     match renameat_with(
                         &directories.files,
                         name,
@@ -581,25 +665,9 @@ pub(super) fn empty() -> io::Result<()> {
                         Err(error) => return Err(error.into()),
                     }
                     let stage_path = stage.keep();
-                    if let Err(error) = delete_claimed(&stage_fd, c"entry", 0) {
-                        let recovery = root
-                            .directory
-                            .join("files")
-                            .join(stage_path.file_name().expect("temporary folder has a name"));
-                        return Err(io::Error::other(format!(
-                            "Could not empty {}: {error}",
-                            recovery.display()
-                        )));
-                    }
-                    std::fs::remove_dir(&stage_path)?;
-                    match unlinkat(
-                        &directories.info,
-                        info_name(OsStr::from_bytes(name.to_bytes())),
-                        AtFlags::empty(),
-                    ) {
-                        Ok(()) | Err(Errno::NOENT) => {}
-                        Err(error) => return Err(error.into()),
-                    }
+                    let name = stage_path.file_name().expect("temporary folder name");
+                    let name = std::ffi::CString::new(name.as_bytes())?;
+                    finish_empty_claim(&directories, &name)?;
                     Ok(())
                 })();
                 if let Err(error) = entry_result {
@@ -621,6 +689,38 @@ pub(super) fn empty() -> io::Result<()> {
     }
 }
 
+// A retry uses the same inode and metadata name, even after the payload has
+// disappeared from the public Trash listing. Never unlink a reused public name.
+fn finish_empty_claim(dirs: &TrashDirectories, name: &std::ffi::CStr) -> io::Result<()> {
+    use rustix::io::Errno;
+    let stage = openat(&dirs.files, name, DIRECTORY_FLAGS, Mode::empty())?;
+    if let Ok(marker) = openat(&stage, "metadata", DIRECTORY_FLAGS, Mode::empty())
+        && statat(&stage, "entry", AtFlags::SYMLINK_NOFOLLOW).is_ok()
+    {
+        for entry in Dir::read_from(&marker)? {
+            let entry = entry?;
+            let info = entry.file_name();
+            if !info.to_bytes().ends_with(b".trashinfo") {
+                continue;
+            }
+            let pin = statat(&marker, info, AtFlags::SYMLINK_NOFOLLOW)?;
+            let matches = |s: Stat| (s.st_dev, s.st_ino) == (pin.st_dev, pin.st_ino);
+            if statat(&dirs.info, info, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(matches) {
+                match renameat_with(&dirs.info, info, &stage, "detached", RenameFlags::NOREPLACE) {
+                    Ok(()) | Err(Errno::NOENT | Errno::EXIST) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            if let Ok(detached) = statat(&stage, "detached", AtFlags::SYMLINK_NOFOLLOW)
+                && !matches(detached)
+            {
+                renameat_with(&stage, "detached", &dirs.info, info, RenameFlags::NOREPLACE)?;
+            }
+        }
+    }
+    delete_claimed(&dirs.files, name, 0)
+}
+
 fn delete_claimed(parent: &OwnedFd, name: &std::ffi::CStr, depth: usize) -> io::Result<()> {
     use rustix::fs::{FileType, ResolveFlags, openat2};
 
@@ -632,12 +732,19 @@ fn delete_claimed(parent: &OwnedFd, name: &std::ffi::CStr, depth: usize) -> io::
         return Err(io::Error::other("Trash folder nesting limit exceeded"));
     }
     if (stat.st_mode & 0o700) != 0o700 {
-        let _ = rustix::fs::chmodat(
+        use rustix::fd::AsRawFd;
+        let handle = openat2(
             parent,
             name,
-            Mode::from_raw_mode((stat.st_mode & 0o7777) | 0o700),
-            AtFlags::empty(),
-        );
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS,
+        )?;
+        let mode = fstat(&handle)?.st_mode;
+        rustix::fs::chmod(
+            format!("/proc/self/fd/{}", handle.as_raw_fd()),
+            Mode::from_raw_mode((mode & 0o7777) | 0o700),
+        )?;
     }
     let directory = openat2(
         parent,

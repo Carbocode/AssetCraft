@@ -672,7 +672,7 @@ impl Desktop {
                 zoom: &mut self.zoom,
                 zoom_spec,
                 idle,
-                allow_transfers: false,
+                drag_source: None,
             }
             .show(ui, &entries, &visible);
         });
@@ -1906,7 +1906,7 @@ impl Desktop {
                     zoom: &mut self.zoom,
                     zoom_spec,
                     idle,
-                    allow_transfers: true,
+                    drag_source: Some(directory.entries.clone()),
                 }
                 .show(ui, &directory.entries, &visible)
             })
@@ -1970,7 +1970,7 @@ struct FileCollectionRender<'a> {
     zoom: &'a mut f64,
     zoom_spec: super::TileZoom,
     idle: bool,
-    allow_transfers: bool,
+    drag_source: Option<std::sync::Arc<[FileEntry]>>,
 }
 
 struct FileCollectionOutput {
@@ -2001,24 +2001,21 @@ impl FileCollectionRender<'_> {
             let _ = idle;
             if display != DisplayMode::List {
                 let mut zoom = zoom_value;
-                let drag_entries: Vec<_> = entries
-                    .iter()
-                    .map(|entry| (entry.path.clone(), entry.directory))
-                    .collect();
-                let drops = self.allow_transfers;
+                let drag_entries = self.drag_source.clone();
                 let mut grid = TileGrid::new(Word::plain("Files and folders"))
                             .select(self.select)
                             .activate(ActivateOn::DoubleClick)
                             .selection(Bind::bound(&mut *self.selection))
                             .drag_payload(move |drag| {
+                                let drag_entries = drag_entries.as_ref()?;
                                 let paths: Vec<_> = drag
                                     .keys
                                     .iter()
                                     .filter_map(|index| drag_entries.get(*index))
                                     .collect();
-                                (drops && !paths.is_empty()).then(|| DraggedFiles {
-                                    preview_folders: std::array::from_fn(|i| paths.get(i).is_some_and(|entry| entry.1)),
-                                    paths: paths.into_iter().map(|entry| entry.0.clone()).collect(),
+                                (!paths.is_empty()).then(|| DraggedFiles {
+                                    preview_folders: std::array::from_fn(|i| paths.get(i).is_some_and(|entry| entry.directory)),
+                                    paths: paths.into_iter().map(|entry| entry.path.clone()).collect(),
                                 })
                             })
                             .drag_preview(super::RowPreview::None)
@@ -2026,7 +2023,7 @@ impl FileCollectionRender<'_> {
                             .takes_drop(DropKind::new::<DraggedFiles>(
                                 DropPlace::Onto,
                                 |_, at| {
-                                    self.allow_transfers && desktop_files::FILE_TRANSFER && matches!(at, DropAt::Onto(index) if entries.get(*index).is_some_and(|entry: &FileEntry| entry.directory))
+                                    self.drag_source.is_some() && desktop_files::FILE_TRANSFER && matches!(at, DropAt::Onto(index) if entries.get(*index).is_some_and(|entry: &FileEntry| entry.directory))
                                 },
                             ))
                             .zoom(GridZoom::Bound(Bind::bound(&mut zoom), zoom_spec));
@@ -2110,7 +2107,7 @@ impl FileCollectionRender<'_> {
                             .takes_drop(DropKind::new::<DraggedFiles>(
                                 DropPlace::Onto,
                                 |_, at| {
-                                    self.allow_transfers && desktop_files::FILE_TRANSFER && matches!(at, DropAt::Onto(index) if entries.get(*index).is_some_and(|entry: &FileEntry| entry.directory))
+                                    self.drag_source.is_some() && desktop_files::FILE_TRANSFER && matches!(at, DropAt::Onto(index) if entries.get(*index).is_some_and(|entry: &FileEntry| entry.directory))
                                 },
                             ))
                             .sizing(Sizing::FillWidth)

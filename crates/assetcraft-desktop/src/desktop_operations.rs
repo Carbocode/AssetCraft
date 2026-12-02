@@ -74,7 +74,10 @@ impl Operation {
                 let mut failures = Vec::new();
                 for source in sources {
                     match FileEdit::Move(source.clone()).apply(&target, &progress) {
-                        Ok(_) => moved += 1,
+                        Ok((_, warning)) => {
+                            moved += 1;
+                            failures.extend(warning);
+                        }
                         Err(error) => {
                             failures.push(format!("{}: {error}", source.display()));
                             if transfer.is_some_and(|job| job.cancel.is_cancelled()) {
@@ -90,8 +93,12 @@ impl Operation {
                 ))
             }
             Self::EditDisk(category, edit) => {
-                let moved = edit.apply(&category, &progress)?;
-                Ok(Update::DiskEdited(moved, Directory::read(category)))
+                let (moved, warning) = edit.apply(&category, &progress)?;
+                Ok(Update::DiskEdited(
+                    moved,
+                    Directory::read(category),
+                    warning,
+                ))
             }
             Self::BatchDiskEdit(target, current, edits, summary) => {
                 let mut succeeded = 0;
@@ -107,7 +114,8 @@ impl Operation {
                         FileEdit::NewFolder(name) => name.clone(),
                     };
                     match edit.apply(&target, &progress) {
-                        Ok(moved) => {
+                        Ok((moved, warning)) => {
+                            failures.extend(warning);
                             succeeded += 1;
                             any_moved |= moved;
                         }

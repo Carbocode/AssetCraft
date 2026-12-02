@@ -8,7 +8,7 @@ pub(super) use super::desktop_trash_windows::RestoreItem;
 
 #[cfg(target_os = "windows")]
 pub(super) fn restore(item: &RestoreItem) -> io::Result<Option<io::Error>> {
-    super::desktop_trash_windows::restore(item).map(|()| None)
+    super::desktop_trash_windows::restore(item)
 }
 #[cfg(target_os = "linux")]
 pub(super) use linux::{RestoreItem, restore, trash};
@@ -73,7 +73,13 @@ fn mac_trash_folders() -> io::Result<(Vec<std::path::PathBuf>, u32, Vec<String>)
     if let Err(error) = (|| -> io::Result<()> {
         let device = fs::metadata(volumes)?.dev();
         for volume in fs::read_dir(volumes)? {
-            let volume = volume?;
+            let volume = match volume {
+                Ok(volume) => volume,
+                Err(error) => {
+                    warnings.push(format!("{}: {error}", volumes.display()));
+                    continue;
+                }
+            };
             match volume.metadata() {
                 Ok(metadata) if metadata.is_dir() && metadata.dev() != device => {
                     folders.push(volume.path().join(".Trashes").join(uid.to_string()))
@@ -122,7 +128,13 @@ fn list_directory(
 ) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
 
-    for entry in rustix::fs::Dir::read_from(directory)? {
+    let readable = rustix::fs::openat(
+        directory,
+        ".",
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )?;
+    for entry in rustix::fs::Dir::new(readable)? {
         let entry = entry?;
         let name = entry.file_name();
         if !matches!(name.to_bytes(), b"." | b"..") {
@@ -233,7 +245,11 @@ fn open_trash_directory(path: &std::path::Path) -> io::Result<rustix::fd::OwnedF
     use rustix::fs::{Mode, OFlags, open, openat};
     use std::path::Component;
 
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    #[cfg(target_os = "linux")]
+    let access = OFlags::PATH;
+    #[cfg(target_os = "macos")]
+    let access = OFlags::RDONLY;
+    let flags = access | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let mut components = path.components();
     if components.next() != Some(Component::RootDir) {
         return Err(io::Error::new(

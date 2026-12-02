@@ -27,14 +27,14 @@ pub(super) fn copy(
 ) -> io::Result<()> {
     let (parent, name) = parent_and_name(source)?;
     let parent = sys::open(parent, DIRECTORY, Mode::empty())?;
-    copy_and_publish(&parent, name, destination, false, progress)
+    copy_and_publish(&parent, name, destination, false, progress).map(|_| ())
 }
 
 pub(super) fn move_item(
     source: &Path,
     destination: &Path,
     progress: &dyn Fn(u64) -> io::Result<()>,
-) -> io::Result<()> {
+) -> io::Result<Option<String>> {
     progress(0)?;
     let (source_parent, source_name) = parent_and_name(source)?;
     let (destination_parent, destination_name) = parent_and_name(destination)?;
@@ -48,7 +48,7 @@ pub(super) fn move_item(
         destination_name,
         RenameFlags::NOREPLACE,
     ) {
-        Ok(()) => return Ok(()),
+        Ok(()) => return Ok(None),
         Err(Errno::XDEV) => {}
         Err(error) => return Err(error.into()),
     }
@@ -72,8 +72,8 @@ pub(super) fn move_item(
         return Err(error.into());
     }
 
-    let destination = fd_path(&target).join(destination_name);
-    let result = copy_and_publish(&held, source_name, &destination, true, progress);
+    let target_path = fd_path(&target).join(destination_name);
+    let result = copy_and_publish(&held, source_name, &target_path, true, progress);
     if let Err(error) = result {
         if let Err(rollback) = sys::renameat_with(
             &held,
@@ -94,30 +94,18 @@ pub(super) fn move_item(
         return Err(error);
     }
 
-    // From here the destination is complete. Keep any source data that cannot
-    // be removed and report its location instead of silently dropping the error.
-    let original = fd_path(&held).join(source_name);
-    let cleanup = (|| -> io::Result<()> {
-        if fs::symlink_metadata(&original)?.is_dir() {
-            fs::remove_dir_all(&original)?;
-        } else {
-            fs::remove_file(&original)?;
-        }
-        let directory = sys::lstat(&held_path)?;
-        if identity(&directory) != identity(&sys::fstat(&held)?) {
-            return Err(io::Error::other("The temporary folder was moved"));
-        }
-        fs::remove_dir(&held_path)
-    })();
-    if let Err(error) = cleanup {
-        let recovery =
-            source_parent.join(held_path.file_name().expect("temporary folder has a name"));
-        return Err(io::Error::other(format!(
-            "Item moved, but the original or its temporary folder could not be removed from {}: {error}",
-            recovery.display()
-        )));
+    let recovery = source_parent
+        .join(held_path.file_name().expect("holding directory name"))
+        .join(source_name);
+    let mut warning = format!(
+        "Published {}. Original retained at {} to preserve writes through open handles.",
+        destination.display(),
+        recovery.display()
+    );
+    if let Some(detail) = result? {
+        warning.push_str(&format!(" {detail}"));
     }
-    Ok(())
+    Ok(Some(warning))
 }
 
 fn parent_and_name(path: &Path) -> io::Result<(&Path, &OsStr)> {
@@ -143,7 +131,7 @@ fn copy_and_publish(
     destination: &Path,
     moving: bool,
     progress: &dyn Fn(u64) -> io::Result<()>,
-) -> io::Result<()> {
+) -> io::Result<Option<String>> {
     progress(0)?;
     let (folder, destination_name) = parent_and_name(destination)?;
     let target = File::from(sys::open(folder, DIRECTORY, Mode::empty())?);
@@ -194,21 +182,10 @@ fn copy_and_publish(
         }
         return Err(error);
     }
-    if moving {
-        target.sync_all().map_err(|error| {
-            io::Error::other(format!(
-                "The copy was published, but its folder could not be synchronized: {error}"
-            ))
-        })?;
-        copier
-            .verify_source(&source_path, &staged)
-            .map_err(|error| {
-                io::Error::other(format!(
-                    "The copy was published, but the original was kept: {error}"
-                ))
-            })?;
+    if moving && let Err(error) = target.sync_all() {
+        return Ok(Some(format!("Destination directory sync failed: {error}")));
     }
-    Ok(())
+    Ok(None)
 }
 
 fn identity(info: &Stat) -> (u64, u64) {
@@ -433,7 +410,7 @@ impl Copier<'_> {
             }
             match sys::lsetxattr(destination, name, &value, XattrFlags::empty()) {
                 Ok(()) => {}
-                Err(Errno::NOTSUP) => {}
+                Err(Errno::NOTSUP) if !self.moving => {}
                 Err(Errno::PERM | Errno::ACCESS) if !self.moving => {}
                 Err(error) => return Err(error.into()),
             }

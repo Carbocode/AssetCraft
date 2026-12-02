@@ -15,12 +15,12 @@ pub(super) struct FileEntry {
 
 pub(super) struct Directory {
     pub(super) path: PathBuf,
-    pub(super) entries: Vec<FileEntry>,
+    pub(super) entries: std::sync::Arc<[FileEntry]>,
 }
 
 impl Directory {
     pub(super) fn read(path: PathBuf) -> io::Result<Self> {
-        let path = normalize_display_path(path.canonicalize()?);
+        let path = path.canonicalize()?;
         let mut entries = Vec::new();
         for entry in fs::read_dir(&path)? {
             let entry = entry?;
@@ -48,24 +48,11 @@ impl Directory {
                 .then_with(|| a.name.cmp(&b.name))
                 .then_with(|| a.path.cmp(&b.path))
         });
-        Ok(Self { path, entries })
+        Ok(Self {
+            path,
+            entries: entries.into(),
+        })
     }
-}
-
-fn normalize_display_path(path: PathBuf) -> PathBuf {
-    #[cfg(windows)]
-    {
-        use std::path::{Component, Prefix};
-        let mut components = path.components();
-        if let Some(Component::Prefix(prefix)) = components.next()
-            && let Prefix::VerbatimDisk(drive) = prefix.kind()
-        {
-            let mut plain = PathBuf::from(format!("{}:\\", char::from(drive)));
-            plain.extend(components.filter(|part| matches!(part, Component::Normal(_))));
-            return plain;
-        }
-    }
-    path
 }
 
 pub(super) fn home() -> PathBuf {
@@ -73,9 +60,7 @@ pub(super) fn home() -> PathBuf {
         .filter(|path| path.is_absolute())
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from(std::path::MAIN_SEPARATOR_STR));
-    path.canonicalize()
-        .map(normalize_display_path)
-        .unwrap_or(path)
+    path.canonicalize().unwrap_or(path)
 }
 
 pub(super) fn open_file(path: &Path) -> io::Result<()> {
@@ -187,13 +172,14 @@ fn standard_place(home: &Path, candidates: &[&str]) -> Option<PathBuf> {
 
 pub(super) fn volumes() -> Vec<(&'static str, &'static str, PathBuf)> {
     let home = home();
-    #[cfg_attr(target_os = "windows", allow(unused_mut))]
-    let mut locations = home
+    let locations = home
         .ancestors()
         .last()
         .into_iter()
         .map(|path| ("Root", "monitor", path.to_path_buf()))
         .collect::<Vec<_>>();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut locations = locations;
     #[cfg(target_os = "linux")]
     for (name, icon, path) in [
         ("Media", "folder_open", "/media"),
@@ -245,15 +231,15 @@ impl Edit {
         self,
         folder: &Path,
         progress: &dyn Fn(u64) -> io::Result<()>,
-    ) -> io::Result<bool> {
+    ) -> io::Result<(bool, Option<String>)> {
         match self {
-            Self::NewFolder(name) => fs::create_dir(child(folder, &name)?).map(|()| false),
+            Self::NewFolder(name) => fs::create_dir(child(folder, &name)?).map(|()| (false, None)),
             Self::Rename(source, name) => {
                 let destination = child(folder, &name)?;
                 if source != destination {
                     rename_entry(&source, &destination)?;
                 }
-                Ok(false)
+                Ok((false, None))
             }
             Self::Copy(source) | Self::Move(source) if source.parent() == Some(folder) => {
                 Err(io::Error::new(
@@ -264,20 +250,20 @@ impl Edit {
             Self::Copy(source) => {
                 let destination = paste_destination(folder, &source)?;
                 copy_entry(&source, &destination, progress)?;
-                Ok(false)
+                Ok((false, None))
             }
             Self::Move(source) => {
                 let destination = paste_destination(folder, &source)?;
-                move_entry(&source, &destination, progress)?;
-                Ok(true)
+                let warning = move_entry(&source, &destination, progress)?;
+                Ok((true, warning))
             }
             Self::Trash(source) => {
                 move_to_system_trash(&source)?;
-                Ok(false)
+                Ok((false, None))
             }
             Self::Extract(archive) => {
                 extract_archive(&archive, folder)?;
-                Ok(false)
+                Ok((false, None))
             }
         }
     }
@@ -482,7 +468,7 @@ fn move_entry(
     _source: &Path,
     _destination: &Path,
     _progress: &dyn Fn(u64) -> io::Result<()>,
-) -> io::Result<()> {
+) -> io::Result<Option<String>> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "Move is unavailable",

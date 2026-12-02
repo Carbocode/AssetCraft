@@ -205,6 +205,10 @@ impl Video {
         cancel: &Cancel,
     ) -> Result<FrameUpdate, ThumbError> {
         let target = target.clamp(self.timeline[0], self.duration.saturating_sub(1));
+        let expected = self.timeline[self
+            .timeline
+            .partition_point(|pts| *pts <= target)
+            .saturating_sub(1)];
         let draft = if self.decoder.is_some() && !seek {
             self.draft
         } else {
@@ -242,9 +246,17 @@ impl Video {
                 .front()
                 .is_some_and(|frame| frame.pts.unwrap_or(0) <= target)
             {
-                self.current = self.ready.pop_front();
+                let next = self.ready.pop_front();
+                if next.as_ref().and_then(|frame| frame.pts)
+                    >= self.current.as_ref().and_then(|frame| frame.pts)
+                {
+                    self.current = next;
+                }
             }
-            if !self.ready.is_empty() || self.drained {
+            if (self.current.as_ref().and_then(|frame| frame.pts) == Some(expected)
+                && !self.ready.is_empty())
+                || self.drained
+            {
                 break;
             }
             if batches == MAX_PACKETS_PER_UPDATE {

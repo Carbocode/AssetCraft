@@ -43,6 +43,7 @@ pub(super) struct FontViewer {
     key: u64,
     shape_key: u64,
     shaping: bool,
+    shape_failed: bool,
     state: Option<Result<FontFile, String>>,
     selected: Option<(usize, usize)>,
     variations: Vec<f64>,
@@ -105,6 +106,7 @@ impl FontViewer {
             key: 0,
             shape_key: 0,
             shaping: false,
+            shape_failed: false,
             state: None,
             selected: None,
             variations: Vec::new(),
@@ -133,6 +135,7 @@ impl FontViewer {
         self.key = self.key.wrapping_add(1);
         self.shape_key = self.shape_key.wrapping_add(1);
         self.shaping = false;
+        self.shape_failed = false;
         self.state = None;
         self.selected = None;
         self.variations.clear();
@@ -167,6 +170,7 @@ impl FontViewer {
                 FontJob::Shaped(shape_key, specimen) => {
                     if shape_key == self.shape_key {
                         self.shaping = false;
+                        self.shape_failed = specimen.is_none();
                         self.drawing = specimen;
                         *self.rendered.borrow_mut() = None;
                     }
@@ -424,12 +428,13 @@ impl FontViewer {
         };
         let pixels_per_point = ui.ctx().pixels_per_point();
         let needs_shape = changed
-            || (self.drawing.is_none() && !self.shaping)
+            || (self.drawing.is_none() && !self.shaping && !self.shape_failed)
             || self
                 .drawing
                 .as_ref()
                 .is_some_and(|drawing| drawing.pixels_per_point != pixels_per_point);
         if needs_shape {
+            self.shape_failed = false;
             self.shape_key = self.shape_key.wrapping_add(1);
             let shape_key = self.shape_key;
             self.shaping = true;

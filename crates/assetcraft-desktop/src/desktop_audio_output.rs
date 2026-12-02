@@ -241,13 +241,19 @@ impl Callback {
         let mut drained = None;
         while written < output.len() {
             if self.offset >= self.block.len() {
+                if self.block.capacity() > 0 {
+                    let spent = std::mem::take(&mut self.block);
+                    if let Err(TrySendError::Full(spent) | TrySendError::Disconnected(spent)) =
+                        self.recycle.try_send(spent)
+                    {
+                        self.block = spent;
+                        break;
+                    }
+                }
                 match self.audio.try_recv() {
                     Ok(next) => {
-                        let old = std::mem::replace(&mut self.block, next);
+                        self.block = next;
                         self.offset = 0;
-                        if old.capacity() > 0 {
-                            let _ = self.recycle.try_send(old);
-                        }
                     }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {

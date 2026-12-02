@@ -30,14 +30,15 @@ pub(super) fn missing_for_linked(asset: &crate::Asset) -> Result<Vec<PathBuf>, E
         return Ok(resources.unresolved.into_iter().collect());
     }
     let root = fs::open_ambient_dir(directory, cap_primitives::ambient_authority())?;
-    Ok(resources
-        .local
-        .into_iter()
-        .filter(|path| {
-            open_resource(&root, path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-        })
-        .chain(resources.unresolved)
-        .collect())
+    let mut missing: Vec<_> = resources.unresolved.into_iter().collect();
+    for path in resources.local {
+        match open_resource(&root, &path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => missing.push(path),
+            Err(error) => return Err(resource_error(&path, error).into()),
+        }
+    }
+    Ok(missing)
 }
 
 pub(super) fn discover(
@@ -46,7 +47,15 @@ pub(super) fn discover(
     directory: &Path,
 ) -> Result<Resources, Error> {
     let mut unresolved = BTreeSet::new();
-    let direct = discover_direct(format, file, directory, &mut unresolved)?;
+    let mut decoded_budget = MAX_METADATA;
+    let direct = discover_direct(
+        format,
+        file,
+        directory,
+        Path::new(""),
+        &mut decoded_budget,
+        &mut unresolved,
+    )?;
     let mut resources = BTreeSet::new();
     for path in direct {
         let normalized = normalize_nested_child(Path::new(""), &path)?;
@@ -106,7 +115,9 @@ pub(super) fn discover(
             discover_direct(
                 format,
                 &mut nested,
-                &directory.join(parent),
+                directory,
+                parent,
+                &mut decoded_budget,
                 &mut unresolved,
             )?
         } else {
@@ -135,6 +146,8 @@ fn discover_direct(
     format: Format,
     file: &mut File,
     directory: &Path,
+    document_parent: &Path,
+    decoded_budget: &mut u64,
     unresolved: &mut BTreeSet<PathBuf>,
 ) -> Result<BTreeSet<PathBuf>, Error> {
     let mut resources = BTreeSet::new();
@@ -202,8 +215,14 @@ fn discover_direct(
             let mut xml = Vec::new();
             if format == Format::Svgz {
                 flate2::read::GzDecoder::new(file)
-                    .take(MAX_METADATA + 1)
+                    .take(*decoded_budget + 1)
                     .read_to_end(&mut xml)?;
+                *decoded_budget =
+                    decoded_budget
+                        .checked_sub(xml.len() as u64)
+                        .ok_or_else(|| {
+                            io::Error::other("Decoded SVG metadata exceeds the verification limit")
+                        })?;
             } else {
                 file.take(MAX_METADATA + 1).read_to_end(&mut xml)?;
             }
@@ -220,10 +239,13 @@ fn discover_direct(
         Format::Obj => {
             let text = read_text(file)?;
             let directory = fs::open_ambient_dir(directory, cap_primitives::ambient_authority())?;
+            let open = |path: &Path| {
+                open_resource(&directory, &normalize_nested_child(document_parent, path)?)
+            };
             let mut capacity = MAX_METADATA;
             for (_, name) in directives(&text).filter(|(key, _)| *key == "mtllib") {
                 let library = relative(name)?;
-                let names = match open_resource(&directory, &library) {
+                let names = match open(&library) {
                     Ok(_) => vec![library],
                     Err(error)
                         if error.kind() == io::ErrorKind::NotFound
@@ -240,7 +262,7 @@ fn discover_direct(
                     if resources.contains(&library) {
                         continue;
                     }
-                    let mut material = match open_resource(&directory, &library) {
+                    let mut material = match open(&library) {
                         Ok(file) => file,
                         Err(error) if error.kind() == io::ErrorKind::NotFound => {
                             add(&mut resources, library)?;
@@ -261,11 +283,11 @@ fn discover_direct(
                         let texture = relative(&name)?;
                         let beside_material =
                             library.parent().unwrap_or(Path::new("")).join(&texture);
-                        match open_resource(&directory, &beside_material) {
+                        match open(&beside_material) {
                             Ok(_) => add(&mut resources, beside_material)?,
                             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                                 // Some exporters anchor texture paths at the OBJ instead of the MTL.
-                                match open_resource(&directory, &texture) {
+                                match open(&texture) {
                                     Ok(_) => add(&mut resources, texture)?,
                                     Err(error) if error.kind() == io::ErrorKind::NotFound => {
                                         add(&mut resources, beside_material)?;
@@ -317,8 +339,22 @@ fn xml_resources(
         }
     }
     let root = Options::default().parse(xml).map_err(io::Error::other)?;
-    let mut elements = vec![&root];
-    while let Some(element) = elements.pop() {
+    let mut elements = vec![(&root, PathBuf::new())];
+    while let Some((element, mut base)) = elements.pop() {
+        let svg = matches!(format, Format::Svg | Format::Svgz);
+        if svg && let Some(value) = element.attr("xml:base").filter(|value| !value.is_empty()) {
+            if value.contains(['?', '#']) {
+                return Err(unsafe_reference(value).into());
+            }
+            // Resolve a marker for directory bases so dot and parent components are handled as URI directories.
+            if value.ends_with('/') || matches!(value.rsplit('/').next(), Some("." | "..")) {
+                base.push(uri_path(&format!("{value}/base"))?);
+            } else {
+                base.push(uri_path(value)?);
+            }
+            base.pop();
+        }
+        let mut local = BTreeSet::new();
         let name = element.local();
         let uri = match format {
             Format::Svg | Format::Svgz if matches!(name, "image" | "feImage" | "use") => {
@@ -330,11 +366,11 @@ fn xml_resources(
             _ => None,
         };
         if let Some(uri) = uri {
-            add_uri(resources, uri)?;
+            add_uri(&mut local, uri)?;
         }
         if matches!(format, Format::Svg | Format::Svgz) {
             if name == "style" {
-                advanced::css(&element.text(), resources)?;
+                advanced::css(&element.text(), &mut local)?;
             }
             for attribute in [
                 "style",
@@ -350,7 +386,7 @@ fn xml_resources(
                 "cursor",
             ] {
                 if let Some(value) = element.attr(attribute) {
-                    advanced::css(value, resources)?;
+                    advanced::css(value, &mut local)?;
                 }
             }
         }
@@ -360,7 +396,10 @@ fn xml_resources(
                 add_uri(resources, uri.trim())?;
             }
         }
-        elements.extend(element.elements());
+        for path in local {
+            add(resources, base.join(path))?;
+        }
+        elements.extend(element.elements().map(|child| (child, base.clone())));
     }
     Ok(())
 }

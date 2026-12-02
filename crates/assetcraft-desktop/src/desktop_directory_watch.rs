@@ -13,15 +13,21 @@ pub(super) struct DirectoryWatch {
     dirty: Arc<AtomicBool>,
     forced: AtomicBool,
     last_taken: Option<Instant>,
+    retry: Option<Instant>,
 }
 
 impl DirectoryWatch {
     pub(super) fn set_path(&mut self, path: Option<&Path>, wake: impl Fn() + Send + 'static) {
-        if self.path.as_deref() == path && (path.is_none() || self.watcher.is_some()) {
+        if self.path.as_deref() == path
+            && (path.is_none()
+                || self.watcher.is_some()
+                || self.retry.is_some_and(|at| Instant::now() < at))
+        {
             return;
         }
         self.watcher = None;
-        self.path = None;
+        self.path = path.map(Path::to_owned);
+        self.retry = None;
         self.dirty = Arc::default();
         self.forced.store(false, Ordering::Release);
         self.last_taken = None;
@@ -43,10 +49,23 @@ impl DirectoryWatch {
         });
         if let Ok(watcher) = watcher {
             self.watcher = Some(watcher);
-            self.path = Some(path.to_path_buf());
+
             self.dirty.store(true, Ordering::Release);
             self.forced.store(true, Ordering::Release);
+        } else {
+            self.retry = Some(Instant::now() + Duration::from_secs(3));
         }
+    }
+
+    pub(super) fn next_wake(&self) -> Option<Duration> {
+        let now = Instant::now();
+        self.retry
+            .or_else(|| {
+                self.last_taken
+                    .filter(|last| self.dirty.load(Ordering::Acquire) && *last + DEBOUNCE > now)
+                    .map(|last| last + DEBOUNCE)
+            })
+            .map(|at| at.saturating_duration_since(now))
     }
 
     pub(super) fn mark_changed(&self) {

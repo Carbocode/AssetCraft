@@ -93,7 +93,7 @@ fn restore_info(item: &IShellItem) -> io::Result<RestoreItem> {
         shell_string(unsafe { properties.GetString(&key) }.map_err(io::Error::other)?)
     };
     let folder = PathBuf::from(property(w!("System.Recycle.DeletedFrom"))?);
-    let name = property(w!("System.ItemName"))?;
+    let name = property(w!("System.FileName"))?;
     let destination = original_destination(&folder, &name)?;
     // SAFETY: item is a live Shell item and the returned string uses the COM allocator.
     let id = shell_string(
@@ -147,7 +147,8 @@ pub(super) fn read() -> io::Result<super::desktop_trash::TrashListing> {
     Ok(listing)
 }
 
-pub(super) fn restore(expected: &RestoreItem) -> io::Result<()> {
+pub(super) fn restore(expected: &RestoreItem) -> io::Result<Option<io::Error>> {
+    let mut warning = None;
     let mut found = false;
     visit(|bin, item| {
         let Ok(current) = restore_info(item) else {
@@ -205,15 +206,18 @@ pub(super) fn restore(expected: &RestoreItem) -> io::Result<()> {
                         == windows::Win32::Foundation::ERROR_NOT_SAME_DEVICE.to_hresult() =>
             {
                 publish_shell_copy(item, &current.destination, &|_| Ok(()))?;
-                let delete = operation(FOF_NO_UI | FOFX_EARLYFAILURE)?;
-                // SAFETY: The selected recycle item and the delete operation are live in this apartment.
-                unsafe { delete.DeleteItem(item, None::<&IFileOperationProgressSink>) }
-                    .map_err(io::Error::other)?;
-                perform(&delete).map_err(|error| {
+                let cleanup = (|| -> io::Result<()> {
+                    let delete = operation(FOF_NO_UI | FOFX_EARLYFAILURE)?;
+                    // SAFETY: Both COM interfaces remain live on this apartment thread.
+                    unsafe { delete.DeleteItem(item, None::<&IFileOperationProgressSink>) }
+                        .map_err(io::Error::other)?;
+                    perform(&delete)
+                })();
+                warning = cleanup.err().map(|error| {
                     io::Error::other(format!(
-                        "Restored a copy but could not remove the Recycle Bin entry: {error}"
+                        "Restored a copy; the Recycle Bin entry could not be removed: {error}"
                     ))
-                })?;
+                });
             }
             Err(error) => return Err(io::Error::other(error)),
         }
@@ -221,7 +225,7 @@ pub(super) fn restore(expected: &RestoreItem) -> io::Result<()> {
         Ok(false)
     })?;
     if found {
-        Ok(())
+        Ok(warning)
     } else {
         Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -232,8 +236,8 @@ pub(super) fn restore(expected: &RestoreItem) -> io::Result<()> {
 
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Shell::{
-    FILEOPERATION_FLAGS, FOF_NO_UI, FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE, FileOperation,
-    IFileOperation, IFileOperationProgressSink,
+    FILEOPERATION_FLAGS, FOF_NO_UI, FOFX_EARLYFAILURE, FileOperation, IFileOperation,
+    IFileOperationProgressSink,
 };
 
 fn windows_shell_path(path: &Path) -> io::Result<PathBuf> {
@@ -297,11 +301,21 @@ fn perform(operation: &IFileOperation) -> io::Result<()> {
 pub(super) fn trash(path: &Path) -> io::Result<()> {
     let _apartment = Apartment::open()?;
     let item = item(path)?;
-    let operation = operation(FOF_NO_UI | FOFX_RECYCLEONDELETE | FOFX_EARLYFAILURE)?;
-    // SAFETY: Both interfaces are live in this apartment. No per-item progress sink is provided.
-    unsafe { operation.DeleteItem(&item, None::<&IFileOperationProgressSink>) }
-        .map_err(io::Error::other)?;
-    perform(&operation)?;
+    // SAFETY: All Shell interfaces belong to this initialized COM apartment. RecycleItem
+    // accepts the source item and its recycle location and returns the recycled item.
+    let recycled = unsafe {
+        let parent = item.GetParent().map_err(io::Error::other)?;
+        let transfer: ITransferSource = parent
+            .BindToHandler(None, &BHID_Transfer)
+            .map_err(io::Error::other)?;
+        let bin: IShellItem =
+            SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None)
+                .map_err(io::Error::other)?;
+        transfer
+            .RecycleItem(&item, &bin, TSF_FAIL_EXIST.0 as u32)
+            .map_err(io::Error::other)?
+    };
+    restore_info(&recycled)?;
     match path.symlink_metadata() {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
@@ -391,10 +405,10 @@ pub(super) fn move_item(
     source: &Path,
     destination: &Path,
     progress: &dyn Fn(u64) -> io::Result<()>,
-) -> io::Result<()> {
+) -> io::Result<Option<String>> {
     progress(0)?;
     match rename(source, destination) {
-        Ok(()) => return Ok(()),
+        Ok(()) => return Ok(None),
         Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {}
         Err(error) => return Err(error),
     }
@@ -417,37 +431,13 @@ pub(super) fn move_item(
         let _ = std::fs::remove_dir(&holding);
         return Err(error);
     }
-    clear_readonly_tree(&holding);
-    std::fs::remove_dir_all(&holding).map_err(|error| {
-        io::Error::other(format!(
-            "Item moved, but the original could not be removed from {}: {error}",
+    Ok(std::fs::remove_dir_all(&holding).err().map(|error| {
+        format!(
+            "Published {}. Cleanup at {} failed: {error}",
+            destination.display(),
             holding.display()
-        ))
-    })
-}
-
-fn clear_readonly_tree(root: &Path) {
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(path) = stack.pop() {
-        if let Ok(meta) = std::fs::symlink_metadata(&path) {
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            let mut perms = meta.permissions();
-            if perms.readonly() {
-                #[allow(clippy::permissions_set_readonly_false)]
-                perms.set_readonly(false);
-                let _ = std::fs::set_permissions(&path, perms);
-            }
-            if meta.is_dir()
-                && let Ok(entries) = std::fs::read_dir(&path)
-            {
-                for entry in entries.flatten() {
-                    stack.push(entry.path());
-                }
-            }
-        }
-    }
+        )
+    }))
 }
 
 #[cfg(test)]

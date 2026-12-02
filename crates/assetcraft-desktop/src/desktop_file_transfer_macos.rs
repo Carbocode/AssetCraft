@@ -68,10 +68,10 @@ pub(super) fn move_item(
     source: &Path,
     destination: &Path,
     progress: &dyn Fn(u64) -> io::Result<()>,
-) -> io::Result<()> {
+) -> io::Result<Option<String>> {
     progress(0)?;
     match super::desktop_files::rename_entry(source, destination) {
-        Ok(()) => return Ok(()),
+        Ok(()) => return Ok(None),
         Err(error) if error.raw_os_error() == Some(rustix::io::Errno::XDEV.raw_os_error()) => {}
         Err(error) => return Err(error),
     }
@@ -95,13 +95,9 @@ pub(super) fn move_item(
         let _ = std::fs::remove_dir(&holding);
         return Err(error);
     }
-    NSFileManager::defaultManager()
-        .removeItemAtURL_error(&*url(&holding, true)?)
-        .map_err(|error| {
-            io::Error::other(format!(
-                "Item moved, but the original could not be removed from {}: {}",
-                holding.display(),
-                error.localizedDescription()
-            ))
-        })
+    Ok(Some(format!(
+        "Published {}. Original retained at {} to preserve writes through open handles.",
+        destination.display(),
+        original.display()
+    )))
 }

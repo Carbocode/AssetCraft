@@ -610,7 +610,7 @@ impl Catalog {
     ) -> Result<(Vec<Added>, VerifiedOriginals), Error> {
         enum Candidate {
             Existing(PathBuf),
-            New(Asset, PathBuf, Vec<PathBuf>),
+            New(Asset, PathBuf, Result<Vec<PathBuf>, Error>),
             Rejected { path: PathBuf, error: Error },
         }
 
@@ -640,9 +640,9 @@ impl Catalog {
                     // Run linked dependency discovery outside BEGIN IMMEDIATE so DWG workers
                     // and disk reads never hold the SQLite write lock.
                     let missing = if is_linked {
-                        managed_resources::missing_for_linked(&asset).unwrap_or_default()
+                        managed_resources::missing_for_linked(&asset)
                     } else {
-                        Vec::new()
+                        Ok(Vec::new())
                     };
                     Candidate::New(asset, path.clone(), missing)
                 }
@@ -724,10 +724,7 @@ impl Catalog {
                     .rows_affected();
                         if inserted == 1 {
                             if let (Some(root), Some(copy)) = (&self.managed_root, managed_copy) {
-                                let blobs =
-                                    managed_content::register(&mut transaction, root, &asset, &copy)
-                                        .await?;
-                                created_blobs.extend(blobs);
+                                managed_content::register(&mut transaction, root, &asset, &copy, &mut created_blobs).await?;
                                 managed_content::mark_content_layout(&mut transaction).await?;
                                 if copy.created {
                                     staged_originals.push(copy.path.clone());
@@ -744,8 +741,11 @@ impl Catalog {
                                     asset.format,
                                     copy,
                                 );
-                            } else if !linked_missing.is_empty() {
-                                originals.warn_missing(&original, &linked_missing, false);
+                            } else {
+                                match linked_missing {
+                                    Ok(paths) => originals.warn_missing(&original, &paths, false),
+                                    Err(error) => originals.warn_discovery(&original, &error),
+                                }
                             }
                             Added::Imported(asset)
                         } else {
@@ -1639,25 +1639,34 @@ async fn find_path(
     let Some(stored) = stored_path(path, managed_root) else {
         return Ok(None);
     };
-    sqlx::query(
-        "SELECT id, path, display_name, format, sha256_at_import, imported_at_unix_ms
-         FROM asset WHERE path = ?
-            OR ((substr(CAST(path AS TEXT), 1, 15) = 'content-assets/' OR substr(CAST(path AS TEXT), 1, 14) = 'bundle-assets/')
-                AND lower(hex(sha256_at_import)) = ?)
-         ORDER BY (substr(CAST(path AS TEXT), 1, 14) = 'bundle-assets/'), path LIMIT 1",
-    )
-    .bind(&stored)
-    .bind(managed_root.and_then(|root| {
-        let path = path.strip_prefix(root.join("content/sha256")).ok()?;
-        let name = path.file_name()?.to_str()?;
-        let shard = path.parent()?.to_str()?;
-        (name.len() == 64 && name.get(..2) == Some(shard)).then_some(name)
-    }))
-    .fetch_optional(db)
-    .await?
-    .as_ref()
-    .map(|row| read_asset(row, managed_root))
-    .transpose()
+    if let Some(row) = sqlx::query("SELECT * FROM asset WHERE path = ?")
+        .bind(stored)
+        .fetch_optional(&mut *db)
+        .await?
+    {
+        return read_asset(&row, managed_root).map(Some);
+    }
+    let Some(relative) =
+        managed_root.and_then(|root| path.strip_prefix(root.join("content/sha256")).ok())
+    else {
+        return Ok(None);
+    };
+    let Some(name) = relative.file_name().and_then(|name| name.to_str()) else {
+        return Ok(None);
+    };
+    if name.len() != 64
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || relative.parent() != Some(Path::new(&name[..2]))
+    {
+        return Ok(None);
+    }
+    sqlx::query("SELECT a.* FROM managed_asset_file f JOIN asset a ON a.id = f.asset_id
+        WHERE f.digest = unhex(?) AND f.relative_path = '' AND a.sha256_at_import = f.digest
+        AND (substr(CAST(a.path AS TEXT),1,15) = 'content-assets/' OR substr(CAST(a.path AS TEXT),1,14) = 'bundle-assets/')
+        ORDER BY a.path < CAST('content-assets/' AS BLOB), a.path LIMIT 1")
+        .bind(name).fetch_optional(db).await?.as_ref().map(|row| read_asset(row, managed_root)).transpose()
 }
 
 fn read_id(row: &sqlx::sqlite::SqliteRow) -> Result<Uuid, Error> {

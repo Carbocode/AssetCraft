@@ -547,8 +547,11 @@ impl Previews {
             return;
         };
         const MAX_OBSERVED_ORIGINALS: usize = 4096;
-        if originals.len() >= MAX_OBSERVED_ORIGINALS && !originals.contains_key(path) {
-            originals.clear();
+        if originals.len() >= MAX_OBSERVED_ORIGINALS
+            && originals.len().is_multiple_of(MAX_OBSERVED_ORIGINALS)
+            && !originals.contains_key(path)
+        {
+            originals.retain(|_, original| original.managed.is_some());
         }
         let original = originals.entry(path.to_path_buf()).or_insert(Original {
             stat,
@@ -567,6 +570,16 @@ impl Previews {
                 properties: Vec::new(),
             };
             self.files.invalidate(path);
+        }
+    }
+
+    pub(super) fn retain_managed_rows(&self, rows: &[super::Row]) {
+        let active: std::collections::HashSet<_> =
+            rows.iter().map(|row| row.preview_path.as_path()).collect();
+        if let Ok(mut originals) = self.decoder.originals.lock() {
+            originals.retain(|path, original| {
+                original.managed.is_none() || active.contains(path.as_path())
+            });
         }
     }
 

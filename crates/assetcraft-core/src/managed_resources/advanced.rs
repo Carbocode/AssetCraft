@@ -260,7 +260,12 @@ pub(super) fn css(mut text: &str, resources: &mut BTreeSet<PathBuf>) -> io::Resu
             .get(..7)
             .filter(|word| word.eq_ignore_ascii_case("@import"))
         {
-            let value = rest[import.len()..].trim_start();
+            let mut value = rest[import.len()..].trim_start();
+            while let Some(comment) = value.strip_prefix("/*") {
+                value = comment
+                    .split_once("*/")
+                    .map_or("", |(_, tail)| tail.trim_start());
+            }
             if let Some(quote) = value.chars().next().filter(|ch| matches!(ch, '\'' | '"')) {
                 let (path, tail) = delimited(&value[1..], if quote == '"' { "\"" } else { "'" })?;
                 add_uri(resources, path)?;

@@ -55,6 +55,13 @@ impl VerifiedOriginals {
         }
     }
 
+    pub(super) fn warn_discovery(&mut self, original: &Path, error: &Error) {
+        self.warnings.push(format!(
+            "{}: could not verify dependencies: {error}",
+            original.display()
+        ));
+    }
+
     pub(super) fn warn_missing(&mut self, original: &Path, missing: &[PathBuf], kept: bool) {
         if missing.is_empty() {
             return;
@@ -179,10 +186,14 @@ impl Catalog {
                     .bind(asset.id.as_bytes().as_slice())
                     .execute(&mut *transaction)
                     .await?;
-                let blobs =
-                    crate::managed_content::register(&mut transaction, root, &managed_asset, &copy)
-                        .await?;
-                created_blobs.extend(blobs);
+                crate::managed_content::register(
+                    &mut transaction,
+                    root,
+                    &managed_asset,
+                    &copy,
+                    &mut created_blobs,
+                )
+                .await?;
                 staged_originals.push(copy.path.clone());
                 use_shared_primary(root, &mut managed_asset, &copy);
                 originals.record(
@@ -260,7 +271,20 @@ impl Catalog {
         &mut self,
         destination: &Path,
     ) -> Result<VerifiedOriginals, Error> {
-        let dest_root = package_root(destination)?;
+        let destination_root = package_root(destination)?;
+        for reserved in ["originals", "content"] {
+            match destination_root.join(reserved).symlink_metadata() {
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("Staging destination already contains {reserved}"),
+                    )
+                    .into());
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
         let mut snapshot = self.db.begin_with("BEGIN IMMEDIATE").await?;
         ensure_kind(&mut snapshot, LibraryKind::Linked).await?;
         let bytes = snapshot.serialize(None).await?;
@@ -277,8 +301,6 @@ impl Catalog {
         .await;
         if result.is_err() {
             let _ = fs::remove_file(destination);
-            let _ = fs::remove_dir_all(dest_root.join("content"));
-            let _ = fs::remove_dir_all(dest_root.join("originals"));
         }
         result
     }

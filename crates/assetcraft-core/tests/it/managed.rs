@@ -1466,13 +1466,15 @@ fn nested_svg_css_parent_dir_inside_asset_root_is_resolved() {
     fs::create_dir_all(fixture.0.join("images")).unwrap();
     fs::create_dir_all(fixture.0.join("styles")).unwrap();
     fixture.write("images/bg.png", PNG);
+    fixture.write("images/nested.png", PNG);
     fixture.write(
-        "styles/main.css",
-        b"body { background: url('../images/bg.png'); }\n",
+        "styles/theme.css",
+        b"body { background: url('../images/bg.png'); }",
     );
+    fixture.write("styles/main.css", br#"@import /* theme */ "theme.css";"#);
     fixture.write(
         "graphic.svg",
-        b"<?xml-stylesheet type=\"text/css\" href=\"styles/main.css\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" height=\"1\"/>\n",
+        b"<?xml-stylesheet type=\"text/css\" href=\"styles/main.css\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" height=\"1\"><g xml:base=\"images/\"><image href=\"nested.png\"/></g></svg>\n",
     );
     let source = fixture.0.join("graphic.svg");
     let package = fixture.0.join("Svg.assetcraft");
@@ -1498,6 +1500,12 @@ fn nested_svg_css_parent_dir_inside_asset_root_is_resolved() {
                 .iter()
                 .any(|f| f.relative_path == Path::new("images/bg.png") && f.digest.is_some()),
             "expected images/bg.png to be discovered via ../ from styles/main.css, got: {files:?}"
+        );
+        assert!(
+            files
+                .iter()
+                .any(|file| file.relative_path == Path::new("images/nested.png")
+                    && file.digest.is_some())
         );
         catalog.close().await.unwrap();
     });

@@ -909,7 +909,7 @@ enum Update {
     ManagedResourcesRead(ManagedResources),
     FileInspected(PathBuf, usize, Option<Format>),
     ManagedPreviewReady(Uuid, tempfile::TempDir, PathBuf, bool),
-    DiskEdited(bool, std::io::Result<Directory>),
+    DiskEdited(bool, std::io::Result<Directory>, Option<String>),
     DiskBatchEdited {
         summary: &'static str,
         succeeded: u64,
@@ -1725,7 +1725,7 @@ impl Desktop {
                     self.set_status(Tone::Warn, message, failures);
                 }
             }
-            Ok(Update::DiskEdited(moved, directory)) => {
+            Ok(Update::DiskEdited(moved, directory, warning)) => {
                 if moved {
                     self.files.file_clipboard = None;
                 }
@@ -1745,12 +1745,17 @@ impl Desktop {
                         {
                             self.read_directory(current, Some(self.files.directory_position));
                         }
-                        self.announcement = Some(Word::plain("Folder updated").english.to_owned());
+                        if let Some(detail) = warning {
+                            self.set_status(Tone::Warn, "Folder updated".to_owned(), vec![detail]);
+                        } else {
+                            self.announcement =
+                                Some(Word::plain("Folder updated").english.to_owned());
+                        }
                     }
                     Err(error) => self.set_status(
                         Tone::Warn,
                         "Change saved, but the folder could not be refreshed".to_owned(),
-                        vec![error.to_string()],
+                        warning.into_iter().chain(Some(error.to_string())).collect(),
                     ),
                 }
             }
@@ -1921,8 +1926,10 @@ impl Desktop {
                     self.receive_recents(recents);
                     return;
                 }
-                self.pending_notes
-                    .retain(|(catalog, _), _| catalog != &path);
+                if deleted {
+                    self.pending_notes
+                        .retain(|(catalog, _), _| catalog != &path);
+                }
                 if self.library.as_ref().is_some_and(|open| open.path == path) {
                     self.library = None;
                     self.rows.clear();
@@ -1995,7 +2002,11 @@ impl Desktop {
                         }
                     }
                     Err(error) => {
-                        if let Some(note) = self.pending_notes.get_mut(&key) {
+                        if let Some(note) = self
+                            .pending_notes
+                            .get_mut(&key)
+                            .filter(|note| note.text == text)
+                        {
                             note.retries = note.retries.saturating_add(1);
                             note.due = Instant::now() + Duration::from_secs(2);
                         }
@@ -2165,6 +2176,7 @@ impl Desktop {
     }
 
     fn replace_rows(&mut self, rows: Vec<Row>) {
+        self.previews.retain_managed_rows(&rows);
         for row in &rows {
             self.previews.observe_source(
                 &row.preview_path,
@@ -2332,7 +2344,7 @@ impl Desktop {
     }
 
     fn navigate_to(&mut self, view: AssetView, ctx: &Context) {
-        if !self.idle() {
+        if !self.catalog_idle() {
             return;
         }
         if self.browse.view == view && !self.browsing_files {
@@ -4902,6 +4914,9 @@ impl ShellApp for Desktop {
                 .submit(Some("Folder refresh"), Priority::VISIBLE, move |_| {
                     block_on(operation.run(None))
                 });
+        }
+        if let Some(delay) = self.directory_watch.next_wake() {
+            ctx.request_repaint_after(delay);
         }
         if let Some(message) = self.viewer.receive() {
             self.announcement = Some(message.english.to_owned());
