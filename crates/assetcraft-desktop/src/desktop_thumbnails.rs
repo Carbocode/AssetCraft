@@ -31,12 +31,12 @@ use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const LIMITS: Limits = Limits {
     max_width: 32_768,
     max_height: 32_768,
-    max_pixels: 32_000_000,
-    max_alloc: 128 * 1024 * 1024,
+    max_pixels: 100_000_000,
+    max_alloc: 512 * 1024 * 1024,
 };
 
 #[derive(Default)]
@@ -287,7 +287,7 @@ pub fn decode_preview(
     let image = decode_image(&bytes, codec, cancel)?;
     let options = DecodeOptions {
         limits: Limits {
-            max_alloc: 32 * 1024 * 1024,
+            max_alloc: 128 * 1024 * 1024,
             ..LIMITS
         },
         ..DecodeOptions::default()

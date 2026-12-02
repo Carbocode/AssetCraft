@@ -628,7 +628,7 @@ fn xcf(bytes: &[u8], edge: u32, cancel: &Cancel) -> Result<StillPreview, ThumbEr
     let width = (f64::from(image.width) * scale).round().max(1.0) as u32;
     let height = (f64::from(image.height) * scale).round().max(1.0) as u32;
     let mut canvas = vec![[0.0; 4]; (width * height) as usize];
-    let mut budget = 96 << 20;
+    let mut budget = 256 << 20;
     let hidden_groups: std::collections::HashSet<_> = image
         .layers
         .iter()

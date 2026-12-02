@@ -17,8 +17,8 @@ use std::{
 pub(crate) mod woff;
 
 pub const VIEWER_EDGE: u32 = 2048;
-const PREVIEW_BYTES: usize = 64 << 20;
-const RENDER_BUDGET: u64 = 128 << 20;
+const PREVIEW_BYTES: usize = 512 << 20;
+const RENDER_BUDGET: u64 = 256 << 20;
 
 pub struct StillPreview {
     pub image: Result<Image, ThumbError>,
@@ -186,13 +186,13 @@ pub(crate) fn straight_rgba(
 fn svg(bytes: &[u8], edge: u32, cancel: &Cancel) -> Result<StillPreview, ThumbError> {
     static SYSTEM_FONTS: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
     let limits = tree::Limits {
-        bytes: 16 << 20,
+        bytes: 64 << 20,
         depth: 64,
         tree_depth: 64,
         allow_dtd: false,
-        xml_nodes: 250_000,
-        embedded_bytes: 8 << 20,
-        embedded_raster_pixels: 8_000_000,
+        xml_nodes: 500_000,
+        embedded_bytes: 32 << 20,
+        embedded_raster_pixels: 32_000_000,
         ..Default::default()
     };
     let source = craft::svg::svgz::text(bytes, limits.bytes).map_err(failed)?;
@@ -250,9 +250,9 @@ fn pdf(bytes: Vec<u8>, edge: u32, cancel: &Cancel) -> Result<StillPreview, Thumb
     let options = pdf::OpenOptions {
         max_input_bytes: PREVIEW_BYTES,
         decode_limits: syntax::DecodeLimits::default()
-            .with_max_decoded_stream(32 << 20)
-            .with_max_decoded_image(64 << 20)
-            .with_max_image_pixels(16_000_000),
+            .with_max_decoded_stream(128 << 20)
+            .with_max_decoded_image(256 << 20)
+            .with_max_image_pixels(64_000_000),
     };
     let flag = cancel.clone();
     let cancellation = syntax::Cancellation::new(move || flag.is_cancelled());
@@ -546,10 +546,12 @@ fn psd(bytes: Vec<u8>, limits: Limits, edge: u32) -> Result<StillPreview, ThumbE
         && decoded_bytes.is_some_and(|bytes| bytes <= limits.max_alloc);
     let image = if document.has_real_merged_data() == Some(false) {
         Err(ThumbError::Unsupported)
+    } else if pixels.is_some_and(|px| px <= limits.max_pixels)
+        && let Some(preview) = document.merged_preview(edge).map_err(failed)?
+    {
+        rgba(preview.width, preview.height, preview.rgba)
     } else if !within_limits {
         Err(failed("The merged PSD image exceeds the preview limit"))
-    } else if let Some(preview) = document.merged_preview(edge).map_err(failed)? {
-        rgba(preview.width, preview.height, preview.rgba)
     } else if document.header.depth == 32 {
         let rgba_bytes = u64::from(width) * u64::from(height) * 4;
         let budget = limits.max_alloc.saturating_sub(rgba_bytes);

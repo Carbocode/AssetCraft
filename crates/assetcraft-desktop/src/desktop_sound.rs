@@ -285,8 +285,13 @@ impl AudioReader {
         if !metadata.is_file() {
             return Err(String::from("Original unavailable"));
         }
-        if matches!(format, Format::Mp4 | Format::Mov) {
-            return Ok(Self::Movie(Box::new(MovieAudio::open(file, cancel)?)));
+        if matches!(
+            format,
+            Format::Mp4 | Format::Mov | Format::Mkv | Format::WebM | Format::Avi | Format::Mxf
+        ) {
+            return Ok(Self::Movie(Box::new(MovieAudio::open(
+                file, format, cancel,
+            )?)));
         }
         if metadata.len() > crate::desktop_video::AUDIO_FALLBACK_MAX_BYTES {
             if format != Format::Wav {
@@ -294,7 +299,7 @@ impl AudioReader {
                 return Err(String::from("Audio preview exceeds the file size limit"));
             }
             let source = ReadSeekSource::new(file).map_err(|e| e.to_string())?;
-            let wav = WavRange::open(source, 8, 192_000).map_err(|e| e.to_string())?;
+            let wav = WavRange::open(source, 64, 384_000).map_err(|e| e.to_string())?;
             return Ok(Self::Wav { wav, at: 0 });
         }
         Decoder::open(

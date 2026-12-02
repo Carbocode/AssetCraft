@@ -6,7 +6,7 @@ use craft::image_codecs::Image;
 
 use crate::desktop_documents::{StillPreview, failed, rgba};
 
-const PIXELS: u64 = 12_000_000;
+const PIXELS: u64 = 68_000_000;
 
 pub fn render(bytes: &[u8], format: Format) -> Result<StillPreview, ThumbError> {
     match format {
@@ -177,7 +177,7 @@ fn ktx2(bytes: &[u8]) -> Result<StillPreview, ThumbError> {
             });
             if head.pixel_width == 0
                 || head.pixel_height == 0
-                || total_inflated.is_none_or(|total| total > 96 << 20)
+                || total_inflated.is_none_or(|total| total > 256 << 20)
             {
                 return Err(failed("KTX2 inflation exceeds the preview limit"));
             }

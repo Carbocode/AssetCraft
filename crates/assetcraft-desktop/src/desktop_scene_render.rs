@@ -13,9 +13,9 @@ use craft::mesh;
 use crate::desktop_documents::{failed, rgba};
 use crate::desktop_models::{Poster, load_model};
 
-const FILE_BUDGET: usize = 64 << 20;
-const VERTEX_BUDGET: usize = 500_000;
-const TRIANGLE_BUDGET: usize = 300_000;
+const FILE_BUDGET: usize = 512 << 20;
+const VERTEX_BUDGET: usize = 5_000_000;
+const TRIANGLE_BUDGET: usize = 3_000_000;
 const MAX_SAMPLE_EDGE: u32 = 3072;
 // The normalized model and floor grid both fit in front of this eye position.
 const EYE_DISTANCE: f64 = 2.5;
@@ -517,8 +517,8 @@ impl Environment {
     pub fn open(path: &Path, cancel: &Cancel) -> Result<Self, ThumbError> {
         let bytes = local_bytes(path)?;
         let limits = image_codecs::Limits {
-            max_pixels: 18_000_000,
-            max_alloc: 192 << 20,
+            max_pixels: 68_000_000,
+            max_alloc: 512 << 20,
             ..Default::default()
         };
         let image = image_codecs::decode_with(

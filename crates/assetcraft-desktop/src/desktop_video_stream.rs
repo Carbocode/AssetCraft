@@ -9,9 +9,9 @@ use super::{
 };
 use assetcraft::local_file;
 
-const VIDEO_READ_BYTES: usize = 128 << 20;
+const VIDEO_READ_BYTES: usize = 1 << 30;
 const MAX_PACKETS_PER_UPDATE: usize = 360;
-const MAX_BUFFERED_FRAMES: usize = 16;
+const MAX_BUFFERED_FRAMES: usize = 32;
 const DEFAULT_FRAME_NS: i64 = 33_333_333;
 const PLAYBACK_EDGE: u32 = 1440;
 const STILL_EDGE: u32 = 2160;
@@ -94,7 +94,7 @@ impl Video {
                 let file = matroska::open_with(
                     &src,
                     &matroska::OpenOptions {
-                        index_limit: Some(96 << 20),
+                        index_limit: None,
                         ..Default::default()
                     },
                 )
@@ -107,7 +107,7 @@ impl Video {
             Format::Avi => Container::Avi(avi::open(&src).map_err(failed)?),
             Format::Mxf => Container::Mxf(mxf::open(&src).map_err(failed)?),
             Format::MpegTs => {
-                if src.len() > 48 << 20 {
+                if src.len() > 512 << 20 {
                     return Err(failed(
                         "The transport stream exceeds the playback scan budget",
                     ));
@@ -336,7 +336,7 @@ fn frame_source<'a>(stream: &'a ReadSeekSource<File>, cancel: &'a Cancel) -> Fra
     FrameSource {
         stream,
         bytes_left: std::cell::Cell::new(VIDEO_READ_BYTES),
-        reads_left: std::cell::Cell::new(300_000),
+        reads_left: std::cell::Cell::new(2_000_000),
         cancel,
     }
 }
@@ -362,7 +362,7 @@ impl Container {
         }
     }
 
-    fn audio_offset(&self, bytes: u64) -> Option<i64> {
+    fn audio_offset(&self, _bytes: u64) -> Option<i64> {
         let (codec, offset) = match self {
             Self::Mp4(file) => {
                 let track = &file.tracks[file.track_of_kind(isobmff::TrackKind::Audio)?];
@@ -377,18 +377,35 @@ impl Container {
                     });
                 (track.codec_params().codec, ticks_ns(offset, file.timescale))
             }
-            Self::Mkv(file) if bytes <= AUDIO_FALLBACK_MAX_BYTES => {
+            Self::Mkv(file) => {
                 let track = &file.tracks[file.track_of_kind(matroska::TrackKind::Audio)?];
                 if !track.frames_readable() {
                     return None;
                 }
                 (track.codec_params().codec, 0)
             }
-            _ => return None,
+            Self::Avi(file) => {
+                let index = file
+                    .streams
+                    .iter()
+                    .position(|stream| stream.kind == avi::StreamKind::Audio)?;
+                (file.streams[index].codec_params().codec, 0)
+            }
+            Self::Mxf(file) => {
+                let track = &file.tracks[file.track_of_kind(mxf::TrackKind::Sound)?];
+                (track.codec_params().codec, 0)
+            }
+            Self::Ts(..) => return None,
         };
         matches!(
             codec,
-            CodecId::Aac | CodecId::Opus | CodecId::Alac | CodecId::Mp3 | CodecId::Pcm
+            CodecId::Aac
+                | CodecId::Opus
+                | CodecId::Alac
+                | CodecId::Mp3
+                | CodecId::Pcm
+                | CodecId::Flac
+                | CodecId::Vorbis
         )
         .then_some(offset)
     }

@@ -16,14 +16,14 @@ use craft::video::{
 
 use crate::desktop_documents::StillPreview;
 
-const HEADER_BUDGET: u64 = 24 << 20;
-const READ_BUDGET: usize = 64 << 20;
+const HEADER_BUDGET: u64 = 256 << 20;
+const READ_BUDGET: usize = 256 << 20;
 // The fallback audio decoder can buffer the entire source.
-pub(super) const AUDIO_FALLBACK_MAX_BYTES: u64 = 128 << 20;
-const MAX_SAMPLE_BYTES: u64 = 16 << 20;
-const MAX_PIXELS: u64 = 12_000_000;
-const MAX_EDGE: u32 = 4096;
-const MAX_KEYFRAMES: usize = 4;
+pub(super) const AUDIO_FALLBACK_MAX_BYTES: u64 = 512 << 20;
+const MAX_SAMPLE_BYTES: u64 = 64 << 20;
+const MAX_PIXELS: u64 = 36_000_000;
+const MAX_EDGE: u32 = 8192;
+const MAX_KEYFRAMES: usize = 16;
 
 struct Source<'a> {
     stream: ReadSeekSource<File>,
@@ -177,8 +177,8 @@ fn mp4(src: &Source<'_>, edge: u32) -> Result<StillPreview, ThumbError> {
 pub(super) fn open_movie(file: &File, cancel: &Cancel) -> Result<isobmff::Mp4File, ThumbError> {
     let source = Source {
         stream: ReadSeekSource::new(file.try_clone().map_err(failed)?).map_err(failed)?,
-        bytes_left: Cell::new(128 << 20),
-        reads_left: Cell::new(300_000),
+        bytes_left: Cell::new(512 << 20),
+        reads_left: Cell::new(2_000_000),
         cancel,
     };
     check_movie_headers(&source)?;
@@ -189,9 +189,9 @@ fn check_movie_headers(src: &Source<'_>) -> Result<(), ThumbError> {
     use isobmff::boxes::BoxHeader;
     let mut offset = 0;
     let mut left = HEADER_BUDGET;
-    let mut samples_left = 1_000_000usize;
+    let mut samples_left = 10_000_000usize;
     let mut buffer = [0u8; BoxHeader::MAX_LEN];
-    for _ in 0..50_000 {
+    for _ in 0..250_000 {
         let left_in_file = src.len() - offset;
         if left_in_file < 8 {
             return Ok(());

@@ -16,10 +16,10 @@ use craft::svg::tree::draw::tiny_skia;
 use crate::desktop_documents::StillPreview;
 
 const MAX_EDGE: u32 = 768;
-const MAX_VERTICES: usize = 500_000;
-const MAX_TRIANGLES: usize = 300_000;
-const MAX_DRAW_WORK: usize = 48_000_000;
-const MAX_DEPENDENCY_BYTES: usize = 32 << 20;
+const MAX_VERTICES: usize = 5_000_000;
+const MAX_TRIANGLES: usize = 3_000_000;
+const MAX_DRAW_WORK: usize = 128_000_000;
+const MAX_DEPENDENCY_BYTES: usize = 256 << 20;
 
 pub fn render(
     path: &Path,
@@ -242,7 +242,8 @@ fn usd_scene(
     cancel: &Cancel,
 ) -> Result<(Scene, Option<String>, Option<f64>), ThumbError> {
     use craft::usd::scene::{Budget, PrimSpec, Val, read_layer_with_budget};
-    let layer = read_layer_with_budget(bytes, &mut Budget::with_limit(64 << 20)).map_err(failed)?;
+    let layer =
+        read_layer_with_budget(bytes, &mut Budget::with_limit(256 << 20)).map_err(failed)?;
     let numbers = |prim: &PrimSpec, name: &str| -> Option<Vec<f64>> {
         match prim.props.get(name)?.value.as_ref()? {
             Val::Num(values) => Some(values.clone()),
