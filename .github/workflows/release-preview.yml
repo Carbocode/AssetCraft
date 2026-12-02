@@ -1,4 +1,4 @@
-name: Release preview
+name: Release
 
 on:
   push:
@@ -6,6 +6,8 @@ on:
   pull_request:
     paths:
       - ".github/workflows/release-preview.yml"
+      - ".github/scripts/render-branding.sh"
+      - "assets/icon.png"
   workflow_dispatch:
 
 permissions:
@@ -62,7 +64,7 @@ jobs:
           tar -czf "packages/assetcraft-$platform.tar.gz" -C staging .
         fi
 
-  publish-prerelease:
+  publish-release:
     if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: preview-build
     runs-on: ubuntu-24.04
@@ -77,7 +79,11 @@ jobs:
           pattern: assetcraft-preview-*
           path: release-assets
           merge-multiple: true
-      - name: Publish the verified tag and archives
+      - name: Install branding tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends imagemagick fontconfig fonts-open-sans
+      - name: Publish the verified tag, archives and branding
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -89,9 +95,12 @@ jobs:
             echo "Tag $TAG must match the AssetCraft version v$version" >&2
             exit 1
           fi
+          bash .github/scripts/render-branding.sh "$TAG" release-assets
           cd release-assets
-          archives=(assetcraft-linux-x86_64.tar.gz assetcraft-macos-aarch64.tar.gz assetcraft-windows-x86_64.zip)
-          sha256sum "${archives[@]}" > SHA256SUMS
-          gh release create "$TAG" --verify-tag --prerelease --title "AssetCraft $TAG" \
-            --notes 'Unsigned preview builds for Linux x64, macOS Apple Silicon, and Windows x64. Each archive includes the desktop app, CLI, and license notices. Extract the archive before running a binary. The assets are accompanied by SHA-256 checksums.' \
-            "${archives[@]}" SHA256SUMS
+          assets=(assetcraft-linux-x86_64.tar.gz assetcraft-macos-aarch64.tar.gz assetcraft-windows-x86_64.zip
+                  assetcraft-icon.png assetcraft-social-preview.png)
+          sha256sum "${assets[@]}" > SHA256SUMS
+          gh release create "$TAG" --verify-tag --latest --title "AssetCraft $TAG" \
+            --generate-notes \
+            --notes 'Unsigned builds for Linux x64, macOS Apple Silicon, and Windows x64. Each archive contains the desktop app, CLI, and license notices. Extract the archive before running a binary. SHA256SUMS covers the archives and branding images.' \
+            "${assets[@]}" SHA256SUMS
