@@ -503,6 +503,41 @@ fn managed_library_can_retry_an_import_after_a_directory_collision() {
     });
 }
 
+fn rename_verified_fixture(
+    source: &std::path::Path,
+    trash: &std::path::Path,
+) -> std::io::Result<()> {
+    let result = fs::rename(source, trash.join(source.file_name().unwrap()));
+    #[cfg(windows)]
+    assert_eq!(result.as_ref().unwrap_err().raw_os_error(), Some(32)); // ERROR_SHARING_VIOLATION
+    result
+}
+
+// A pathname-only backend can rename the open file on Unix. On Windows the
+// verification handle intentionally denies delete sharing until the callback returns.
+fn assert_verified_cleanup(
+    source: &std::path::Path,
+    trash: &std::path::Path,
+    warnings: &[String],
+    other_warnings: usize,
+) {
+    let destination = trash.join(source.file_name().unwrap());
+    if cfg!(windows) {
+        assert_eq!(warnings.len(), other_warnings + 1, "{warnings:?}");
+        assert!(
+            warnings
+                .iter()
+                .any(|message| message.contains(&source.display().to_string()))
+        );
+        assert_eq!(fs::read(source).unwrap(), PNG);
+        assert!(!destination.exists());
+    } else {
+        assert_eq!(warnings.len(), other_warnings, "{warnings:?}");
+        assert!(!source.exists());
+        assert_eq!(fs::read(destination).unwrap(), PNG);
+    }
+}
+
 #[test]
 fn conversion_trashes_only_originals_with_verified_managed_copies() {
     for staged in [false, true] {
@@ -558,11 +593,9 @@ fn conversion_trashes_only_originals_with_verified_managed_copies() {
             fs::write(&copy.path, JPEG).unwrap();
             fs::write(&edited, JPEG).unwrap();
             let warnings = originals.trash_verified(&published, |original, _verified| {
-                fs::rename(original, trash.join(original.file_name().unwrap()))
+                rename_verified_fixture(original, &trash)
             });
-            assert_eq!(warnings.len(), 2);
-            assert!(!matching.exists());
-            assert_eq!(fs::read(trash.join("matching.png")).unwrap(), PNG);
+            assert_verified_cleanup(&matching, &trash, &warnings, 2);
             assert_eq!(fs::read(&edited).unwrap(), JPEG);
             assert_eq!(fs::read(&damaged).unwrap(), damaged_bytes);
         });
@@ -622,12 +655,14 @@ fn managed_import_trashes_only_newly_imported_and_still_verified_originals() {
         assert!(unchanged.exists());
         fs::write(&edited, JPEG).unwrap();
         let warnings = originals.trash_verified(&path, |source, _verified| {
-            fs::rename(source, trash.join(source.file_name().unwrap()))
+            rename_verified_fixture(source, &trash)
         });
-        assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("edited.png"));
-        assert!(!unchanged.exists());
-        assert_eq!(fs::read(trash.join("new.png")).unwrap(), PNG);
+        assert_verified_cleanup(&unchanged, &trash, &warnings, 1);
+        assert!(
+            warnings
+                .iter()
+                .any(|message| message.contains("edited.png"))
+        );
         assert_eq!(fs::read(edited).unwrap(), JPEG);
         assert_eq!(fs::read(kept).unwrap(), PNG);
         assert_eq!(fs::read(&kept_copy.path).unwrap(), PNG);
