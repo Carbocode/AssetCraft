@@ -1,31 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-app_dir=$(realpath "${1:?Supply the extracted Linux package directory}")
-tag=${2:?Supply the release tag}
-output=$(realpath -m "${3:?Supply the output directory}")
-project=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
-tools="$project/.github/scripts/gallery"
-scratch=$(mktemp -d)
-cleanup() {
-    local status=$?
-    if (( status != 0 )) && [[ -f "$scratch/captures/desktop.log" ]]; then
-        tail -n 40 "$scratch/captures/desktop.log" >&2
-    fi
-    rm -rf -- "$scratch"
-}
-trap cleanup EXIT
-
-export XDG_CONFIG_HOME="$scratch/config" XDG_DATA_HOME="$scratch/data"
-export XDG_CACHE_HOME="$scratch/cache" XDG_RUNTIME_DIR="$scratch/runtime"
-mkdir -m 700 "$XDG_RUNTIME_DIR"
-export LC_ALL=C.UTF-8 PYTHONDONTWRITEBYTECODE=1
-unset WAYLAND_DISPLAY
-
-/usr/bin/python3 "$tools/demo.py" "$scratch/demo"
-"$app_dir/assetcraft-cli" create "$scratch/library.sqlite" "Orbital collection"
-"$app_dir/assetcraft-cli" add "$scratch/library.sqlite" "$scratch/demo/"*
-
 capture_session() {
     local launcher=/usr/libexec/at-spi-bus-launcher
     if [[ ! -x "$launcher" ]]; then
@@ -57,9 +32,40 @@ capture_session() {
     shift
     /usr/bin/python3 "$@"
 }
-export -f capture_session
+
+if [[ ${1:-} == --capture ]]; then
+    shift
+    capture_session "$@"
+    exit
+fi
+
+app_dir=$(realpath "${1:?Supply the extracted Linux package directory}")
+tag=${2:?Supply the release tag}
+output=$(realpath -m "${3:?Supply the output directory}")
+project=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
+tools="$project/.github/scripts/gallery"
+scratch=$(mktemp -d)
+cleanup() {
+    local status=$?
+    if (( status != 0 )) && [[ -f "$scratch/captures/desktop.log" ]]; then
+        tail -n 40 "$scratch/captures/desktop.log" >&2
+    fi
+    rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+
+export XDG_CONFIG_HOME="$scratch/config" XDG_DATA_HOME="$scratch/data"
+export XDG_CACHE_HOME="$scratch/cache" XDG_RUNTIME_DIR="$scratch/runtime"
+mkdir -m 700 "$XDG_RUNTIME_DIR"
+export LC_ALL=C.UTF-8 PYTHONDONTWRITEBYTECODE=1
+unset WAYLAND_DISPLAY
+
+/usr/bin/python3 "$tools/demo.py" "$scratch/demo"
+"$app_dir/assetcraft-cli" create "$scratch/library.sqlite" "Orbital collection"
+"$app_dir/assetcraft-cli" add "$scratch/library.sqlite" "$scratch/demo/"*
+
 xvfb-run -a -s '-screen 0 1440x960x24 -nolisten tcp' dbus-run-session -- \
-    bash -euo pipefail -c 'capture_session "$@"' _ \
+    bash "$tools/session.sh" --capture \
     "$tools/appearance.py" "$tools/capture.py" "$app_dir/assetcraft-desktop" "$scratch/demo" "$scratch/library.sqlite" "$scratch/captures"
 
 /usr/bin/python3 "$tools/compose.py" "$tag" "$project/assets/icon.png" "$scratch/captures" "$output"
