@@ -169,6 +169,36 @@ fn an_invalid_catalog_directory_leaves_no_destination_file() {
 }
 
 #[test]
+fn jpeg_with_large_leading_metadata_imports_with_its_full_digest() {
+    use sha2::{Digest, Sha256};
+    let fixture = Fixture::new();
+    let mut bytes = JPEG[..2].to_vec();
+    for _ in 0..17 {
+        bytes.extend_from_slice(&[0xff, 0xfe, 0xff, 0xff]);
+        bytes.resize(bytes.len() + 65533, b' ');
+    }
+    bytes.extend_from_slice(&JPEG[2..]);
+    fixture.write("metadata.jpg", &bytes);
+    block_on(async {
+        let mut catalog = Catalog::create(&fixture.0.join(CATALOG), "Metadata")
+            .await
+            .unwrap();
+        let outcomes = catalog
+            .add(&[fixture.0.join("metadata.jpg")])
+            .await
+            .unwrap();
+        let [assetcraft::Added::Imported(asset)] = outcomes.as_slice() else {
+            panic!("{outcomes:?}");
+        };
+        assert_eq!(asset.format, assetcraft::Format::Jpeg);
+        assert_eq!(
+            asset.sha256_at_import,
+            <[u8; 32]>::from(Sha256::digest(&bytes))
+        );
+    });
+}
+
+#[test]
 fn truncated_unknown_file_is_rejected_instead_of_misclassified_as_jpeg() {
     let fixture = Fixture::new();
     // 2 bytes starting with RIFF prefix (incomplete header that asks for more bytes).

@@ -231,5 +231,5 @@ fn desktop_directory_watch_reports_external_changes() {
     fs::write(fixture.path().join("created elsewhere"), b"new").unwrap();
     updates.recv_timeout(Duration::from_secs(10)).unwrap();
     assert!(watch.take_changed());
-    assert!(watch.next_wake().is_none());
+    assert!(watch.next_wake(false).is_none());
 }

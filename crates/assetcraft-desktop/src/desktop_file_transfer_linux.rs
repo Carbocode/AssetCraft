@@ -82,30 +82,33 @@ pub(super) fn move_item(
             source_name,
             RenameFlags::NOREPLACE,
         ) {
-            let recovery = source_parent
-                .join(held_path.file_name().expect("temporary folder has a name"))
-                .join(source_name);
             return Err(io::Error::other(format!(
-                "{error}. Could not return the original: {rollback}. Original kept at {}",
-                recovery.display()
+                "{error}. Could not return the original: {rollback}. {}",
+                recovery_location(&held, source_name)
             )));
         }
         let _ = fs::remove_dir(&held_path);
         return Err(error);
     }
 
-    let recovery = source_parent
-        .join(held_path.file_name().expect("holding directory name"))
-        .join(source_name);
     let mut warning = format!(
-        "Published {}. Original retained at {} to preserve writes through open handles.",
+        "Published {}. {}",
         destination.display(),
-        recovery.display()
+        recovery_location(&held, source_name)
     );
     if let Some(detail) = result? {
         warning.push_str(&format!(" {detail}"));
     }
     Ok(Some(warning))
+}
+
+fn recovery_location(held: &impl AsFd, name: &OsStr) -> String {
+    match fs::read_link(fd_path(held)) {
+        Ok(parent) => format!("Original retained at {}", parent.join(name).display()),
+        Err(error) => {
+            format!("Original retained, but its current path could not be resolved: {error}")
+        }
+    }
 }
 
 fn parent_and_name(path: &Path) -> io::Result<(&Path, &OsStr)> {

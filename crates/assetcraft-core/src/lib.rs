@@ -1505,6 +1505,46 @@ fn resolve_file(path: &Path) -> Result<PathBuf, Error> {
     Ok(path)
 }
 
+// Keep large APP/COM payloads out of the detection buffer. Seeking over their
+// declared lengths leaves memory bounded even for files with split ICC profiles.
+fn jpeg_after_metadata(file: &mut fs::File, length: u64) -> Result<Format, Error> {
+    let mut reader = io::BufReader::new(file);
+    reader.seek(SeekFrom::Start(2))?;
+    let mut pos = 2;
+    while pos + 2 <= length {
+        let mut marker = [0; 2];
+        reader.read_exact(&mut marker)?;
+        if marker[0] != 0xff {
+            return Err(Error::UnsupportedImage);
+        }
+        pos += 2;
+        match marker[1] {
+            0xf7 => return Ok(Format::JpegLs),
+            0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => return Ok(Format::Jpeg),
+            0xff => {
+                reader.seek_relative(-1)?;
+                pos -= 1;
+            }
+            0x01 | 0xd0..=0xd7 => {}
+            0x00 | 0xd8..=0xda => return Err(Error::UnsupportedImage),
+            _ => {
+                let mut bytes = [0; 2];
+                if pos + 2 > length {
+                    return Err(Error::UnsupportedImage);
+                }
+                reader.read_exact(&mut bytes)?;
+                let segment = u16::from_be_bytes(bytes);
+                if segment < 2 || u64::from(segment) > length - pos {
+                    return Err(Error::UnsupportedImage);
+                }
+                reader.seek_relative(i64::from(segment) - 2)?;
+                pos += u64::from(segment);
+            }
+        }
+    }
+    Err(Error::UnsupportedImage)
+}
+
 fn inspect_file(path: PathBuf) -> Result<Asset, Error> {
     let mut file = local_file::open_read(&path)?;
     let before = file.metadata()?;
@@ -1549,6 +1589,14 @@ fn inspect_file(path: PathBuf) -> Result<Asset, Error> {
                     if head.len() < next {
                         return Err(Error::FileChanged);
                     }
+                }
+                Detection::NeedBytes(next)
+                    if next > 1024 * 1024 && head.starts_with(&[0xff, 0xd8]) =>
+                {
+                    let source = original.get_mut();
+                    let format = jpeg_after_metadata(source, before.len())?;
+                    source.seek(SeekFrom::Start(head.len() as u64))?;
+                    break format;
                 }
                 Detection::NeedBytes(_) => return Err(Error::UnsupportedImage),
                 Detection::Format(codec) => {

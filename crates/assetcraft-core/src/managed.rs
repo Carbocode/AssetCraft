@@ -301,6 +301,9 @@ impl Catalog {
         .await;
         if result.is_err() {
             let _ = fs::remove_file(destination);
+            for directory in ["content/sha256", "content", "originals"] {
+                let _ = fs::remove_dir(destination_root.join(directory));
+            }
         }
         result
     }

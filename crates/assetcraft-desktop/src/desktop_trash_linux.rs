@@ -318,6 +318,7 @@ fn load_item_at(
 
 pub(crate) fn restore(item: &RestoreItem) -> io::Result<Option<io::Error>> {
     let directories = item.root.open()?;
+    lock_trash(&directories.files)?;
     let parent = item.destination.parent().ok_or_else(invalid_metadata)?;
     let name = item.destination.file_name().ok_or_else(invalid_metadata)?;
     // Reject an obsolete selection before creating any missing directories.
@@ -494,6 +495,7 @@ pub(crate) fn trash(path: &std::path::Path) -> io::Result<()> {
         if fstat(&directories.files)?.st_dev != source_stat.st_dev {
             continue;
         }
+        lock_trash(&directories.files)?;
         let stored_path = if root.home {
             absolute.as_path()
         } else {
@@ -582,97 +584,84 @@ pub(super) fn empty() -> io::Result<()> {
     for root in roots {
         let result = (|| -> io::Result<()> {
             let (directory, files) = root.open_files()?;
-            let info = root.open_info(&directory).map_err(|error| {
-                io::Error::other(format!("Could not open Trash metadata: {error}"))
-            })?;
-            let directories = TrashDirectories { files, info };
-            let stat = fstat(&directories.files)?;
+            let info = match root.open_info(&directory) {
+                Ok(info) => Some(info),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            };
+            let stat = fstat(&files)?;
             if !seen.insert((i128::from(stat.st_dev), stat.st_ino)) {
                 return Ok(());
             }
-            rustix::fs::flock(
-                &directories.files,
-                rustix::fs::FlockOperation::NonBlockingLockExclusive,
-            )?;
+            lock_trash(&files)?;
             // Claim each item by rename. A concurrent restore either wins this rename
             // or sees the item as missing; deletion never follows the restored path.
-            let mut entries = Vec::new();
-            for entry in Dir::read_from(&directories.files)? {
-                match entry {
-                    Ok(entry) => entries.push(entry),
-                    Err(e) => failures.push(format!(
-                        "Could not enumerate {}: {e}",
-                        root.directory.display()
-                    )),
+            let entries = trash_names(&files, &root.directory, &mut failures)?;
+            let claims_name = ".assetcraft-empty-claims";
+            let claims = match openat(&directory, claims_name, DIRECTORY_FLAGS, Mode::empty()) {
+                Ok(fd) => fd,
+                Err(Errno::NOENT) if entries.is_empty() => return Ok(()),
+                Err(Errno::NOENT) => {
+                    rustix::fs::mkdirat(&directory, claims_name, Mode::RWXU)?;
+                    openat(&directory, claims_name, DIRECTORY_FLAGS, Mode::empty())?
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if fstat(&claims)?.st_uid != root.uid {
+                return Err(io::Error::other(
+                    "Trash cleanup directory has a different owner",
+                ));
+            }
+            for claim in trash_names(&claims, &root.directory, &mut failures)? {
+                if let Err(error) = finish_empty_claim(&claims, &claim, info.as_ref()) {
+                    failures.push(format!("{}: {error}", root.directory.display()));
                 }
             }
-            for entry in entries {
-                let name = entry.file_name();
-                if matches!(name.to_bytes(), b"." | b"..") {
-                    continue;
-                }
-                if name.to_bytes().starts_with(b".assetcraft-empty-")
-                    && matches!(
-                        statat(
-                            &directories.info,
-                            info_name(OsStr::from_bytes(name.to_bytes())),
-                            AtFlags::SYMLINK_NOFOLLOW
-                        ),
-                        Err(Errno::NOENT)
-                    )
-                {
-                    if let Err(error) = finish_empty_claim(&directories, name) {
-                        failures.push(format!(
-                            "Could not clean up {}: {error}",
-                            root.directory
-                                .join("files")
-                                .join(OsStr::from_bytes(name.to_bytes()))
-                                .display()
-                        ));
-                    }
-                    continue;
-                }
+            for name in entries {
                 let entry_result = (|| -> io::Result<()> {
-                    let folder =
-                        Path::new("/proc/self/fd").join(directories.files.as_raw_fd().to_string());
+                    let folder = Path::new("/proc/self/fd").join(claims.as_raw_fd().to_string());
                     let stage = tempfile::Builder::new()
-                        .prefix(".assetcraft-empty-")
-                        .tempdir_in(&folder)?;
+                        .prefix("claim-")
+                        .tempdir_in(folder)?;
                     let stage_fd = open(stage.path(), DIRECTORY_FLAGS, Mode::empty())?;
-                    // Pin the original info inode and its name before the payload leaves files/.
                     rustix::fs::mkdirat(&stage_fd, "metadata", Mode::RWXU)?;
-                    let marker = openat(&stage_fd, "metadata", DIRECTORY_FLAGS, Mode::empty())?;
-                    let info = info_name(OsStr::from_bytes(name.to_bytes()));
-                    match rustix::fs::linkat(
-                        &directories.info,
-                        &info,
-                        &marker,
-                        &info,
-                        AtFlags::empty(),
-                    ) {
-                        Ok(()) | Err(Errno::NOENT) => {}
-                        Err(e) => return Err(e.into()),
-                    }
-                    match renameat_with(
-                        &directories.files,
-                        name,
-                        &stage_fd,
-                        "entry",
-                        RenameFlags::NOREPLACE,
-                    ) {
-                        Ok(()) => {}
-                        Err(Errno::NOENT) => return Ok(()),
-                        Err(error) => return Err(error.into()),
-                    }
+                    let metadata = openat(&stage_fd, "metadata", DIRECTORY_FLAGS, Mode::empty())?;
+                    // From now on an interrupted claim must survive for the next cleanup.
                     let stage_path = stage.keep();
-                    let name = stage_path.file_name().expect("temporary folder name");
-                    let name = std::ffi::CString::new(name.as_bytes())?;
-                    finish_empty_claim(&directories, &name)?;
-                    Ok(())
+                    let claim = std::ffi::CString::new(
+                        stage_path
+                            .file_name()
+                            .expect("temporary folder name")
+                            .as_bytes(),
+                    )?;
+                    if let Some(info) = &info {
+                        let sidecar = info_name(OsStr::from_bytes(name.to_bytes()));
+                        match renameat_with(
+                            info,
+                            &sidecar,
+                            &metadata,
+                            &sidecar,
+                            RenameFlags::NOREPLACE,
+                        ) {
+                            Ok(()) | Err(Errno::NOENT) => {}
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                    let moved =
+                        renameat_with(&files, &name, &stage_fd, "entry", RenameFlags::NOREPLACE);
+                    finish_empty_claim(&claims, &claim, info.as_ref())?;
+                    match moved {
+                        Ok(()) | Err(Errno::NOENT) => Ok(()),
+                        Err(error) => Err(error.into()),
+                    }
                 })();
                 if let Err(error) = entry_result {
                     failures.push(format!("{}: {error}", root.directory.display()));
                 }
+            }
+            match unlinkat(&directory, claims_name, AtFlags::REMOVEDIR) {
+                Ok(()) | Err(Errno::NOTEMPTY) => {}
+                Err(error) => return Err(error.into()),
             }
             Ok(())
         })();
@@ -689,36 +678,77 @@ pub(super) fn empty() -> io::Result<()> {
     }
 }
 
-// A retry uses the same inode and metadata name, even after the payload has
-// disappeared from the public Trash listing. Never unlink a reused public name.
-fn finish_empty_claim(dirs: &TrashDirectories, name: &std::ffi::CStr) -> io::Result<()> {
-    use rustix::io::Errno;
-    let stage = openat(&dirs.files, name, DIRECTORY_FLAGS, Mode::empty())?;
-    if let Ok(marker) = openat(&stage, "metadata", DIRECTORY_FLAGS, Mode::empty())
-        && statat(&stage, "entry", AtFlags::SYMLINK_NOFOLLOW).is_ok()
-    {
-        for entry in Dir::read_from(&marker)? {
-            let entry = entry?;
-            let info = entry.file_name();
-            if !info.to_bytes().ends_with(b".trashinfo") {
-                continue;
+fn lock_trash(files: &OwnedFd) -> io::Result<()> {
+    rustix::fs::flock(files, rustix::fs::FlockOperation::LockExclusive).map_err(Into::into)
+}
+
+fn trash_names(
+    directory: &OwnedFd,
+    path: &std::path::Path,
+    failures: &mut Vec<String>,
+) -> io::Result<Vec<std::ffi::CString>> {
+    let mut names = Vec::new();
+    for entry in Dir::read_from(directory)? {
+        match entry {
+            Ok(entry) if !matches!(entry.file_name().to_bytes(), b"." | b"..") => {
+                names.push(entry.file_name().to_owned())
             }
-            let pin = statat(&marker, info, AtFlags::SYMLINK_NOFOLLOW)?;
-            let matches = |s: Stat| (s.st_dev, s.st_ino) == (pin.st_dev, pin.st_ino);
-            if statat(&dirs.info, info, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(matches) {
-                match renameat_with(&dirs.info, info, &stage, "detached", RenameFlags::NOREPLACE) {
-                    Ok(()) | Err(Errno::NOENT | Errno::EXIST) => {}
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            if let Ok(detached) = statat(&stage, "detached", AtFlags::SYMLINK_NOFOLLOW)
-                && !matches(detached)
-            {
-                renameat_with(&stage, "detached", &dirs.info, info, RenameFlags::NOREPLACE)?;
-            }
+            Ok(_) => {}
+            Err(error) => failures.push(format!("{}: {error}", path.display())),
         }
     }
-    delete_claimed(&dirs.files, name, 0)
+    Ok(names)
+}
+
+fn finish_empty_claim(
+    claims: &OwnedFd,
+    claim: &std::ffi::CStr,
+    info: Option<&OwnedFd>,
+) -> io::Result<()> {
+    use rustix::io::Errno;
+    if !claim.to_bytes().starts_with(b"claim-") {
+        return Err(io::Error::other(
+            "Unrecognized Trash cleanup directory entry",
+        ));
+    }
+    let stage = openat(claims, claim, DIRECTORY_FLAGS, Mode::empty())?;
+    let metadata = match openat(&stage, "metadata", DIRECTORY_FLAGS, Mode::empty()) {
+        Ok(fd) => Some(fd),
+        Err(Errno::NOENT) => None,
+        Err(error) => return Err(error.into()),
+    };
+    let published = match statat(&stage, "entry", AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => true,
+        Err(Errno::NOENT) => false,
+        Err(error) => return Err(error.into()),
+    };
+    if let Some(metadata) = metadata {
+        for entry in Dir::read_from(&metadata)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            if !name.to_bytes().ends_with(b".trashinfo") {
+                return Err(io::Error::other("Unrecognized Trash cleanup metadata"));
+            }
+            if published {
+                unlinkat(&metadata, name, AtFlags::empty())?;
+            } else {
+                // A crash before claiming the payload leaves its sidecar here. Never replace a newer reservation.
+                let info = info.ok_or_else(|| {
+                    io::Error::other("Cannot return metadata to a missing Trash info directory")
+                })?;
+                renameat_with(&metadata, name, info, name, RenameFlags::NOREPLACE)?;
+            }
+        }
+        unlinkat(&stage, "metadata", AtFlags::REMOVEDIR)?;
+    }
+    if published {
+        delete_claimed(&stage, c"entry", 0)?;
+    }
+    unlinkat(claims, claim, AtFlags::REMOVEDIR)?;
+    Ok(())
 }
 
 fn delete_claimed(parent: &OwnedFd, name: &std::ffi::CStr, depth: usize) -> io::Result<()> {

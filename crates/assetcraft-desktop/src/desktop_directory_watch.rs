@@ -57,13 +57,17 @@ impl DirectoryWatch {
         }
     }
 
-    pub(super) fn next_wake(&self) -> Option<Duration> {
+    pub(super) fn next_wake(&self, can_refresh: bool) -> Option<Duration> {
         let now = Instant::now();
         self.retry
             .or_else(|| {
-                self.last_taken
-                    .filter(|last| self.dirty.load(Ordering::Acquire) && *last + DEBOUNCE > now)
-                    .map(|last| last + DEBOUNCE)
+                (can_refresh && self.dirty.load(Ordering::Acquire)).then(|| {
+                    if self.forced.load(Ordering::Acquire) {
+                        now
+                    } else {
+                        self.last_taken.map_or(now, |last| last + DEBOUNCE)
+                    }
+                })
             })
             .map(|at| at.saturating_duration_since(now))
     }

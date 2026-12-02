@@ -244,6 +244,19 @@ fn exercise_isolated_gio_trash() {
     assert!(!root.join("info/stored.trashinfo").exists());
     assert!(desktop_trash::read().unwrap().entries.is_empty());
 
+    fs::remove_dir(root.join("info")).unwrap();
+    let orphan = root.join("files/.assetcraft-empty-project");
+    fs::write(&orphan, b"orphan").unwrap();
+    assert!(
+        desktop_trash::read()
+            .unwrap()
+            .entries
+            .iter()
+            .any(|entry| entry.name == ".assetcraft-empty-project" && entry.restore.is_none())
+    );
+    desktop_trash::empty().unwrap();
+    assert!(!orphan.exists());
+
     let target = home.join("link-target");
     let link = home.join("restore-link");
     fs::write(&target, b"target").unwrap();

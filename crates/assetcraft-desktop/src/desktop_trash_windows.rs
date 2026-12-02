@@ -431,13 +431,11 @@ pub(super) fn move_item(
         let _ = std::fs::remove_dir(&holding);
         return Err(error);
     }
-    Ok(std::fs::remove_dir_all(&holding).err().map(|error| {
-        format!(
-            "Published {}. Cleanup at {} failed: {error}",
-            destination.display(),
-            holding.display()
-        )
-    }))
+    Ok(Some(format!(
+        "Published {}. Original retained at {} to preserve writes through open handles.",
+        destination.display(),
+        original.display()
+    )))
 }
 
 #[cfg(test)]

@@ -393,7 +393,10 @@ impl Container {
                 if !track.frames_readable() {
                     return None;
                 }
-                (track.codec_params().codec, 0)
+                (
+                    track.codec_params().codec,
+                    track.ticks_to_ns(track.samples.first()?.pts),
+                )
             }
             Self::Avi(file) => {
                 let index = file

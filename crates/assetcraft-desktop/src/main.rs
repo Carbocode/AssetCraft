@@ -2176,7 +2176,7 @@ impl Desktop {
     }
 
     fn replace_rows(&mut self, rows: Vec<Row>) {
-        self.previews.retain_managed_rows(&rows);
+        self.previews.retain_catalog_rows(&rows);
         for row in &rows {
             self.previews.observe_source(
                 &row.preview_path,
@@ -4915,7 +4915,10 @@ impl ShellApp for Desktop {
                     block_on(operation.run(None))
                 });
         }
-        if let Some(delay) = self.directory_watch.next_wake() {
+        if let Some(delay) = self
+            .directory_watch
+            .next_wake(self.idle() && !self.refreshing_directory)
+        {
             ctx.request_repaint_after(delay);
         }
         if let Some(message) = self.viewer.receive() {

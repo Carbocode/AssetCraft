@@ -104,6 +104,7 @@ impl ManagedPreview {
 }
 
 struct Original {
+    catalog_row: bool,
     stat: Option<FileStat>,
     format: Option<Format>,
     managed: Option<ManagedPreview>,
@@ -533,7 +534,7 @@ impl Previews {
     }
 
     pub fn observe(&self, path: &Path, stat: Option<FileStat>, format: Option<Format>) {
-        self.observe_source(path, stat, format, None);
+        self.observe_inner(path, stat, format, None, false);
     }
 
     pub(super) fn observe_source(
@@ -543,6 +544,17 @@ impl Previews {
         format: Option<Format>,
         managed: Option<ManagedPreview>,
     ) {
+        self.observe_inner(path, stat, format, managed, true);
+    }
+
+    fn observe_inner(
+        &self,
+        path: &Path,
+        stat: Option<FileStat>,
+        format: Option<Format>,
+        managed: Option<ManagedPreview>,
+        catalog_row: bool,
+    ) {
         let Ok(mut originals) = self.decoder.originals.lock() else {
             return;
         };
@@ -551,18 +563,21 @@ impl Previews {
             && originals.len().is_multiple_of(MAX_OBSERVED_ORIGINALS)
             && !originals.contains_key(path)
         {
-            originals.retain(|_, original| original.managed.is_some());
+            originals.retain(|_, original| original.catalog_row);
         }
         let original = originals.entry(path.to_path_buf()).or_insert(Original {
+            catalog_row,
             stat,
             format,
             managed: managed.clone(),
             dimensions: None,
             properties: Vec::new(),
         });
+        original.catalog_row |= catalog_row;
         let format = format.or(original.format);
         if original.stat != stat || original.format != format || original.managed != managed {
             *original = Original {
+                catalog_row: original.catalog_row,
                 stat,
                 format,
                 managed,
@@ -573,13 +588,12 @@ impl Previews {
         }
     }
 
-    pub(super) fn retain_managed_rows(&self, rows: &[super::Row]) {
+    pub(super) fn retain_catalog_rows(&self, rows: &[super::Row]) {
         let active: std::collections::HashSet<_> =
             rows.iter().map(|row| row.preview_path.as_path()).collect();
         if let Ok(mut originals) = self.decoder.originals.lock() {
-            originals.retain(|path, original| {
-                original.managed.is_none() || active.contains(path.as_path())
-            });
+            originals
+                .retain(|path, original| !original.catalog_row || active.contains(path.as_path()));
         }
     }
 
@@ -893,6 +907,7 @@ fn compound_thumbnail_reads_materialized_dependencies_without_an_originals_folde
     decoder.originals.lock().unwrap().insert(
         preview_key.clone(),
         Original {
+            catalog_row: true,
             stat: Some(stat),
             format: Some(asset.format),
             managed: Some(ManagedPreview {
