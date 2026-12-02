@@ -90,13 +90,18 @@ pub(super) fn move_item(
     }
 
     let target_path = fd_path(&target).join(destination_name);
-    let result = copy_and_publish(
-        &held,
-        source_name,
-        &target_path,
-        Some(&mut record),
-        progress,
-    );
+    let result = (|| {
+        // Persist both sides of the source rename before publishing on another volume.
+        sys::fsync(&held)?;
+        sys::fsync(&parent)?;
+        copy_and_publish(
+            &held,
+            source_name,
+            &target_path,
+            Some(&mut record),
+            progress,
+        )
+    })();
     if let Err(error) = result {
         if let Err(rollback) = sys::renameat_with(
             &held,

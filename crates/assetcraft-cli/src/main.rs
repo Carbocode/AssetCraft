@@ -83,9 +83,7 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
             let query = query
                 .to_str()
                 .ok_or_else(|| io::Error::other("The search query must be UTF-8"))?;
-            let mut catalog = Catalog::open(Path::new(path)).await?;
-            let assets = catalog.find(query).await?;
-            catalog.close().await?;
+            let assets = Catalog::find_at(Path::new(path), query).await?;
             for asset in assets {
                 let availability = if asset.path.is_file() {
                     "available"
@@ -141,9 +139,7 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
         }
         [command, path, asset] if command == "comments" => {
             let asset = Uuid::parse_str(text_arg(asset)?)?;
-            let mut catalog = Catalog::open(Path::new(path)).await?;
-            let comments = catalog.point_comments(asset).await?;
-            catalog.close().await?;
+            let comments = Catalog::point_comments_at(Path::new(path), asset).await?;
             for comment in comments {
                 println!(
                     "{}\t{}\t{}\t{:?}",

@@ -251,6 +251,13 @@ fn exercise_isolated_gio_trash() {
     fs::write(&sidecar, b"saved metadata").unwrap();
     fs::write(conflict.join("entry"), b"replacement").unwrap();
     assert!(desktop_trash::empty().is_err());
+    assert!(
+        desktop_trash::read()
+            .unwrap()
+            .warnings
+            .iter()
+            .any(|message| message.contains(conflict.to_str().unwrap()))
+    );
     assert_eq!(fs::read(conflict.join("entry")).unwrap(), b"replacement");
     assert_eq!(fs::read(&sidecar).unwrap(), b"saved metadata");
     fs::remove_file(conflict.join("entry")).unwrap();

@@ -207,6 +207,28 @@ fn scan_root(root: Root, seen: &mut BTreeSet<(i128, u64)>, listing: &mut TrashLi
         if !seen.insert((i128::from(stat.st_dev), stat.st_ino)) {
             return Ok(());
         }
+        let claims_name = ".assetcraft-empty-claims";
+        match openat(&directory, claims_name, DIRECTORY_FLAGS, Mode::empty()) {
+            Ok(claims) if fstat(&claims)?.st_uid == root.uid => {
+                let folder = root.directory.join(claims_name);
+                for name in trash_names(&claims, &folder, &mut listing.warnings)? {
+                    let claim = folder.join(OsStr::from_bytes(name.to_bytes()));
+                    listing.warnings.push(format!(
+                        "Pending Trash cleanup at {}. Retry Empty Trash or inspect the retained files there.",
+                        claim.display()
+                    ));
+                }
+            }
+            Ok(_) => listing.warnings.push(format!(
+                "Trash cleanup directory has a different owner: {}",
+                root.directory.join(claims_name).display()
+            )),
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(error) => listing.warnings.push(format!(
+                "{}: {error}",
+                root.directory.join(claims_name).display()
+            )),
+        }
         for entry in Dir::read_from(&files)? {
             let entry = match entry {
                 Ok(entry) => entry,

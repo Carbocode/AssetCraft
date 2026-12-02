@@ -75,6 +75,14 @@ fn migrating_version_eight_preserves_asset_associations_and_delete_cascades() {
         db.close().await.unwrap();
     });
     let baseline_bytes = fs::read(&baseline).unwrap();
+    block_on(async {
+        Catalog::find_at(&baseline, "legacy").await.unwrap();
+        assert_eq!(
+            Catalog::point_comments_at(&baseline, asset).await.unwrap()[0].body,
+            "Existing comment"
+        );
+    });
+    assert_eq!(fs::read(&baseline).unwrap(), baseline_bytes);
     let upgraded = fixture.0.join(CATALOG);
     fs::copy(&baseline, &upgraded).unwrap();
     block_on(async {

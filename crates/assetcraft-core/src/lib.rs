@@ -408,10 +408,32 @@ impl Catalog {
     }
 
     pub async fn open(path: &Path) -> Result<Self, Error> {
+        Self::open_catalog(path, false).await
+    }
+
+    /// Search without migrating the database on disk.
+    pub async fn find_at(path: &Path, needle: &str) -> Result<Vec<Asset>, Error> {
+        let mut catalog = Self::open_catalog(path, true).await?;
+        let rows = catalog.find(needle).await?;
+        catalog.close().await?;
+        Ok(rows)
+    }
+
+    /// Read point comments without migrating the database on disk.
+    pub async fn point_comments_at(path: &Path, asset: Uuid) -> Result<Vec<PointComment>, Error> {
+        let mut catalog = Self::open_catalog(path, true).await?;
+        let comments = catalog.point_comments(asset).await?;
+        catalog.close().await?;
+        Ok(comments)
+    }
+
+    async fn open_catalog(path: &Path, read_only: bool) -> Result<Self, Error> {
         let path = database_path(path)?;
         // Reject unrelated SQLite databases before SQLite can recover one of their journals.
         check_header(&path)?;
-        let mut db = SqliteConnection::connect_with(&catalog_options().filename(&path)).await?;
+        let mut db =
+            SqliteConnection::connect_with(&catalog_options().filename(&path).read_only(read_only))
+                .await?;
         let application_id: u32 = sqlx::query_scalar("PRAGMA application_id")
             .fetch_one(&mut db)
             .await?;
@@ -426,6 +448,15 @@ impl Catalog {
             return Err(Error::UnexpectedJournal(journal));
         }
         if schema < SCHEMA_VERSION {
+            if read_only {
+                let bytes = db.serialize(None).await?;
+                db.close().await?;
+                db = SqliteConnection::connect_with(
+                    &catalog_options().filename(":memory:").in_memory(true),
+                )
+                .await?;
+                db.deserialize(None, bytes, false).await?;
+            }
             // Rebuilding the parent table must not fire the asset deletion cascades.
             sqlx::query("PRAGMA foreign_keys = OFF")
                 .execute(&mut db)
