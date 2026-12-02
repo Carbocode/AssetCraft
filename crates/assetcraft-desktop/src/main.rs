@@ -96,7 +96,8 @@ use desktop_operations::{convert_library, publish_converted_library};
 use desktop_operations::{default_library_location, library_package_folder};
 use desktop_recents::RecentLibrary;
 use desktop_thumbnails::{
-    ManagedPreview, PreviewSurface, Previews, paint_file_icon, paint_selection_ring,
+    ManagedPreview, PreviewSurface, Previews, SelectionPreview, paint_file_icon,
+    paint_selection_ring,
 };
 use desktop_viewer::{Viewer, ViewerAction};
 use futures_executor::block_on;
@@ -243,7 +244,10 @@ struct ManagedResources {
 
 struct DraggedAssets(Vec<Uuid>);
 
-struct DraggedFiles(Vec<PathBuf>);
+struct DraggedFiles {
+    paths: Vec<PathBuf>,
+    preview_folders: [bool; 3],
+}
 
 struct CategoryDraft {
     category: Category,
@@ -955,6 +959,8 @@ enum Update {
 struct FileTransfer {
     cancel: craft::host::queue::Cancel,
     bytes: AtomicU64,
+    preview: Vec<(PathBuf, bool)>,
+    count: usize,
 }
 
 impl FileTransfer {
@@ -1362,12 +1368,14 @@ impl Desktop {
         };
         let alert = operation.error_alert();
         let transfer = match &operation {
-            Operation::MoveInto(..) => Some(Arc::new(FileTransfer::default())),
-            Operation::EditDisk(_, edit) if edit.is_transfer() => {
-                Some(Arc::new(FileTransfer::default()))
+            Operation::MoveInto(paths, ..) => {
+                self.transfer_preview(paths.iter().map(PathBuf::as_path))
             }
-            Operation::BatchDiskEdit(_, _, edits, _) if edits.iter().any(FileEdit::is_transfer) => {
-                Some(Arc::new(FileTransfer::default()))
+            Operation::EditDisk(_, edit) => {
+                self.transfer_preview(edit.transfer_source().into_iter())
+            }
+            Operation::BatchDiskEdit(_, _, edits, _) => {
+                self.transfer_preview(edits.iter().filter_map(FileEdit::transfer_source))
             }
             _ => None,
         };
@@ -1375,6 +1383,26 @@ impl Desktop {
         self.queue.submit(alert, Priority::VISIBLE, move |_| {
             block_on(operation.run(transfer.as_deref()))
         });
+    }
+
+    fn transfer_preview<'a>(
+        &self,
+        sources: impl Iterator<Item = &'a std::path::Path>,
+    ) -> Option<Arc<FileTransfer>> {
+        let mut transfer = FileTransfer::default();
+        for path in sources {
+            if transfer.preview.len() < 3 {
+                let folder = self
+                    .files
+                    .directory
+                    .as_ref()
+                    .and_then(|dir| dir.entries.iter().find(|e| e.path == path))
+                    .is_some_and(|entry| entry.directory);
+                transfer.preview.push((path.to_owned(), folder));
+            }
+            transfer.count += 1;
+        }
+        (transfer.count > 0).then(|| Arc::new(transfer))
     }
 
     fn has_catalog_job(&self, path: &std::path::Path) -> bool {
@@ -2600,7 +2628,7 @@ impl Desktop {
         });
     }
 
-    fn preview_paths(&self, assets: &[Uuid]) -> [Option<&std::path::Path>; 3] {
+    fn preview_paths(&self, assets: &[Uuid]) -> [SelectionPreview<'_>; 3] {
         let mut first = [usize::MAX; 3];
         for &at in assets.iter().filter_map(|id| self.positions.get(id)) {
             if let Some(place) = first.iter().position(|previous| at < *previous) {
@@ -2612,17 +2640,17 @@ impl Desktop {
             self.rows
                 .get(at)
                 .filter(|row| row.available)
-                .map(|row| row.preview_path.as_path())
+                .map_or(SelectionPreview::Unavailable, |row| {
+                    SelectionPreview::File(&row.preview_path)
+                })
         })
     }
 
-    fn inspector_preview(&self, ui: &mut Ui, assets: &[Uuid]) {
-        let count = assets.len();
-        let paths = self.preview_paths(assets);
+    fn inspector_preview(&self, ui: &mut Ui, paths: [SelectionPreview<'_>; 3], count: usize) {
         let label: craft::ui::runtime::env::Label = if count > 1 {
             let label = Env::of(ui)
                 .view()
-                .resolve(&Word::plain("Selected images preview").into());
+                .resolve(&Word::plain("Selected items preview").into());
             format!("{} · {count}", label.as_str()).into()
         } else {
             Word::plain("Selected image").into()
@@ -2630,12 +2658,14 @@ impl Desktop {
         let width = ui.available_width();
         let sizes = &Env::of(ui).tokens.size.thumb;
         let height = if count == 1 {
-            paths[0]
-                .and_then(|path| self.previews.dimensions(path))
-                .map_or(width, |size| {
-                    width * size.height as f32 / size.width.max(1) as f32
-                })
-                .clamp(sizes.lg.min(width), width)
+            (match paths[0] {
+                SelectionPreview::File(path) => self.previews.dimensions(path),
+                _ => None,
+            })
+            .map_or(width, |size| {
+                width * size.height as f32 / size.width.max(1) as f32
+            })
+            .clamp(sizes.lg.min(width), width)
         } else {
             width
         };
@@ -2652,7 +2682,19 @@ impl Desktop {
 
     fn paint_drag_preview(&self, ui: &Ui) {
         let ctx = ui.ctx();
-        let Some(assets) = drag::active::<DraggedAssets>(ctx) else {
+        let files = drag::active::<DraggedFiles>(ctx);
+        let (paths, count) = if let Some(files) = &files {
+            (
+                std::array::from_fn(|i| match files.paths.get(i) {
+                    Some(_) if files.preview_folders[i] => SelectionPreview::Folder,
+                    Some(path) => SelectionPreview::File(path),
+                    None => SelectionPreview::Unavailable,
+                }),
+                files.paths.len(),
+            )
+        } else if let Some(assets) = drag::active::<DraggedAssets>(ctx) {
+            (self.preview_paths(&assets.0), assets.0.len())
+        } else {
             return;
         };
         let Some(pointer) = ctx.input(|input| {
@@ -2691,13 +2733,8 @@ impl Desktop {
         let rect = Rect::from_min_size(origin, craft::egui::Vec2::splat(side));
         let painter = craft::ui::contract::ghost::painter(ctx);
         let cx = ContentPainterCx::new(painter, &env, Ink::OnPanel);
-        self.previews.paint_selection(
-            &cx,
-            rect,
-            self.preview_paths(&assets.0),
-            assets.0.len(),
-            PreviewSurface::Drag,
-        );
+        self.previews
+            .paint_selection(&cx, rect, paths, count, PreviewSurface::Drag);
     }
 
     fn library_information(&mut self, ui: &mut Ui, path: &std::path::Path) {
@@ -2769,7 +2806,7 @@ impl Desktop {
             };
             Text::new(text).shade(Shade::Muted).show(ui);
             if !assets.is_empty() {
-                self.inspector_preview(ui, &assets);
+                self.inspector_preview(ui, self.preview_paths(&assets), assets.len());
                 self.asset_metadata(ui, &assets);
             }
             return;
@@ -2781,7 +2818,7 @@ impl Desktop {
         let row = &self.rows[at];
         let dedicated_viewer = row.asset.format.is_font() || row.asset.format.is_audio();
         if row.available && !(dedicated_viewer && self.viewer.asset().is_some()) {
-            self.inspector_preview(ui, &assets);
+            self.inspector_preview(ui, self.preview_paths(&assets), assets.len());
         }
         let gap = Env::of(ui).tokens.space.gap;
         ui.add_space(gap.row);
@@ -3481,7 +3518,7 @@ impl Desktop {
                 );
             }
             if hovered && ui.ctx().input(|input| input.pointer.any_released()) {
-                self.import_files(files.0.clone());
+                self.import_files(files.paths.clone());
             }
         }
         if show_list {
@@ -3909,7 +3946,13 @@ impl Desktop {
     }
 
     fn zoom_spec(&self, scale: f64) -> TileZoom {
-        TileZoom::bounded(0.6 * scale, self.zoom_limit * scale, 0.25 * scale, scale)
+        let step = ((self.zoom_limit - 0.6) / 12.0).clamp(0.1, 0.25);
+        TileZoom::bounded(
+            0.6 * scale,
+            self.zoom_limit * scale,
+            step * scale,
+            1.0_f64.min(self.zoom_limit) * scale,
+        )
     }
 
     fn zoom_controls(&mut self, ui: &mut Ui) {
@@ -4337,7 +4380,9 @@ impl Desktop {
         for event in shown.events {
             match event {
                 CollectionEvent::Dropped { payload, .. } => {
-                    dropped = payload.get::<DraggedFiles>().map(|files| files.0.clone());
+                    dropped = payload
+                        .get::<DraggedFiles>()
+                        .map(|files| files.paths.clone());
                 }
                 CollectionEvent::Activate(entry) => activated = Some(entry),
                 _ => {}
@@ -4520,9 +4565,9 @@ impl Desktop {
                     _ => None,
                 });
                 let dropped = shown.response.events.iter().find_map(|event| match event {
-                    CollectionEvent::Dropped { payload, .. } => {
-                        payload.get::<DraggedFiles>().map(|files| files.0.clone())
-                    }
+                    CollectionEvent::Dropped { payload, .. } => payload
+                        .get::<DraggedFiles>()
+                        .map(|files| files.paths.clone()),
                     _ => None,
                 });
                 let opened = shown
@@ -4650,6 +4695,16 @@ fn property_table(ui: &mut Ui, title: &'static str, properties: &[(&'static str,
                 .cell_lines(VALUE, value.clone())
                 .cell_selectable(VALUE)
         });
+}
+
+fn single_column_zoom(content: f32, thumb: f32, surround: f32, gap: f32) -> f64 {
+    let thumb = thumb.max(1.0);
+    // Two columns fit while `2 * card + gap <= content`, i.e. `card <= (content - gap) / 2`.
+    // Place the slider maximum just past that threshold so 100% zoom always lands on 1 column
+    // filling the available width, with no dead zone above the 2-to-1 transition.
+    let threshold_card = (content - gap) * 0.5;
+    let threshold_zoom = f64::from(((threshold_card - surround) / thumb).max(0.6));
+    threshold_zoom + 0.02
 }
 
 fn tile_zoom_controls(ui: &mut Ui, value: &mut f64, zoom: TileZoom) {
@@ -4896,11 +4951,35 @@ impl ShellApp for Desktop {
         let width = ui.ctx().content_rect().width()
             - sidebar_width(ui, self.navigation_hidden)
             - sidebar_width(ui, self.inspector_hidden);
-        let next_zoom_limit = f64::from(width / Env::of(ui).tokens.size.thumb.card).max(5.0);
-        self.zoom = if self.zoom >= self.zoom_limit {
+        let env = Env::of(ui);
+        let pad = f32::from(panel_padding(ui));
+        let inset = env.tokens.space.gap.inline;
+        let content = (width - 2.0 * (pad + inset)).max(1.0);
+        let caption = if self.browsing_files {
+            if self.files.show_file_labels {
+                CaptionPlace::Below
+            } else {
+                CaptionPlace::None
+            }
+        } else if self.show_details {
+            CaptionPlace::Below
+        } else {
+            CaptionPlace::None
+        };
+        let detail = !self.browsing_files && self.show_details;
+        let style = StyleCx::of_env(ui.ctx(), &env);
+        let surround = Tile::around_picture(&style, caption, detail).width();
+        let gap = if detail {
+            env.tokens.space.gap.stack
+        } else {
+            0.0
+        };
+        let next_zoom_limit =
+            single_column_zoom(content, env.tokens.size.thumb.card, surround, gap);
+        self.zoom = if self.zoom >= self.zoom_limit - 1e-6 {
             next_zoom_limit
         } else {
-            self.zoom.min(next_zoom_limit)
+            self.zoom.clamp(0.6, next_zoom_limit)
         };
         self.zoom_limit = next_zoom_limit;
         let shell = AppShell::new(WindowKey::main()).title_bar(|ui, _, app: &mut Self| {
@@ -5161,6 +5240,22 @@ mod file_workspace_render_tests {
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
+#[test]
+fn single_column_zoom_places_slider_max_at_two_to_one_column_boundary() {
+    let content = 868.0_f32;
+    let thumb = 128.0_f32;
+    let surround = 0.0_f32;
+    let gap = 8.0_f32;
+    let max_zoom = single_column_zoom(content, thumb, surround, gap);
+    let cols_at_max =
+        (((content + gap) / (max_zoom as f32 * thumb + surround + gap)).floor() as usize).max(1);
+    let cols_just_below = (((content + gap) / ((max_zoom as f32 - 0.05) * thumb + surround + gap))
+        .floor() as usize)
+        .max(1);
+    assert_eq!(cols_at_max, 1);
+    assert_eq!(cols_just_below, 2);
+}
+
 #[test]
 fn managed_publication_preserves_a_standalone_catalog_with_the_package_extension() {
     let fixture = tempfile::tempdir().unwrap();

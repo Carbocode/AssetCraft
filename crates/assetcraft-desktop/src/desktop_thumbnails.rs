@@ -486,6 +486,13 @@ fn read_asset_source(
 }
 
 #[derive(Clone, Copy)]
+pub enum SelectionPreview<'a> {
+    File(&'a Path),
+    Folder,
+    Unavailable,
+}
+
+#[derive(Clone, Copy)]
 pub enum PreviewSurface {
     Grid,
     Inspector,
@@ -593,17 +600,24 @@ impl Previews {
         &self,
         cx: &ContentPainterCx<'_>,
         rect: Rect,
-        paths: [Option<&Path>; 3],
+        items: [SelectionPreview<'_>; 3],
         count: usize,
         surface: PreviewSurface,
     ) {
-        if count == 1
-            && let Some(path) = paths[0]
-        {
-            if !self.paint(cx, rect, path, surface) {
-                paint_file_icon(cx, rect, path);
+        if count == 1 {
+            match items[0] {
+                SelectionPreview::Folder => {
+                    paint_folder_tile(cx, rect);
+                    return;
+                }
+                SelectionPreview::File(path) => {
+                    if !self.paint(cx, rect, path, surface) {
+                        paint_file_icon(cx, rect, path);
+                    }
+                    return;
+                }
+                SelectionPreview::Unavailable => {}
             }
-            return;
         }
         if count == 0 {
             return;
@@ -624,7 +638,11 @@ impl Previews {
             _ => &[(0.9, 0.85, 0.09), (-1.2, 0.0, -0.15), (0.55, -1.25, 0.16)],
         };
         let mut badge_anchor = rect.right_top();
-        for (path, &(x, y, angle)) in paths.into_iter().zip(placement).rev() {
+        for (item, &(x, y, angle)) in items.into_iter().zip(placement).rev() {
+            let path = match item {
+                SelectionPreview::File(path) => Some(path),
+                _ => None,
+            };
             let center = rect.center() + vec2(x, y) * offset;
             let slot = Rect::from_center_size(center, size).shrink(gap);
             let texture = path.and_then(|path| self.state(cx, slot, path, surface).shown());
@@ -680,7 +698,12 @@ impl Previews {
                     center,
                     size.min(craft::egui::Vec2::splat(style.tokens.size.icon.md)),
                 );
-                cx.with_draw(|draw| draw.icon(icon, &IconSpec::svg(IconId::new("file"))));
+                let glyph = match item {
+                    SelectionPreview::Folder => IconSpec::svg(IconId::new("folder")),
+                    SelectionPreview::File(path) => file_icon(path),
+                    SelectionPreview::Unavailable => IconSpec::svg(IconId::new("file")),
+                };
+                cx.with_draw(|draw| draw.icon(icon, &glyph));
             }
         }
         if count > 1 {

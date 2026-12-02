@@ -5,7 +5,7 @@ use super::{
 use crate::desktop_files::{self, Directory, Edit as FileEdit, FileEntry};
 use crate::desktop_recents;
 use crate::desktop_thumbnails::{
-    PreviewSurface, paint_file_icon, paint_folder_tile, paint_selection_ring,
+    PreviewSurface, SelectionPreview, paint_file_icon, paint_folder_tile, paint_selection_ring,
 };
 use crate::desktop_trash::TrashListing;
 use crate::desktop_viewer::ViewerAction;
@@ -20,7 +20,7 @@ use craft::ui::contract::{
     DropKind, DropPlace, Props, SelectMode, Show, ShowCollection, ShowContainer, Sizing, Trigger,
 };
 use craft::ui::dialog::Dialog;
-use craft::ui::display::{Divider, Elide, Picture, Shade, Text};
+use craft::ui::display::{Divider, Elide, Shade, Text};
 use craft::ui::list::{List, ListRow, ThumbAspect};
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::notices::Notice;
@@ -85,7 +85,7 @@ pub(super) struct FileBrowser {
     pub(super) directory_position: usize,
     pub(super) file_selection: Selection<usize>,
     show_hidden_files: bool,
-    show_file_labels: bool,
+    pub(super) show_file_labels: bool,
     file_places: Vec<(&'static str, &'static str, PathBuf)>,
     file_volumes: Vec<(&'static str, &'static str, PathBuf)>,
     pinned_folders: Vec<PathBuf>,
@@ -778,6 +778,18 @@ impl Desktop {
     }
 
     pub(super) fn file_information(&mut self, ui: &mut Ui) {
+        if let Some(transfer) = &self.file_transfer {
+            Text::new(self.work.unwrap_or(Word::plain("Transfer")))
+                .role(TypeRole::BodyStrong)
+                .show(ui);
+            let preview = std::array::from_fn(|i| match transfer.preview.get(i) {
+                Some((_, true)) => SelectionPreview::Folder,
+                Some((path, false)) => SelectionPreview::File(path),
+                None => SelectionPreview::Unavailable,
+            });
+            self.inspector_preview(ui, preview, transfer.count);
+            return;
+        }
         let items = &self.files.file_selection.items;
         if items.len() != 1 {
             Text::new(Word::plain("Inspector"))
@@ -819,6 +831,15 @@ impl Desktop {
             Text::new(format!("{} items selected", selected.len()))
                 .role(TypeRole::BodyStrong)
                 .show(ui);
+            let preview = std::array::from_fn(|i| match selected.get(i) {
+                Some(entry) if entry.directory => SelectionPreview::Folder,
+                Some(entry) => {
+                    self.previews.observe(&entry.path, entry.stat, None);
+                    SelectionPreview::File(&entry.path)
+                }
+                None => SelectionPreview::Unavailable,
+            });
+            self.inspector_preview(ui, preview, selected.len());
             let mut properties: Vec<(&'static str, String)> = Vec::new();
             let breakdown = match (file_count, folder_count) {
                 (f, 0) => format!("{f} {}", if f == 1 { "file" } else { "files" }),
@@ -887,29 +908,15 @@ impl Desktop {
         let gap = Env::of(ui).tokens.space.gap;
         if let Some(stat) = stat {
             self.previews.observe(&path, Some(stat), None);
-            let width = ui.available_width();
-            let sizes = &Env::of(ui).tokens.size.thumb;
-            let height = self
-                .previews
-                .dimensions(&path)
-                .map_or(width, |size| {
-                    width * size.height as f32 / size.width.max(1) as f32
-                })
-                .clamp(sizes.lg.min(width), width);
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-            Picture::painter(
-                Word::plain("File preview"),
-                ThumbAspect::SQUARE,
-                |cx, rect| {
-                    if !self
-                        .previews
-                        .paint(cx, rect, &path, PreviewSurface::Inspector)
-                    {
-                        paint_file_icon(cx, rect, &path);
-                    }
-                },
-            )
-            .show_at(ui, rect);
+            self.inspector_preview(
+                ui,
+                [
+                    SelectionPreview::File(&path),
+                    SelectionPreview::Unavailable,
+                    SelectionPreview::Unavailable,
+                ],
+                1,
+            );
         }
         ui.add_space(gap.row);
         Text::new(name)
@@ -1509,17 +1516,33 @@ impl Desktop {
             craft::egui::pos2((right.left() - gap).max(room.left()), room.bottom()),
         );
 
+        let actions_left = (left.right() - rail * 2.0 - gap).max(left.left());
+        let address = Rect::from_min_max(left.min, craft::egui::pos2(actions_left, left.bottom()));
+        let folder_actions =
+            Rect::from_min_max(craft::egui::pos2(actions_left, left.top()), left.max);
+
         ui.scope_builder(
             UiBuilder::new()
                 .id_salt("file-location")
-                .max_rect(left)
+                .max_rect(address)
                 .layout(Layout::left_to_right(Align::Center)),
             |ui| {
-                ui.set_clip_rect(ui.clip_rect().intersect(left));
+                ui.set_clip_rect(ui.clip_rect().intersect(address));
                 ui.add_space(f32::from(panel_padding(ui)));
                 self.file_location(ui);
                 ui.add_space(gap);
                 self.file_address_bar(ui);
+            },
+        );
+
+        ui.scope_builder(
+            UiBuilder::new()
+                .id_salt("folder-navigation-actions")
+                .max_rect(folder_actions)
+                .layout(Layout::right_to_left(Align::Center)),
+            |ui| {
+                ui.set_clip_rect(ui.clip_rect().intersect(folder_actions));
+                self.file_address_actions(ui);
             },
         );
 
@@ -1540,11 +1563,6 @@ impl Desktop {
 
     fn file_location(&mut self, ui: &mut Ui) {
         let idle = self.file_manager_idle();
-        let current = self
-            .files
-            .directory
-            .as_ref()
-            .map(|directory| directory.path.clone());
         let mut destination = None;
         for (position, icon, label) in [
             (
@@ -1569,30 +1587,35 @@ impl Desktop {
                 destination = Some((path.clone(), position));
             }
         }
-        let parent = current.as_deref().and_then(Path::parent);
-        if chrome_icon("arrow_up", "Parent folder")
-            .enabled(parent.is_some())
-            .show(ui)
-            .clicked()
-            && idle
-            && let Some(parent) = parent
-        {
-            destination = Some((parent.to_path_buf(), None));
-        }
-        if chrome_icon("home", "Home folder").show(ui).clicked() && idle {
-            destination = Some((desktop_files::home(), None));
-        }
-        if chrome_icon("refresh", "Refresh folder")
-            .enabled(current.is_some())
-            .show(ui)
-            .clicked()
-            && idle
-            && let Some(path) = &current
-        {
-            destination = Some((path.clone(), Some(self.files.directory_position)));
-        }
         if let Some((path, history)) = destination {
             self.read_directory(path, history);
+        }
+    }
+
+    fn file_address_actions(&mut self, ui: &mut Ui) {
+        let idle = self.file_manager_idle();
+        let current = self
+            .files
+            .directory
+            .as_ref()
+            .map(|directory| directory.path.clone());
+        if chrome_icon("refresh", "Refresh folder")
+            .enabled(idle && current.is_some())
+            .show(ui)
+            .clicked()
+            && let Some(path) = &current
+        {
+            self.read_directory(path.clone(), Some(self.files.directory_position));
+            return;
+        }
+        let parent = current.as_deref().and_then(Path::parent);
+        if chrome_icon("arrow_up", "Parent folder")
+            .enabled(idle && parent.is_some())
+            .show(ui)
+            .clicked()
+            && let Some(parent) = parent
+        {
+            self.read_directory(parent.to_path_buf(), None);
         }
     }
 
@@ -1615,6 +1638,7 @@ impl Desktop {
             .corner_radius(corner)
             .inner_margin(craft::egui::Margin::symmetric(6, 0))
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.set_height(control_height);
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
@@ -1654,6 +1678,7 @@ impl Desktop {
                             submitted_path = Some(path);
                         }
                     } else if let Some(path) = current {
+                        ui.spacing_mut().item_spacing.x = 0.0;
                         let segments = path_breadcrumbs(&path);
                         let total = segments.len();
                         let last = total.saturating_sub(1);
@@ -1976,8 +2001,10 @@ impl FileCollectionRender<'_> {
             let _ = idle;
             if display != DisplayMode::List {
                 let mut zoom = zoom_value;
-                let drag_paths: Vec<PathBuf> =
-                    entries.iter().map(|entry| entry.path.clone()).collect();
+                let drag_entries: Vec<_> = entries
+                    .iter()
+                    .map(|entry| (entry.path.clone(), entry.directory))
+                    .collect();
                 let drops = self.allow_transfers;
                 let mut grid = TileGrid::new(Word::plain("Files and folders"))
                             .select(self.select)
@@ -1987,10 +2014,14 @@ impl FileCollectionRender<'_> {
                                 let paths: Vec<_> = drag
                                     .keys
                                     .iter()
-                                    .filter_map(|index| drag_paths.get(*index).cloned())
+                                    .filter_map(|index| drag_entries.get(*index))
                                     .collect();
-                                (drops && !paths.is_empty()).then_some(DraggedFiles(paths))
+                                (drops && !paths.is_empty()).then(|| DraggedFiles {
+                                    preview_folders: std::array::from_fn(|i| paths.get(i).is_some_and(|entry| entry.1)),
+                                    paths: paths.into_iter().map(|entry| entry.0.clone()).collect(),
+                                })
                             })
+                            .drag_preview(super::RowPreview::None)
                             .caption(if self.show_labels { CaptionPlace::Below } else { CaptionPlace::None })
                             .takes_drop(DropKind::new::<DraggedFiles>(
                                 DropPlace::Onto,
@@ -1999,7 +2030,8 @@ impl FileCollectionRender<'_> {
                                 },
                             ))
                             .zoom(GridZoom::Bound(Bind::bound(&mut zoom), zoom_spec));
-                grid = if display == DisplayMode::Justified {
+                grid = if display == DisplayMode::Justified && zoom_value < *zoom_spec.range().end()
+                {
                     grid.justified()
                 } else {
                     grid.aspect(4.0 / 3.0).fill_row()
@@ -2240,7 +2272,7 @@ fn dropped_into<E>(
             }
             payload
                 .get::<DraggedFiles>()
-                .map(|files| (target.path.clone(), files.0.clone()))
+                .map(|files| (target.path.clone(), files.paths.clone()))
         }
         _ => None,
     })

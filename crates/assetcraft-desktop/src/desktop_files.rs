@@ -234,8 +234,11 @@ pub(super) enum Edit {
 }
 
 impl Edit {
-    pub(super) fn is_transfer(&self) -> bool {
-        matches!(self, Self::Copy(_) | Self::Move(_))
+    pub(super) fn transfer_source(&self) -> Option<&Path> {
+        match self {
+            Self::Copy(path) | Self::Move(path) => Some(path),
+            _ => None,
+        }
     }
 
     pub(super) fn apply(
