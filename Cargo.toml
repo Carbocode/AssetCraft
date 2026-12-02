@@ -60,3 +60,9 @@ hayro-cmap = { git = "https://github.com/storytold/craft-libs.git", rev = "90e14
 hayro-postscript = { git = "https://github.com/storytold/craft-libs.git", rev = "90e14375a4a461fb42eba802846250b2473366f7" }
 vello_cpu = { git = "https://github.com/storytold/craft-libs.git", rev = "90e14375a4a461fb42eba802846250b2473366f7" }
 vello_common = { git = "https://github.com/storytold/craft-libs.git", rev = "90e14375a4a461fb42eba802846250b2473366f7" }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0

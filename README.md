@@ -71,7 +71,7 @@ Pre-release archives are available for Linux x64, macOS Apple Silicon and Window
 To build from source, install Rust 1.95 or newer and the platform C toolchain. On Linux, also install the native windowing, ALSA and PipeWire build dependencies listed in the [Linux CI workflow](.github/workflows/ci.yml).
 
 ```sh
-cargo run --locked --features desktop --bin assetcraft-desktop
+cargo run --locked -p assetcraft-desktop
 ```
 
 AssetCraft opens the workspace at your home folder. The top bar holds the folder navigation, the path, the details/thumbnails switch, the folder filter and **File actions**. The center shows the file listing or the same viewer AssetCraft uses in libraries. Details rows and tiles show the file preview, falling back to an icon for the file type when no preview is available; folders keep the folder icon. In details view, click a column header to sort, drag a header to reorder the columns, and drag its edge to resize it; the grid follows the same order. Select an item to see its information and preview on the right. For formats without a preview, use **File actions → Open with default app** or the button in the viewer (via `gio` on Linux).
@@ -95,7 +95,7 @@ Create a catalog at an unused destination. The CLI uses the same format identifi
 
 ## Under the hood
 
-The Rust CLI and desktop share the SQLx catalog. The current SQLite schema is version 18, with migrations from versions 6 through 17. Catalogs from before version 14 open as Linked. The Library Format version describes the layout on disk independently of the SQLite schema.
+The Rust CLI and desktop share the SQLx catalog in `crates/assetcraft-core`. The current SQLite schema is version 19, with migrations from versions 6 through 18. Catalogs from before version 14 open as Linked. The Library Format version describes the layout on disk independently of the SQLite schema.
 
 Linked libraries use Library Format 1 and reference files in place. New Managed libraries use Format 2 and store each verified file once in `content/sha256`. AssetCraft reconstructs dependency folders in temporary storage for previews, exports and external opening. Opening an older Managed library in the desktop migrates the verified files. The CLI equivalent is `assetcraft-cli compact-managed <catalog>`. Modified or unverified copies are kept and reported.
 
@@ -111,8 +111,8 @@ Read the [repository guidance](AGENTS.md) for project conventions and [security 
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --locked --features desktop --all-targets -- -D warnings
-cargo test --locked --features desktop
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
 ```
 
 ### Release previews

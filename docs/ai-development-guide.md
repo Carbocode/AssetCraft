@@ -26,8 +26,8 @@ This guide documents the architectural invariants, module boundaries, cross-plat
 The repository is organized as a standard Rust Cargo Workspace (`Cargo.toml` root):
 
 ### `crates/assetcraft-core` (lib crate `assetcraft`)
-- `migrations/schema.sql` .. `schema_18.sql`: SQLite schema baseline (v6) and migrations.
-- `src/lib.rs`: Public `Catalog` API, domain models, SQLx SQLite setup, declarative `apply_migrations` runner (`v6` → `v18`), CRUD, search, format detection orchestration (`inspect_file`).
+- `migrations/schema.sql` .. `schema_19.sql`: SQLite schema baseline (v6) and migrations.
+- `src/lib.rs`: Public `Catalog` API, domain models, SQLx SQLite setup, declarative `apply_migrations` runner (`v6` → `v19`), CRUD, search, format detection orchestration (`inspect_file`).
 - `src/formats.rs`: Format identification (`Format::detect` and sub-detectors). Keep `Format::detect()` and `inspect_file()` detection order identical.
 - `src/local_file.rs`: Lossless native path encoding/decoding, `open_read` / `cap_read_options` (`O_NONBLOCK` / `FILE_SHARE_READ`), `join_slash_path` (safe for Windows `\\?\`), and `normalize_prefix`.
 - `src/managed.rs`: Managed package root validation, legacy `originals/` staging/verification, Linked→Managed conversion (`convert_to_managed_tracking_originals`, `stage_managed_copy_tracking_originals`).

@@ -3,8 +3,18 @@ name: Native platform checks
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "*.md"
   pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "*.md"
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
@@ -19,6 +29,6 @@ jobs:
       tools: ""
       command: |
         set -e
+        export CARGO_INCREMENTAL=0
         cargo clippy --locked --workspace --all-targets -- -D warnings
         cargo test --locked --workspace
-        cargo build --locked --workspace --bins
