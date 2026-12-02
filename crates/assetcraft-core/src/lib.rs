@@ -415,8 +415,29 @@ impl Catalog {
     pub async fn needs_upgrade(path: &Path) -> Result<bool, Error> {
         let path = database_path(path)?;
         check_header(&path)?;
+        match Self::inspect_upgrade(&path).await {
+            Err(Error::Database(sqlx::Error::Database(error)))
+                if error.code().as_deref() == Some("776") =>
+            {
+                // A read on a writable connection lets SQLite replay its hot rollback
+                // journal. No migration or layout-changing operation runs here.
+                let mut db =
+                    SqliteConnection::connect_with(&catalog_options().filename(&path)).await?;
+                let recovery = sqlx::query("SELECT id FROM library LIMIT 1")
+                    .fetch_one(&mut db)
+                    .await;
+                let closed = db.close().await;
+                recovery?;
+                closed?;
+                Self::inspect_upgrade(&path).await
+            }
+            result => result,
+        }
+    }
+
+    async fn inspect_upgrade(path: &Path) -> Result<bool, Error> {
         let mut db =
-            SqliteConnection::connect_with(&catalog_options().filename(&path).read_only(true))
+            SqliteConnection::connect_with(&catalog_options().filename(path).read_only(true))
                 .await?;
         let schema: u32 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut db)

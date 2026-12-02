@@ -29,7 +29,7 @@ pub(crate) struct MoveRecord {
 }
 
 impl MoveRecord {
-    pub(super) fn create(
+    pub(crate) fn create(
         dir: &Path,
         source: &Path,
         held: &Path,
@@ -55,7 +55,7 @@ impl MoveRecord {
         Ok(Self { file, path })
     }
 
-    pub(super) fn candidate(&mut self, device: u64, inode: u64) -> io::Result<()> {
+    pub(crate) fn candidate(&mut self, device: u64, inode: u64) -> io::Result<()> {
         serde_json::to_writer(&mut self.file, &(device, inode))?;
         writeln!(self.file)?;
         self.file.sync_all()
@@ -103,7 +103,7 @@ fn describe(path: &Path) -> io::Result<Option<String>> {
         .and_then(|line| serde_json::from_str::<(u64, u64)>(&line).ok());
     let state = match destination.symlink_metadata() {
         Ok(meta) if candidate == Some((meta.dev(), meta.ino())) => {
-            "Published copy found".to_owned()
+            "Published item found".to_owned()
         }
         Ok(_) => "Destination exists. Publication could not be verified".to_owned(),
         Err(e) if e.kind() == io::ErrorKind::NotFound => "Destination not found".to_owned(),

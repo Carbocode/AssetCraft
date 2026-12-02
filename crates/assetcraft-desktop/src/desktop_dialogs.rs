@@ -501,18 +501,19 @@ impl Desktop {
         let Some(path) = self.upgrade.as_ref() else {
             return;
         };
+        let idle = self.catalog_idle();
         let mut open = true;
         let shown = Dialog::prompt(Word::plain("Upgrade library?")).opened(Bind::bound(&mut open))
             .close_on_enter(false)
             .buttons([
                 FooterButton::new(Word::plain("Cancel"), DialogRole::Cancel),
-                FooterButton::new(Word::plain("Upgrade original"), DialogRole::Destructive),
-                FooterButton::new(Word::plain("Upgrade a copy"), DialogRole::Accept),
+                FooterButton::new(Word::plain("Upgrade original"), DialogRole::Destructive).enabled(idle),
+                FooterButton::new(Word::plain("Upgrade a copy"), DialogRole::Accept).enabled(idle),
             ]).show(ui, |ui, _| {
                 Text::new(format!("{} needs an upgrade. Earlier versions cannot open the upgraded library. Upgrading a copy creates a separate library alongside the original. Linked files stay in place.", path.display())).show(ui);
             });
         if let Some(choice @ (1 | 2)) = shown.output.picked {
-            if let Some(path) = self.upgrade.take() {
+            if idle && let Some(path) = self.upgrade.take() {
                 self.submit(
                     Operation::Upgrade(path, choice == 2),
                     Word::plain("Upgrading library…"),

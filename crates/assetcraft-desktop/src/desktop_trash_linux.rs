@@ -622,6 +622,11 @@ fn claim_verified(
     let recovery = base
         .join(stage.path().file_name().expect("temporary directory name"))
         .join(name);
+    use crate::desktop_file_transfer_linux::recovery::{MoveRecord, registry};
+    let destination =
+        std::fs::read_link(format!("/proc/self/fd/{}", trash.as_raw_fd()))?.join(item);
+    let mut tracking = MoveRecord::create(&registry()?, &base.join(name), &recovery, &destination)?;
+    tracking.candidate(expected.st_dev, expected.st_ino)?;
     let stage = stage.keep();
     let result = (|| -> io::Result<()> {
         renameat_with(source, name, &held, name, RenameFlags::NOREPLACE)?;
@@ -645,7 +650,11 @@ fn claim_verified(
         }
         Ok(())
     })();
-    let _ = std::fs::remove_dir(stage);
+    // An empty stage means publication or rollback completed. Keep the
+    // restart record if the payload could not be returned to its source.
+    if std::fs::remove_dir(stage).is_ok() {
+        tracking.discard();
+    }
     result
 }
 

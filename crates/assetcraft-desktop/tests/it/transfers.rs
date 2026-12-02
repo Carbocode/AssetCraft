@@ -228,7 +228,7 @@ fn desktop_cross_filesystem_move_keeps_the_original_on_failure() {
     let notice = desktop_file_transfer_linux::recovery::read(registry.path())
         .unwrap()
         .unwrap();
-    assert!(notice.message.contains("Published copy found"));
+    assert!(notice.message.contains("Published item found"));
     assert!(notice.message.contains(&recovery.display().to_string()));
     notice.acknowledge().unwrap();
     assert!(

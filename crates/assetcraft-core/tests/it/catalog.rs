@@ -14,6 +14,60 @@ use std::thread;
 use uuid::Uuid;
 
 #[test]
+fn upgrade_probe_recovers_an_interrupted_transaction_without_migrating() {
+    const CHILD: &str = "ASSETCRAFT_TEST_HOT_JOURNAL";
+    if let Some(path) = std::env::var_os(CHILD) {
+        block_on(async {
+            let options = SqliteConnectOptions::new().filename(path);
+            let mut db = SqliteConnection::connect_with(&options).await.unwrap();
+            sqlx::raw_sql("PRAGMA cache_size=5; BEGIN IMMEDIATE; UPDATE library SET name='uncommitted'; CREATE TABLE spill AS SELECT zeroblob(2097152) AS payload;")
+                .execute(&mut db).await.unwrap();
+            // Leave a real rollback journal, bypassing connection destructors.
+            std::process::exit(0);
+        });
+    }
+    let fixture = Fixture::new();
+    let path = fixture.0.join(CATALOG);
+    block_on(async {
+        Catalog::create(&path, "Original")
+            .await
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+        fixture.execute_sql("PRAGMA user_version=18").await;
+    });
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "catalog::upgrade_probe_recovers_an_interrupted_transaction_without_migrating",
+        ])
+        .env(CHILD, &path)
+        .status()
+        .unwrap();
+    assert!(child.success());
+    assert!(fixture.0.join(format!("{CATALOG}-journal")).is_file());
+    block_on(async {
+        assert!(Catalog::needs_upgrade(&path).await.unwrap());
+        let mut db = SqliteConnection::connect_with(
+            &SqliteConnectOptions::new().filename(path).read_only(true),
+        )
+        .await
+        .unwrap();
+        let name: String = sqlx::query_scalar("SELECT name FROM library")
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+        let schema: u32 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+        assert_eq!((name.as_str(), schema), ("Original", 18));
+        db.close().await.unwrap();
+    });
+}
+
+#[test]
 fn migrating_version_eight_preserves_asset_associations_and_delete_cascades() {
     let fixture = Fixture::new();
     let baseline = fixture.0.join("version8.sqlite");

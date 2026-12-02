@@ -1530,7 +1530,7 @@ impl Desktop {
             return;
         };
         #[cfg(target_os = "linux")]
-        let acknowledged = if matches!(
+        let move_records = if matches!(
             &finished.result,
             Ok(Update::FilesMoved(..) | Update::DiskEdited(..) | Update::DiskBatchEdited { .. })
         ) {
@@ -1557,8 +1557,19 @@ impl Desktop {
         let failed = finished.result.as_ref().err().map(ToString::to_string);
         self.apply_work(finished.result, finished.key, None);
         #[cfg(target_os = "linux")]
-        for record in acknowledged {
-            record.discard();
+        if !move_records.is_empty() {
+            // Release the worker locks. Only the user's acknowledgement retires these records.
+            drop(move_records);
+            use desktop_file_transfer_linux::recovery;
+            match recovery::registry().and_then(|dir| recovery::read(&dir)) {
+                Ok(notice) => self.recovery_notice = notice,
+                Err(error) => {
+                    self.alert = Some(Alert {
+                        title: "Could not read move recovery records",
+                        message: error.to_string(),
+                    })
+                }
+            }
         }
         if let Some(title) = job_title {
             let status = if let Some(error) = failed {
