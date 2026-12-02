@@ -22,7 +22,7 @@ mkdir -m 700 "$XDG_RUNTIME_DIR"
 export LC_ALL=C.UTF-8 PYTHONDONTWRITEBYTECODE=1
 unset WAYLAND_DISPLAY
 
-python3 "$tools/demo.py" "$scratch/demo"
+/usr/bin/python3 "$tools/demo.py" "$scratch/demo"
 "$app_dir/assetcraft-cli" create "$scratch/library.sqlite" "Orbital collection"
 "$app_dir/assetcraft-cli" add "$scratch/library.sqlite" "$scratch/demo/"*
 
@@ -51,15 +51,15 @@ capture_session() {
     "${bus[@]}" --method org.freedesktop.DBus.Properties.Set org.a11y.Status IsEnabled '<true>'
     "$(dirname "$launcher")/at-spi2-registryd" &
     registry_pid=$!
-    python3 "$1" &
+    /usr/bin/python3 "$1" &
     appearance_pid=$!
     gdbus wait --session --timeout 8 org.freedesktop.portal.Desktop
     shift
-    python3 "$@"
+    /usr/bin/python3 "$@"
 }
 export -f capture_session
 xvfb-run -a -s '-screen 0 1440x960x24 -nolisten tcp' dbus-run-session -- \
     bash -euo pipefail -c 'capture_session "$@"' _ \
     "$tools/appearance.py" "$tools/capture.py" "$app_dir/assetcraft-desktop" "$scratch/demo" "$scratch/library.sqlite" "$scratch/captures"
 
-python3 "$tools/compose.py" "$tag" "$project/assets/icon.png" "$scratch/captures" "$output"
+/usr/bin/python3 "$tools/compose.py" "$tag" "$project/assets/icon.png" "$scratch/captures" "$output"

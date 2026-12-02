@@ -78,7 +78,7 @@ class Capture:
 
     def find(self, name, role):
         return next((node for node in nodes(self.application)
-                     if node.name == name and node.getRoleName() == role), None)
+                     if node.name == name and node.getRole() == role), None)
 
     def click(self, name, role, count=1):
         node = wait_for(name, lambda: self.find(name, role), self.process)
@@ -90,7 +90,7 @@ class Capture:
 
     def ready(self):
         labels = [node.name for node in nodes(self.application)
-                  if node.getRoleName() in {"label", "status bar", "alert"}]
+                  if node.getRole() in {pyatspi.ROLE_LABEL, pyatspi.ROLE_STATUS_BAR, pyatspi.ROLE_ALERT}]
         for label in labels:
             if label.startswith(("Preview unavailable", "Could not open preview",
                                  "Could not open 3D preview", "Original unavailable",
@@ -131,28 +131,28 @@ def with_app(executable, path, output, render):
 
 
 def library(capture):
-    wait_for("library grid", lambda: capture.find("Orbit.png", "list item"), capture.process)
-    grid = capture.find("Grid", "radio button")
+    wait_for("library grid", lambda: capture.find("Orbit.png", pyatspi.ROLE_LIST_ITEM), capture.process)
+    grid = capture.find("Grid", pyatspi.ROLE_RADIO_BUTTON)
     if grid is not None:
-        capture.click("Grid", "radio button")
-    capture.click("Hide inspector", "button")
+        capture.click("Grid", pyatspi.ROLE_RADIO_BUTTON)
+    capture.click("Hide inspector", pyatspi.ROLE_PUSH_BUTTON)
     capture.screenshot("library")
 
 
 def viewers(capture):
-    capture.click("Hide inspector", "button")
+    capture.click("Hide inspector", pyatspi.ROLE_PUSH_BUTTON)
     for key, name in SAMPLES.items():
-        capture.click(name, "list item", count=2)
-        wait_for("the asset viewer", lambda: capture.find("Asset viewer", "panel"), capture.process)
+        capture.click(name, pyatspi.ROLE_LIST_ITEM, count=2)
+        wait_for("the asset viewer", lambda: capture.find("Asset viewer", pyatspi.ROLE_PANEL), capture.process)
         capture.screenshot(key)
         if key == "font":
-            capture.click("Glyphs", "radio button")
+            capture.click("Glyphs", pyatspi.ROLE_RADIO_BUTTON)
             capture.screenshot("glyphs")
         elif key == "model":
-            capture.click("Wireframe", "check box")
+            capture.click("Wireframe", pyatspi.ROLE_CHECK_BOX)
             capture.screenshot("wireframe")
-        capture.click("Files", "button")
-        wait_for("the file browser", lambda: capture.find("Files and folders", "list box"), capture.process)
+        capture.click("Files", pyatspi.ROLE_PUSH_BUTTON)
+        wait_for("the file browser", lambda: capture.find("Files and folders", pyatspi.ROLE_LIST_BOX), capture.process)
 
 
 def main(executable, demo, catalog, output):
