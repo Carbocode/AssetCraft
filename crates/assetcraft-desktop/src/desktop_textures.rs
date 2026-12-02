@@ -376,3 +376,27 @@ fn bc_image(
     }
     orient_rgba(width, height, pixels, x, y)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_rejects_truncated_ktx_and_ktx2_headers() {
+        assert!(render(b"", Format::Ktx).is_err());
+        assert!(render(b"short", Format::Ktx2).is_err());
+        assert!(render(b"not basis", Format::Basis).is_err());
+        assert!(matches!(
+            render(b"", Format::Png),
+            Err(ThumbError::Unsupported)
+        ));
+    }
+
+    #[test]
+    fn checked_pixels_accepts_8k_and_rejects_oversized_or_zero() {
+        assert!(checked_pixels(8192, 8192).is_ok());
+        assert!(checked_pixels(0, 1024).is_err());
+        assert!(checked_pixels(1024, 0).is_err());
+        assert!(checked_pixels(16384, 16384).is_err());
+    }
+}

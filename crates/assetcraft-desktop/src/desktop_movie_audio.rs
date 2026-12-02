@@ -381,3 +381,38 @@ fn ticks_to_frames(ticks: u64, scale: u32, rate: u32) -> u64 {
 fn ns_to_frames(ns: u64, rate: u32) -> u64 {
     u64::try_from(u128::from(ns) * u128::from(rate) / 1_000_000_000).unwrap_or(u64::MAX)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn movie_audio_rejects_unsupported_format_and_corrupt_containers() {
+        let cancel = Cancel::default();
+        for format in [
+            Format::Mp4,
+            Format::Mov,
+            Format::Mkv,
+            Format::WebM,
+            Format::Avi,
+            Format::Mxf,
+            Format::Png,
+        ] {
+            let mut tmp = tempfile::NamedTempFile::new().unwrap();
+            tmp.write_all(b"not a valid media container").unwrap();
+            let file = File::open(tmp.path()).unwrap();
+            assert!(
+                MovieAudio::open(file, format, &cancel).is_err(),
+                "expected error for corrupt {format:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn time_conversion_helpers_do_not_overflow() {
+        assert_eq!(ns_to_frames(1_000_000_000, 48_000), 48_000);
+        assert_eq!(ticks_to_frames(90_000, 90_000, 48_000), 48_000);
+        assert_eq!(ticks_to_frames(100, 0, 48_000), 0);
+    }
+}

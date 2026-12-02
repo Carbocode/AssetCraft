@@ -8,6 +8,8 @@ use sqlx::Connection;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 use std::ffi::{OsStr, OsString};
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
@@ -1188,7 +1190,7 @@ fn large_movie_keeps_its_audio_edit_and_can_seek_to_pcm() {
     assert!(seeked.len().abs_diff(96_000) <= 16);
     assert!((seeked[2048] - 0.5).abs() < 0.001);
     let file = assetcraft::local_file::open_read(&path).unwrap();
-    let mut audio = desktop_movie_audio::MovieAudio::open(file, &cancel).unwrap();
+    let mut audio = desktop_movie_audio::MovieAudio::open(file, Format::Mov, &cancel).unwrap();
     assert_eq!(audio.info(), (8000, 1, Some(16000)));
     audio.seek(8000);
     let mut values = Vec::new();

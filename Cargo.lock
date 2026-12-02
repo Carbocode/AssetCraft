@@ -350,6 +350,7 @@ dependencies = [
  "assetcraft-core",
  "atomicwrites",
  "basisu",
+ "cap-primitives",
  "chrono",
  "cpal",
  "craft",

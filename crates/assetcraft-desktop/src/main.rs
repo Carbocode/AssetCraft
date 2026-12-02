@@ -4,6 +4,7 @@
 mod desktop_audio;
 mod desktop_command;
 mod desktop_comments;
+mod desktop_dialogs;
 mod desktop_directory_watch;
 mod desktop_documents;
 mod desktop_extra;
@@ -15,6 +16,7 @@ mod desktop_file_transfer_macos;
 mod desktop_files;
 mod desktop_models;
 mod desktop_movie_audio;
+mod desktop_operations;
 mod desktop_player;
 mod desktop_recents;
 mod desktop_scene_render;
@@ -89,6 +91,9 @@ use craft::window::policy::{
 use desktop_comments::{CommentChange, CommentEdit};
 use desktop_file_browser::FileBrowser;
 use desktop_files::{Directory, Edit as FileEdit};
+#[cfg(test)]
+use desktop_operations::{convert_library, publish_converted_library};
+use desktop_operations::{default_library_location, library_package_folder};
 use desktop_recents::RecentLibrary;
 use desktop_thumbnails::{
     ManagedPreview, PreviewSurface, Previews, paint_file_icon, paint_selection_ring,
@@ -132,6 +137,7 @@ enum Operation {
     ReadManagedResources(PathBuf, Uuid, [u8; 32]),
     InspectFile(PathBuf, usize),
     EditDisk(PathBuf, FileEdit),
+    BatchDiskEdit(PathBuf, PathBuf, Vec<FileEdit>, &'static str),
     Open(PathBuf),
     Create(LibraryDraft),
     Add(ImportDraft, bool),
@@ -900,6 +906,13 @@ enum Update {
     FileInspected(PathBuf, usize, Option<Format>),
     ManagedPreviewReady(Uuid, tempfile::TempDir, PathBuf, bool),
     DiskEdited(bool, std::io::Result<Directory>),
+    DiskBatchEdited {
+        summary: &'static str,
+        succeeded: u64,
+        moved: bool,
+        directory: std::io::Result<Directory>,
+        failures: Vec<String>,
+    },
     FilesMoved(u64, std::io::Result<Directory>, Vec<String>),
     Opened(
         OpenLibrary,
@@ -971,650 +984,6 @@ impl CatalogJob {
             self.library_name
         )
     }
-}
-
-impl Operation {
-    fn file_manager_operation(&self) -> bool {
-        match self {
-            Self::ReadDirectory(..)
-            | Self::RefreshDirectory(_)
-            | Self::ReadTrash
-            | Self::MoveInto(..)
-            | Self::OpenFile(_)
-            | Self::InspectFile(..)
-            | Self::PrepareManagedPreview(_, true)
-            | Self::EditDisk(..) => true,
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
-            Self::EmptySystemTrash | Self::RestoreTrash(_) => true,
-            _ => false,
-        }
-    }
-
-    fn record_file_job(&self) -> bool {
-        match self {
-            Self::MoveInto(..) | Self::EditDisk(..) => true,
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
-            Self::EmptySystemTrash | Self::RestoreTrash(_) => true,
-            _ => false,
-        }
-    }
-
-    fn background_catalog(&self) -> Option<&PathBuf> {
-        match self {
-            Self::Add(import, _) => Some(&import.catalog),
-            Self::ConvertLibrary(path, ..)
-            | Self::ApplyRelink(path, ..)
-            | Self::OpenManagedAsset(path, ..)
-            | Self::EmptyTrash(path, ..) => Some(path),
-            _ => None,
-        }
-    }
-
-    fn error_alert(&self) -> Option<&'static str> {
-        match self {
-            Self::Open(_) => Some("Could not import library"),
-            Self::Create(..) => Some("Could not create library"),
-            Self::ConvertLibrary(..) => Some("Could not convert library"),
-            Self::EmptyTrash(..) => Some("Could not empty trash"),
-            Self::CheckRelink(..) | Self::ApplyRelink(..) => Some("Could not relink folder"),
-            _ => None,
-        }
-    }
-
-    async fn run(self, transfer: Option<&FileTransfer>) -> Result<Update, Error> {
-        let progress = |bytes| transfer.map_or(Ok(()), |transfer| transfer.advance(bytes));
-        match self {
-            Self::ReadTrash => Ok(Update::TrashRead(desktop_trash::read())),
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
-            Self::EmptySystemTrash => Ok(Update::SystemTrashEmptied(
-                desktop_trash::empty(),
-                desktop_trash::read(),
-            )),
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
-            Self::RestoreTrash(item) => Ok(Update::TrashRestored(
-                desktop_trash::restore(&item),
-                desktop_trash::read(),
-            )),
-            Self::RefreshDirectory(path) => Ok(Update::DirectoryRefreshed(Directory::read(path))),
-            Self::ReadDirectory(path, history, reveal) => Ok(Update::DirectoryRead(
-                Directory::read(path)?,
-                history,
-                reveal,
-            )),
-            Self::MoveInto(sources, target, current) => {
-                let mut moved = 0;
-                let mut failures = Vec::new();
-                for source in sources {
-                    match FileEdit::Move(source.clone()).apply(&target, &progress) {
-                        Ok(_) => moved += 1,
-                        Err(error) => {
-                            failures.push(format!("{}: {error}", source.display()));
-                            if transfer.is_some_and(|job| job.cancel.is_cancelled()) {
-                                break;
-                            }
-                        }
-                    }
-                }
-                Ok(Update::FilesMoved(
-                    moved,
-                    Directory::read(current),
-                    failures,
-                ))
-            }
-            Self::EditDisk(category, edit) => {
-                let moved = edit.apply(&category, &progress)?;
-                Ok(Update::DiskEdited(moved, Directory::read(category)))
-            }
-            Self::InspectFile(path, index) => {
-                let format = desktop_files::preview_format(&path)?;
-                Ok(Update::FileInspected(path, index, format))
-            }
-            Self::OpenFile(path) => {
-                desktop_files::open_file(&path)?;
-                Ok(Update::FileOpened)
-            }
-            Self::PrepareManagedPreview(preview, reveal) => {
-                let id = preview.asset;
-                let (folder, path) = preview.prepare().await?;
-                Ok(Update::ManagedPreviewReady(id, folder, path, reveal))
-            }
-            Self::OpenManagedAsset(catalog_path, id, original) => {
-                let mut catalog = Catalog::open(&catalog_path).await?;
-                let folder = tempfile::Builder::new()
-                    .prefix("assetcraft-open-")
-                    .tempdir()?;
-                let materialized = catalog
-                    .materialize_managed_asset(id, &folder.path().join("asset"))
-                    .await?;
-                catalog.close().await?;
-                if let Some(path) = materialized {
-                    desktop_files::open_file(&path)?;
-                    // Keep the TempDir alive until AssetCraft exits (or eviction) instead of leaking forever.
-                    Ok(Update::ManagedAssetOpened(folder))
-                } else {
-                    desktop_files::open_file(&original)?;
-                    Ok(Update::FileOpened)
-                }
-            }
-            Self::ReadManagedResources(path, id, digest) => {
-                let mut catalog = Catalog::open(&path).await?;
-                let files = catalog.managed_asset_files(id).await?;
-                let dependents = catalog.managed_dependents(digest).await?;
-                catalog.close().await?;
-                Ok(Update::ManagedResourcesRead(ManagedResources {
-                    files,
-                    dependents,
-                }))
-            }
-            Self::Open(path) => {
-                let path = path.canonicalize().map_err(|error| {
-                    if error.kind() == std::io::ErrorKind::NotFound {
-                        std::io::Error::new(error.kind(), format!(
-                            "The library is no longer at {}. Restore its folder if it is in the system Trash, or import it from its current location.",
-                            path.display(),
-                        ))
-                    } else {
-                        error
-                    }
-                })?;
-                let mut catalog = Catalog::open(&path).await?;
-                let library = catalog.library().clone();
-                let warnings = if library.kind == LibraryKind::Managed
-                    && catalog.library_format_version() == 1
-                {
-                    catalog.compact_managed().await?.warnings
-                } else {
-                    Vec::new()
-                };
-                let rows = lookup(&mut catalog, &Browse::default()).await?;
-                let categories = catalog.categories().await?;
-                let organization = catalog.organization().await?;
-                catalog.close().await?;
-                let recents = desktop_recents::remember(&path, &library);
-                Ok(Update::Opened(
-                    OpenLibrary { path, library },
-                    rows,
-                    categories,
-                    organization,
-                    warnings,
-                    false,
-                    recents,
-                ))
-            }
-            Self::EmptyTrash(path, kind, browse) => {
-                let mut catalog = Catalog::open(&path).await?;
-                if catalog.library().kind != kind {
-                    return Err(std::io::Error::other(
-                        "The library type changed. Reopen it and try again",
-                    )
-                    .into());
-                }
-                let outcome = catalog
-                    .empty_trash(desktop_files::move_to_system_trash)
-                    .await?;
-                let rows = refresh(&mut catalog, &browse).await;
-                let _ = catalog.close().await;
-                Ok(Update::TrashEmptied(outcome, rows))
-            }
-            Self::ConvertLibrary(source, location, trash_originals) => {
-                let (path, library, mut warnings) =
-                    convert_library(&source, &location, trash_originals).await?;
-                let refreshed = async {
-                    let mut catalog = Catalog::open(&path).await?;
-                    let browse = Browse::default();
-                    let (assets, categories, organization) = catalog
-                        .browse_snapshot(browse.view.clone(), "", None, true)
-                        .await?;
-                    let _ = catalog.close().await;
-                    Ok::<_, Error>((browse_rows(assets, &browse), categories, organization))
-                }
-                .await;
-                let needs_reload = refreshed.is_err();
-                let (rows, categories, organization) = refreshed.unwrap_or_else(|error| {
-                    warnings.push(format!(
-                        "Could not refresh the library. Reopen it from Libraries: {error}"
-                    ));
-                    Default::default()
-                });
-                let recents = desktop_recents::replace(&source, &path, &library);
-                Ok(Update::Opened(
-                    OpenLibrary { path, library },
-                    rows,
-                    categories,
-                    organization,
-                    warnings,
-                    needs_reload,
-                    recents,
-                ))
-            }
-            Self::Create(draft) => {
-                let (path, catalog) = create_library_folder(&draft).await?;
-                let path = path.canonicalize().unwrap_or(path);
-                let library = catalog.library().clone();
-                catalog.close().await?;
-                let recents = desktop_recents::remember(&path, &library);
-                Ok(Update::Opened(
-                    OpenLibrary { path, library },
-                    Vec::new(),
-                    Vec::new(),
-                    Organization::default(),
-                    Vec::new(),
-                    false,
-                    recents,
-                ))
-            }
-            Self::Add(import, trash_originals) => {
-                let mut catalog = Catalog::open(&import.catalog).await?;
-                let (outcomes, originals) = catalog
-                    .add_to_category_tracking_originals(&import.paths, import.browse.category())
-                    .await?;
-                let warnings = if trash_originals && catalog.library().kind == LibraryKind::Managed
-                {
-                    originals.trash_verified(&import.catalog, desktop_files::move_to_system_trash)
-                } else {
-                    originals.into_warnings()
-                };
-                let rows = refresh(&mut catalog, &import.browse).await;
-                catalog.close().await?;
-                Ok(Update::Added(outcomes, rows, warnings))
-            }
-            Self::CheckRelink(path, source, destination) => {
-                let mut catalog = Catalog::open(&path).await?;
-                let plan = catalog.plan_relink(&source, &destination).await?;
-                let _ = catalog.close().await;
-                Ok(Update::RelinkReview(RelinkReview {
-                    catalog: path,
-                    source,
-                    plan,
-                }))
-            }
-            Self::ApplyRelink(path, plan, browse) => {
-                let mut catalog = Catalog::open(&path).await?;
-                let outcome = finish_relink(&mut catalog, plan, &browse).await;
-                let _ = catalog.close().await;
-                outcome
-            }
-            Self::Find(path, browse) => {
-                let mut catalog = Catalog::open(&path).await?;
-                let (assets, categories, organization) = catalog
-                    .browse_snapshot(
-                        browse.view.clone(),
-                        &browse.query,
-                        browse.filters.tag.as_deref(),
-                        !browse.hide_subcategories,
-                    )
-                    .await?;
-                catalog.close().await?;
-                let rows = browse_rows(assets, &browse);
-                Ok(Update::Found(browse, rows, categories, organization))
-            }
-            Self::CreateCategory(path, category) => {
-                let mut catalog = Catalog::open(&path).await?;
-                let id = catalog
-                    .create_category_with_appearance(
-                        category.parent,
-                        &category.name,
-                        &category.appearance,
-                    )
-                    .await?;
-                let categories = catalog.categories().await?;
-                catalog.close().await?;
-                Ok(Update::CategoryCreated(id, category.parent, categories))
-            }
-            Self::SetCategoryAppearance(path, id, appearance) => {
-                let mut catalog = Catalog::open(&path).await?;
-                catalog.set_category_appearance(id, &appearance).await?;
-                catalog.close().await?;
-                Ok(Update::CategoryAppearanceChanged(id, appearance))
-            }
-            Self::SetLibraryAppearance(path, appearance) => {
-                let mut catalog = Catalog::open(&path).await?;
-                catalog.set_library_appearance(appearance).await?;
-                let library = catalog.library().clone();
-                catalog.close().await?;
-                let recents = desktop_recents::remember(&path, &library);
-                Ok(Update::LibraryAppearanceChanged(path, library, recents))
-            }
-            Self::ForgetLibrary(path) => {
-                let recents = desktop_recents::forget(&path);
-                Ok(Update::LibraryForgotten(path, false, recents))
-            }
-            Self::DeleteLibrary(path) => {
-                Catalog::validate_for_trash(&path).await?;
-                let target = library_package_folder(&path).unwrap_or(&path);
-                desktop_files::move_to_system_trash(target)?;
-                let recents = desktop_recents::forget(&path);
-                Ok(Update::LibraryForgotten(path, true, recents))
-            }
-            Self::CreateTag(path, name) => {
-                let mut catalog = Catalog::open(&path).await?;
-                catalog.create_tag(&name).await?;
-                let organization = catalog.organization().await?;
-                catalog.close().await?;
-                Ok(Update::TagCreated(organization))
-            }
-            Self::SaveNote(path, id, text) => {
-                let result = async {
-                    let mut catalog = Catalog::open(&path).await?;
-                    catalog
-                        .edit_metadata(&[id], &MetadataEdit::Notes(text.clone()))
-                        .await?;
-                    catalog.close().await
-                }
-                .await;
-                Ok(Update::NoteSaved(path, id, text, result))
-            }
-            Self::EditComment(path, asset, edit) => {
-                let retry = match &edit {
-                    CommentEdit::Move(id, _) => Some(*id),
-                    _ => None,
-                };
-                let result = async {
-                    let mut catalog = Catalog::open(&path).await?;
-                    let change = match edit {
-                        CommentEdit::Add(point, body) => CommentChange::Upsert(
-                            catalog.add_point_comment(asset, point, &body).await?,
-                        ),
-                        CommentEdit::Text(id, body) => CommentChange::Upsert(
-                            catalog.edit_point_comment(asset, id, &body).await?,
-                        ),
-                        CommentEdit::Move(id, point) => CommentChange::Upsert(
-                            catalog.move_point_comment(asset, id, point).await?,
-                        ),
-                        CommentEdit::Delete(id) => {
-                            catalog.delete_point_comment(asset, id).await?;
-                            CommentChange::Deleted(id)
-                        }
-                    };
-                    let _ = catalog.close().await;
-                    Ok(change)
-                }
-                .await;
-                Ok(Update::CommentChanged(asset, retry, result))
-            }
-            Self::Metadata(path, assets, edit, browse) => {
-                let mut catalog = Catalog::open(&path).await?;
-                catalog.edit_metadata(&assets, &edit).await?;
-                let result = refresh(&mut catalog, &browse).await;
-                catalog.close().await?;
-                Ok(Update::Edited("Asset details saved", result))
-            }
-            Self::DeleteCategory(path, id, mut browse) => {
-                let mut catalog = Catalog::open(&path).await?;
-                catalog.delete_category(id).await?;
-                let categories = catalog.categories().await?;
-                if let Some(id) = browse.category()
-                    && !categories.iter().any(|category| category.id == id)
-                {
-                    browse.view = AssetView::All;
-                    browse.query.clear();
-                }
-                let (rows, organization) = refresh(&mut catalog, &browse).await?;
-                catalog.close().await?;
-                Ok(Update::CategoryDeleted(
-                    categories,
-                    browse,
-                    rows,
-                    organization,
-                ))
-            }
-            Self::Edit(path, id, edit, browse) => {
-                let mut catalog = Catalog::open(&path).await?;
-                let message = match edit {
-                    AssetEdit::Favorite(value) => {
-                        catalog.set_favorite(id, value).await?;
-                        if value {
-                            "Added to favorites"
-                        } else {
-                            "Removed from favorites"
-                        }
-                    }
-                    AssetEdit::Trash(value) => {
-                        catalog.set_trashed(id, value).await?;
-                        if value {
-                            "Moved to trash"
-                        } else {
-                            "Restored from trash"
-                        }
-                    }
-                };
-                let rows = refresh(&mut catalog, &browse).await;
-                catalog.close().await?;
-                Ok(Update::Edited(message, rows))
-            }
-        }
-    }
-}
-
-fn library_package_folder(path: &std::path::Path) -> Option<&std::path::Path> {
-    if path.file_name()? != LIBRARY_CATALOG {
-        return None;
-    }
-    path.parent()
-        .filter(|folder| folder.extension().is_some_and(|ext| ext == "assetcraft"))
-}
-
-fn publish_converted_library(
-    stage: &std::path::Path,
-    parent: &std::path::Path,
-    stem: &std::ffi::OsStr,
-) -> std::io::Result<PathBuf> {
-    use std::io::{Error, ErrorKind};
-
-    for attempt in 0..1000 {
-        let mut name = stem.to_os_string();
-        match attempt {
-            0 => {}
-            1 => name.push(" - Managed"),
-            _ => name.push(format!(" - Managed ({attempt})")),
-        }
-        name.push(".assetcraft");
-        let destination = parent.join(name);
-        match destination.symlink_metadata() {
-            Ok(_) => continue,
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        match desktop_files::publish_library_folder(stage, &destination) {
-            Ok(()) => return Ok(destination),
-            Err(error)
-                if error.kind() == ErrorKind::AlreadyExists
-                    || destination.symlink_metadata().is_ok() => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Err(Error::new(
-        ErrorKind::AlreadyExists,
-        "No available name for the managed library",
-    ))
-}
-
-async fn convert_library(
-    source: &std::path::Path,
-    location: &std::path::Path,
-    trash_originals: bool,
-) -> Result<(PathBuf, Library, Vec<String>), Error> {
-    use craft::atomic::{AtomicFs, RealFs};
-
-    let mut catalog = Catalog::open(source).await?;
-    let stem = library_package_folder(source)
-        .unwrap_or(source)
-        .file_stem()
-        .ok_or(Error::InvalidRecord("library file name"))?;
-    std::fs::create_dir_all(location)?;
-    let parent = &location.canonicalize()?;
-    let stage = tempfile::Builder::new()
-        .prefix(".conversion-")
-        .suffix(".assetcraft")
-        .tempdir_in(parent)?;
-    let staged_catalog = stage.path().join(LIBRARY_CATALOG);
-    let originals = catalog
-        .stage_managed_copy_tracking_originals(&staged_catalog)
-        .await?;
-    catalog.close().await?;
-    let staged = Catalog::open(&staged_catalog).await?;
-    let library = staged.library().clone();
-    staged.close().await?;
-    RealFs.sync_dir(stage.path())?;
-    let destination = publish_converted_library(stage.path(), parent, stem)?;
-    let mut warnings = Vec::new();
-    if let Err(error) = RealFs.sync_dir(parent) {
-        warnings.extend(originals.into_warnings());
-        warnings.push(format!(
-            "The library was published at {}, but the parent directory could not be synced: {error}",
-            destination.display()
-        ));
-        if trash_originals {
-            warnings.push(
-                "Original files were kept because the package publication could not be synced."
-                    .to_owned(),
-            );
-        }
-    } else if trash_originals {
-        warnings.extend(originals.trash_verified(
-            &destination.join(LIBRARY_CATALOG),
-            desktop_files::move_to_system_trash,
-        ));
-    } else {
-        warnings.extend(originals.into_warnings());
-    }
-    Ok((destination.join(LIBRARY_CATALOG), library, warnings))
-}
-
-fn default_library_location() -> Option<PathBuf> {
-    craft::settings::paths::data_dir(APP_ID).map(|path| path.join("libraries"))
-}
-
-async fn create_library_folder(draft: &LibraryDraft) -> Result<(PathBuf, Catalog), Error> {
-    let name = draft.name.trim();
-    if name.is_empty() {
-        return Err(Error::EmptyName);
-    }
-    let location = draft
-        .location
-        .clone()
-        .or_else(default_library_location)
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "Choose a location for the library",
-            )
-        })?;
-    // Validate the name before appending the suffix so "." and ".." are rejected too.
-    desktop_files::child(&location, name)?;
-    let folder = desktop_files::child(&location, &format!("{name}.assetcraft"))?;
-    if draft.location.is_none() {
-        std::fs::create_dir_all(&location)?;
-    }
-    std::fs::create_dir(&folder).map_err(|error| {
-        std::io::Error::new(
-            error.kind(),
-            format!("Could not create {}: {error}", folder.display()),
-        )
-    })?;
-    let path = folder.join(LIBRARY_CATALOG);
-    match Catalog::create_with_kind(&path, name, &draft.appearance, draft.kind).await {
-        Ok(catalog) => Ok((path, catalog)),
-        Err(error) => {
-            // Only an empty folder created by this operation may be removed.
-            let _ = std::fs::remove_dir(&folder);
-            Err(error)
-        }
-    }
-}
-
-async fn finish_relink(
-    catalog: &mut Catalog,
-    plan: RelinkPlan,
-    browse: &Browse,
-) -> Result<Update, Error> {
-    let count = catalog.apply_relink(plan).await?;
-    Ok(Update::Relinked(count, refresh(catalog, browse).await))
-}
-
-async fn refresh(
-    catalog: &mut Catalog,
-    browse: &Browse,
-) -> Result<(Vec<Row>, Organization), Error> {
-    Ok((
-        lookup(catalog, browse).await?,
-        catalog.organization().await?,
-    ))
-}
-
-async fn lookup(catalog: &mut Catalog, browse: &Browse) -> Result<Vec<Row>, Error> {
-    let assets = catalog
-        .find_filtered(
-            browse.view.clone(),
-            &browse.query,
-            browse.filters.tag.as_deref(),
-            !browse.hide_subcategories,
-        )
-        .await?;
-    Ok(browse_rows(assets, browse))
-}
-
-fn browse_rows(assets: Vec<(Asset, AssetState)>, browse: &Browse) -> Vec<Row> {
-    let mut rows: Vec<_> = assets
-        .into_iter()
-        .filter(|(asset, _)| {
-            browse
-                .filters
-                .format
-                .is_none_or(|filter| filter.matches(asset.format))
-        })
-        .map(|(asset, state)| {
-            let file = std::fs::metadata(&asset.path)
-                .ok()
-                .filter(|file| file.is_file())
-                .map(|file| FileInfo {
-                    bytes: file.len(),
-                    created: file.created().ok(),
-                    modified: file.modified().ok(),
-                });
-            let preview_path = if asset.managed_compound {
-                asset.path.with_file_name(format!(
-                    "{}.{}",
-                    asset.id.simple(),
-                    asset.format.as_str()
-                ))
-            } else {
-                asset.path.clone()
-            };
-            Row {
-                preview_path,
-                available: file.is_some(),
-                file,
-                state,
-                asset,
-            }
-        })
-        .filter(|row| {
-            browse
-                .filters
-                .available
-                .is_none_or(|available| available == row.available)
-        })
-        .collect();
-    match browse.order {
-        AssetOrder::ViewDefault if browse.view == AssetView::Random => {
-            rows.sort_by_cached_key(|row| {
-                let mut hash = std::collections::hash_map::DefaultHasher::new();
-                (browse.shuffle, row.asset.id).hash(&mut hash);
-                (hash.finish(), row.asset.id)
-            });
-        }
-        AssetOrder::ViewDefault => {}
-        AssetOrder::Name => rows.sort_by(|a, b| a.asset.display_name.cmp(&b.asset.display_name)),
-        AssetOrder::NameDescending => {
-            rows.sort_by(|a, b| b.asset.display_name.cmp(&a.asset.display_name))
-        }
-        AssetOrder::Newest => {
-            rows.sort_by_key(|row| std::cmp::Reverse(row.asset.imported_at_unix_ms))
-        }
-        AssetOrder::Oldest => rows.sort_by_key(|row| row.asset.imported_at_unix_ms),
-    }
-    rows
 }
 
 fn filter_menu(ui: &mut Ui, filters: &mut Filters, tags: &BTreeMap<String, u64>) {
@@ -1902,6 +1271,45 @@ impl Desktop {
         }
     }
 
+    fn reset_library_state(&mut self) {
+        self.library_needs_reload = false;
+        self.selection = Selection::default();
+        self.library_draft = None;
+        self.import_draft = None;
+        self.query.clear();
+        self.browse = Browse::default();
+        self.notes_draft = None;
+        self.tag_draft = None;
+        self.add_tags_draft = None;
+        self.delete_category = None;
+        self.empty_trash_open = false;
+        self.relink_original = None;
+        self.relink_review = None;
+        self.managed_resources = None;
+        self.asset_menu_target = None;
+        self.open_categories = OpenSet::new();
+        self.collapsed_sections.clear();
+        self.category_draft = None;
+    }
+
+    fn any_modal_open(&self) -> bool {
+        self.files.modal_open()
+            || self.library_draft.is_some()
+            || self.alert.is_some()
+            || self.delete_category.is_some()
+            || self.delete_library.is_some()
+            || self.convert_library.is_some()
+            || self.job_history_open
+            || self.managed_resources.is_some()
+            || self.import_draft.is_some()
+            || self.empty_trash_open
+            || self.relink_original.is_some()
+            || self.relink_review.is_some()
+            || self.tag_draft.is_some()
+            || self.add_tags_draft.is_some()
+            || self.close_note_dialog
+    }
+
     fn idle(&self) -> bool {
         self.file_manager_idle() && (self.browsing_files || self.catalog_job.is_none())
     }
@@ -1956,6 +1364,9 @@ impl Desktop {
         let transfer = match &operation {
             Operation::MoveInto(..) => Some(Arc::new(FileTransfer::default())),
             Operation::EditDisk(_, edit) if edit.is_transfer() => {
+                Some(Arc::new(FileTransfer::default()))
+            }
+            Operation::BatchDiskEdit(_, _, edits, _) if edits.iter().any(FileEdit::is_transfer) => {
                 Some(Arc::new(FileTransfer::default()))
             }
             _ => None,
@@ -2253,6 +1664,37 @@ impl Desktop {
                     self.announcement = Some(summary);
                 } else {
                     self.set_status(Tone::Warn, summary, details);
+                }
+            }
+            Ok(Update::DiskBatchEdited {
+                summary,
+                succeeded,
+                moved,
+                directory,
+                mut failures,
+            }) => {
+                if moved {
+                    self.files.file_clipboard = None;
+                }
+                self.files.file_selection = Selection::default();
+                match directory {
+                    Ok(directory) => {
+                        if self
+                            .files
+                            .directory
+                            .as_ref()
+                            .is_none_or(|current| current.path == directory.path)
+                        {
+                            self.files.replace_directory(directory);
+                        }
+                    }
+                    Err(error) => failures.push(format!("Could not refresh folder: {error}")),
+                }
+                let message = format!("{summary}: {succeeded}");
+                if failures.is_empty() {
+                    self.announcement = Some(message);
+                } else {
+                    self.set_status(Tone::Warn, message, failures);
                 }
             }
             Ok(Update::DiskEdited(moved, directory)) => {
@@ -2809,40 +2251,6 @@ impl Desktop {
         }
     }
 
-    fn import_options_dialog(&mut self, ui: &mut Ui) {
-        let Some(draft) = &self.import_draft else {
-            return;
-        };
-        let count = draft.paths.len();
-        let mut open = true;
-        let shown = Dialog::prompt(Word::plain("Import into Managed library"))
-            .opened(Bind::bound(&mut open))
-            .buttons([
-                FooterButton::new(Word::plain("Import"), DialogRole::Accept),
-                FooterButton::new(Word::plain("Cancel"), DialogRole::Cancel),
-            ])
-            .show(ui, |ui, _| {
-                Text::new(format!("Files selected: {count}")).show(ui);
-                Checkbox::new(Bind::bound(&mut self.trash_import_originals))
-                    .label(Word::plain("Move originals to system Trash after import"))
-                    .show(ui);
-                Text::new(Word::plain(
-                    "Moving originals to Trash may break links from other catalogs.",
-                ))
-                .role(TypeRole::Caption)
-                .show(ui);
-            });
-        if shown.output.closed.is_some()
-            && let Some(draft) = self.import_draft.take()
-            && shown.output.picked == Some(0)
-        {
-            self.submit(
-                Operation::Add(draft, self.trash_import_originals),
-                Word::plain("Adding files…"),
-            );
-        }
-    }
-
     fn can_import(&self) -> bool {
         self.catalog_idle() && self.library.is_some() && self.browse.view != AssetView::Trash
     }
@@ -3184,45 +2592,6 @@ impl Desktop {
                 Operation::Metadata(library.path.clone(), assets, edit, self.browse.clone()),
                 Word::plain("Saving asset details…"),
             );
-        }
-    }
-
-    fn category_delete_dialog(&mut self, ui: &mut Ui) {
-        let category = self
-            .delete_category
-            .and_then(|id| self.categories.iter().find(|category| category.id == id));
-        let mut open = category.is_some();
-        let buttons = [
-            FooterButton::new(Word::plain("Delete category"), DialogRole::Accept),
-            FooterButton::new(Word::plain("Cancel"), DialogRole::Cancel),
-        ];
-        let shown = Dialog::prompt(Word::plain("Delete category"))
-            .opened(Bind::bound(&mut open))
-            .buttons(buttons)
-            .show(ui, |ui, _| {
-                if let Some(category) = category {
-                    Text::new(format!("Delete “{}”?", category.name)).show(ui);
-                    if self
-                        .categories
-                        .iter()
-                        .any(|child| child.parent == Some(category.id))
-                    {
-                        Text::new(Word::plain("Its subcategories will also be deleted.")).show(ui);
-                    }
-                    Text::new(Word::plain("The assets will stay in the library.")).show(ui);
-                }
-            });
-        if shown.output.closed.is_some() {
-            if shown.output.picked == Some(0)
-                && self.idle()
-                && let (Some(id), Some(library)) = (self.delete_category, &self.library)
-            {
-                self.submit(
-                    Operation::DeleteCategory(library.path.clone(), id, self.browse.clone()),
-                    Word::plain("Deleting category…"),
-                );
-            }
-            self.delete_category = None;
         }
     }
 
@@ -3810,149 +3179,6 @@ impl Desktop {
         self.tag_draft = Some(String::new());
     }
 
-    fn add_tags_dialog(&mut self, ui: &mut Ui) {
-        let idle = self.idle();
-        let Some(draft) = &mut self.add_tags_draft else {
-            return;
-        };
-        let mut open = true;
-        let has_selection = Cell::new(!draft.selected.is_empty());
-        let buttons = [
-            FooterButton::new(Word::plain("Add selected tags"), DialogRole::Accept)
-                .enabled(idle && has_selection.get()),
-            FooterButton::new(Word::plain("Cancel"), DialogRole::Cancel),
-        ];
-        let shown = Dialog::prompt(Word::plain("Add tags"))
-            .opened(Bind::bound(&mut open))
-            .buttons(buttons)
-            .settle_buttons(|_, buttons| buttons[0].set_enabled(idle && has_selection.get()))
-            .show(ui, |ui, _| {
-                set_tag_dialog_width(ui);
-                let height = Env::of(ui).tokens.size.control.sm;
-                let gap = ui.spacing().item_spacing.y;
-                let visible = draft.available.len().min(8);
-                let list_height = height * visible as f32 + gap * visible.saturating_sub(1) as f32;
-                let (list_rect, _) = ui.allocate_exact_size(
-                    craft::egui::vec2(ui.available_width(), list_height),
-                    craft::egui::Sense::hover(),
-                );
-                Stack::new()
-                    .id_salt("add-tags-list")
-                    .scroll(Scroll::vertical())
-                    .show_at(ui, list_rect, |ui, _| {
-                        for tag in &draft.available {
-                            let previous = draft.selected.contains(tag);
-                            let mut selected = previous;
-                            let uses = self.organization.tags.get(tag).copied().unwrap_or_default();
-                            ui.allocate_ui_with_layout(
-                                craft::egui::vec2(ui.available_width(), height),
-                                Layout::left_to_right(Align::Center),
-                                |ui| {
-                                    Checkbox::new(Bind::bound(&mut selected))
-                                        .id_salt(tag)
-                                        .label(tag.clone())
-                                        .size(ControlSize::Sm)
-                                        .enabled(idle)
-                                        .show(ui);
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        Text::new(uses.to_string()).shade(Shade::Muted).show(ui);
-                                    });
-                                },
-                            );
-                            if selected != previous {
-                                if selected {
-                                    draft.selected.insert(tag.clone());
-                                } else {
-                                    draft.selected.remove(tag);
-                                }
-                            }
-                        }
-                    });
-                has_selection.set(!draft.selected.is_empty());
-            });
-        if shown.output.closed.is_some()
-            && let Some(draft) = self.add_tags_draft.take()
-            && shown.output.picked == Some(0)
-            && !draft.selected.is_empty()
-        {
-            self.edit_metadata(
-                draft.assets,
-                MetadataEdit::Tags {
-                    add: draft.selected.into_iter().collect(),
-                    remove: Vec::new(),
-                },
-            );
-        }
-    }
-
-    fn manage_tags_dialog(&mut self, ui: &mut Ui) {
-        const TAG_NAME: ColumnKey = ColumnKey::new("tag-name");
-        const TAG_USES: ColumnKey = ColumnKey::new("tag-uses");
-        let visible = self.tag_draft.is_some() && self.library.is_some();
-        let mut open = visible;
-        let idle = self.idle();
-        let mut empty = String::new();
-        let draft = self.tag_draft.as_mut().unwrap_or(&mut empty);
-        let buttons = [
-            FooterButton::new(Word::plain("Create tag"), DialogRole::Accept)
-                .enabled(idle && !draft.trim().is_empty())
-                .stays_open(true),
-            FooterButton::new(Word::plain("Close"), DialogRole::Cancel),
-        ];
-        let shown = Dialog::prompt(Word::plain("Manage tags"))
-            .opened(Bind::bound(&mut open))
-            .buttons(buttons)
-            .show(ui, |ui, _| {
-                set_tag_dialog_width(ui);
-                if let Some(status) = &self.status {
-                    Notice::new(status.tone, status.summary.clone()).show(ui);
-                }
-                let entered = TextField::new(Word::plain("Tag name"), Bind::bound(&mut *draft))
-                    .placeholder(Word::plain("New tag name"))
-                    .submits()
-                    .enabled(idle)
-                    .sizing(Sizing::FillWidth)
-                    .show(ui)
-                    .submitted;
-                let entries: Vec<_> = self.organization.tags.iter().collect();
-                let source = keyed(&entries, |(tag, _)| (*tag).clone())
-                    .with_text(|(tag, _)| Cow::Borrowed(tag.as_str()));
-                let columns = vec![
-                    ColumnSpec::new(TAG_NAME, Word::plain("Tag"), ColumnWidth::fill(1.0)),
-                    ColumnSpec::new(TAG_USES, Word::plain("Uses"), ColumnWidth::Content),
-                ];
-                List::new(Word::plain("Library tags"))
-                    .columns(columns)
-                    .header(false)
-                    .natural_height(true)
-                    .max_rows(8)
-                    .empty(Word::plain("No tags in this library"))
-                    .sizing(Sizing::FillWidth)
-                    .show_items(ui, &source, &mut |tag, cx| {
-                        ListRow::new(tag.clone())
-                            .cells(cx.cells())
-                            .cell(TAG_USES, self.organization.tags[tag].to_string())
-                            .cell_muted(TAG_USES)
-                            .tooltip(tag.clone())
-                    });
-                entered
-            });
-        if visible && shown.output.closed.is_some() {
-            self.tag_draft = None;
-        } else if visible
-            && idle
-            && (shown.output.picked == Some(0) || shown.inner.unwrap_or(false))
-            && !draft.trim().is_empty()
-            && let Some(library) = &self.library
-        {
-            let tag = draft.trim().to_owned();
-            self.submit(
-                Operation::CreateTag(library.path.clone(), tag),
-                Word::plain("Creating tag…"),
-            );
-        }
-    }
-
     fn workspace_header(&mut self, ui: &mut Ui) {
         let available = ui.available_rect_before_wrap();
         let viewport = ui.ctx().content_rect();
@@ -4478,125 +3704,6 @@ impl Desktop {
         }
     }
 
-    fn library_conversion_dialog(&mut self, ui: &mut Ui) {
-        let Some(path) = &self.convert_library else {
-            return;
-        };
-        let location = self
-            .conversion_location
-            .clone()
-            .or_else(default_library_location);
-        let can_schedule = self.can_schedule_conversion(path);
-        let idle = can_schedule && location.is_some();
-        let action = if self.catalog_job.is_some() {
-            "Queue conversion"
-        } else {
-            "Convert"
-        };
-        let mut open = true;
-        let shown = Dialog::prompt(Word::plain("Convert to Managed library?"))
-            .opened(Bind::bound(&mut open))
-            .buttons([
-                FooterButton::new(Word::plain(action), DialogRole::Accept).enabled(idle),
-                FooterButton::new(Word::plain("Cancel"), DialogRole::Cancel),
-            ])
-            .show(ui, |ui, _| {
-                Text::new(Word::plain("AssetCraft will copy and verify the assets.")).show(ui);
-                Checkbox::new(Bind::bound(&mut self.trash_conversion_originals))
-                    .label(Word::plain(
-                        "Move originals to system Trash after conversion",
-                    ))
-                    .enabled(can_schedule)
-                    .show(ui);
-                Text::new(Word::plain(
-                    "Moving originals to Trash may break links from other catalogs.",
-                ))
-                .show(ui);
-                if let Some(location) = &location {
-                    Text::new(format!("Managed library location: {}", location.display())).show(ui);
-                } else {
-                    Text::new(Word::plain("Choose a folder for the Managed library."))
-                        .tone(Tone::Warn)
-                        .show(ui);
-                }
-                ui.horizontal(|ui| {
-                    let change = Button::new(Word::plain("Choose folder…"))
-                        .enabled(can_schedule)
-                        .show(ui)
-                        .clicked();
-                    let reset = self.conversion_location.is_some()
-                        && Button::new(Word::plain("Use default"))
-                            .enabled(can_schedule)
-                            .show(ui)
-                            .clicked();
-                    (change, reset)
-                })
-                .inner
-            });
-        let (change, reset) = shown.inner.unwrap_or_default();
-        if shown.output.closed.is_some()
-            && let Some(path) = self.convert_library.take()
-            && shown.output.picked == Some(0)
-            && idle
-            && let Some(location) = location
-        {
-            self.submit(
-                Operation::ConvertLibrary(path, location, self.trash_conversion_originals),
-                Word::plain("Copying and verifying library assets…"),
-            );
-        } else if change {
-            self.pick(
-                Pick::ConversionLocation,
-                PickRequest::folder("managed-conversion-location")
-                    .title("Choose where to save the Managed library"),
-            );
-        } else if reset {
-            self.conversion_location = None;
-        }
-    }
-
-    fn library_delete_dialog(&mut self, ui: &mut Ui) {
-        let Some(path) = &self.delete_library else {
-            return;
-        };
-        let folder = library_package_folder(path);
-        let target = folder.unwrap_or(path);
-        let message = if folder.is_some() {
-            "The entire library folder and its contents will be moved to the system trash."
-        } else {
-            "The library catalog file will be moved to the system trash."
-        };
-        let idle = self.catalog_idle()
-            && !self
-                .pending_notes
-                .keys()
-                .any(|(catalog, _)| catalog == path);
-        let mut open = true;
-        let shown = Dialog::prompt(Word::plain("Delete library?"))
-            .opened(Bind::bound(&mut open))
-            .buttons([
-                FooterButton::new(Word::plain("Move to Trash"), DialogRole::Destructive)
-                    .enabled(idle),
-                FooterButton::new(Word::plain("Cancel"), DialogRole::Cancel),
-            ])
-            .show(ui, |ui, _| {
-                Text::new(Word::plain(message)).show(ui);
-                Text::new(target.display().to_string())
-                    .elide(Elide::Path)
-                    .show(ui);
-            });
-        if shown.output.closed.is_some()
-            && let Some(path) = self.delete_library.take()
-            && shown.output.picked == Some(0)
-            && idle
-        {
-            self.submit(
-                Operation::DeleteLibrary(path),
-                Word::plain("Moving library to system trash…"),
-            );
-        }
-    }
-
     fn choose_library(&mut self, path: PathBuf) {
         if !self.catalog_idle() {
             return;
@@ -4907,165 +4014,11 @@ impl Desktop {
         }
     }
 
-    fn unsaved_notes_dialog(&mut self, ui: &mut Ui) {
-        if !self.close_note_dialog {
-            return;
-        }
-        let mut open = true;
-        let shown = Dialog::prompt(Word::plain("Notes could not be saved"))
-            .opened(Bind::bound(&mut open))
-            .buttons([
-                FooterButton::new(Word::plain("Retry saving"), DialogRole::Accept),
-                FooterButton::new(Word::plain("Discard and close"), DialogRole::Destructive),
-                FooterButton::new(Word::plain("Cancel"), DialogRole::Cancel),
-            ])
-            .show(ui, |ui, _| {
-                Text::new(Word::plain(
-                    "Retry saving, or copy the unsaved notes before closing.",
-                ))
-                .show(ui);
-                if Button::new(Word::plain("Copy unsaved notes"))
-                    .show(ui)
-                    .clicked()
-                {
-                    let mut notes: Vec<_> = self.pending_notes.iter().collect();
-                    notes.sort_by_key(|(key, _)| *key);
-                    let text = notes
-                        .into_iter()
-                        .map(|((path, id), note)| {
-                            format!("{} · {id}\n{}", path.display(), note.text)
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n\n");
-                    ui.ctx().copy_text(text);
-                }
-            });
-        if shown.output.closed.is_some() {
-            self.close_note_dialog = false;
-            match shown.output.picked {
-                Some(0) => self.closing = true,
-                Some(1) => {
-                    self.pending_notes.clear();
-                    self.closing = true;
-                }
-                _ => {}
-            }
-            ui.ctx().request_repaint();
-        }
-    }
-
     fn pick_relink_folder(&mut self, source: PathBuf) {
         self.pick(
             Pick::RelinkFolder(source),
             PickRequest::folder("relink-folder").title("Choose the new folder location"),
         );
-    }
-
-    fn relink_dialogs(&mut self, ui: &mut Ui) {
-        if let Some(original) = &self.relink_original {
-            let mut open = true;
-            let idle = self.idle();
-            let shown = Dialog::prompt(Word::plain("Relink folder"))
-                .opened(Bind::bound(&mut open))
-                .buttons([FooterButton::new(Word::plain("Cancel"), DialogRole::Cancel)])
-                .show(ui, |ui, _| {
-                    Text::new(Word::plain("Which folder did you move?")).show(ui);
-                    craft::egui::ScrollArea::vertical()
-                        .max_height(ui.spacing().interact_size.y * 8.0)
-                        .show(ui, |ui| {
-                            let mut selected = None;
-                            for folder in original
-                                .ancestors()
-                                .skip(1)
-                                .filter(|path| path.is_absolute())
-                            {
-                                if Button::new(folder.display().to_string())
-                                    .enabled(idle)
-                                    .show(ui)
-                                    .clicked()
-                                {
-                                    selected = Some(folder.to_path_buf());
-                                }
-                            }
-                            selected
-                        })
-                        .inner
-                });
-            if let Some(source) = shown.inner.flatten() {
-                self.relink_original = None;
-                self.pick_relink_folder(source);
-            } else if shown.output.closed.is_some() {
-                self.relink_original = None;
-            }
-        }
-        let Some(review) = &self.relink_review else {
-            return;
-        };
-        let mut open = true;
-        let idle = self.idle();
-        let verified = review.plan.verified_count();
-        let issues = review.plan.issues();
-        let shown = Dialog::prompt(Word::plain("Review folder matches"))
-            .opened(Bind::bound(&mut open))
-            .buttons([
-                FooterButton::new(Word::plain("Choose another folder…"), DialogRole::Accept)
-                    .enabled(idle),
-                FooterButton::new(Word::plain("Relink verified files"), DialogRole::Alternate)
-                    .enabled(idle && verified > 0),
-                FooterButton::new(Word::plain("Cancel"), DialogRole::Cancel),
-            ])
-            .show(ui, |ui, _| {
-                Text::new(format!(
-                    "{verified} files verified. {} need attention.",
-                    issues.len()
-                ))
-                .show(ui);
-                craft::egui::ScrollArea::vertical()
-                    .max_height(ui.spacing().interact_size.y * 8.0)
-                    .show(ui, |ui| {
-                        for issue in issues {
-                            Text::new(format!(
-                                "{}: {}",
-                                issue.relative_path.display(),
-                                issue.reason
-                            ))
-                            .show(ui);
-                        }
-                    });
-            });
-        if shown.output.closed.is_some()
-            && let Some(review) = self.relink_review.take()
-        {
-            match shown.output.picked {
-                Some(0) => self.pick_relink_folder(review.source),
-                Some(1) if verified > 0 => self.submit(
-                    Operation::ApplyRelink(review.catalog, review.plan, self.browse.clone()),
-                    Word::plain("Relinking originals…"),
-                ),
-                _ => {}
-            }
-        }
-    }
-
-    fn alert_dialog(&mut self, ui: &mut Ui) {
-        let Some(title) = self.alert.as_ref().map(|alert| alert.title) else {
-            return;
-        };
-        let message = self
-            .alert
-            .as_ref()
-            .map(|alert| alert.message.clone())
-            .unwrap_or_default();
-        let mut open = true;
-        let shown = Dialog::prompt(Word::plain(title))
-            .opened(Bind::bound(&mut open))
-            .buttons([FooterButton::new(Word::plain("OK"), DialogRole::Accept)])
-            .show(ui, |ui, _| {
-                Text::new(message.clone()).show(ui);
-            });
-        if shown.output.closed.is_some() || shown.output.picked.is_some() {
-            self.alert = None;
-        }
     }
 
     fn workspace(&mut self, ui: &mut Ui, files: bool) {
@@ -5193,136 +4146,6 @@ impl Desktop {
         ctx.request_repaint();
     }
 
-    fn create_library_dialog(&mut self, ui: &mut Ui) {
-        let visible = self.catalog_idle() && self.library_draft.is_some();
-        let mut open = visible;
-        let mut empty = LibraryDraft::default();
-        let draft = self.library_draft.as_mut().unwrap_or(&mut empty);
-        let buttons = [
-            FooterButton::new(Word::plain("Create"), DialogRole::Accept)
-                .enabled(!draft.name.trim().is_empty())
-                .stays_open(true),
-            FooterButton::new(Word::plain("Cancel"), DialogRole::Cancel),
-        ];
-        let shown = Dialog::prompt(Word::plain("Create library"))
-            .opened(Bind::bound(&mut open))
-            .buttons(buttons)
-            .show(ui, |ui, _| {
-                let tokens = &Env::of(ui).tokens;
-                let dialog_width = tokens.size.dialog.wrap.min(
-                    (ui.ctx().content_rect().width() - 4.0 * tokens.space.gap.section).max(0.0),
-                );
-                ui.set_width(dialog_width);
-                if let Some(status) = &self.status {
-                    Notice::new(status.tone, status.summary.clone())
-                        .lines(status.details.iter().cloned())
-                        .show(ui);
-                }
-                Text::new(Word::plain("Library name"))
-                    .role(TypeRole::BodyStrong)
-                    .show(ui);
-                let focus_name = !craft::ui::runtime::measure::active(ui.ctx())
-                    && std::mem::take(&mut draft.focus_name);
-                let entered = ui
-                    .horizontal(|ui| {
-                        let opener = chrome_icon_with(
-                            appearance_icon(&draft.appearance),
-                            "Library appearance",
-                        )
-                        .show(ui);
-                        let mut field = TextField::new(
-                            Word::plain("Library name"),
-                            Bind::bound(&mut draft.name),
-                        )
-                        .placeholder(Word::plain("Library name"))
-                        .sizing(Sizing::FillWidth)
-                        .submits();
-                        if focus_name {
-                            field = field.request_focus(FocusRequest::Take);
-                        }
-                        let entered = field.show(ui).submitted;
-                        let mut appearance = None;
-                        let _ = Menu::new(Word::plain("Library appearance"))
-                            .opened_by(&opener, Trigger::Click)
-                            .show(ui, |ui, _| {
-                                appearance = appearance_menu(ui, &draft.appearance)
-                            });
-                        if let Some(appearance) = appearance {
-                            draft.appearance = appearance;
-                        }
-                        entered
-                    })
-                    .inner;
-                ui.add_space(Env::of(ui).tokens.space.gap.section);
-                Text::new(Word::plain("Location"))
-                    .role(TypeRole::BodyStrong)
-                    .show(ui);
-                let change = ui
-                    .horizontal(|ui| {
-                        let location = match &draft.location {
-                            Some(path) => Text::new(path.display().to_string()),
-                            None => Text::new(Word::plain("AssetCraft libraries")),
-                        };
-                        let button_width = tokens.size.dialog.button;
-                        let text_width =
-                            (dialog_width - button_width - ui.spacing().item_spacing.x).max(0.0);
-                        ui.allocate_ui_with_layout(
-                            craft::egui::vec2(text_width, ui.spacing().interact_size.y),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                ui.set_width(text_width);
-                                location.elide(Elide::Middle).show(ui);
-                            },
-                        );
-                        Button::new(Word::plain("Change…"))
-                            .sizing(Sizing::FillWidth)
-                            .show(ui)
-                            .clicked()
-                    })
-                    .inner;
-                ui.add_space(tokens.space.gap.section);
-                Text::new(Word::plain("Library type"))
-                    .role(TypeRole::BodyStrong)
-                    .show(ui);
-                let choices = [
-                    Entry::new(LibraryKind::Linked, Word::plain("Linked")),
-                    Entry::new(LibraryKind::Managed, Word::plain("Managed")),
-                ];
-                let _ = Segmented::new(
-                    Word::plain("Library type"),
-                    Bind::bound(&mut draft.kind),
-                    &choices,
-                )
-                .sizing(Sizing::Content)
-                .show(ui);
-                let description = match draft.kind {
-                    LibraryKind::Linked => "Keep files in their current locations.",
-                    LibraryKind::Managed => "Copy files into this library.",
-                };
-                Text::new(Word::plain(description))
-                    .shade(Shade::Muted)
-                    .show(ui);
-                (entered, change)
-            });
-        if !visible {
-            return;
-        }
-        let (entered, change) = shown.inner.unwrap_or_default();
-        if shown.output.closed.is_some() {
-            self.library_draft = None;
-            self.status = None;
-        } else if (shown.output.picked == Some(0) || entered) && !draft.name.trim().is_empty() {
-            let draft = draft.clone();
-            self.submit(Operation::Create(draft), Word::plain("Creating library…"));
-        } else if change {
-            self.pick(
-                Pick::CreateLocation,
-                PickRequest::folder("create-library-location")
-                    .title("Choose where to create the library"),
-            );
-        }
-    }
-
     fn jobs_status(&mut self, ui: &mut Ui) {
         let active = usize::from(self.catalog_job.is_some()) + usize::from(self.work.is_some());
         let queued = self.queued_catalog_jobs.len();
@@ -5374,180 +4197,6 @@ impl Desktop {
                     }
                 });
             });
-    }
-
-    fn jobs_dialog(&mut self, ui: &mut Ui) {
-        if !self.job_history_open {
-            return;
-        }
-        let viewport = ui.ctx().content_rect();
-        let width = (viewport.width() - 72.0).clamp(120.0, 480.0);
-        let max_height = (viewport.height() * 0.55).clamp(48.0, 400.0);
-        let active = usize::from(self.catalog_job.is_some()) + usize::from(self.work.is_some());
-        let queued = self.queued_catalog_jobs.len();
-        let rows = active + queued + self.job_reports.len();
-        let detail_lines: usize = self
-            .job_reports
-            .iter()
-            .map(|(_, status)| status.details.len())
-            .sum();
-        let height = (44.0 * rows.max(1) as f32 + 20.0 * detail_lines as f32).min(max_height);
-        let mut open = true;
-        let shown = Dialog::prompt(Word::plain("Jobs"))
-            .opened(Bind::bound(&mut open))
-            .buttons([FooterButton::new(Word::plain("Close"), DialogRole::Accept)])
-            .show(ui, |ui, _| {
-                let row = |ui: &mut Ui, icon, title: String, status: &str, details: &[String]| {
-                    ui.horizontal_top(|ui| {
-                        Icon::new(IconSpec::svg(IconId::new(icon)))
-                            .size(ControlSize::Sm)
-                            .show(ui);
-                        ui.vertical(|ui| {
-                            Text::new(title).role(TypeRole::BodyStrong).show(ui);
-                            Text::new(status.to_owned())
-                                .role(TypeRole::Caption)
-                                .shade(Shade::Muted)
-                                .show(ui);
-                            if !details.is_empty() {
-                                let message = details.join("\n");
-                                SelectableText::new(Word::plain("Job details"), &message)
-                                    .multiline()
-                                    .show(ui);
-                            }
-                        });
-                    });
-                };
-                let (area, _) = ui.allocate_exact_size(
-                    craft::egui::vec2(width, height),
-                    craft::egui::Sense::hover(),
-                );
-                let _ = Stack::new()
-                    .id_salt("jobs-list")
-                    .scroll(Scroll::vertical())
-                    .show_at(ui, area, |ui, _| {
-                        if let Some(job) = &self.catalog_job {
-                            row(ui, "play", job.label(), "Running", &[]);
-                        }
-                        if let Some(work) = self.work {
-                            let progress = self.file_transfer.as_ref().map_or_else(
-                                || "Running".to_owned(),
-                                |transfer| {
-                                    let bytes = transfer.bytes.load(Ordering::Relaxed);
-                                    if transfer.cancel.is_cancelled() {
-                                        "Cancelling…".to_owned()
-                                    } else if bytes != 0 {
-                                        format!("{:.1} MiB copied", bytes as f64 / 1_048_576.0)
-                                    } else {
-                                        "Running".to_owned()
-                                    }
-                                },
-                            );
-                            row(ui, "play", work.english.to_owned(), &progress, &[]);
-                        }
-                        if let Some(transfer) = &self.file_transfer {
-                            if Button::new(Word::plain("Cancel transfer"))
-                                .enabled(!transfer.cancel.is_cancelled())
-                                .show(ui)
-                                .clicked()
-                            {
-                                transfer.cancel.cancel();
-                            }
-                            ui.ctx().request_repaint_after(Duration::from_millis(150));
-                        }
-                        for (job, _) in &self.queued_catalog_jobs {
-                            row(ui, "clock", job.label(), "Queued", &[]);
-                        }
-                        {
-                            if !self.job_reports.is_empty() && (active != 0 || queued != 0) {
-                                ui.separator();
-                            }
-                            if self.job_reports.is_empty() && active == 0 && queued == 0 {
-                                Text::new(Word::plain("No recent jobs"))
-                                    .role(TypeRole::Caption)
-                                    .show(ui);
-                            }
-                            for (index, (title, status)) in self.job_reports.iter().enumerate() {
-                                let icon = match status.tone {
-                                    Tone::Good => "check",
-                                    Tone::Bad => "close",
-                                    _ => "info",
-                                };
-                                ui.push_id(("job-report", index), |ui| {
-                                    row(ui, icon, title.clone(), &status.summary, &status.details);
-                                });
-                            }
-                        }
-                    });
-            });
-        if shown.output.closed.is_some() || shown.output.picked.is_some() {
-            self.job_history_open = false;
-        }
-    }
-
-    fn managed_resources_dialog(&mut self, ui: &mut Ui) {
-        let Some(resources) = &self.managed_resources else {
-            return;
-        };
-        let viewport = ui.ctx().content_rect();
-        let width = (viewport.width() - 72.0).clamp(120.0, 480.0);
-        let line_count = resources.files.len() + resources.dependents.len() + 4;
-        let height = (line_count as f32 * 25.0).min((viewport.height() * 0.55).clamp(48.0, 400.0));
-        let mut open = true;
-        let shown = Dialog::prompt(Word::plain("Dependencies and usage"))
-            .opened(Bind::bound(&mut open))
-            .buttons([FooterButton::new(Word::plain("Close"), DialogRole::Accept)])
-            .show(ui, |ui, _| {
-                let (area, _) = ui.allocate_exact_size(
-                    craft::egui::vec2(width, height),
-                    craft::egui::Sense::hover(),
-                );
-                let _ = Stack::new()
-                    .id_salt("managed-dependencies")
-                    .scroll(Scroll::vertical())
-                    .show_at(ui, area, |ui, _| {
-                        Text::new(Word::plain("Dependencies"))
-                            .role(TypeRole::BodyStrong)
-                            .show(ui);
-                        if resources.files.is_empty() {
-                            Text::new(Word::plain("This import has no recorded dependencies."))
-                                .show(ui);
-                        } else if resources.files.len() == 1 {
-                            Text::new(Word::plain("No external resources.")).show(ui);
-                        }
-                        for file in resources
-                            .files
-                            .iter()
-                            .filter(|file| !file.relative_path.as_os_str().is_empty())
-                        {
-                            let path = file.relative_path.display();
-                            if file.digest.is_none() {
-                                Text::new(format!("{path} · Missing"))
-                                    .tone(Tone::Warn)
-                                    .show(ui);
-                            } else {
-                                Text::new(path.to_string()).show(ui);
-                            }
-                        }
-                        ui.separator();
-                        Text::new(Word::plain("Used by"))
-                            .role(TypeRole::BodyStrong)
-                            .show(ui);
-                        if resources.dependents.is_empty() {
-                            Text::new(Word::plain("No assets use this version.")).show(ui);
-                        }
-                        for dependent in &resources.dependents {
-                            let name = if dependent.trashed {
-                                format!("{} · In Trash", dependent.name)
-                            } else {
-                                dependent.name.clone()
-                            };
-                            Text::new(name).show(ui);
-                        }
-                    });
-            });
-        if shown.output.closed.is_some() || shown.output.picked.is_some() {
-            self.managed_resources = None;
-        }
     }
 
     fn operation_status(&self, ui: &mut Ui) {
@@ -5743,42 +4392,6 @@ impl Desktop {
                         .keys()
                         .any(|(path, _)| path == &library.path)
             })
-    }
-
-    fn empty_trash_dialog(&mut self, ui: &mut Ui) {
-        if !self.empty_trash_open {
-            return;
-        }
-        let Some(library) = &self.library else {
-            self.empty_trash_open = false;
-            return;
-        };
-        let enabled = self.can_empty_trash();
-        let kind = library.library.kind;
-        let message = match kind {
-            LibraryKind::Linked => {
-                "All asset references in Trash will be permanently removed from this library. The original files will stay where they are."
-            }
-            LibraryKind::Managed => {
-                "The managed files in Trash will be moved to the system trash. Their entries will be removed from this library."
-            }
-        };
-        let shown = Dialog::prompt(Word::plain("Empty Trash?"))
-            .opened(Bind::bound(&mut self.empty_trash_open))
-            .buttons([
-                FooterButton::new(Word::plain("Empty Trash"), DialogRole::Destructive)
-                    .enabled(enabled),
-                FooterButton::new(Word::plain("Cancel"), DialogRole::Cancel),
-            ])
-            .show(ui, |ui, _| {
-                Text::new(Word::plain(message)).show(ui);
-            });
-        if shown.output.closed.is_some() && shown.output.picked == Some(0) && enabled {
-            self.submit(
-                Operation::EmptyTrash(library.path.clone(), kind, self.browse.clone()),
-                Word::plain("Emptying trash…"),
-            );
-        }
     }
 
     fn body(&mut self, ui: &mut Ui) {
@@ -6289,45 +4902,6 @@ impl ShellApp for Desktop {
             self.closing = !self.close_note_dialog;
             CloseDecision::Hold
         }
-    }
-
-    fn reset_library_state(&mut self) {
-        self.library_needs_reload = false;
-        self.selection = Selection::default();
-        self.library_draft = None;
-        self.import_draft = None;
-        self.query.clear();
-        self.browse = Browse::default();
-        self.notes_draft = None;
-        self.tag_draft = None;
-        self.add_tags_draft = None;
-        self.delete_category = None;
-        self.empty_trash_open = false;
-        self.relink_original = None;
-        self.relink_review = None;
-        self.managed_resources = None;
-        self.asset_menu_target = None;
-        self.open_categories = OpenSet::new();
-        self.collapsed_sections.clear();
-        self.category_draft = None;
-    }
-
-    fn any_modal_open(&self) -> bool {
-        self.files.modal_open()
-            || self.library_draft.is_some()
-            || self.alert.is_some()
-            || self.delete_category.is_some()
-            || self.delete_library.is_some()
-            || self.convert_library.is_some()
-            || self.job_history_open
-            || self.managed_resources.is_some()
-            || self.import_draft.is_some()
-            || self.empty_trash_open
-            || self.relink_original.is_some()
-            || self.relink_review.is_some()
-            || self.tag_draft.is_some()
-            || self.add_tags_draft.is_some()
-            || self.close_note_dialog
     }
 
     fn ui(&mut self, ui: &mut Ui) {

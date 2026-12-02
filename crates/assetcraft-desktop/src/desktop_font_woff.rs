@@ -159,6 +159,49 @@ fn number(bytes: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_rejects_empty_and_invalid_magic() {
+        assert!(decode(b"").is_none());
+        assert!(decode(b"not a web font").is_none());
+    }
+
+    #[test]
+    fn decode_rejects_truncated_or_malformed_woff2_headers() {
+        // Too short for 48-byte WOFF2 header
+        assert!(decode(b"wOF2\x00\x01\x00\x00").is_none());
+
+        // 48-byte WOFF2 header with invalid flavor
+        let mut bad_flavor = vec![0u8; 48];
+        bad_flavor[..4].copy_from_slice(b"wOF2");
+        bad_flavor[4..8].copy_from_slice(b"XXXX");
+        bad_flavor[8..12].copy_from_slice(&48u32.to_be_bytes());
+        bad_flavor[12..14].copy_from_slice(&1u16.to_be_bytes());
+        bad_flavor[16..20].copy_from_slice(&64u32.to_be_bytes());
+        bad_flavor[20..24].copy_from_slice(&4u32.to_be_bytes());
+        assert!(decode(&bad_flavor).is_none());
+
+        // 48-byte WOFF2 header with zero tables
+        let mut zero_tables = vec![0u8; 48];
+        zero_tables[..4].copy_from_slice(b"wOF2");
+        zero_tables[4..8].copy_from_slice(b"OTTO");
+        zero_tables[8..12].copy_from_slice(&48u32.to_be_bytes());
+        zero_tables[12..14].copy_from_slice(&0u16.to_be_bytes());
+        zero_tables[16..20].copy_from_slice(&64u32.to_be_bytes());
+        zero_tables[20..24].copy_from_slice(&4u32.to_be_bytes());
+        assert!(decode(&zero_tables).is_none());
+
+        // 48-byte WOFF2 header with compressed_size exceeding total file size
+        let mut bad_compressed = vec![0u8; 48];
+        bad_compressed[..4].copy_from_slice(b"wOF2");
+        bad_compressed[4..8].copy_from_slice(b"OTTO");
+        bad_compressed[8..12].copy_from_slice(&48u32.to_be_bytes());
+        bad_compressed[12..14].copy_from_slice(&1u16.to_be_bytes());
+        bad_compressed[16..20].copy_from_slice(&64u32.to_be_bytes());
+        bad_compressed[20..24].copy_from_slice(&999u32.to_be_bytes());
+        assert!(decode(&bad_compressed).is_none());
+    }
+
     use flate2::{Compression, write::ZlibEncoder};
     use std::io::Write;
 

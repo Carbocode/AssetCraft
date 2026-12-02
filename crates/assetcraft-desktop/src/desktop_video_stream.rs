@@ -1,11 +1,10 @@
 //! Indexed video playback. Packet access and codec state remain on the viewer worker.
-use std::{collections::VecDeque, path::Path, sync::Arc};
+use std::{collections::VecDeque, io, path::Path, sync::Arc};
 
 use super::{
-    AUDIO_FALLBACK_MAX_BYTES, ByteSource, Cancel, CodecId, CodecParams, File, Format, Image,
-    MAX_SAMPLE_BYTES, ReadSeekSource, Source, ThumbError, TrackDecoder, VideoFrame, avi, failed,
-    isobmff, matroska, mpegts, mxf, open_movie, playback_decoder, playback_packet_safe, poster,
-    supported,
+    ByteSource, Cancel, CodecId, CodecParams, File, Format, Image, MAX_SAMPLE_BYTES,
+    ReadSeekSource, Source, ThumbError, TrackDecoder, VideoFrame, avi, failed, isobmff, matroska,
+    mpegts, mxf, open_movie, playback_decoder, playback_packet_safe, poster, supported,
 };
 use assetcraft::local_file;
 

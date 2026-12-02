@@ -10,9 +10,9 @@ use crate::desktop_thumbnails::{
 use crate::desktop_trash::TrashListing;
 use crate::desktop_viewer::ViewerAction;
 use craft::behavior::{ColumnKey, ColumnWidth, IconId, keyed, selection::Selection};
-use craft::egui::{Align, Key, Layout, Modifiers, Rect, Sense, Ui, UiBuilder, Vec2};
+use craft::egui::{Align, Key, Layout, Modifiers, Rect, ScrollArea, Sense, Ui, UiBuilder, Vec2};
 use craft::i18n::Word;
-use craft::theme::variant::Tone;
+use craft::theme::variant::{Tone, Variant};
 use craft::theme::{ControlSize, TypeRole};
 use craft::ui::buttons::{Button, PopupMark};
 use craft::ui::contract::{
@@ -48,11 +48,11 @@ enum FileMenuAction {
     Extract(PathBuf),
     OpenExternal(PathBuf),
     Rename(PathBuf, String),
-    Clipboard(PathBuf, bool),
-    Paste(PathBuf, bool, PathBuf),
-    Trash(PathBuf),
+    Clipboard(Vec<PathBuf>, bool),
+    Paste(Vec<PathBuf>, bool, PathBuf),
+    Trash(Vec<PathBuf>),
     ToggleHidden,
-    AddToLibrary(PathBuf),
+    AddToLibrary(Vec<PathBuf>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,7 +94,7 @@ pub(super) struct FileBrowser {
     visible_order: RefCell<Option<VisibleOrder>>,
     file_columns: ColumnLayout,
     pub(super) open_file: Option<usize>,
-    pub(super) file_clipboard: Option<(PathBuf, bool)>,
+    pub(super) file_clipboard: Option<(Vec<PathBuf>, bool)>,
     file_name_draft: Option<(Option<PathBuf>, String)>,
     context_menu: Option<FileMenuTarget>,
 }
@@ -772,12 +772,91 @@ impl Desktop {
             Text::new(Word::plain("Inspector"))
                 .role(TypeRole::BodyStrong)
                 .show(ui);
-            let text = if items.is_empty() {
-                Word::plain("No selection")
-            } else {
-                Word::plain("Multiple files selected")
+            if items.is_empty() {
+                Text::new(Word::plain("No selection"))
+                    .shade(Shade::Muted)
+                    .show(ui);
+                return;
+            }
+            let Some(directory) = &self.files.directory else {
+                return;
             };
-            Text::new(text).shade(Shade::Muted).show(ui);
+            let selected: Vec<&FileEntry> = items
+                .iter()
+                .filter_map(|index| directory.entries.get(*index))
+                .collect();
+            if selected.is_empty() {
+                Text::new(Word::plain("No selection"))
+                    .shade(Shade::Muted)
+                    .show(ui);
+                return;
+            }
+            let folder_count = selected.iter().filter(|entry| entry.directory).count();
+            let file_count = selected.len() - folder_count;
+            let total_size: u64 = selected
+                .iter()
+                .filter_map(|entry| entry.stat.map(|stat| stat.len))
+                .sum();
+            let regular_files: Vec<PathBuf> = selected
+                .iter()
+                .filter(|entry| !entry.directory && entry.stat.is_some())
+                .map(|entry| entry.path.clone())
+                .collect();
+            let all_paths: Vec<PathBuf> = selected.iter().map(|entry| entry.path.clone()).collect();
+            let gap = Env::of(ui).tokens.space.gap;
+            ui.add_space(gap.row);
+            Text::new(format!("{} items selected", selected.len()))
+                .role(TypeRole::BodyStrong)
+                .show(ui);
+            let mut properties: Vec<(&'static str, String)> = Vec::new();
+            let breakdown = match (file_count, folder_count) {
+                (f, 0) => format!("{f} {}", if f == 1 { "file" } else { "files" }),
+                (0, d) => format!("{d} {}", if d == 1 { "folder" } else { "folders" }),
+                (f, d) => format!(
+                    "{f} {}, {d} {}",
+                    if f == 1 { "file" } else { "files" },
+                    if d == 1 { "folder" } else { "folders" }
+                ),
+            };
+            properties.push(("Selection", breakdown));
+            if file_count > 0 {
+                properties.push(("Total size", file_size(total_size)));
+            }
+            property_table(ui, "Properties", &properties);
+            let mut import = false;
+            let mut trash = false;
+            if self.library.is_some() && !regular_files.is_empty() {
+                ui.add_space(gap.section);
+                let label = if regular_files.len() == 1 {
+                    "Add file to active library".to_owned()
+                } else {
+                    format!("Add {} files to active library", regular_files.len())
+                };
+                if Button::new(label)
+                    .icon(IconSpec::svg(IconId::new("bookmark")))
+                    .size(ControlSize::Sm)
+                    .enabled(self.can_import())
+                    .show(ui)
+                    .clicked()
+                {
+                    import = true;
+                }
+            }
+            ui.add_space(gap.row);
+            if Button::new(format!("Move {} items to system trash", all_paths.len()))
+                .icon(IconSpec::svg(IconId::new("trash")))
+                .size(ControlSize::Sm)
+                .enabled(self.file_manager_idle())
+                .show(ui)
+                .clicked()
+            {
+                trash = true;
+            }
+            if import {
+                self.import_files(regular_files);
+            } else if trash {
+                self.trash_paths(all_paths);
+            }
             return;
         }
         let index = items[0];
@@ -917,6 +996,45 @@ impl Desktop {
         }
     }
 
+    fn edit_folder_batch(
+        &mut self,
+        target: PathBuf,
+        edits: Vec<FileEdit>,
+        progress: Word,
+        summary: &'static str,
+    ) {
+        if edits.is_empty() || !self.file_manager_idle() {
+            return;
+        }
+        let current = self
+            .files
+            .directory
+            .as_ref()
+            .map_or_else(|| target.clone(), |directory| directory.path.clone());
+        self.submit(
+            Operation::BatchDiskEdit(target, current, edits, summary),
+            progress,
+        );
+    }
+
+    fn trash_paths(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        if paths.len() == 1 {
+            self.edit_disk(FileEdit::Trash(paths.into_iter().next().unwrap()));
+        } else if let Some(directory) = &self.files.directory {
+            let folder = directory.path.clone();
+            let edits = paths.into_iter().map(FileEdit::Trash).collect();
+            self.edit_folder_batch(
+                folder,
+                edits,
+                Word::plain("Moving items to system trash…"),
+                "Moved to system trash",
+            );
+        }
+    }
+
     fn file_sort_controls(&mut self, ui: &mut Ui) {
         let sort = self.files.file_sort.clone();
         let (icon, label) = match &sort {
@@ -981,16 +1099,43 @@ impl Desktop {
             .popup_mark(PopupMark::Menu)
             .enabled(self.file_manager_idle())
             .show(ui);
-        let selected = self.files.file_selection.items.first().copied();
         let mut action = None;
         let _ = Menu::new(Word::plain("File actions"))
             .opened_by(&opener, Trigger::Click)
             .show(ui, |ui, _| {
-                action = self.file_menu_items(ui, selected, false);
+                action = self.file_menu_items(ui, None, false);
             });
         if let Some(action) = action {
             self.apply_file_menu(action);
         }
+    }
+
+    fn selected_entries(&self, target: Option<usize>, context: bool) -> Vec<(usize, &FileEntry)> {
+        let Some(directory) = self.files.directory.as_ref() else {
+            return Vec::new();
+        };
+        let indices: Vec<usize> = if context {
+            match target {
+                None => Vec::new(),
+                Some(index) => {
+                    if self.files.file_selection.items.contains(&index)
+                        && self.files.file_selection.items.len() > 1
+                    {
+                        self.files.file_selection.items.clone()
+                    } else {
+                        vec![index]
+                    }
+                }
+            }
+        } else {
+            self.files.file_selection.items.clone()
+        };
+        let mut seen = HashSet::new();
+        indices
+            .into_iter()
+            .filter(|index| seen.insert(*index))
+            .filter_map(|index| directory.entries.get(index).map(|entry| (index, entry)))
+            .collect()
     }
 
     fn file_menu_items(
@@ -999,14 +1144,16 @@ impl Desktop {
         target: Option<usize>,
         context: bool,
     ) -> Option<FileMenuAction> {
-        let entry = target.and_then(|index| self.files.directory.as_ref()?.entries.get(index));
+        let selected = self.selected_entries(target, context);
+        let single = (selected.len() == 1).then(|| selected[0]);
+        let entry = single.map(|(_, entry)| entry);
         let directory = self.files.directory.as_ref();
         let idle = self.file_manager_idle();
         let background = context && target.is_none();
         let mut action = None;
 
         if context && !background {
-            if let Some(entry) = entry {
+            if let Some((index, entry)) = single {
                 let label = if entry.directory {
                     "Open folder"
                 } else {
@@ -1018,7 +1165,6 @@ impl Desktop {
                     .enabled(idle && (entry.directory || entry.stat.is_some()))
                     .show(ui)
                     .ran
-                    && let Some(index) = target
                 {
                     action = Some(FileMenuAction::Open(index));
                 }
@@ -1096,10 +1242,22 @@ impl Desktop {
         }
 
         if desktop_files::FILE_TRANSFER {
-            if let Some(entry) = entry {
-                for (label, cut) in [("Copy", false), ("Cut", true)] {
-                    if MenuItem::new(Word::plain(label)).enabled(idle).show(ui).ran {
-                        action = Some(FileMenuAction::Clipboard(entry.path.clone(), cut));
+            if !selected.is_empty() {
+                let count = selected.len();
+                let copy_label = if count == 1 {
+                    "Copy".to_owned()
+                } else {
+                    format!("Copy {count} items")
+                };
+                let cut_label = if count == 1 {
+                    "Cut".to_owned()
+                } else {
+                    format!("Cut {count} items")
+                };
+                for (label, cut) in [(copy_label, false), (cut_label, true)] {
+                    if MenuItem::new(label).enabled(idle).show(ui).ran {
+                        let paths = selected.iter().map(|(_, e)| e.path.clone()).collect();
+                        action = Some(FileMenuAction::Clipboard(paths, cut));
                     }
                 }
             }
@@ -1111,23 +1269,41 @@ impl Desktop {
                 None
             }
             .or_else(|| directory.map(|directory| directory.path.clone()));
-            if let (Some((path, cut)), Some(folder)) = (&self.files.file_clipboard, paste_folder)
-                && MenuItem::new(Word::plain("Paste"))
-                    .enabled(idle && path.parent() != Some(folder.as_path()))
+            if let (Some((paths, cut)), Some(folder)) = (&self.files.file_clipboard, paste_folder)
+                && !paths.is_empty()
+            {
+                let label = if paths.len() == 1 {
+                    "Paste".to_owned()
+                } else {
+                    format!("Paste {} items", paths.len())
+                };
+                let any_different_parent = paths
+                    .iter()
+                    .any(|path| path.parent() != Some(folder.as_path()));
+                if MenuItem::new(label)
+                    .enabled(idle && any_different_parent)
                     .show(ui)
                     .ran
-            {
-                action = Some(FileMenuAction::Paste(path.clone(), *cut, folder));
+                {
+                    action = Some(FileMenuAction::Paste(paths.clone(), *cut, folder));
+                }
             }
         }
-        if let Some(entry) = entry
-            && MenuItem::new(Word::plain("Move to system trash"))
+        if !selected.is_empty() {
+            let label = if selected.len() == 1 {
+                "Move to system trash".to_owned()
+            } else {
+                format!("Move {} items to system trash", selected.len())
+            };
+            if MenuItem::new(label)
                 .icon(IconSpec::svg(IconId::new("trash")))
                 .enabled(idle)
                 .show(ui)
                 .ran
-        {
-            action = Some(FileMenuAction::Trash(entry.path.clone()));
+            {
+                let paths = selected.iter().map(|(_, e)| e.path.clone()).collect();
+                action = Some(FileMenuAction::Trash(paths));
+            }
         }
 
         if !context || background {
@@ -1141,17 +1317,25 @@ impl Desktop {
             }
         }
 
-        let file = entry.filter(|entry| !entry.directory && entry.stat.is_some());
+        let files: Vec<PathBuf> = selected
+            .iter()
+            .filter(|(_, entry)| !entry.directory && entry.stat.is_some())
+            .map(|(_, entry)| entry.path.clone())
+            .collect();
         if !background && self.library.is_some() {
             Divider::horizontal().show(ui);
-            if MenuItem::new(Word::plain("Add to active library"))
+            let label = if files.len() <= 1 {
+                "Add to active library".to_owned()
+            } else {
+                format!("Add {} files to active library", files.len())
+            };
+            if MenuItem::new(label)
                 .icon(IconSpec::svg(IconId::new("bookmark")))
-                .enabled(self.can_import() && file.is_some())
+                .enabled(self.can_import() && !files.is_empty())
                 .show(ui)
                 .ran
-                && let Some(file) = file
             {
-                action = Some(FileMenuAction::AddToLibrary(file.path.clone()));
+                action = Some(FileMenuAction::AddToLibrary(files));
             }
         }
         action
@@ -1172,27 +1356,61 @@ impl Desktop {
             FileMenuAction::Rename(path, name) => {
                 self.files.file_name_draft = Some((Some(path), name));
             }
-            FileMenuAction::Clipboard(path, cut) => {
-                self.files.file_clipboard = Some((path, cut));
-                self.announcement = Some(if cut { "Cut" } else { "Copy" }.to_owned());
+            FileMenuAction::Clipboard(paths, cut) => {
+                let count = paths.len();
+                self.files.file_clipboard = Some((paths, cut));
+                let verb = if cut { "Cut" } else { "Copied" };
+                self.announcement = Some(if count == 1 {
+                    verb.to_owned()
+                } else {
+                    format!("{verb} {count} items")
+                });
             }
-            FileMenuAction::Paste(path, cut, folder) => {
-                self.edit_folder(
-                    folder,
-                    if cut {
-                        FileEdit::Move(path)
-                    } else {
-                        FileEdit::Copy(path)
-                    },
-                );
+            FileMenuAction::Paste(paths, cut, folder) => {
+                let paths: Vec<PathBuf> = paths
+                    .into_iter()
+                    .filter(|path| path.parent() != Some(folder.as_path()))
+                    .collect();
+                if paths.len() == 1 {
+                    let path = paths.into_iter().next().unwrap();
+                    self.edit_folder(
+                        folder,
+                        if cut {
+                            FileEdit::Move(path)
+                        } else {
+                            FileEdit::Copy(path)
+                        },
+                    );
+                } else if !paths.is_empty() {
+                    let edits = paths
+                        .into_iter()
+                        .map(|path| {
+                            if cut {
+                                FileEdit::Move(path)
+                            } else {
+                                FileEdit::Copy(path)
+                            }
+                        })
+                        .collect();
+                    self.edit_folder_batch(
+                        folder,
+                        edits,
+                        if cut {
+                            Word::plain("Moving files…")
+                        } else {
+                            Word::plain("Copying files…")
+                        },
+                        if cut { "Files moved" } else { "Files copied" },
+                    );
+                }
             }
-            FileMenuAction::Trash(path) => self.edit_disk(FileEdit::Trash(path)),
+            FileMenuAction::Trash(paths) => self.trash_paths(paths),
             FileMenuAction::Extract(path) => self.edit_disk(FileEdit::Extract(path)),
             FileMenuAction::ToggleHidden => {
                 self.files.show_hidden_files = !self.files.show_hidden_files;
                 self.files.file_selection = Selection::default();
             }
-            FileMenuAction::AddToLibrary(path) => self.import_files(vec![path]),
+            FileMenuAction::AddToLibrary(paths) => self.import_files(paths),
         }
     }
 
@@ -1389,9 +1607,34 @@ impl Desktop {
                     self.read_directory(path, None);
                 }
             } else if let Some(path) = current {
-                Text::new(path.display().to_string())
-                    .sizing(Sizing::FillWidth)
-                    .show(ui);
+                let segments = path_breadcrumbs(&path);
+                let last = segments.len().saturating_sub(1);
+                let mut navigate = None;
+                ScrollArea::horizontal()
+                    .id_salt("file-breadcrumbs")
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for (index, (label, target)) in segments.into_iter().enumerate() {
+                                if index > 0 {
+                                    Text::new("›").shade(Shade::Muted).show(ui);
+                                }
+                                if index == last {
+                                    Text::new(label).role(TypeRole::BodyStrong).show(ui);
+                                } else if Button::new(label)
+                                    .variant(Variant::GHOST)
+                                    .size(ControlSize::Sm)
+                                    .enabled(idle)
+                                    .show(ui)
+                                    .clicked()
+                                {
+                                    navigate = Some(target);
+                                }
+                            }
+                        });
+                    });
+                if let Some(target) = navigate {
+                    self.read_directory(target, None);
+                }
             }
         });
     }
@@ -1484,6 +1727,65 @@ impl Desktop {
     pub(super) fn file_browser_contents(&mut self, ui: &mut Ui) {
         let idle = self.file_manager_idle();
         let visible_order = self.visible_indices(false);
+        let mut shortcut_action = None;
+        if idle
+            && !self.any_modal_open()
+            && !self.files.editing_directory_address
+            && !ui.ctx().wants_keyboard_input()
+        {
+            if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::A)) {
+                let items: Vec<usize> = visible_order.iter().copied().collect();
+                self.files.file_selection = Selection {
+                    lead: items.last().copied(),
+                    anchor: items.first().copied(),
+                    items,
+                };
+            } else if desktop_files::FILE_TRANSFER
+                && ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::C))
+            {
+                let paths: Vec<PathBuf> = self
+                    .selected_entries(None, false)
+                    .into_iter()
+                    .map(|(_, entry)| entry.path.clone())
+                    .collect();
+                if !paths.is_empty() {
+                    shortcut_action = Some(FileMenuAction::Clipboard(paths, false));
+                }
+            } else if desktop_files::FILE_TRANSFER
+                && ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::X))
+            {
+                let paths: Vec<PathBuf> = self
+                    .selected_entries(None, false)
+                    .into_iter()
+                    .map(|(_, entry)| entry.path.clone())
+                    .collect();
+                if !paths.is_empty() {
+                    shortcut_action = Some(FileMenuAction::Clipboard(paths, true));
+                }
+            } else if desktop_files::FILE_TRANSFER
+                && ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::V))
+                && let (Some((paths, cut)), Some(directory)) =
+                    (&self.files.file_clipboard, &self.files.directory)
+            {
+                shortcut_action = Some(FileMenuAction::Paste(
+                    paths.clone(),
+                    *cut,
+                    directory.path.clone(),
+                ));
+            } else if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Delete)) {
+                let paths: Vec<PathBuf> = self
+                    .selected_entries(None, false)
+                    .into_iter()
+                    .map(|(_, entry)| entry.path.clone())
+                    .collect();
+                if !paths.is_empty() {
+                    shortcut_action = Some(FileMenuAction::Trash(paths));
+                }
+            }
+        }
+        if let Some(action) = shortcut_action {
+            self.apply_file_menu(action);
+        }
         let Some(directory) = &self.files.directory else {
             return;
         };
@@ -1731,23 +2033,10 @@ impl FileCollectionRender<'_> {
                             .movable()
                             .hideable(),
                         ];
-                        let drag_paths: Vec<PathBuf> = entries
-                            .iter()
-                            .map(|entry| entry.path.clone())
-                            .collect();
-                        let drops = self.allow_transfers;
                         let collection = Table::new(Word::plain("Files and folders"), columns)
                             .select(self.select)
                             .activate(ActivateOn::DoubleClick)
                             .selection(Bind::bound(&mut *self.selection))
-                            .drag_payload(move |drag| {
-                                let paths: Vec<_> = drag
-                                    .keys
-                                    .iter()
-                                    .filter_map(|index| drag_paths.get(*index).cloned())
-                                    .collect();
-                                (drops && !paths.is_empty()).then_some(DraggedFiles(paths))
-                            })
                             .column_layout(Bind::bound(&mut *self.columns))
                             .sort(self.sort.clone())
                             .takes_drop(DropKind::new::<DraggedFiles>(
@@ -1829,6 +2118,42 @@ impl FileCollectionRender<'_> {
     }
 }
 
+pub(super) fn path_breadcrumbs(path: &Path) -> Vec<(String, PathBuf)> {
+    use std::path::Component;
+
+    let mut segments: Vec<(String, PathBuf)> = Vec::new();
+    let mut acc = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                acc.push(prefix.as_os_str());
+                let raw = prefix.as_os_str().to_string_lossy();
+                let label = raw.trim_start_matches(r"\\?\").to_owned();
+                segments.push((label, acc.clone()));
+            }
+            Component::RootDir => {
+                acc.push(component.as_os_str());
+                if let Some((label, last_path)) = segments.last_mut() {
+                    label.push(std::path::MAIN_SEPARATOR);
+                    *last_path = acc.clone();
+                } else {
+                    segments.push((std::path::MAIN_SEPARATOR.to_string(), acc.clone()));
+                }
+            }
+            Component::Normal(part) => {
+                acc.push(part);
+                segments.push((part.to_string_lossy().into_owned(), acc.clone()));
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                acc.push("..");
+                segments.push(("..".to_owned(), acc.clone()));
+            }
+        }
+    }
+    segments
+}
+
 fn sort_files(visible: &mut [usize], entries: &[FileEntry], sort: Option<&ColumnSort>) {
     if let Some(sort) = sort {
         visible.sort_by(|&a, &b| {
@@ -1907,4 +2232,78 @@ fn sort_change<E>(
         }
     }
     sort
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_breadcrumbs_builds_clickable_ancestors() {
+        let path = Path::new("assets").join("textures").join("wood");
+        let crumbs = path_breadcrumbs(&path);
+        assert_eq!(crumbs.len(), 3);
+        assert_eq!(crumbs[0], ("assets".to_owned(), PathBuf::from("assets")));
+        assert_eq!(
+            crumbs[1],
+            ("textures".to_owned(), Path::new("assets").join("textures"))
+        );
+        assert_eq!(crumbs[2], ("wood".to_owned(), path));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_breadcrumbs_handles_unix_root_and_absolute_paths() {
+        let root = path_breadcrumbs(Path::new("/"));
+        assert_eq!(root, vec![("/".to_owned(), PathBuf::from("/"))]);
+
+        let nested = path_breadcrumbs(Path::new("/home/alice/projects"));
+        assert_eq!(
+            nested,
+            vec![
+                ("/".to_owned(), PathBuf::from("/")),
+                ("home".to_owned(), PathBuf::from("/home")),
+                ("alice".to_owned(), PathBuf::from("/home/alice")),
+                ("projects".to_owned(), PathBuf::from("/home/alice/projects")),
+            ]
+        );
+    }
+
+    #[test]
+    fn sort_files_keeps_folders_ahead_even_when_descending() {
+        let entries = vec![
+            FileEntry {
+                path: PathBuf::from("a.png"),
+                name: "a.png".to_owned(),
+                directory: false,
+                stat: None,
+                created: None,
+            },
+            FileEntry {
+                path: PathBuf::from("z_folder"),
+                name: "z_folder".to_owned(),
+                directory: true,
+                stat: None,
+                created: None,
+            },
+            FileEntry {
+                path: PathBuf::from("b_folder"),
+                name: "b_folder".to_owned(),
+                directory: true,
+                stat: None,
+                created: None,
+            },
+            FileEntry {
+                path: PathBuf::from("z.png"),
+                name: "z.png".to_owned(),
+                directory: false,
+                stat: None,
+                created: None,
+            },
+        ];
+        let mut order = vec![0, 1, 2, 3];
+        sort_files(&mut order, &entries, Some(&ColumnSort::new(NAME, true)));
+        let names: Vec<&str> = order.iter().map(|&i| entries[i].name.as_str()).collect();
+        assert_eq!(names, vec!["z_folder", "b_folder", "z.png", "a.png"]);
+    }
 }

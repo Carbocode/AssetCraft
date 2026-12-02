@@ -187,6 +187,7 @@ fn standard_place(home: &Path, candidates: &[&str]) -> Option<PathBuf> {
 
 pub(super) fn volumes() -> Vec<(&'static str, &'static str, PathBuf)> {
     let home = home();
+    #[cfg_attr(target_os = "windows", allow(unused_mut))]
     let mut locations = home
         .ancestors()
         .last()
