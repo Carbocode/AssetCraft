@@ -702,11 +702,16 @@ pub(super) async fn cleanup_unreferenced_blobs(
     }
 }
 
-fn unlink_blob(root: &Path, digest: [u8; 32]) -> io::Result<u64> {
+fn open_digest_store(root: &Path) -> io::Result<std::fs::File> {
     use cap_primitives::fs as cap;
     let package = cap::open_ambient_dir(root, cap_primitives::ambient_authority())?;
     let content = cap::open_dir_nofollow(&package, Path::new("content"))?;
-    let algorithm = cap::open_dir_nofollow(&content, Path::new("sha256"))?;
+    cap::open_dir_nofollow(&content, Path::new("sha256"))
+}
+
+fn unlink_blob(root: &Path, digest: [u8; 32]) -> io::Result<u64> {
+    use cap_primitives::fs as cap;
+    let algorithm = open_digest_store(root)?;
     let path = content_path(Path::new(""), digest);
     let name = path
         .file_name()
@@ -789,14 +794,39 @@ fn publish_content(
     let shard = target
         .parent()
         .ok_or(Error::InvalidRecord("content shard"))?;
-    for directory in [&store, &algorithm, shard] {
-        ensure_directory(directory)?;
+    ensure_directory(&store)?;
+    ensure_directory(&algorithm)?;
+    use cap_primitives::fs as cap;
+    let parent = open_digest_store(root)?;
+    let prefix = Path::new(shard.file_name().expect("content shard has a name"));
+    let created_shard = match cap::create_dir(&parent, prefix, &cap::DirOptions::new()) {
+        Ok(()) => true,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            cap::open_dir_nofollow(&parent, prefix)?;
+            false
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let result = publish_blob(root, source, digest, journal, &target);
+    if result.is_err() && created_shard {
+        // remove_dir succeeds only if no blob or incoming file occupies the shard.
+        let _ = cap::remove_dir(&parent, prefix);
     }
+    result
+}
 
+fn publish_blob(
+    root: &Path,
+    source: &Path,
+    digest: [u8; 32],
+    journal: &mut Vec<[u8; 32]>,
+    target: &Path,
+) -> Result<u64, Error> {
+    let shard = target.parent().expect("content path has a shard");
     match target.symlink_metadata() {
         Ok(info) => {
-            verify_published(&target, digest)?;
-            for directory in [shard, &algorithm, &store, root] {
+            verify_published(target, digest)?;
+            for directory in shard.ancestors().take_while(|path| path.starts_with(root)) {
                 RealFs.sync_dir(directory)?;
             }
             return Ok(info.len());
@@ -826,17 +856,17 @@ fn publish_content(
     if <[u8; 32]>::from(hash.finalize()) != digest {
         return Err(Error::FileChanged);
     }
-    match temp.persist_noclobber(&target) {
+    match temp.persist_noclobber(target) {
         Ok(file) => {
             journal.push(digest);
             drop(file);
         }
         Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
-            verify_published(&target, digest)?;
+            verify_published(target, digest)?;
         }
         Err(error) => return Err(error.error.into()),
     };
-    for directory in [shard, &algorithm, &store, root] {
+    for directory in shard.ancestors().take_while(|path| path.starts_with(root)) {
         RealFs.sync_dir(directory)?;
     }
     Ok(before.len())
@@ -856,5 +886,26 @@ impl<W: io::Write> io::Write for HashingWriter<'_, W> {
 
     fn flush(&mut self) -> io::Result<()> {
         self.inner.flush()
+    }
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+
+    #[test]
+    fn failed_first_blob_removes_only_the_new_empty_shard() {
+        let root = tempfile::tempdir().unwrap();
+        let digest = [1; 32];
+        let missing = root.path().join("missing");
+        let target = content_path(root.path(), digest);
+        let shard = target.parent().unwrap();
+        let mut journal = Vec::new();
+        assert!(publish_content(root.path(), &missing, digest, &mut journal).is_err());
+        assert!(journal.is_empty());
+        assert!(!shard.exists());
+        std::fs::create_dir(shard).unwrap();
+        assert!(publish_content(root.path(), &missing, digest, &mut journal).is_err());
+        assert!(shard.is_dir());
     }
 }

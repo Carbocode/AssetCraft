@@ -613,15 +613,27 @@ pub(super) fn empty() -> io::Result<()> {
                 ));
             }
             for claim in trash_names(&claims, &root.directory, &mut failures)? {
-                if let Err(error) = finish_empty_claim(&claims, &claim, info.as_ref()) {
+                if let Err(error) = finish_empty_claim(&claims, &claim, &files, info.as_ref()) {
                     failures.push(format!("{}: {error}", root.directory.display()));
                 }
             }
             for name in entries {
                 let entry_result = (|| -> io::Result<()> {
                     let folder = Path::new("/proc/self/fd").join(claims.as_raw_fd().to_string());
+                    let payload = match openat(
+                        &files,
+                        &name,
+                        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    ) {
+                        Ok(fd) => fd,
+                        Err(Errno::NOENT) => return Ok(()),
+                        Err(error) => return Err(error.into()),
+                    };
+                    let stat = fstat(&payload)?;
+                    let prefix = format!("claim-{}-{}-", stat.st_dev, stat.st_ino);
                     let stage = tempfile::Builder::new()
-                        .prefix("claim-")
+                        .prefix(&prefix)
                         .tempdir_in(folder)?;
                     let stage_fd = open(stage.path(), DIRECTORY_FLAGS, Mode::empty())?;
                     rustix::fs::mkdirat(&stage_fd, "metadata", Mode::RWXU)?;
@@ -649,7 +661,7 @@ pub(super) fn empty() -> io::Result<()> {
                     }
                     let moved =
                         renameat_with(&files, &name, &stage_fd, "entry", RenameFlags::NOREPLACE);
-                    finish_empty_claim(&claims, &claim, info.as_ref())?;
+                    finish_empty_claim(&claims, &claim, &files, info.as_ref())?;
                     match moved {
                         Ok(()) | Err(Errno::NOENT) => Ok(()),
                         Err(error) => Err(error.into()),
@@ -703,6 +715,7 @@ fn trash_names(
 fn finish_empty_claim(
     claims: &OwnedFd,
     claim: &std::ffi::CStr,
+    files: &OwnedFd,
     info: Option<&OwnedFd>,
 ) -> io::Result<()> {
     use rustix::io::Errno;
@@ -717,8 +730,22 @@ fn finish_empty_claim(
         Err(Errno::NOENT) => None,
         Err(error) => return Err(error.into()),
     };
+    let verify_claim = |stat: Stat| -> io::Result<()> {
+        let expected = format!("claim-{}-{}-", stat.st_dev, stat.st_ino);
+        if claim.to_bytes().starts_with(expected.as_bytes()) {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "Trash payload changed. Recover the staged files from .assetcraft-empty-claims/{}",
+                claim.to_string_lossy()
+            )))
+        }
+    };
     let published = match statat(&stage, "entry", AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(_) => true,
+        Ok(stat) => {
+            verify_claim(stat)?;
+            true
+        }
         Err(Errno::NOENT) => false,
         Err(error) => return Err(error.into()),
     };
@@ -736,6 +763,15 @@ fn finish_empty_claim(
                 unlinkat(&metadata, name, AtFlags::empty())?;
             } else {
                 // A crash before claiming the payload leaves its sidecar here. Never replace a newer reservation.
+                let payload_name = OsStr::from_bytes(
+                    name.to_bytes()
+                        .strip_suffix(b".trashinfo")
+                        .expect("checked suffix"),
+                );
+                let stat = statat(files, payload_name, AtFlags::SYMLINK_NOFOLLOW).map_err(|error| {
+                    io::Error::other(format!("Could not verify original Trash payload: {error}. Metadata retained in .assetcraft-empty-claims/{}", claim.to_string_lossy()))
+                })?;
+                verify_claim(stat)?;
                 let info = info.ok_or_else(|| {
                     io::Error::other("Cannot return metadata to a missing Trash info directory")
                 })?;

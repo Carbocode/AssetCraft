@@ -244,6 +244,21 @@ fn exercise_isolated_gio_trash() {
     assert!(!root.join("info/stored.trashinfo").exists());
     assert!(desktop_trash::read().unwrap().entries.is_empty());
 
+    // A resumed claim may hold a replacement, or only metadata whose payload disappeared.
+    let conflict = root.join(".assetcraft-empty-claims/claim-0-0-test");
+    fs::create_dir_all(conflict.join("metadata")).unwrap();
+    let sidecar = conflict.join("metadata/stored.trashinfo");
+    fs::write(&sidecar, b"saved metadata").unwrap();
+    fs::write(conflict.join("entry"), b"replacement").unwrap();
+    assert!(desktop_trash::empty().is_err());
+    assert_eq!(fs::read(conflict.join("entry")).unwrap(), b"replacement");
+    assert_eq!(fs::read(&sidecar).unwrap(), b"saved metadata");
+    fs::remove_file(conflict.join("entry")).unwrap();
+    assert!(desktop_trash::empty().is_err());
+    assert_eq!(fs::read(&sidecar).unwrap(), b"saved metadata");
+    assert!(!root.join("info/stored.trashinfo").exists());
+    fs::remove_dir_all(&conflict).unwrap();
+
     fs::remove_dir(root.join("info")).unwrap();
     let orphan = root.join("files/.assetcraft-empty-project");
     fs::write(&orphan, b"orphan").unwrap();

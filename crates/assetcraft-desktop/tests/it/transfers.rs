@@ -189,6 +189,7 @@ fn desktop_cross_filesystem_move_keeps_the_original_on_failure() {
     assert!(!destination.exists());
     fs::remove_dir_all(&source).unwrap();
     fs::rename(recovery.join("source"), &source).unwrap();
+    fs::remove_file(recovery.join("Recovery.txt")).unwrap();
     fs::remove_dir(recovery).unwrap();
 
     let mut writer = fs::OpenOptions::new()
@@ -207,6 +208,10 @@ fn desktop_cross_filesystem_move_keeps_the_original_on_failure() {
         .path()
         .join("source");
     assert!(warning.contains(&recovery.display().to_string()));
+    let record = fs::read_to_string(recovery.parent().unwrap().join("Recovery.txt")).unwrap();
+    let published = fs::symlink_metadata(&destination).unwrap();
+    assert!(record.contains(&format!("Destination inode: {}", published.ino())));
+    assert!(record.contains(&format!("Destination device: {}", published.dev())));
     assert_eq!(
         fs::read(recovery.join("file")).unwrap(),
         b"original late edit"

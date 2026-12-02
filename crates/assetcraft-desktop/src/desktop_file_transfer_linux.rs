@@ -27,7 +27,7 @@ pub(super) fn copy(
 ) -> io::Result<()> {
     let (parent, name) = parent_and_name(source)?;
     let parent = sys::open(parent, DIRECTORY, Mode::empty())?;
-    copy_and_publish(&parent, name, destination, false, progress).map(|_| ())
+    copy_and_publish(&parent, name, destination, None, progress).map(|_| ())
 }
 
 pub(super) fn move_item(
@@ -57,9 +57,25 @@ pub(super) fn move_item(
     // cross-filesystem move runs, and cleanup must never delete that newer entry.
     let source_root = fd_path(&parent);
     let hold = tempfile::Builder::new()
-        .prefix(".assetcraft-move-")
+        .prefix("AssetCraft recovery-")
         .tempdir_in(&source_root)?;
     let held = sys::open(hold.path(), DIRECTORY | OFlags::NOFOLLOW, Mode::empty())?;
+    let record_name = if source_name.as_bytes().eq_ignore_ascii_case(b"Recovery.txt") {
+        "Move recovery.txt"
+    } else {
+        "Recovery.txt"
+    };
+    let mut record = File::create_new(hold.path().join(record_name))?;
+    writeln!(
+        record,
+        "Source: {:?}\nDestination: {:?}",
+        source, destination
+    )?;
+    writeln!(
+        record,
+        "This folder preserves the original, including later edits. If the destination matches the device and inode recorded below, the copy was published. Verify its contents before removing the original."
+    )?;
+    record.sync_all()?;
     let held_path = hold.keep();
     if let Err(error) = sys::renameat_with(
         &parent,
@@ -68,12 +84,19 @@ pub(super) fn move_item(
         source_name,
         RenameFlags::NOREPLACE,
     ) {
+        let _ = sys::unlinkat(&held, record_name, AtFlags::empty());
         let _ = fs::remove_dir(&held_path);
         return Err(error.into());
     }
 
     let target_path = fd_path(&target).join(destination_name);
-    let result = copy_and_publish(&held, source_name, &target_path, true, progress);
+    let result = copy_and_publish(
+        &held,
+        source_name,
+        &target_path,
+        Some(&mut record),
+        progress,
+    );
     if let Err(error) = result {
         if let Err(rollback) = sys::renameat_with(
             &held,
@@ -87,6 +110,7 @@ pub(super) fn move_item(
                 recovery_location(&held, source_name)
             )));
         }
+        let _ = sys::unlinkat(&held, record_name, AtFlags::empty());
         let _ = fs::remove_dir(&held_path);
         return Err(error);
     }
@@ -132,7 +156,7 @@ fn copy_and_publish(
     parent: &impl AsFd,
     name: &OsStr,
     destination: &Path,
-    moving: bool,
+    recovery_record: Option<&mut File>,
     progress: &dyn Fn(u64) -> io::Result<()>,
 ) -> io::Result<Option<String>> {
     progress(0)?;
@@ -148,6 +172,7 @@ fn copy_and_publish(
         .tempdir_in(fd_path(&target))?;
     let staged = stage.path().join("entry");
     let source = sys::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    let moving = recovery_record.is_some();
     let mut copier = Copier {
         staging: identity(&sys::stat(stage.path())?),
         device: source.st_dev,
@@ -162,6 +187,15 @@ fn copy_and_publish(
         copier.copy_entry(parent, name, &source, &staged, 0)?;
         copier.verify_source(&source_path, &staged)?;
         progress(0)?;
+        if let Some(record) = recovery_record {
+            let staged_info = sys::statat(CWD, &staged, AtFlags::SYMLINK_NOFOLLOW)?;
+            writeln!(
+                record,
+                "Destination device: {}\nDestination inode: {}",
+                staged_info.st_dev, staged_info.st_ino
+            )?;
+            record.sync_all()?;
+        }
         sys::renameat_with(
             CWD,
             &staged,

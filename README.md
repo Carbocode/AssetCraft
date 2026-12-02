@@ -95,7 +95,7 @@ Create a catalog at an unused destination. The CLI uses the same format identifi
 
 ## Under the hood
 
-The Rust CLI and desktop share the SQLx catalog in `crates/assetcraft-core`. The current SQLite schema is version 19, with migrations from versions 6 through 18. Catalogs from before version 14 open as Linked. The Library Format version describes the layout on disk independently of the SQLite schema.
+The Rust CLI and desktop share the SQLx catalog in `crates/assetcraft-core`. The current SQLite schema is version 19, with migrations from versions 6 through 18. Opening an older catalog upgrades it in place, including when a CLI command only looks up an asset. Before first use with this version, close all catalog writers and back up the entire library package (or the standalone Linked catalog and its referenced files). To return to an earlier release, open the pre-upgrade backup with that release. Keep the upgraded library separately to preserve subsequent edits. Catalogs from before version 14 open as Linked. The Library Format version describes the layout on disk independently of the SQLite schema.
 
 Linked libraries use Library Format 1 and reference files in place. New Managed libraries use Format 2 and store each verified file once in `content/sha256`. AssetCraft reconstructs dependency folders in temporary storage for previews, exports and external opening. Opening an older Managed library in the desktop migrates the verified files. The CLI equivalent is `assetcraft-cli compact-managed <catalog>`. Modified or unverified copies are kept and reported.
 
