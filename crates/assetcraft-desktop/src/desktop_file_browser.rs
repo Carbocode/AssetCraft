@@ -1731,15 +1731,13 @@ impl Desktop {
         if idle
             && !self.any_modal_open()
             && !self.files.editing_directory_address
-            && !ui.ctx().wants_keyboard_input()
+            && !ui.ctx().egui_wants_keyboard_input()
         {
             if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::A)) {
                 let items: Vec<usize> = visible_order.iter().copied().collect();
-                self.files.file_selection = Selection {
-                    lead: items.last().copied(),
-                    anchor: items.first().copied(),
-                    items,
-                };
+                let lead = items.last().copied();
+                let anchor = items.first().copied();
+                self.files.file_selection = Selection::new(items, lead, anchor);
             } else if desktop_files::FILE_TRANSFER
                 && ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::C))
             {
