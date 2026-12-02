@@ -1606,83 +1606,82 @@ impl Desktop {
         let env = Env::of(ui);
         let fill =
             craft::egui::Color32::from(craft::theme::Srgba::from(env.tokens.color.surface.control));
-        let stroke = craft::egui::Stroke::new(
-            1.0,
-            craft::egui::Color32::from(craft::theme::Srgba::from(env.tokens.color.line.frame)),
-        );
         let corner = crate::UiTokens::corner(env.tokens.shape.radius.control);
+        let control_height = env.tokens.size.control.md;
         let mut navigate = None;
         let mut submitted_path = None;
         craft::egui::Frame::new()
             .fill(fill)
-            .stroke(stroke)
             .corner_radius(corner)
-            .inner_margin(craft::egui::Margin::symmetric(6, 2))
+            .inner_margin(craft::egui::Margin::symmetric(6, 0))
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                let edit = chrome_icon("pencil", "Edit folder path").show(ui);
-                let focus_address = idle
-                    && (ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::L))
-                        || edit.clicked());
-                if focus_address && !self.files.editing_directory_address {
-                    self.files.directory_address = current
-                        .as_deref()
-                        .map_or_else(String::new, |path| path.display().to_string());
-                    self.files.editing_directory_address = true;
-                }
-                if self.files.editing_directory_address || current.is_none() {
-                    let mut field = TextField::new(
-                        Word::plain("Folder path"),
-                        Bind::bound(&mut self.files.directory_address),
-                    )
-                    .placeholder(Word::plain("Enter a folder path"))
-                    .sizing(Sizing::FillWidth)
-                    .enabled(idle)
-                    .submits();
-                    if focus_address {
-                        field = field.request_focus(FocusRequest::Take);
+                ui.set_height(control_height);
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    let edit = chrome_icon("pencil", "Edit folder path").show(ui);
+                    let focus_address = idle
+                        && (ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::L))
+                            || edit.clicked());
+                    if focus_address && !self.files.editing_directory_address {
+                        self.files.directory_address = current
+                            .as_deref()
+                            .map_or_else(String::new, |path| path.display().to_string());
+                        self.files.editing_directory_address = true;
                     }
-                    let output = field.show(ui);
-                    if output.escaped {
-                        self.files.editing_directory_address = false;
-                        edit.response.request_focus();
-                    } else if output.submitted && !self.files.directory_address.is_empty() {
-                        let path = PathBuf::from(&self.files.directory_address);
-                        let path = if path.is_absolute() {
-                            path
-                        } else {
-                            current.unwrap_or_else(desktop_files::home).join(path)
-                        };
-                        submitted_path = Some(path);
-                    }
-                } else if let Some(path) = current {
-                    let segments = path_breadcrumbs(&path);
-                    let total = segments.len();
-                    let last = total.saturating_sub(1);
-                    let collapsed = total > 8;
-                    for (index, (label, target)) in segments.into_iter().enumerate() {
-                        if collapsed && index > 0 && index < total - 7 {
-                            if index == 1 {
-                                Text::new("›").shade(Shade::Muted).show(ui);
-                                Text::new("…").shade(Shade::Muted).show(ui);
+                    if self.files.editing_directory_address || current.is_none() {
+                        let mut field = TextField::new(
+                            Word::plain("Folder path"),
+                            Bind::bound(&mut self.files.directory_address),
+                        )
+                        .placeholder(Word::plain("Enter a folder path"))
+                        .sizing(Sizing::FillWidth)
+                        .enabled(idle)
+                        .submits();
+                        if focus_address {
+                            field = field.request_focus(FocusRequest::Take);
+                        }
+                        let output = field.show(ui);
+                        if output.escaped {
+                            self.files.editing_directory_address = false;
+                            edit.response.request_focus();
+                        } else if output.submitted && !self.files.directory_address.is_empty() {
+                            let path = PathBuf::from(&self.files.directory_address);
+                            let path = if path.is_absolute() {
+                                path
+                            } else {
+                                current.unwrap_or_else(desktop_files::home).join(path)
+                            };
+                            submitted_path = Some(path);
+                        }
+                    } else if let Some(path) = current {
+                        let segments = path_breadcrumbs(&path);
+                        let total = segments.len();
+                        let last = total.saturating_sub(1);
+                        let collapsed = total > 8;
+                        for (index, (label, target)) in segments.into_iter().enumerate() {
+                            if collapsed && index > 0 && index < total - 7 {
+                                if index == 1 {
+                                    Text::new("›").shade(Shade::Muted).show(ui);
+                                    Text::new("…").shade(Shade::Muted).show(ui);
+                                }
+                                continue;
                             }
-                            continue;
-                        }
-                        if index > 0 {
-                            Text::new("›").shade(Shade::Muted).show(ui);
-                        }
-                        if Button::new(label)
-                            .variant(Variant::GHOST)
-                            .size(ControlSize::Sm)
-                            .show(ui)
-                            .clicked()
-                            && idle
-                            && index != last
-                        {
-                            navigate = Some(target);
+                            if index > 0 {
+                                Text::new("›").shade(Shade::Muted).show(ui);
+                            }
+                            if Button::new(label)
+                                .variant(Variant::GHOST)
+                                .size(ControlSize::Sm)
+                                .show(ui)
+                                .clicked()
+                                && idle
+                                && index != last
+                            {
+                                navigate = Some(target);
+                            }
                         }
                     }
-                }
+                });
             });
         if let Some(target) = submitted_path.or(navigate) {
             self.read_directory(target, None);
