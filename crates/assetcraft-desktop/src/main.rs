@@ -3339,8 +3339,10 @@ impl Desktop {
                 .layout(Layout::left_to_right(Align::Center)),
             |ui| {
                 if let Some(icon) = &self.app_icon {
-                    let (rect, _) =
-                        ui.allocate_exact_size(Vec2::splat(icon_side), craft::egui::Sense::hover());
+                    let (rect, _) = ui.allocate_exact_size(
+                        craft::egui::vec2(icon_side, icon_side),
+                        craft::egui::Sense::hover(),
+                    );
                     ui.painter().image(
                         icon.id(),
                         rect,
