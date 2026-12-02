@@ -3180,36 +3180,35 @@ impl Desktop {
 
     fn workspace_header(&mut self, ui: &mut Ui) {
         let available = ui.available_rect_before_wrap();
-        let viewport = ui.ctx().content_rect();
-        let left = (viewport.left() + sidebar_width(ui, self.navigation_hidden))
-            .clamp(available.left(), available.right());
+        let control = Env::of(ui).tokens.size.control.md;
+        let spacing = ui.spacing().item_spacing.x;
         let viewed = if self.browsing_files {
             None
         } else {
             self.viewed_position()
         };
         let file_viewing = self.browsing_files && self.files.open_file.is_some();
-        let right = (viewport.right() - sidebar_width(ui, self.inspector_hidden))
-            .clamp(left, available.right());
-        let inspector_button_left =
-            right.min((available.right() - Env::of(ui).tokens.size.control.md).max(left));
-        let toolbar_right = (inspector_button_left - ui.spacing().item_spacing.x).max(left);
 
-        if !self.navigation_hidden {
-            let rect =
-                Rect::from_min_max(available.min, craft::egui::pos2(left, available.bottom()));
-            ui.scope_builder(
-                UiBuilder::new()
-                    .id_salt("nav-header")
-                    .max_rect(rect)
-                    .layout(Layout::right_to_left(Align::Center)),
-                |ui| {
-                    self.sidebar_button(ui, Sidebar::Navigation);
-                },
-            );
-        }
+        let nav_right = (available.left() + control).min(available.right());
+        let nav_rect = Rect::from_min_max(
+            available.min,
+            craft::egui::pos2(nav_right, available.bottom()),
+        );
+        ui.scope_builder(
+            UiBuilder::new()
+                .id_salt("nav-header")
+                .max_rect(nav_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                self.sidebar_button(ui, Sidebar::Navigation);
+            },
+        );
+
+        let inspector_left = (available.right() - control).max(nav_right);
+        let toolbar_left = (nav_right + spacing).min(inspector_left);
+        let toolbar_right = (inspector_left - spacing).max(toolbar_left);
         let rect = Rect::from_min_max(
-            craft::egui::pos2(left, available.top()),
+            craft::egui::pos2(toolbar_left, available.top()),
             craft::egui::pos2(toolbar_right, available.bottom()),
         );
         if let Some(at) = viewed {
@@ -3222,9 +3221,6 @@ impl Desktop {
                 |ui| {
                     ui.set_clip_rect(ui.clip_rect().intersect(rect));
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        if self.navigation_hidden {
-                            self.sidebar_button(ui, Sidebar::Navigation);
-                        }
                         if let Some(action) = self.viewer.header(
                             ui,
                             &self.rows[at].asset.display_name,
@@ -3245,9 +3241,6 @@ impl Desktop {
                 |ui| {
                     ui.set_clip_rect(ui.clip_rect().intersect(rect));
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        if self.navigation_hidden {
-                            self.sidebar_button(ui, Sidebar::Navigation);
-                        }
                         if let Some(action) = self.file_viewer_header(ui) {
                             self.file_viewer_action(action);
                         }
@@ -3259,15 +3252,15 @@ impl Desktop {
         } else {
             self.workspace_toolbar(ui, rect);
         }
-        let rect = Rect::from_min_max(
-            craft::egui::pos2(inspector_button_left, available.top()),
+        let inspector_rect = Rect::from_min_max(
+            craft::egui::pos2(inspector_left, available.top()),
             available.max,
         );
         ui.scope_builder(
             UiBuilder::new()
                 .id_salt("inspector-header")
-                .max_rect(rect)
-                .layout(Layout::left_to_right(Align::Center)),
+                .max_rect(inspector_rect)
+                .layout(Layout::right_to_left(Align::Center)),
             |ui| self.sidebar_button(ui, Sidebar::Inspector),
         );
     }
@@ -3773,9 +3766,6 @@ impl Desktop {
                 .layout(Layout::left_to_right(Align::Center)),
             |ui| {
                 ui.add_space(f32::from(panel_padding(ui)));
-                if self.navigation_hidden {
-                    self.sidebar_button(ui, Sidebar::Navigation);
-                }
                 Text::new(self.view_title())
                     .role(TypeRole::BodyStrong)
                     .elide(Elide::Middle)

@@ -1,6 +1,6 @@
 use super::{
-    Desktop, DisplayMode, DraggedFiles, Operation, Sidebar, SidebarSelection, chrome_icon,
-    file_size, format_local_date, panel_padding, property_table,
+    Desktop, DisplayMode, DraggedFiles, Operation, SidebarSelection, chrome_icon, file_size,
+    format_local_date, panel_padding, property_table,
 };
 use crate::desktop_files::{self, Directory, Edit as FileEdit, FileEntry};
 use crate::desktop_recents;
@@ -486,9 +486,6 @@ impl Desktop {
     }
 
     fn trash_location(&mut self, ui: &mut Ui) {
-        if self.navigation_hidden {
-            self.sidebar_button(ui, Sidebar::Navigation);
-        }
         if chrome_icon("chevron_left", "Back to files")
             .enabled(self.file_manager_idle())
             .show(ui)
@@ -1520,9 +1517,6 @@ impl Desktop {
             |ui| {
                 ui.set_clip_rect(ui.clip_rect().intersect(left));
                 ui.add_space(f32::from(panel_padding(ui)));
-                if self.navigation_hidden {
-                    self.sidebar_button(ui, Sidebar::Navigation);
-                }
                 self.file_location(ui);
                 ui.add_space(gap);
                 self.file_address_bar(ui);
