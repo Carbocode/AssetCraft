@@ -216,6 +216,17 @@ impl Desktop {
     }
 
     pub(super) fn browse_directory(&mut self, path: PathBuf) {
+        if self.browsing_files
+            && self.sidebar_selection == SidebarSelection::Location(path.clone())
+            && self
+                .files
+                .directory
+                .as_ref()
+                .is_some_and(|directory| directory.path == path)
+        {
+            self.close_file_viewer();
+            return;
+        }
         self.browse_directory_with_selection(path, None);
     }
 
@@ -425,20 +436,16 @@ impl Desktop {
                 } else {
                     Selection::default()
                 };
-                let trash = ui
-                    .add_enabled_ui(self.file_manager_idle(), |ui| {
-                        List::new(Word::plain("System Trash"))
-                            .select(SelectMode::Single)
-                            .activate(ActivateOn::Click)
-                            .selection(Bind::given(selected))
-                            .sizing(Sizing::FillWidth)
-                            .natural_height(true)
-                            .show_items(ui, &source, &mut |_, _| {
-                                ListRow::new(Word::plain("System Trash"))
-                                    .icon(IconSpec::svg(IconId::new("trash")))
-                            })
-                    })
-                    .inner;
+                let trash = List::new(Word::plain("System Trash"))
+                    .select(SelectMode::Single)
+                    .activate(ActivateOn::Click)
+                    .selection(Bind::given(selected))
+                    .sizing(Sizing::FillWidth)
+                    .natural_height(true)
+                    .show_items(ui, &source, &mut |_, _| {
+                        ListRow::new(Word::plain("System Trash"))
+                            .icon(IconSpec::svg(IconId::new("trash")))
+                    });
                 if trash
                     .events
                     .into_iter()
@@ -457,6 +464,17 @@ impl Desktop {
     }
 
     fn open_system_trash(&mut self) {
+        if self.browsing_files
+            && self.sidebar_selection == SidebarSelection::Trash
+            && self.files.trash_listing.is_some()
+        {
+            self.close_file_viewer();
+            return;
+        }
+        self.refresh_system_trash();
+    }
+
+    fn refresh_system_trash(&mut self) {
         if self.file_manager_idle() {
             self.close_file_viewer();
             self.viewer.close();
@@ -493,7 +511,7 @@ impl Desktop {
             .show(ui)
             .clicked()
         {
-            self.open_system_trash();
+            self.refresh_system_trash();
         }
         self.file_labels_button(ui);
         #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -706,22 +724,18 @@ impl Desktop {
             }
             _ => Selection::default(),
         };
-        let rows = ui
-            .add_enabled_ui(self.file_manager_idle(), |ui| {
-                List::new(Word::plain(title))
-                    .select(SelectMode::Single)
-                    .activate(ActivateOn::Click)
-                    .selection(Bind::given(selection))
-                    .sizing(Sizing::FillWidth)
-                    .natural_height(true)
-                    .show_items(ui, &source, &mut |_, cx| {
-                        let (name, icon, path) = &items[cx.at];
-                        ListRow::new(name.clone().into_owned())
-                            .icon(IconSpec::svg(IconId::new(icon)))
-                            .tooltip(path.display().to_string())
-                    })
-            })
-            .inner;
+        let rows = List::new(Word::plain(title))
+            .select(SelectMode::Single)
+            .activate(ActivateOn::Click)
+            .selection(Bind::given(selection))
+            .sizing(Sizing::FillWidth)
+            .natural_height(true)
+            .show_items(ui, &source, &mut |_, cx| {
+                let (name, icon, path) = &items[cx.at];
+                ListRow::new(name.clone().into_owned())
+                    .icon(IconSpec::svg(IconId::new(icon)))
+                    .tooltip(path.display().to_string())
+            });
         let mut unpin = None;
         if let Some(request) = rows.menu
             && items

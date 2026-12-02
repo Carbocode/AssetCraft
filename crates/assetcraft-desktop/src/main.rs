@@ -2281,7 +2281,6 @@ impl Desktop {
                     item.trailing(self.count(view).to_string())
                 } else {
                     item.trailing(self.organization.tags.len().to_string())
-                        .enabled(self.idle())
                 }
             });
         for event in out.events {
@@ -3570,28 +3569,24 @@ impl Desktop {
             let entries: Vec<_> = self.recents.iter().collect();
             let source = keyed(&entries, |entry| entry.path().to_path_buf())
                 .with_text(|entry| Cow::Borrowed(entry.name.as_str()));
-            let rows = ui
-                .add_enabled_ui(self.file_manager_idle(), |ui| {
-                    List::new(Word::plain("Libraries"))
-                        .select(SelectMode::Single)
-                        .activate(ActivateOn::DoubleClick)
-                        .selection(Bind::given(selection))
-                        .sizing(Sizing::FillWidth)
-                        .natural_height(true)
-                        .show_items(ui, &source, &mut |path, _| {
-                            let Some(entry) = self
-                                .recents
-                                .iter()
-                                .find(|entry| entry.path() == path.as_path())
-                            else {
-                                return ListRow::new("");
-                            };
-                            ListRow::new(entry.name.clone())
-                                .tooltip(entry.path().display().to_string())
-                                .icon(appearance_icon(&entry.appearance))
-                        })
-                })
-                .inner;
+            let rows = List::new(Word::plain("Libraries"))
+                .select(SelectMode::Single)
+                .activate(ActivateOn::DoubleClick)
+                .selection(Bind::given(selection))
+                .sizing(Sizing::FillWidth)
+                .natural_height(true)
+                .show_items(ui, &source, &mut |path, _| {
+                    let Some(entry) = self
+                        .recents
+                        .iter()
+                        .find(|entry| entry.path() == path.as_path())
+                    else {
+                        return ListRow::new("");
+                    };
+                    ListRow::new(entry.name.clone())
+                        .tooltip(entry.path().display().to_string())
+                        .icon(appearance_icon(&entry.appearance))
+                });
             (rows.events, rows.menu, rows.response)
         };
         let mut open = None;
