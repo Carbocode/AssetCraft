@@ -26,7 +26,7 @@
 </p>
 
 <p align="center">
-  <a href="#screenshots"><img src="docs/screenshots/assetcraft-020.webp" width="880" alt="The AssetCraft 0.2.0 desktop app showing a color-coded creative library and the Flight Helmet model in the HDR-lit 3D viewer"></a>
+  <a href="#screenshots"><img src="https://github.com/Carbocode/AssetCraft/releases/latest/download/assetcraft-promo.png" width="880" alt="AssetCraft with a grid of creative assets and the interactive 3D viewer"></a>
 </p>
 
 ## Features
@@ -56,13 +56,13 @@ Preview support depends on the encoding, linked resources, and content inside ea
 
 ## Screenshots
 
-These captures show the Linux desktop preview with a selection from the format test library. Open an image for a larger view.
+These captures show the latest stable Linux release with the public demo library. Open an image for a larger view.
 
 | Creative library | Interactive 3D | Media and fonts |
 | --- | --- | --- |
-| [![A grid of assets and color-coded categories](docs/screenshots/creative-library.webp)](docs/screenshots/creative-library.webp) | [![Flight Helmet in the HDR-lit viewport and wireframe view](docs/screenshots/model-viewer.webp)](docs/screenshots/model-viewer.webp) | [![The video player, audio waveform, and editable font specimen](docs/screenshots/media-and-fonts.webp)](docs/screenshots/media-and-fonts.webp) |
+| [![A grid of creative assets in the demo library](https://github.com/Carbocode/AssetCraft/releases/latest/download/assetcraft-library.png)](https://github.com/Carbocode/AssetCraft/releases/latest/download/assetcraft-library.png) | [![A model in the shaded viewport and wireframe view](https://github.com/Carbocode/AssetCraft/releases/latest/download/assetcraft-3d.png)](https://github.com/Carbocode/AssetCraft/releases/latest/download/assetcraft-3d.png) | [![The video player, audio waveform, and editable font specimen](https://github.com/Carbocode/AssetCraft/releases/latest/download/assetcraft-media-and-fonts.png)](https://github.com/Carbocode/AssetCraft/releases/latest/download/assetcraft-media-and-fonts.png) |
 
-[See the full preview gallery](docs/screenshots/README.md) · [Sample credits](ATTRIBUTION.md#preview-gallery)
+[Download the current preview gallery](https://github.com/Carbocode/AssetCraft/releases/latest/download/assetcraft-preview-gallery.zip) · [v0.2.0 gallery](docs/screenshots/README.md) · [Sample credits](ATTRIBUTION.md#release-gallery)
 
 ## Get started
 
@@ -117,7 +117,7 @@ cargo test --locked --workspace
 
 ### Releases
 
-Run **Release** from GitHub Actions to build archives for all three platforms without publishing. Pushing a version tag that matches `Cargo.toml`, such as `v0.3.0`, runs the same builds and publishes a stable GitHub release after all builds pass. Each release includes the three archives, a PNG icon, a 1280 × 640 social preview stamped with the release tag, and `SHA256SUMS`.
+Run **Release** from GitHub Actions to build archives for all three platforms without publishing. Pushing a version tag that matches `Cargo.toml`, such as `v0.3.0`, runs the same builds and publishes a stable GitHub release after all builds pass. Each release includes the three archives, a PNG icon, a 1280 × 640 social preview stamped with the release tag, four promotional images, an archive of the individual preview captures, and `SHA256SUMS`.
 
 To render the images locally with ImageMagick, Fontconfig, and Open Sans, run `bash .github/scripts/render-branding.sh v0.3.0 target/branding`. To display the social preview on repository links, upload the generated PNG under **Settings → Social preview** on GitHub.
 
