@@ -196,6 +196,48 @@ struct Filters {
     available: Option<bool>,
     tag: Option<String>,
     color: Option<[u8; 3]>,
+    orientation: Option<assetcraft::OrientationFilter>,
+    min_rating: Option<u8>,
+    has_alpha: bool,
+    is_animated: bool,
+    is_hdr: bool,
+}
+
+impl Filters {
+    fn to_rules(&self) -> Option<assetcraft::SmartFolderRules> {
+        let mut rules = assetcraft::SmartFolderRules::default();
+        let mut any = false;
+        if let Some([r, g, b]) = self.color
+            && let Some(cf) = assetcraft::ColorFilter::from_hex(
+                &format!("#{r:02x}{g:02x}{b:02x}"),
+                assetcraft::search::DEFAULT_COLOR_TOLERANCE,
+            )
+        {
+            rules.colors.push(cf);
+            any = true;
+        }
+        if let Some(orient) = self.orientation {
+            rules.orientation = Some(orient);
+            any = true;
+        }
+        if let Some(min_rating) = self.min_rating {
+            rules.min_rating = Some(min_rating);
+            any = true;
+        }
+        if self.has_alpha {
+            rules.has_alpha = Some(true);
+            any = true;
+        }
+        if self.is_animated {
+            rules.is_animated = Some(true);
+            any = true;
+        }
+        if self.is_hdr {
+            rules.is_hdr = Some(true);
+            any = true;
+        }
+        any.then_some(rules)
+    }
 }
 
 const STANDARD_FILTER_COLORS: [(&str, [u8; 3]); 12] = [
@@ -260,20 +302,6 @@ struct Browse {
 }
 
 impl Browse {
-    fn effective_query(&self) -> String {
-        match self.filters.color {
-            Some([r, g, b]) => {
-                let color_tok = format!("color:#{r:02x}{g:02x}{b:02x}");
-                if self.query.trim().is_empty() {
-                    color_tok
-                } else {
-                    format!("{} {color_tok}", self.query.trim())
-                }
-            }
-            None => self.query.clone(),
-        }
-    }
-
     fn category(&self) -> Option<Uuid> {
         match self.view {
             AssetView::Category(id) => Some(id),
@@ -1167,6 +1195,63 @@ fn filter_menu(
         }
         if custom_item.show(ui).ran {
             *open_custom_color = true;
+        }
+    });
+    Menu::submenu_row(ui, Word::plain("Orientation"), |ui, _| {
+        for (orient, label) in [
+            (None, "Any orientation"),
+            (Some(assetcraft::OrientationFilter::Landscape), "Landscape"),
+            (Some(assetcraft::OrientationFilter::Portrait), "Portrait"),
+            (Some(assetcraft::OrientationFilter::Square), "Square"),
+        ] {
+            if MenuItem::new(Word::plain(label))
+                .check(filters.orientation == orient)
+                .show(ui)
+                .ran
+            {
+                filters.orientation = orient;
+            }
+        }
+    });
+    Menu::submenu_row(ui, Word::plain("Rating"), |ui, _| {
+        for (rating, label) in [
+            (None, "Any rating"),
+            (Some(1), "1+ stars"),
+            (Some(2), "2+ stars"),
+            (Some(3), "3+ stars"),
+            (Some(4), "4+ stars"),
+            (Some(5), "5 stars"),
+        ] {
+            if MenuItem::new(Word::plain(label))
+                .check(filters.min_rating == rating)
+                .show(ui)
+                .ran
+            {
+                filters.min_rating = rating;
+            }
+        }
+    });
+    Menu::submenu_row(ui, Word::plain("Properties"), |ui, _| {
+        if MenuItem::new(Word::plain("Transparent (alpha)"))
+            .check(filters.has_alpha)
+            .show(ui)
+            .ran
+        {
+            filters.has_alpha = !filters.has_alpha;
+        }
+        if MenuItem::new(Word::plain("Animated"))
+            .check(filters.is_animated)
+            .show(ui)
+            .ran
+        {
+            filters.is_animated = !filters.is_animated;
+        }
+        if MenuItem::new(Word::plain("HDR"))
+            .check(filters.is_hdr)
+            .show(ui)
+            .ran
+        {
+            filters.is_hdr = !filters.is_hdr;
         }
     });
     if *filters != Filters::default() {
@@ -4359,24 +4444,21 @@ impl Desktop {
     fn search_field(&mut self, ui: &mut Ui, width: f32, enabled: bool) -> bool {
         let sizes = Env::of(ui).tokens.size;
         let rail = sizes.rail.width;
-        let width = width.min(rail * 3.0);
+        let width = width.min(rail * 8.0);
         let compact = width < rail * 2.0;
         ui.allocate_ui_with_layout(
             craft::egui::vec2(width, sizes.control.md),
             Layout::left_to_right(Align::Center),
             |ui| {
-                TextField::search(
-                    Word::plain("Search by name or tag"),
-                    Bind::bound(&mut self.query),
-                )
-                .placeholder(Word::plain(if compact { "" } else { "Search" }))
-                .sizing(Sizing::FillWidth)
-                .clear_button(!compact)
-                .size(ControlSize::Md)
-                .submits()
-                .enabled(enabled)
-                .show(ui)
-                .submitted
+                TextField::search(Word::plain("Search assets"), Bind::bound(&mut self.query))
+                    .placeholder(Word::plain(if compact { "" } else { "Search" }))
+                    .sizing(Sizing::FillWidth)
+                    .clear_button(!compact)
+                    .size(ControlSize::Md)
+                    .submits()
+                    .enabled(enabled)
+                    .show(ui)
+                    .submitted
             },
         )
         .inner

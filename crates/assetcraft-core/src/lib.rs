@@ -1189,15 +1189,28 @@ impl Catalog {
         tag: Option<&str>,
         include_subcategories: bool,
     ) -> Result<Vec<(Asset, AssetState)>, Error> {
+        self.find_filtered_with_rules(view, needle, tag, include_subcategories, None)
+            .await
+    }
+
+    pub async fn find_filtered_with_rules(
+        &mut self,
+        view: AssetView,
+        needle: &str,
+        tag: Option<&str>,
+        include_subcategories: bool,
+        rules: Option<&SmartFolderRules>,
+    ) -> Result<Vec<(Asset, AssetState)>, Error> {
         let mut snapshot = self.db.begin().await?;
         managed::ensure_kind(&mut snapshot, self.library.kind).await?;
-        let rows = Self::read_filtered(
+        let rows = phase1::query_assets_with_rules(
             &mut snapshot,
             self.managed_root.as_deref(),
             view,
             needle,
             tag,
             include_subcategories,
+            rules,
         )
         .await?;
         snapshot.commit().await?;
@@ -1212,41 +1225,34 @@ impl Catalog {
         tag: Option<&str>,
         include_subcategories: bool,
     ) -> Result<(Vec<(Asset, AssetState)>, Vec<Category>, Organization), Error> {
+        self.browse_snapshot_with_rules(view, needle, tag, include_subcategories, None)
+            .await
+    }
+
+    pub async fn browse_snapshot_with_rules(
+        &mut self,
+        view: AssetView,
+        needle: &str,
+        tag: Option<&str>,
+        include_subcategories: bool,
+        rules: Option<&SmartFolderRules>,
+    ) -> Result<(Vec<(Asset, AssetState)>, Vec<Category>, Organization), Error> {
         let mut snapshot = self.db.begin().await?;
         managed::ensure_kind(&mut snapshot, self.library.kind).await?;
-        let rows = Self::read_filtered(
+        let rows = phase1::query_assets_with_rules(
             &mut snapshot,
             self.managed_root.as_deref(),
             view,
             needle,
             tag,
             include_subcategories,
+            rules,
         )
         .await?;
         let categories = Self::read_categories(&mut snapshot).await?;
         let organization = Self::read_organization(&mut snapshot).await?;
         snapshot.commit().await?;
         Ok((rows, categories, organization))
-    }
-
-    async fn read_filtered(
-        db: &mut SqliteConnection,
-        managed_root: Option<&Path>,
-        view: AssetView,
-        needle: &str,
-        tag: Option<&str>,
-        include_subcategories: bool,
-    ) -> Result<Vec<(Asset, AssetState)>, Error> {
-        phase1::query_assets_with_rules(
-            db,
-            managed_root,
-            view,
-            needle,
-            tag,
-            include_subcategories,
-            None,
-        )
-        .await
     }
 
     pub async fn organization(&mut self) -> Result<Organization, Error> {
