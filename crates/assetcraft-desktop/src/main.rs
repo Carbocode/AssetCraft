@@ -1037,7 +1037,12 @@ impl CatalogJob {
     }
 }
 
-fn filter_menu(ui: &mut Ui, filters: &mut Filters, tags: &BTreeMap<String, u64>) {
+fn filter_menu(
+    ui: &mut Ui,
+    filters: &mut Filters,
+    tags: &BTreeMap<String, u64>,
+    open_custom_color: &mut bool,
+) {
     Menu::submenu_row(ui, Word::plain("File type"), |ui, _| {
         let groups = [
             (None, "All formats"),
@@ -1096,6 +1101,48 @@ fn filter_menu(ui: &mut Ui, filters: &mut Filters, tags: &BTreeMap<String, u64>)
             }
         });
     }
+    Divider::horizontal().show(ui);
+    Menu::submenu_row(ui, Word::plain("Color"), |ui, _| {
+        if MenuItem::new(Word::plain("Any color"))
+            .check(filters.color.is_none())
+            .show(ui)
+            .ran
+        {
+            filters.color = None;
+        }
+        for &(label, rgb) in &STANDARD_FILTER_COLORS {
+            let swatch = IconSpec::swatch(craft::theme::Srgba::rgb(
+                f32::from(rgb[0]) / 255.0,
+                f32::from(rgb[1]) / 255.0,
+                f32::from(rgb[2]) / 255.0,
+            ));
+            if MenuItem::new(Word::plain(label))
+                .icon(swatch)
+                .check(filters.color == Some(rgb))
+                .show(ui)
+                .ran
+            {
+                filters.color = Some(rgb);
+            }
+        }
+        Divider::horizontal().show(ui);
+        let custom_selected = filters.color.is_some_and(|rgb| {
+            !STANDARD_FILTER_COLORS
+                .iter()
+                .any(|&(_, preset)| preset == rgb)
+        });
+        let mut custom_item = MenuItem::new(Word::plain("Custom color…")).check(custom_selected);
+        if let Some([r, g, b]) = filters.color.filter(|_| custom_selected) {
+            custom_item = custom_item.icon(IconSpec::swatch(craft::theme::Srgba::rgb(
+                f32::from(r) / 255.0,
+                f32::from(g) / 255.0,
+                f32::from(b) / 255.0,
+            )));
+        }
+        if custom_item.show(ui).ran {
+            *open_custom_color = true;
+        }
+    });
     if *filters != Filters::default() {
         Divider::horizontal().show(ui);
         if MenuItem::new(Word::plain("Clear filters")).show(ui).ran {
@@ -4148,73 +4195,57 @@ impl Desktop {
                 .opened_by(&sort, Trigger::Click)
                 .show(ui, |ui, _| order_menu(ui, &mut next.order));
         }
-        let color_icon = match next.filters.color {
-            Some([r, g, b]) => IconSpec::swatch(craft::theme::Srgba::rgb(
-                f32::from(r) / 255.0,
-                f32::from(g) / 255.0,
-                f32::from(b) / 255.0,
-            )),
-            None => IconSpec::svg(IconId::new("sparkles")),
-        };
-        let color_opener = chrome_icon_with(color_icon, "Filter by color")
-            .selected(next.filters.color.is_some() || self.color_filter_open)
-            .popup(PopupKind::Dialog)
+        let filters = chrome_icon("funnel", "Filters")
+            .selected(
+                next.filters != Filters::default()
+                    || self.color_filter_open
+                    || (combined && next.order != AssetOrder::ViewDefault),
+            )
             .enabled(idle)
             .show(ui);
-        if color_opener.clicked() {
-            self.color_filter_open = !self.color_filter_open;
+        let mut open_custom_color = false;
+        let _ = Menu::new(Word::plain("Filters"))
+            .opened_by(&filters, Trigger::Click)
+            .show(ui, |ui, _| {
+                if !inline {
+                    submitted |= self.search_field(ui, rail * 4.0, idle);
+                    Divider::horizontal().show(ui);
+                }
+                if has_children && !toolbar_toggle {
+                    if MenuItem::new(Word::plain(subcategories_label)).show(ui).ran {
+                        next.hide_subcategories = !next.hide_subcategories;
+                    }
+                    Divider::horizontal().show(ui);
+                }
+                filter_menu(
+                    ui,
+                    &mut next.filters,
+                    &self.organization.tags,
+                    &mut open_custom_color,
+                );
+                if combined {
+                    Menu::submenu_row(ui, Word::plain("Sort"), |ui, _| {
+                        order_menu(ui, &mut next.order)
+                    });
+                }
+            });
+        if open_custom_color {
+            if let Some([r, g, b]) = next.filters.color {
+                self.custom_color_draft = PickedColor::rgb(craft::theme::Srgba::rgb(
+                    f32::from(r) / 255.0,
+                    f32::from(g) / 255.0,
+                    f32::from(b) / 255.0,
+                ));
+            }
+            self.color_filter_open = true;
         }
         let mut close_color_popover = false;
         let _ = Popover::new(
-            Word::plain("Color filter"),
+            Word::plain("Custom color filter"),
             Bind::bound(&mut self.color_filter_open),
         )
-        .opened_by(&color_opener)
+        .opened_by(&filters)
         .show(ui, |ui, _| {
-            Text::new(Word::plain("Standard colors"))
-                .role(TypeRole::SectionCaption)
-                .shade(Shade::Muted)
-                .show(ui);
-            ui.add_space(4.0);
-            for chunk in STANDARD_FILTER_COLORS.chunks(6) {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing = craft::egui::vec2(6.0, 6.0);
-                    for &(label, rgb) in chunk {
-                        let fill = craft::egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-                        let selected = next.filters.color == Some(rgb);
-                        let (rect, resp) = ui.allocate_exact_size(
-                            craft::egui::vec2(26.0, 24.0),
-                            craft::egui::Sense::click(),
-                        );
-                        let stroke = if selected {
-                            craft::egui::Stroke::new(2.0, ui.visuals().selection.stroke.color)
-                        } else {
-                            craft::egui::Stroke::new(
-                                1.0,
-                                ui.visuals().widgets.noninteractive.bg_stroke.color,
-                            )
-                        };
-                        ui.painter().rect(
-                            rect,
-                            craft::egui::CornerRadius::same(6),
-                            fill,
-                            stroke,
-                            craft::egui::StrokeKind::Inside,
-                        );
-                        if resp.on_hover_text(label).clicked() {
-                            next.filters.color = if selected { None } else { Some(rgb) };
-                            self.custom_color_draft = PickedColor::rgb(craft::theme::Srgba::rgb(
-                                f32::from(rgb[0]) / 255.0,
-                                f32::from(rgb[1]) / 255.0,
-                                f32::from(rgb[2]) / 255.0,
-                            ));
-                            close_color_popover = true;
-                        }
-                    }
-                });
-                ui.add_space(4.0);
-            }
-            Divider::horizontal().show(ui);
             let _ = ColorPicker::new(
                 Word::plain("Custom color"),
                 Bind::bound(&mut self.custom_color_draft).policy(EditPolicy::WriteThrough),
@@ -4246,33 +4277,6 @@ impl Desktop {
         if close_color_popover {
             self.color_filter_open = false;
         }
-        let filters = chrome_icon("funnel", "Filters")
-            .selected(
-                next.filters != Filters::default()
-                    || (combined && next.order != AssetOrder::ViewDefault),
-            )
-            .enabled(idle)
-            .show(ui);
-        let _ = Menu::new(Word::plain("Filters"))
-            .opened_by(&filters, Trigger::Click)
-            .show(ui, |ui, _| {
-                if !inline {
-                    submitted |= self.search_field(ui, rail * 4.0, idle);
-                    Divider::horizontal().show(ui);
-                }
-                if has_children && !toolbar_toggle {
-                    if MenuItem::new(Word::plain(subcategories_label)).show(ui).ran {
-                        next.hide_subcategories = !next.hide_subcategories;
-                    }
-                    Divider::horizontal().show(ui);
-                }
-                filter_menu(ui, &mut next.filters, &self.organization.tags);
-                if combined {
-                    Menu::submenu_row(ui, Word::plain("Sort"), |ui, _| {
-                        order_menu(ui, &mut next.order)
-                    });
-                }
-            });
         if submitted {
             next.query.clone_from(&self.query);
         }
