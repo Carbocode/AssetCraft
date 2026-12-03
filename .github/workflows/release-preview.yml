@@ -162,7 +162,9 @@ jobs:
           sha256sum -- "${packages[@]}" > SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: assetcraft-test-installers-${{ matrix.os }}
+          name: >-
+            ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+                && 'assetcraft-test-installers' || 'assetcraft-ci-installers' }}-${{ matrix.os }}
           path: installers/
           if-no-files-found: error
 
