@@ -1,12 +1,16 @@
-//! Linux cross-volume moves record their locations before vacating the source.
+//! Cross-volume moves record their locations before vacating the source.
 use std::ffi::OsStr;
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::io::{self, BufRead, Write};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
+#[cfg(windows)]
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{FlockOperation, flock};
+use craft::atomic::{AtomicFs, RealFs};
 use serde::{Deserialize, Serialize};
 
 pub(crate) fn registry() -> io::Result<PathBuf> {
@@ -15,11 +19,36 @@ pub(crate) fn registry() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("Move recovery storage unavailable"))
 }
 
+#[cfg(unix)]
+type EncodedPath = Vec<u8>;
+#[cfg(windows)]
+type EncodedPath = Vec<u16>;
+
+#[cfg(unix)]
+fn encode_path(path: &Path) -> EncodedPath {
+    path.as_os_str().as_bytes().into()
+}
+
+#[cfg(windows)]
+fn encode_path(path: &Path) -> EncodedPath {
+    path.as_os_str().encode_wide().collect()
+}
+
+#[cfg(unix)]
+fn decode_path(encoded: &[u8]) -> PathBuf {
+    Path::new(OsStr::from_bytes(encoded)).to_path_buf()
+}
+
+#[cfg(windows)]
+fn decode_path(encoded: &[u16]) -> PathBuf {
+    PathBuf::from(std::ffi::OsString::from_wide(encoded))
+}
+
 #[derive(Serialize, Deserialize)]
 struct Locations {
-    source: Vec<u8>,
-    held: Vec<u8>,
-    destination: Vec<u8>,
+    source: EncodedPath,
+    held: EncodedPath,
+    destination: EncodedPath,
 }
 
 #[derive(Debug)]
@@ -37,24 +66,25 @@ impl MoveRecord {
     ) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
         let mut stage = tempfile::NamedTempFile::new_in(dir)?;
-        flock(stage.as_file(), FlockOperation::LockExclusive)?;
+        stage.as_file().lock()?;
         let locations = Locations {
-            source: source.as_os_str().as_bytes().into(),
-            held: held.as_os_str().as_bytes().into(),
-            destination: destination.as_os_str().as_bytes().into(),
+            source: encode_path(source),
+            held: encode_path(held),
+            destination: encode_path(destination),
         };
         serde_json::to_writer(stage.as_file_mut(), &locations)?;
         writeln!(stage)?;
         stage.as_file().sync_all()?;
         let path = dir.join(format!("{}.jsonl", uuid::Uuid::new_v4()));
         let file = stage.persist_noclobber(&path)?;
-        File::open(dir)?.sync_all()?;
+        RealFs.sync_dir(dir)?;
         if let Some(parent) = dir.parent() {
-            File::open(parent)?.sync_all()?;
+            RealFs.sync_dir(parent)?;
         }
         Ok(Self { file, path })
     }
 
+    #[cfg(unix)]
     pub(crate) fn candidate(&mut self, device: u64, inode: u64) -> io::Result<()> {
         serde_json::to_writer(&mut self.file, &(device, inode))?;
         writeln!(self.file)?;
@@ -82,10 +112,10 @@ impl RecoveryNotice {
 
 fn describe(path: &Path) -> io::Result<Option<String>> {
     let file = File::open(path)?;
-    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+    match file.try_lock() {
         Ok(()) => {}
-        Err(rustix::io::Errno::AGAIN) => return Ok(None),
-        Err(error) => return Err(error.into()),
+        Err(TryLockError::WouldBlock) => return Ok(None),
+        Err(TryLockError::Error(error)) => return Err(error),
     }
     let mut lines = io::BufReader::new(file).lines();
     let locations: Locations = serde_json::from_str(
@@ -94,14 +124,16 @@ fn describe(path: &Path) -> io::Result<Option<String>> {
             .transpose()?
             .ok_or(io::ErrorKind::UnexpectedEof)?,
     )?;
-    let source = Path::new(OsStr::from_bytes(&locations.source));
-    let held = Path::new(OsStr::from_bytes(&locations.held));
-    let destination = Path::new(OsStr::from_bytes(&locations.destination));
+    let source = decode_path(&locations.source);
+    let held = decode_path(&locations.held);
+    let destination = decode_path(&locations.destination);
+    #[cfg(unix)]
     let candidate = lines
         .next()
         .transpose()?
         .and_then(|line| serde_json::from_str::<(u64, u64)>(&line).ok());
     let state = match destination.symlink_metadata() {
+        #[cfg(unix)]
         Ok(meta) if candidate == Some((meta.dev(), meta.ino())) => {
             "Published item found".to_owned()
         }

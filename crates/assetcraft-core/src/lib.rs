@@ -468,10 +468,29 @@ impl Catalog {
             .await?;
         let bytes = tx.serialize(None).await?;
         publish_catalog(destination, &bytes)?;
-        copy_files()?;
+        if let Err(error) = copy_files() {
+            let _ = fs::remove_file(destination);
+            let _ = tx.rollback().await;
+            let _ = db.close().await;
+            return Err(error.into());
+        }
         tx.commit().await?;
         db.close().await?;
         Ok(())
+    }
+
+    /// Materialize a managed preview layout without migrating or write-locking the catalog on disk.
+    pub async fn materialize_managed_preview_at(
+        path: &Path,
+        id: Uuid,
+        destination: &Path,
+    ) -> Result<Option<PathBuf>, Error> {
+        let mut catalog = Self::open_catalog(path, true).await?;
+        let materialized = catalog.materialize_managed_preview(id, destination).await;
+        let closed = catalog.close().await;
+        let path = materialized?;
+        closed?;
+        Ok(path)
     }
 
     /// Search without migrating the database on disk.
@@ -747,13 +766,17 @@ impl Catalog {
             });
         }
 
-        let mut transaction = self.db.begin_with("BEGIN IMMEDIATE").await?;
-        managed::ensure_kind(&mut transaction, self.library.kind).await?;
-        let mut published = Vec::new();
-        let mut staged_originals = Vec::new();
-        let mut created_blobs = Vec::new();
-        let mut originals = VerifiedOriginals::default();
-        let result = async {
+        sqlx::query("PRAGMA synchronous = EXTRA")
+            .execute(&mut self.db)
+            .await?;
+        let outcome = async {
+            let mut transaction = self.db.begin_with("BEGIN IMMEDIATE").await?;
+            managed::ensure_kind(&mut transaction, self.library.kind).await?;
+            let mut published = Vec::new();
+            let mut staged_originals = Vec::new();
+            let mut created_blobs = Vec::new();
+            let mut originals = VerifiedOriginals::default();
+            let result = async {
             let mut outcomes = Vec::with_capacity(candidates.len());
             for candidate in candidates {
                 outcomes.push(match candidate {
@@ -919,6 +942,12 @@ impl Catalog {
             }
             (outcomes, originals)
         })
+        }
+        .await;
+        let _ = sqlx::query("PRAGMA synchronous = FULL")
+            .execute(&mut self.db)
+            .await;
+        outcome
     }
 
     pub async fn categories(&mut self) -> Result<Vec<Category>, Error> {
@@ -1066,47 +1095,57 @@ impl Catalog {
         &mut self,
         mut system_trash: impl FnMut(&Path) -> io::Result<()>,
     ) -> Result<EmptyTrash, Error> {
-        let mut transaction = self.db.begin_with("BEGIN IMMEDIATE").await?;
-        managed::ensure_kind(&mut transaction, self.library.kind).await?;
-        let mut outcome = EmptyTrash::default();
-
-        if let Some(root) = &self.managed_root {
-            let rows = sqlx::query(
-                "SELECT asset.* FROM asset JOIN asset_state ON asset.id = asset_state.asset_id
-                 WHERE trashed = 1 ORDER BY asset.path",
-            )
-            .fetch_all(&mut *transaction)
+        sqlx::query("PRAGMA synchronous = EXTRA")
+            .execute(&mut self.db)
             .await?;
-            // Validate every record before making filesystem changes.
-            let assets = rows
-                .iter()
-                .map(|row| read_asset(row, Some(root)))
-                .collect::<Result<Vec<_>, _>>()?;
-            for asset in assets {
-                if !asset.path.starts_with(root.join("content"))
-                    && let Err(error) =
-                        managed::trash_original(root, &asset.path, &mut system_trash)
-                {
-                    outcome.failures.push((asset.path, error));
-                    continue;
-                }
-                outcome.removed += sqlx::query("DELETE FROM asset WHERE id = ?")
-                    .bind(asset.id.as_bytes().as_slice())
-                    .execute(&mut *transaction)
-                    .await?
-                    .rows_affected();
-            }
-        } else {
-            outcome.removed = sqlx::query(
-                "DELETE FROM asset WHERE id IN (SELECT asset_id FROM asset_state WHERE trashed = 1)",
-            )
-            .execute(&mut *transaction)
-            .await?
-            .rows_affected();
-        }
+        let outcome = async {
+            let mut transaction = self.db.begin_with("BEGIN IMMEDIATE").await?;
+            managed::ensure_kind(&mut transaction, self.library.kind).await?;
+            let mut outcome = EmptyTrash::default();
 
-        transaction.commit().await?;
-        Ok(outcome)
+            if let Some(root) = &self.managed_root {
+                let rows = sqlx::query(
+                    "SELECT asset.* FROM asset JOIN asset_state ON asset.id = asset_state.asset_id
+                     WHERE trashed = 1 ORDER BY asset.path",
+                )
+                .fetch_all(&mut *transaction)
+                .await?;
+                // Validate every record before making filesystem changes.
+                let assets = rows
+                    .iter()
+                    .map(|row| read_asset(row, Some(root)))
+                    .collect::<Result<Vec<_>, _>>()?;
+                for asset in assets {
+                    if !asset.path.starts_with(root.join("content"))
+                        && let Err(error) =
+                            managed::trash_original(root, &asset.path, &mut system_trash)
+                    {
+                        outcome.failures.push((asset.path, error));
+                        continue;
+                    }
+                    outcome.removed += sqlx::query("DELETE FROM asset WHERE id = ?")
+                        .bind(asset.id.as_bytes().as_slice())
+                        .execute(&mut *transaction)
+                        .await?
+                        .rows_affected();
+                }
+            } else {
+                outcome.removed = sqlx::query(
+                    "DELETE FROM asset WHERE id IN (SELECT asset_id FROM asset_state WHERE trashed = 1)",
+                )
+                .execute(&mut *transaction)
+                .await?
+                .rows_affected();
+            }
+
+            transaction.commit().await?;
+            Ok(outcome)
+        }
+        .await;
+        let _ = sqlx::query("PRAGMA synchronous = FULL")
+            .execute(&mut self.db)
+            .await;
+        outcome
     }
 
     pub async fn find(&mut self, needle: &str) -> Result<Vec<Asset>, Error> {
@@ -1480,6 +1519,7 @@ fn catalog_options() -> SqliteConnectOptions {
     SqliteConnectOptions::new()
         .foreign_keys(true)
         .synchronous(SqliteSynchronous::Full)
+        .busy_timeout(std::time::Duration::from_secs(5))
         .pragma("trusted_schema", "OFF")
         .pragma("cache_size", "-16000")
         .pragma("temp_store", "MEMORY")
@@ -1789,7 +1829,7 @@ async fn find_path(
         return read_asset(&row, managed_root).map(Some);
     }
     let Some(relative) =
-        managed_root.and_then(|root| path.strip_prefix(root.join("content/sha256")).ok())
+        managed_root.and_then(|root| path.strip_prefix(root.join("content").join("sha256")).ok())
     else {
         return Ok(None);
     };

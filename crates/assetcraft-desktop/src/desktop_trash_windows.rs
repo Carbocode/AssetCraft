@@ -359,19 +359,33 @@ pub(super) fn copy(
     destination: &Path,
     progress: &dyn Fn(u64) -> io::Result<()>,
 ) -> io::Result<()> {
+    copy_with_sync(source, destination, false, progress)
+}
+
+fn copy_with_sync(
+    source: &Path,
+    destination: &Path,
+    sync_destination: bool,
+    progress: &dyn Fn(u64) -> io::Result<()>,
+) -> io::Result<()> {
     progress(0)?;
     check_vacant(destination)?;
     let parent = destination.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    if source.symlink_metadata()?.is_dir()
-        && parent.canonicalize()?.starts_with(source.canonicalize()?)
-    {
+    let source_meta = source.symlink_metadata()?;
+    if source_meta.is_dir() && parent.canonicalize()?.starts_with(source.canonicalize()?) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "A folder cannot be placed inside itself",
         ));
     }
     let _apartment = Apartment::open()?;
-    publish_shell_copy(&item(source)?, destination, progress)
+    publish_shell_copy_with_options(
+        &item(source)?,
+        Some((source, &source_meta)),
+        destination,
+        sync_destination,
+        progress,
+    )
 }
 
 fn publish_shell_copy(
@@ -379,62 +393,181 @@ fn publish_shell_copy(
     destination: &Path,
     progress: &dyn Fn(u64) -> io::Result<()>,
 ) -> io::Result<()> {
+    publish_shell_copy_with_options(source_item, None, destination, false, progress)
+}
+
+fn publish_shell_copy_with_options(
+    source_item: &IShellItem,
+    verify_source: Option<(&Path, &std::fs::Metadata)>,
+    destination: &Path,
+    sync_destination: bool,
+    progress: &dyn Fn(u64) -> io::Result<()>,
+) -> io::Result<()> {
+    use craft::atomic::{AtomicFs, RealFs};
+
     check_vacant(destination)?;
     let parent = destination.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let stage = tempfile::Builder::new()
         .prefix(".assetcraft-copy-")
         .tempdir_in(parent)?;
-    let folder = item(stage.path())?;
-    let operation = operation(FOF_NO_UI | FOFX_EARLYFAILURE)?;
-    // SAFETY: Both items and the operation are live in this apartment. The name is a static UTF-16 string.
-    unsafe {
-        operation.CopyItem(
-            source_item,
-            &folder,
-            w!("entry"),
-            None::<&IFileOperationProgressSink>,
-        )
+    let entry = stage.path().join("entry");
+    let result = (|| -> io::Result<()> {
+        let folder = item(stage.path())?;
+        let operation = operation(FOF_NO_UI | FOFX_EARLYFAILURE)?;
+        // SAFETY: Both items and the operation are live in this apartment. The name is a static UTF-16 string.
+        unsafe {
+            operation.CopyItem(
+                source_item,
+                &folder,
+                w!("entry"),
+                None::<&IFileOperationProgressSink>,
+            )
+        }
+        .map_err(io::Error::other)?;
+        perform(&operation)?;
+        if let Some((source_path, before)) = verify_source
+            && before.is_file()
+        {
+            let after = source_path.symlink_metadata()?;
+            if !after.is_file()
+                || after.len() != before.len()
+                || after.modified().ok() != before.modified().ok()
+            {
+                return Err(io::Error::other(
+                    "The source file changed while it was being copied",
+                ));
+            }
+        }
+        if sync_destination {
+            sync_entry_windows(&entry)?;
+        }
+        progress(0)?;
+        rename(&entry, destination)?;
+        if sync_destination {
+            let _ = RealFs.sync_dir(parent);
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let recovery_name = stage
+            .path()
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if let Err(cleanup) = stage.close() {
+            return Err(io::Error::other(format!(
+                "{error}. Could not remove the partial copy in the destination folder ({recovery_name}): {cleanup}"
+            )));
+        }
+        return Err(error);
     }
-    .map_err(io::Error::other)?;
-    perform(&operation)?;
-    progress(0)?;
-    rename(&stage.path().join("entry"), destination)
+    Ok(())
+}
+
+fn sync_entry_windows(path: &Path) -> io::Result<()> {
+    use craft::atomic::{AtomicFs, RealFs};
+    let meta = path.symlink_metadata()?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.is_file() {
+        if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
+            RealFs.sync(&file)?;
+        }
+        return Ok(());
+    }
+    if meta.is_dir() {
+        let mut stack = vec![path.to_path_buf()];
+        let mut dirs = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir)? {
+                let entry = entry?;
+                let child = entry.path();
+                let child_meta = child.symlink_metadata()?;
+                if child_meta.file_type().is_symlink() {
+                    continue;
+                }
+                if child_meta.is_dir() {
+                    stack.push(child);
+                } else if child_meta.is_file()
+                    && let Ok(file) = std::fs::OpenOptions::new().write(true).open(&child)
+                {
+                    RealFs.sync(&file)?;
+                }
+            }
+            dirs.push(dir);
+        }
+        for dir in dirs.into_iter().rev() {
+            let _ = RealFs.sync_dir(&dir);
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn move_item(
     source: &Path,
     destination: &Path,
     progress: &dyn Fn(u64) -> io::Result<()>,
-) -> io::Result<Option<String>> {
+) -> io::Result<Option<(String, crate::desktop_move_recovery::MoveRecord)>> {
+    use craft::atomic::{AtomicFs, RealFs};
+    use std::io::Write;
+
     progress(0)?;
     match rename(source, destination) {
         Ok(()) => return Ok(None),
         Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {}
         Err(error) => return Err(error),
     }
+    let parent = source.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let holding = tempfile::Builder::new()
-        .prefix(".assetcraft-move-")
-        .tempdir_in(source.parent().ok_or(io::ErrorKind::InvalidInput)?)?
+        .prefix("AssetCraft recovery-")
+        .tempdir_in(parent)?
         .keep();
     let original = holding.join(source.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+    let record_path = holding.join("Recovery.txt");
+    let mut record = std::fs::File::create_new(&record_path)?;
+    writeln!(
+        record,
+        "Source: {}\nDestination: {}\nRetained: {}",
+        source.display(),
+        destination.display(),
+        original.display()
+    )?;
+    record.sync_all()?;
+    let registry = crate::desktop_move_recovery::registry()?;
+    let tracking = crate::desktop_move_recovery::MoveRecord::create(
+        &registry,
+        source,
+        &original,
+        destination,
+    )?;
     if let Err(error) = rename(source, &original) {
+        let _ = std::fs::remove_file(&record_path);
         let _ = std::fs::remove_dir(&holding);
+        tracking.discard();
         return Err(error);
     }
-    if let Err(error) = copy(&original, destination, progress) {
+    let _ = RealFs.sync_dir(&holding);
+    let _ = RealFs.sync_dir(parent);
+    if let Err(error) = copy_with_sync(&original, destination, true, progress) {
         if let Err(rollback) = rename(&original, source) {
             return Err(io::Error::other(format!(
                 "{error}. Could not return the original: {rollback}. Original kept at {}",
                 original.display()
             )));
         }
+        let _ = std::fs::remove_file(&record_path);
         let _ = std::fs::remove_dir(&holding);
+        tracking.discard();
         return Err(error);
     }
-    Ok(Some(format!(
-        "Published {}. Original retained at {} to preserve writes through open handles.",
-        destination.display(),
-        original.display()
+    Ok(Some((
+        format!(
+            "Published {}. Original retained at {} to preserve writes through open handles.",
+            destination.display(),
+            original.display()
+        ),
+        tracking,
     )))
 }
 

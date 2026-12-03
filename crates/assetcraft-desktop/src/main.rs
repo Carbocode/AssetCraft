@@ -15,6 +15,8 @@ mod desktop_file_transfer_linux;
 mod desktop_file_transfer_macos;
 mod desktop_files;
 mod desktop_models;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod desktop_move_recovery;
 mod desktop_movie_audio;
 mod desktop_operations;
 mod desktop_player;
@@ -960,8 +962,8 @@ enum Update {
 
 #[derive(Default)]
 struct FileTransfer {
-    #[cfg(target_os = "linux")]
-    recovery: std::sync::Mutex<Vec<desktop_file_transfer_linux::recovery::MoveRecord>>,
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    recovery: std::sync::Mutex<Vec<desktop_move_recovery::MoveRecord>>,
     cancel: craft::host::queue::Cancel,
     bytes: AtomicU64,
     preview: Vec<(PathBuf, bool)>,
@@ -985,6 +987,31 @@ struct CatalogJob {
     title: Word,
     catalog: PathBuf,
     library_name: String,
+    protected_paths: Vec<PathBuf>,
+}
+
+fn catalog_protected_root(catalog: &std::path::Path) -> PathBuf {
+    if let Some(parent) = catalog.parent()
+        && parent
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("assetcraft"))
+    {
+        return parent.to_path_buf();
+    }
+    catalog.to_path_buf()
+}
+
+fn normalize_guard_path(path: &std::path::Path) -> PathBuf {
+    path.canonicalize()
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn paths_overlap(left: &std::path::Path, right: &std::path::Path) -> bool {
+    let left = normalize_guard_path(left);
+    let right = normalize_guard_path(right);
+    left.starts_with(&right) || right.starts_with(&left)
 }
 
 impl CatalogJob {
@@ -1167,8 +1194,8 @@ struct Desktop {
     status: Option<Status>,
     alert: Option<Alert>,
     upgrade: Option<PathBuf>,
-    #[cfg(target_os = "linux")]
-    recovery_notice: Option<desktop_file_transfer_linux::recovery::RecoveryNotice>,
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    recovery_notice: Option<desktop_move_recovery::RecoveryNotice>,
     announcement: Option<String>,
     previews: Previews,
     viewer: Viewer,
@@ -1189,9 +1216,9 @@ struct Desktop {
 
 impl Desktop {
     fn new(ctx: &Context) -> Self {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let (recovery_notice, startup_error) = {
-            use desktop_file_transfer_linux::recovery;
+            use desktop_move_recovery as recovery;
             match recovery::registry().and_then(|dir| recovery::read(&dir)) {
                 Ok(notice) => (notice, None),
                 Err(error) => (
@@ -1203,7 +1230,7 @@ impl Desktop {
                 ),
             }
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let startup_error = None;
         let app_icon = craft::image_codecs::decode(APP_ICON_PNG).ok().map(|image| {
             let (width, height) = image.dimensions();
@@ -1305,7 +1332,7 @@ impl Desktop {
             status: None,
             alert: startup_error,
             upgrade: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             recovery_notice,
             announcement: None,
             previews,
@@ -1348,7 +1375,7 @@ impl Desktop {
     }
 
     fn any_modal_open(&self) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if self.recovery_notice.is_some() {
             return true;
         }
@@ -1401,6 +1428,7 @@ impl Desktop {
                     title: text,
                     catalog: catalog.clone(),
                     library_name,
+                    protected_paths: operation.protected_paths(),
                 };
                 self.queued_catalog_jobs.push_back((job, operation));
                 self.start_next_catalog_job();
@@ -1410,6 +1438,14 @@ impl Desktop {
         if self.work.is_some()
             || (self.catalog_job.is_some() && !operation.file_manager_operation())
         {
+            return;
+        }
+        if let Some(reason) = self.file_mutation_conflict(&operation) {
+            self.set_status(
+                Tone::Bad,
+                "Action blocked to protect library data".to_owned(),
+                vec![reason],
+            );
             return;
         }
         self.status = None;
@@ -1467,6 +1503,51 @@ impl Desktop {
                 .queued_catalog_jobs
                 .iter()
                 .any(|(job, _)| job.catalog == path)
+    }
+
+    fn file_mutation_conflict(&self, operation: &Operation) -> Option<String> {
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        if matches!(operation, Operation::EmptySystemTrash)
+            && (self.catalog_job.is_some() || !self.queued_catalog_jobs.is_empty())
+        {
+            return Some(
+                "Wait for active library jobs to finish before emptying the system Trash."
+                    .to_owned(),
+            );
+        }
+        let mutated = operation.mutated_paths();
+        if mutated.is_empty() {
+            return None;
+        }
+        for job in self
+            .catalog_job
+            .iter()
+            .chain(self.queued_catalog_jobs.iter().map(|(job, _)| job))
+        {
+            for protected in &job.protected_paths {
+                for path in &mutated {
+                    if paths_overlap(path, protected) {
+                        return Some(format!(
+                            "Wait for {} to finish before modifying {}.",
+                            job.label(),
+                            path.display()
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(open_library) = &self.library {
+            let open_root = catalog_protected_root(&open_library.path);
+            for path in &mutated {
+                if paths_overlap(path, &open_root) {
+                    return Some(format!(
+                        "Close the active library before modifying {} in the File Manager.",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        None
     }
 
     fn start_next_catalog_job(&mut self) {
@@ -1552,22 +1633,16 @@ impl Desktop {
         let Some(finished) = self.queue.try_recv() else {
             return;
         };
-        #[cfg(target_os = "linux")]
-        let move_records = if matches!(
-            &finished.result,
-            Ok(Update::FilesMoved(..) | Update::DiskEdited(..) | Update::DiskBatchEdited { .. })
-        ) {
-            self.file_transfer
-                .as_ref()
-                .map(|transfer| {
-                    std::mem::take(
-                        &mut *transfer.recovery.lock().unwrap_or_else(|e| e.into_inner()),
-                    )
-                })
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        let had_file_transfer = self.file_transfer.is_some();
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        let move_records = self
+            .file_transfer
+            .as_ref()
+            .map(|transfer| {
+                std::mem::take(&mut *transfer.recovery.lock().unwrap_or_else(|e| e.into_inner()))
+            })
+            .unwrap_or_default();
         let mut job_title = None;
         if !matches!(&finished.result, Ok(Update::DirectoryRefreshed(_))) {
             if std::mem::take(&mut self.record_file_job) {
@@ -1579,13 +1654,17 @@ impl Desktop {
         }
         let failed = finished.result.as_ref().err().map(ToString::to_string);
         self.apply_work(finished.result, finished.key, None);
-        #[cfg(target_os = "linux")]
-        if !move_records.is_empty() {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        if !move_records.is_empty() || (had_file_transfer && failed.is_some()) {
             // Release the worker locks. Only the user's acknowledgement retires these records.
             drop(move_records);
-            use desktop_file_transfer_linux::recovery;
+            use desktop_move_recovery as recovery;
             match recovery::registry().and_then(|dir| recovery::read(&dir)) {
-                Ok(notice) => self.recovery_notice = notice,
+                Ok(notice) => {
+                    if notice.is_some() {
+                        self.recovery_notice = notice;
+                    }
+                }
                 Err(error) => {
                     self.alert = Some(Alert {
                         title: "Could not read move recovery records",
@@ -1685,14 +1764,28 @@ impl Desktop {
                 if self.idle()
                     && self.browsing_files
                     && self.sidebar_selection != SidebarSelection::Trash
-                    && let Ok(directory) = result
-                    && self.files.directory.as_ref().is_some_and(|old| {
-                        old.path == directory.path && old.entries != directory.entries
-                    })
                 {
-                    self.files.file_selection = Selection::default();
-                    self.files.clear_context_menu();
-                    self.files.replace_directory(directory);
+                    match result {
+                        Ok(directory)
+                            if self.files.directory.as_ref().is_some_and(|old| {
+                                old.path == directory.path && old.entries != directory.entries
+                            }) =>
+                        {
+                            self.files.file_selection = Selection::default();
+                            self.files.clear_context_menu();
+                            self.files.replace_directory(directory);
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            self.files.file_selection = Selection::default();
+                            self.files.clear_context_menu();
+                            self.set_status(
+                                Tone::Bad,
+                                "Folder could not be refreshed".to_owned(),
+                                vec![error.to_string()],
+                            );
+                        }
+                    }
                 } else if !self.idle() {
                     self.directory_watch.mark_changed();
                 }
@@ -5145,7 +5238,7 @@ impl ShellApp for Desktop {
         #[cfg(target_os = "macos")]
         self.trash_access_intro(ui);
         self.create_library_dialog(ui);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         self.move_recovery_dialog(ui);
         self.upgrade_dialog(ui);
         self.alert_dialog(ui);
@@ -5279,6 +5372,7 @@ mod file_workspace_render_tests {
             title: Word::plain("Converting library…"),
             catalog: fixture.path().join("catalog.sqlite"),
             library_name: "Fixture".to_owned(),
+            protected_paths: vec![fixture.path().join("catalog.sqlite")],
         });
         let queued = fixture.path().join("queued.assetcraft");
         desktop.submit(
@@ -5458,6 +5552,7 @@ fn catalog_jobs_wait_in_order_and_continue_after_a_failure() {
         title: Word::plain("Converting library…"),
         catalog: active.clone(),
         library_name: "Active".to_owned(),
+        protected_paths: vec![catalog_protected_root(&active)],
     });
     desktop
         .catalog_queue
@@ -5494,4 +5589,60 @@ fn catalog_jobs_wait_in_order_and_continue_after_a_failure() {
     assert!(desktop.job_reports[0].0.contains("next.assetcraft"));
     assert!(matches!(desktop.job_reports[1].1.tone, Tone::Bad));
     assert!(desktop.job_reports[2].0.ends_with("Active"));
+}
+
+#[test]
+fn file_manager_blocks_mutations_overlapping_active_jobs_or_open_library() {
+    let ctx = Context::default();
+    let mut desktop = Desktop::new(&ctx);
+    let fixture = tempfile::tempdir().unwrap();
+    let active_pkg = fixture.path().join("Active.assetcraft");
+    let active_catalog = active_pkg.join("catalog.sqlite");
+    let import_file = fixture.path().join("photo.png");
+    let unrelated = fixture.path().join("unrelated.txt");
+    let dest = fixture.path().join("dest");
+
+    desktop.catalog_job = Some(CatalogJob {
+        title: Word::plain("Importing files…"),
+        catalog: active_catalog.clone(),
+        library_name: "Active".to_owned(),
+        protected_paths: vec![catalog_protected_root(&active_catalog), import_file.clone()],
+    });
+
+    // Mutating the active catalog job's package directory is blocked.
+    assert!(
+        desktop
+            .file_mutation_conflict(&Operation::EditDisk(
+                fixture.path().to_path_buf(),
+                FileEdit::Trash(active_pkg),
+            ))
+            .is_some()
+    );
+    // Mutating an active catalog job's input file is blocked.
+    assert!(
+        desktop
+            .file_mutation_conflict(&Operation::MoveInto(
+                vec![import_file],
+                dest.clone(),
+                fixture.path().to_path_buf(),
+            ))
+            .is_some()
+    );
+    // Emptying system Trash while a catalog job is active is blocked on Linux/Windows.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    assert!(
+        desktop
+            .file_mutation_conflict(&Operation::EmptySystemTrash)
+            .is_some()
+    );
+    // Mutating an unrelated path is allowed while a catalog job runs.
+    assert!(
+        desktop
+            .file_mutation_conflict(&Operation::MoveInto(
+                vec![unrelated],
+                dest,
+                fixture.path().to_path_buf(),
+            ))
+            .is_none()
+    );
 }

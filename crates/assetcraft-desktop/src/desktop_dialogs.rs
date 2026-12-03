@@ -469,7 +469,7 @@ impl Desktop {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(super) fn move_recovery_dialog(&mut self, ui: &mut Ui) {
         let Some(notice) = &self.recovery_notice else {
             return;

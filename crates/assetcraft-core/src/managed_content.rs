@@ -248,10 +248,15 @@ impl Catalog {
             }
             verified.push((copy, metadata));
         }
-        mark_content_layout(&mut transaction).await?;
+        let upgrade_layout = result.warnings.is_empty();
+        if upgrade_layout {
+            mark_content_layout(&mut transaction).await?;
+        }
         // Persist the new references before retiring any of the legacy copies.
         transaction.commit().await?;
-        self.library_format_version = crate::CONTENT_LIBRARY_FORMAT;
+        if upgrade_layout {
+            self.library_format_version = crate::CONTENT_LIBRARY_FORMAT;
+        }
         for (id, directory, files) in bundles {
             match retire_legacy_bundle(files) {
                 Ok((count, bytes)) => {
@@ -467,6 +472,8 @@ impl Catalog {
         }
         std::fs::create_dir(destination)?;
         let result = (|| -> Result<(), Error> {
+            let mut dirs = std::collections::BTreeSet::new();
+            dirs.insert(destination.to_path_buf());
             for (relative, digest) in plan {
                 let content = content_path(root, digest);
                 if content.canonicalize()? != content {
@@ -481,6 +488,16 @@ impl Catalog {
                     .parent()
                     .ok_or(Error::InvalidRecord("materialized folder"))?;
                 std::fs::create_dir_all(parent)?;
+                let mut ancestor = parent;
+                while ancestor.starts_with(destination) {
+                    if !dirs.insert(ancestor.to_path_buf()) {
+                        break;
+                    }
+                    let Some(next) = ancestor.parent() else {
+                        break;
+                    };
+                    ancestor = next;
+                }
                 let input = local_file::open_read(&content)?;
                 let before = input.metadata()?;
                 if !before.is_file() {
@@ -490,6 +507,9 @@ impl Catalog {
                     return Err(Error::FileChanged);
                 }
                 crate::ensure_same_file(&content, &before)?;
+            }
+            for dir in dirs.into_iter().rev() {
+                RealFs.sync_dir(&dir)?;
             }
             Ok(())
         })();
@@ -618,8 +638,30 @@ pub(super) fn prune_empty_originals(root: &Path) -> io::Result<()> {
     }
     for shard in std::fs::read_dir(&originals)? {
         let shard = shard?;
-        if shard.file_type()?.is_dir() && std::fs::read_dir(shard.path())?.next().is_none() {
-            std::fs::remove_dir(shard.path())?;
+        if shard.file_type()?.is_dir() {
+            for entry in std::fs::read_dir(shard.path())? {
+                let entry = entry?;
+                let file_type = entry.file_type()?;
+                if file_type.is_symlink() || !file_type.is_file() {
+                    continue;
+                }
+                if let Some(stem) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.strip_suffix(".conversion-sha256"))
+                {
+                    let original = shard.path().join(stem);
+                    if matches!(
+                        original.symlink_metadata(),
+                        Err(error) if error.kind() == io::ErrorKind::NotFound
+                    ) {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
+            if std::fs::read_dir(shard.path())?.next().is_none() {
+                std::fs::remove_dir(shard.path())?;
+            }
         }
     }
     if std::fs::read_dir(&originals)?.next().is_none() {

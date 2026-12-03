@@ -172,6 +172,10 @@ mod desktop_scene_render;
 )]
 mod desktop_trash;
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[path = "../../src/desktop_move_recovery.rs"]
+mod desktop_move_recovery;
+
 #[cfg(target_os = "linux")]
 #[path = "../../src/desktop_file_transfer_linux.rs"]
 mod desktop_file_transfer_linux;

@@ -36,6 +36,22 @@ pub(super) fn copy(
     destination: &Path,
     progress: &dyn Fn(u64) -> io::Result<()>,
 ) -> io::Result<()> {
+    copy_with_record(source, destination, None, progress)
+}
+
+fn copy_with_record(
+    source: &Path,
+    destination: &Path,
+    mut recovery_record: Option<(
+        &mut std::fs::File,
+        &mut crate::desktop_move_recovery::MoveRecord,
+    )>,
+    progress: &dyn Fn(u64) -> io::Result<()>,
+) -> io::Result<()> {
+    use craft::atomic::{AtomicFs, RealFs};
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+
     progress(0)?;
     match destination.symlink_metadata() {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -43,7 +59,8 @@ pub(super) fn copy(
         Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
     }
     let parent = destination.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    let source_directory = source.symlink_metadata()?.is_dir();
+    let source_meta = source.symlink_metadata()?;
+    let source_directory = source_meta.is_dir();
     if source_directory && parent.canonicalize()?.starts_with(source.canonicalize()?) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -54,21 +71,107 @@ pub(super) fn copy(
         .prefix(".assetcraft-copy-")
         .tempdir_in(parent)?;
     let entry = stage.path().join("entry");
-    NSFileManager::defaultManager()
-        .copyItemAtURL_toURL_error(
-            &*url(source, source_directory)?,
-            &*url(&entry, source_directory)?,
-        )
-        .map_err(|error| foundation_error(&error))?;
-    progress(0)?;
-    super::desktop_files::rename_entry(&entry, destination)
+    let moving = recovery_record.is_some();
+    let result = (|| -> io::Result<()> {
+        NSFileManager::defaultManager()
+            .copyItemAtURL_toURL_error(
+                &*url(source, source_directory)?,
+                &*url(&entry, source_directory)?,
+            )
+            .map_err(|error| foundation_error(&error))?;
+        if source_meta.is_file() {
+            let after = source.symlink_metadata()?;
+            if !after.is_file()
+                || after.len() != source_meta.len()
+                || after.modified().ok() != source_meta.modified().ok()
+            {
+                return Err(io::Error::other(
+                    "The source file changed while it was being copied",
+                ));
+            }
+        }
+        if moving {
+            sync_entry(&entry)?;
+        }
+        progress(0)?;
+        if let Some((record, tracking)) = recovery_record.as_deref_mut() {
+            let staged_info = entry.symlink_metadata()?;
+            writeln!(
+                record,
+                "Destination device: {}\nDestination inode: {}",
+                staged_info.dev(),
+                staged_info.ino()
+            )?;
+            record.sync_all()?;
+            tracking.candidate(staged_info.dev(), staged_info.ino())?;
+        }
+        super::desktop_files::rename_entry(&entry, destination)?;
+        if moving {
+            let _ = RealFs.sync_dir(parent);
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let recovery_name = stage
+            .path()
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if let Err(cleanup) = stage.close() {
+            return Err(io::Error::other(format!(
+                "{error}. Could not remove the partial copy in the destination folder ({recovery_name}): {cleanup}"
+            )));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn sync_entry(path: &Path) -> io::Result<()> {
+    use craft::atomic::{AtomicFs, RealFs};
+    let meta = path.symlink_metadata()?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.is_file() {
+        let file = std::fs::File::open(path)?;
+        return RealFs.sync(&file);
+    }
+    if meta.is_dir() {
+        let mut stack = vec![path.to_path_buf()];
+        let mut dirs = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir)? {
+                let entry = entry?;
+                let child = entry.path();
+                let child_meta = child.symlink_metadata()?;
+                if child_meta.file_type().is_symlink() {
+                    continue;
+                }
+                if child_meta.is_dir() {
+                    stack.push(child);
+                } else if child_meta.is_file() {
+                    let file = std::fs::File::open(&child)?;
+                    RealFs.sync(&file)?;
+                }
+            }
+            dirs.push(dir);
+        }
+        for dir in dirs.into_iter().rev() {
+            RealFs.sync_dir(&dir)?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn move_item(
     source: &Path,
     destination: &Path,
     progress: &dyn Fn(u64) -> io::Result<()>,
-) -> io::Result<Option<String>> {
+) -> io::Result<Option<(String, crate::desktop_move_recovery::MoveRecord)>> {
+    use craft::atomic::{AtomicFs, RealFs};
+    use std::io::Write;
+
     progress(0)?;
     match super::desktop_files::rename_entry(source, destination) {
         Ok(()) => return Ok(None),
@@ -77,27 +180,58 @@ pub(super) fn move_item(
     }
     let parent = source.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let holding = tempfile::Builder::new()
-        .prefix(".assetcraft-move-")
+        .prefix("AssetCraft recovery-")
         .tempdir_in(parent)?
         .keep();
     let original = holding.join(source.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+    let record_path = holding.join("Recovery.txt");
+    let mut record = std::fs::File::create_new(&record_path)?;
+    writeln!(
+        record,
+        "Source: {}\nDestination: {}\nRetained: {}",
+        source.display(),
+        destination.display(),
+        original.display()
+    )?;
+    record.sync_all()?;
+    let registry = crate::desktop_move_recovery::registry()?;
+    let mut tracking = crate::desktop_move_recovery::MoveRecord::create(
+        &registry,
+        source,
+        &original,
+        destination,
+    )?;
     if let Err(error) = super::desktop_files::rename_entry(source, &original) {
+        let _ = std::fs::remove_file(&record_path);
         let _ = std::fs::remove_dir(&holding);
+        tracking.discard();
         return Err(error);
     }
-    if let Err(error) = copy(&original, destination, progress) {
+    let _ = RealFs.sync_dir(&holding);
+    let _ = RealFs.sync_dir(parent);
+    if let Err(error) = copy_with_record(
+        &original,
+        destination,
+        Some((&mut record, &mut tracking)),
+        progress,
+    ) {
         if let Err(rollback) = super::desktop_files::rename_entry(&original, source) {
             return Err(io::Error::other(format!(
                 "{error}. Could not return the original: {rollback}. Original kept at {}",
                 original.display()
             )));
         }
+        let _ = std::fs::remove_file(&record_path);
         let _ = std::fs::remove_dir(&holding);
+        tracking.discard();
         return Err(error);
     }
-    Ok(Some(format!(
-        "Published {}. Original retained at {} to preserve writes through open handles.",
-        destination.display(),
-        original.display()
+    Ok(Some((
+        format!(
+            "Published {}. Original retained at {} to preserve writes through open handles.",
+            destination.display(),
+            original.display()
+        ),
+        tracking,
     )))
 }

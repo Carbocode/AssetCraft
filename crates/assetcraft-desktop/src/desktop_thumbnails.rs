@@ -93,12 +93,13 @@ impl ManagedPreview {
         let folder = tempfile::Builder::new()
             .prefix("assetcraft-preview-")
             .tempdir()?;
-        let mut catalog = assetcraft::Catalog::open(&self.catalog).await?;
-        let path = catalog
-            .materialize_managed_preview(self.asset, &folder.path().join("asset"))
-            .await?
-            .ok_or(assetcraft::Error::InvalidRecord("managed preview files"))?;
-        catalog.close().await?;
+        let path = assetcraft::Catalog::materialize_managed_preview_at(
+            &self.catalog,
+            self.asset,
+            &folder.path().join("asset"),
+        )
+        .await?
+        .ok_or(assetcraft::Error::InvalidRecord("managed preview files"))?;
         Ok((folder, path))
     }
 }
