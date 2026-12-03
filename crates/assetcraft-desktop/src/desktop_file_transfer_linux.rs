@@ -1,5 +1,4 @@
-#[path = "desktop_move_recovery.rs"]
-pub(crate) mod recovery;
+pub(crate) use crate::desktop_move_recovery as recovery;
 use rustix::fd::AsFd;
 use rustix::fs::{
     self as sys, AtFlags, CWD, Dir, FileType, Mode, OFlags, RenameFlags, Stat, Timestamps,

@@ -38,6 +38,60 @@ impl Operation {
         }
     }
 
+    pub(super) fn protected_paths(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        if let Some(catalog) = self.background_catalog() {
+            paths.push(catalog_protected_root(catalog));
+        }
+        match self {
+            Self::Add(import, _) => paths.extend(import.paths.iter().cloned()),
+            Self::ConvertLibrary(_, location, _) => paths.push(location.clone()),
+            Self::ApplyRelink(_, plan, _) => paths.push(plan.destination().to_path_buf()),
+            _ => {}
+        }
+        paths
+    }
+
+    pub(super) fn mutated_paths(&self) -> Vec<PathBuf> {
+        fn push_edit(folder: &std::path::Path, edit: &FileEdit, out: &mut Vec<PathBuf>) {
+            match edit {
+                FileEdit::NewFolder(name) => out.push(folder.join(name)),
+                FileEdit::Rename(source, name) => {
+                    out.push(source.clone());
+                    out.push(folder.join(name));
+                }
+                FileEdit::Copy(source) => {
+                    if let Some(name) = source.file_name() {
+                        out.push(folder.join(name));
+                    }
+                }
+                FileEdit::Move(source) => {
+                    out.push(source.clone());
+                    if let Some(name) = source.file_name() {
+                        out.push(folder.join(name));
+                    }
+                }
+                FileEdit::Trash(source) => out.push(source.clone()),
+                FileEdit::Extract(_) => out.push(folder.to_path_buf()),
+            }
+        }
+        let mut paths = Vec::new();
+        match self {
+            Self::MoveInto(sources, target, _) => {
+                paths.extend(sources.iter().cloned());
+                paths.push(target.clone());
+            }
+            Self::EditDisk(folder, edit) => push_edit(folder, edit, &mut paths),
+            Self::BatchDiskEdit(target, _, edits, _) => {
+                for edit in edits {
+                    push_edit(target, edit, &mut paths);
+                }
+            }
+            _ => {}
+        }
+        paths
+    }
+
     pub(super) fn error_alert(&self) -> Option<&'static str> {
         match self {
             Self::Open(_) | Self::Upgrade(..) => Some("Could not import library"),
@@ -55,7 +109,7 @@ impl Operation {
             edit.apply(
                 target,
                 &progress,
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 transfer,
             )
         };
@@ -567,7 +621,7 @@ async fn copy_library_for_upgrade(
     let mut warnings = result?;
     closed?;
     use craft::atomic::{AtomicFs, RealFs};
-    RealFs.sync_dir(stage.path())?;
+    sync_tree(stage.path())?;
     let folder = publish_converted_library(stage.path(), parent, &stem)?;
     if let Err(error) = RealFs.sync_dir(parent) {
         warnings.push(format!(
@@ -576,6 +630,62 @@ async fn copy_library_for_upgrade(
         ));
     }
     Ok((folder.join(LIBRARY_CATALOG), warnings))
+}
+
+fn sync_tree(root: &std::path::Path) -> std::io::Result<()> {
+    use craft::atomic::{AtomicFs, RealFs};
+    let mut stack = vec![root.to_path_buf()];
+    let mut dirs = Vec::new();
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                #[cfg(unix)]
+                {
+                    let file = std::fs::File::open(&path)?;
+                    RealFs.sync(&file)?;
+                }
+                #[cfg(windows)]
+                {
+                    let was_readonly = meta.permissions().readonly();
+                    if was_readonly {
+                        let mut perms = meta.permissions();
+                        #[expect(
+                            clippy::permissions_set_readonly_false,
+                            reason = "Windows-only: temporarily clears FILE_ATTRIBUTE_READONLY so FlushFileBuffers can run"
+                        )]
+                        perms.set_readonly(false);
+                        std::fs::set_permissions(&path, perms)?;
+                    }
+                    let sync_result = std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&path)
+                        .and_then(|file| RealFs.sync(&file));
+                    if was_readonly {
+                        let mut perms = meta.permissions();
+                        perms.set_readonly(true);
+                        let restore = std::fs::set_permissions(&path, perms);
+                        sync_result?;
+                        restore?;
+                    } else {
+                        sync_result?;
+                    }
+                }
+            }
+        }
+        dirs.push(dir);
+    }
+    for dir in dirs.into_iter().rev() {
+        RealFs.sync_dir(&dir)?;
+    }
+    Ok(())
 }
 
 pub(super) async fn convert_library(

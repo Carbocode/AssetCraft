@@ -1,11 +1,19 @@
-//! Linux cross-volume moves record their locations before vacating the source.
+//! Cross-volume moves record their locations before vacating the source.
 use std::ffi::OsStr;
+#[cfg(windows)]
+use std::fs::TryLockError;
 use std::fs::{self, File};
 use std::io::{self, BufRead, Write};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
+#[cfg(windows)]
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
+use craft::atomic::{AtomicFs, RealFs};
+#[cfg(unix)]
 use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 
@@ -15,15 +23,44 @@ pub(crate) fn registry() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("Move recovery storage unavailable"))
 }
 
+#[cfg(unix)]
+type EncodedPath = Vec<u8>;
+#[cfg(windows)]
+type EncodedPath = Vec<u16>;
+
+#[cfg(unix)]
+fn encode_path(path: &Path) -> EncodedPath {
+    path.as_os_str().as_bytes().into()
+}
+
+#[cfg(windows)]
+fn encode_path(path: &Path) -> EncodedPath {
+    path.as_os_str().encode_wide().collect()
+}
+
+#[cfg(unix)]
+fn decode_path(encoded: &[u8]) -> PathBuf {
+    Path::new(OsStr::from_bytes(encoded)).to_path_buf()
+}
+
+#[cfg(windows)]
+fn decode_path(encoded: &[u16]) -> PathBuf {
+    PathBuf::from(std::ffi::OsString::from_wide(encoded))
+}
+
 #[derive(Serialize, Deserialize)]
 struct Locations {
-    source: Vec<u8>,
-    held: Vec<u8>,
-    destination: Vec<u8>,
+    source: EncodedPath,
+    held: EncodedPath,
+    destination: EncodedPath,
 }
 
 #[derive(Debug)]
 pub(crate) struct MoveRecord {
+    #[cfg_attr(
+        windows,
+        expect(dead_code, reason = "Keeps the exclusive file lock alive until drop")
+    )]
     file: File,
     path: PathBuf,
 }
@@ -37,28 +74,40 @@ impl MoveRecord {
     ) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
         let mut stage = tempfile::NamedTempFile::new_in(dir)?;
+        #[cfg(unix)]
         flock(stage.as_file(), FlockOperation::LockExclusive)?;
+        #[cfg(windows)]
+        stage.as_file().lock()?;
         let locations = Locations {
-            source: source.as_os_str().as_bytes().into(),
-            held: held.as_os_str().as_bytes().into(),
-            destination: destination.as_os_str().as_bytes().into(),
+            source: encode_path(source),
+            held: encode_path(held),
+            destination: encode_path(destination),
         };
         serde_json::to_writer(stage.as_file_mut(), &locations)?;
         writeln!(stage)?;
-        stage.as_file().sync_all()?;
+        RealFs.sync(stage.as_file())?;
         let path = dir.join(format!("{}.jsonl", uuid::Uuid::new_v4()));
         let file = stage.persist_noclobber(&path)?;
-        File::open(dir)?.sync_all()?;
-        if let Some(parent) = dir.parent() {
-            File::open(parent)?.sync_all()?;
+        let synced = (|| -> io::Result<()> {
+            RealFs.sync_dir(dir)?;
+            if let Some(parent) = dir.parent() {
+                RealFs.sync_dir(parent)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = synced {
+            drop(file);
+            let _ = fs::remove_file(&path);
+            return Err(error);
         }
         Ok(Self { file, path })
     }
 
+    #[cfg(unix)]
     pub(crate) fn candidate(&mut self, device: u64, inode: u64) -> io::Result<()> {
         serde_json::to_writer(&mut self.file, &(device, inode))?;
         writeln!(self.file)?;
-        self.file.sync_all()
+        RealFs.sync(&self.file)
     }
 
     pub(crate) fn discard(self) {
@@ -81,12 +130,24 @@ impl RecoveryNotice {
 }
 
 fn describe(path: &Path) -> io::Result<Option<String>> {
-    let file = File::open(path)?;
-    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => {}
-        Err(rustix::io::Errno::AGAIN) => return Ok(None),
-        Err(error) => return Err(error.into()),
-    }
+    #[cfg(unix)]
+    let file = {
+        let file = File::open(path)?;
+        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => file,
+            Err(rustix::io::Errno::AGAIN) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+    };
+    #[cfg(windows)]
+    let file = {
+        let file = fs::OpenOptions::new().read(true).write(true).open(path)?;
+        match file.try_lock() {
+            Ok(()) => file,
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    };
     let mut lines = io::BufReader::new(file).lines();
     let locations: Locations = serde_json::from_str(
         &lines
@@ -94,14 +155,16 @@ fn describe(path: &Path) -> io::Result<Option<String>> {
             .transpose()?
             .ok_or(io::ErrorKind::UnexpectedEof)?,
     )?;
-    let source = Path::new(OsStr::from_bytes(&locations.source));
-    let held = Path::new(OsStr::from_bytes(&locations.held));
-    let destination = Path::new(OsStr::from_bytes(&locations.destination));
+    let source = decode_path(&locations.source);
+    let held = decode_path(&locations.held);
+    let destination = decode_path(&locations.destination);
+    #[cfg(unix)]
     let candidate = lines
         .next()
         .transpose()?
         .and_then(|line| serde_json::from_str::<(u64, u64)>(&line).ok());
     let state = match destination.symlink_metadata() {
+        #[cfg(unix)]
         Ok(meta) if candidate == Some((meta.dev(), meta.ino())) => {
             "Published item found".to_owned()
         }

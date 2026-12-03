@@ -231,7 +231,9 @@ impl Edit {
         self,
         folder: &Path,
         progress: &dyn Fn(u64) -> io::Result<()>,
-        #[cfg(target_os = "linux")] transfer: Option<&super::FileTransfer>,
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))] transfer: Option<
+            &super::FileTransfer,
+        >,
     ) -> io::Result<(bool, Option<String>)> {
         match self {
             Self::NewFolder(name) => fs::create_dir(child(folder, &name)?).map(|()| (false, None)),
@@ -256,7 +258,7 @@ impl Edit {
             Self::Move(source) => {
                 let destination = paste_destination(folder, &source)?;
                 let warning = move_entry(&source, &destination, progress)?;
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 let warning = warning.map(|(message, record)| {
                     if let Some(transfer) = transfer {
                         transfer
