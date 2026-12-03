@@ -43,6 +43,7 @@ use craft::behavior::{
     placement::Defaults,
     selection::{Selection, SelectionChange},
 };
+use craft::color_ui::ui::{ColorPicker, PickedColor};
 use craft::dialogs::service::{FilePanels, FileService};
 use craft::egui::{Align, Context, Frame, Layout, Margin, Rect, Ui, UiBuilder, ViewportCommand};
 use craft::host::queue::{JobQueue, Priority, QueueOptions};
@@ -67,7 +68,7 @@ use craft::ui::list::{
 };
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::notices::Notice;
-use craft::ui::popover::DropVeil;
+use craft::ui::popover::{DropVeil, Popover};
 use craft::ui::primitives::{ContentPainterCx, IconSpec, TextRun};
 use craft::ui::runtime::access::{Politeness, PopupKind, announce};
 use craft::ui::runtime::drag::{self, OsFiles};
@@ -1181,7 +1182,8 @@ struct Desktop {
     files: FileBrowser,
     query: String,
     browse: Browse,
-    custom_color_draft: [u8; 3],
+    color_filter_open: bool,
+    custom_color_draft: PickedColor,
     categories: Vec<Category>,
     organization: Organization,
     notes_draft: Option<(Uuid, String)>,
@@ -1300,7 +1302,12 @@ impl Desktop {
             files: FileBrowser::new(),
             query: String::new(),
             browse: Browse::default(),
-            custom_color_draft: [30, 136, 229],
+            color_filter_open: false,
+            custom_color_draft: PickedColor::rgb(craft::theme::Srgba::rgb(
+                30.0 / 255.0,
+                136.0 / 255.0,
+                229.0 / 255.0,
+            )),
             categories: Vec::new(),
             organization: Organization::default(),
             notes_draft: None,
@@ -1383,6 +1390,7 @@ impl Desktop {
         self.import_draft = None;
         self.query.clear();
         self.browse = Browse::default();
+        self.color_filter_open = false;
         self.notes_draft = None;
         self.tag_draft = None;
         self.add_tags_draft = None;
@@ -3346,7 +3354,11 @@ impl Desktop {
             } else {
                 Some(rgb)
             };
-            self.custom_color_draft = rgb;
+            self.custom_color_draft = PickedColor::rgb(craft::theme::Srgba::rgb(
+                f32::from(rgb[0]) / 255.0,
+                f32::from(rgb[1]) / 255.0,
+                f32::from(rgb[2]) / 255.0,
+            ));
             self.submit(
                 Operation::Find(library.path.clone(), next),
                 Word::plain("Filtering by color…"),
@@ -4145,88 +4157,95 @@ impl Desktop {
             None => IconSpec::svg(IconId::new("sparkles")),
         };
         let color_opener = chrome_icon_with(color_icon, "Filter by color")
-            .selected(next.filters.color.is_some())
-            .popup(PopupKind::Menu)
+            .selected(next.filters.color.is_some() || self.color_filter_open)
+            .popup(PopupKind::Dialog)
             .enabled(idle)
             .show(ui);
-        let _ = Menu::new(Word::plain("Color filter"))
-            .opened_by(&color_opener, Trigger::Click)
-            .show(ui, |ui, _| {
-                Text::new(Word::plain("Standard colors"))
-                    .role(TypeRole::SectionCaption)
-                    .shade(Shade::Muted)
-                    .show(ui);
-                ui.add_space(4.0);
-                for chunk in STANDARD_FILTER_COLORS.chunks(6) {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing = craft::egui::vec2(6.0, 6.0);
-                        for &(label, rgb) in chunk {
-                            let fill = craft::egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-                            let selected = next.filters.color == Some(rgb);
-                            let (rect, resp) = ui.allocate_exact_size(
-                                craft::egui::vec2(24.0, 24.0),
-                                craft::egui::Sense::click(),
-                            );
-                            let stroke = if selected {
-                                craft::egui::Stroke::new(2.0, ui.visuals().selection.stroke.color)
-                            } else {
-                                craft::egui::Stroke::new(
-                                    1.0,
-                                    ui.visuals().widgets.noninteractive.bg_stroke.color,
-                                )
-                            };
-                            ui.painter().rect(
-                                rect,
-                                craft::egui::CornerRadius::same(6),
-                                fill,
-                                stroke,
-                                craft::egui::StrokeKind::Inside,
-                            );
-                            if resp.on_hover_text(label).clicked() {
-                                next.filters.color = if selected { None } else { Some(rgb) };
-                                self.custom_color_draft = rgb;
-                            }
-                        }
-                    });
-                    ui.add_space(4.0);
-                }
-                Divider::horizontal().show(ui);
-                Text::new(Word::plain("Custom color"))
-                    .role(TypeRole::SectionCaption)
-                    .shade(Shade::Muted)
-                    .show(ui);
-                ui.add_space(4.0);
-                let mut picker = craft::egui::Color32::from_rgb(
-                    self.custom_color_draft[0],
-                    self.custom_color_draft[1],
-                    self.custom_color_draft[2],
-                );
-                if craft::egui::color_picker::color_picker_color32(
-                    ui,
-                    &mut picker,
-                    craft::egui::color_picker::Alpha::Opaque,
-                ) {
-                    self.custom_color_draft = [picker.r(), picker.g(), picker.b()];
-                }
-                ui.add_space(4.0);
+        if color_opener.clicked() {
+            self.color_filter_open = !self.color_filter_open;
+        }
+        let mut close_color_popover = false;
+        let _ = Popover::new(
+            Word::plain("Color filter"),
+            Bind::bound(&mut self.color_filter_open),
+        )
+        .opened_by(&color_opener)
+        .show(ui, |ui, _| {
+            Text::new(Word::plain("Standard colors"))
+                .role(TypeRole::SectionCaption)
+                .shade(Shade::Muted)
+                .show(ui);
+            ui.add_space(4.0);
+            for chunk in STANDARD_FILTER_COLORS.chunks(6) {
                 ui.horizontal(|ui| {
-                    if Button::new(Word::plain("Apply color"))
+                    ui.spacing_mut().item_spacing = craft::egui::vec2(6.0, 6.0);
+                    for &(label, rgb) in chunk {
+                        let fill = craft::egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                        let selected = next.filters.color == Some(rgb);
+                        let (rect, resp) = ui.allocate_exact_size(
+                            craft::egui::vec2(26.0, 24.0),
+                            craft::egui::Sense::click(),
+                        );
+                        let stroke = if selected {
+                            craft::egui::Stroke::new(2.0, ui.visuals().selection.stroke.color)
+                        } else {
+                            craft::egui::Stroke::new(
+                                1.0,
+                                ui.visuals().widgets.noninteractive.bg_stroke.color,
+                            )
+                        };
+                        ui.painter().rect(
+                            rect,
+                            craft::egui::CornerRadius::same(6),
+                            fill,
+                            stroke,
+                            craft::egui::StrokeKind::Inside,
+                        );
+                        if resp.on_hover_text(label).clicked() {
+                            next.filters.color = if selected { None } else { Some(rgb) };
+                            self.custom_color_draft = PickedColor::rgb(craft::theme::Srgba::rgb(
+                                f32::from(rgb[0]) / 255.0,
+                                f32::from(rgb[1]) / 255.0,
+                                f32::from(rgb[2]) / 255.0,
+                            ));
+                            close_color_popover = true;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+            }
+            Divider::horizontal().show(ui);
+            let _ = ColorPicker::new(
+                Word::plain("Custom color"),
+                Bind::bound(&mut self.custom_color_draft).policy(EditPolicy::WriteThrough),
+            )
+            .show(ui);
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if Button::new(Word::plain("Apply color"))
+                    .size(ControlSize::Sm)
+                    .show(ui)
+                    .clicked()
+                {
+                    let c = self.custom_color_draft.color;
+                    let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    next.filters.color = Some([to_u8(c.r), to_u8(c.g), to_u8(c.b)]);
+                    close_color_popover = true;
+                }
+                if next.filters.color.is_some()
+                    && Button::new(Word::plain("Clear"))
                         .size(ControlSize::Sm)
                         .show(ui)
                         .clicked()
-                    {
-                        next.filters.color = Some(self.custom_color_draft);
-                    }
-                    if next.filters.color.is_some()
-                        && Button::new(Word::plain("Clear"))
-                            .size(ControlSize::Sm)
-                            .show(ui)
-                            .clicked()
-                    {
-                        next.filters.color = None;
-                    }
-                });
+                {
+                    next.filters.color = None;
+                    close_color_popover = true;
+                }
             });
+        });
+        if close_color_popover {
+            self.color_filter_open = false;
+        }
         let filters = chrome_icon("funnel", "Filters")
             .selected(
                 next.filters != Filters::default()

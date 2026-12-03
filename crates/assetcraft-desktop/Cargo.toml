@@ -22,6 +22,7 @@ craft = { workspace = true, features = [
     "ui-app",
     "platform",
     "color",
+    "color-ui",
     "dialogs",
     "image-codecs-avif-decode",
     "image-codecs-heif",

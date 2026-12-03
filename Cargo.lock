@@ -1217,6 +1217,7 @@ dependencies = [
  "craft-i18n",
  "craft-image-codecs",
  "craft-imaging",
+ "craft-keymap",
  "craft-lottie",
  "craft-materialx",
  "craft-media",
