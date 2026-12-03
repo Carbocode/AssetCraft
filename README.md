@@ -26,7 +26,7 @@
 </p>
 
 <p align="center">
-  <a href="#screenshots"><img src="https://github.com/Carbocode/AssetCraft/releases/latest/download/assetcraft-promo.png" width="880" alt="AssetCraft with a grid of creative assets and the interactive 3D viewer"></a>
+  <a href="#screenshots"><img src="docs/screenshots/assetcraft-promo.png" width="880" alt="AssetCraft with a grid of creative assets and the interactive 3D viewer"></a>
 </p>
 
 ## Features
@@ -56,17 +56,19 @@ Preview support depends on the encoding, linked resources, and content inside ea
 
 ## Screenshots
 
-These captures show the latest stable Linux release with the public demo library. Open an image for a larger view.
+These captures show AssetCraft v0.3.0 on Linux with the public demo library. Open an image for a larger view.
 
 | Creative library | Interactive 3D | Media and fonts |
 | --- | --- | --- |
-| [![A grid of creative assets in the demo library](https://github.com/Carbocode/AssetCraft/releases/latest/download/assetcraft-library.png)](https://github.com/Carbocode/AssetCraft/releases/latest/download/assetcraft-library.png) | [![A model in the shaded viewport and wireframe view](https://github.com/Carbocode/AssetCraft/releases/latest/download/assetcraft-3d.png)](https://github.com/Carbocode/AssetCraft/releases/latest/download/assetcraft-3d.png) | [![The video player, audio waveform, and editable font specimen](https://github.com/Carbocode/AssetCraft/releases/latest/download/assetcraft-media-and-fonts.png)](https://github.com/Carbocode/AssetCraft/releases/latest/download/assetcraft-media-and-fonts.png) |
+| [![A grid of creative assets in the demo library](docs/screenshots/assetcraft-library.png)](docs/screenshots/assetcraft-library.png) | [![A model in the shaded viewport and wireframe view](docs/screenshots/assetcraft-3d.png)](docs/screenshots/assetcraft-3d.png) | [![The video player, audio waveform, and editable font specimen](docs/screenshots/assetcraft-media-and-fonts.png)](docs/screenshots/assetcraft-media-and-fonts.png) |
 
-[Download the current preview gallery](https://github.com/Carbocode/AssetCraft/releases/latest/download/assetcraft-preview-gallery.zip) · [v0.2.0 gallery](docs/screenshots/README.md) · [Sample credits](ATTRIBUTION.md#release-gallery)
+[v0.2.0 gallery](docs/screenshots/README.md) · [Sample credits](ATTRIBUTION.md#release-gallery)
 
 ## Get started
 
 Release archives are available for Linux x64, macOS Apple Silicon and Windows x64 on the [Releases page](https://github.com/Carbocode/AssetCraft/releases). Extract the archive and run `assetcraft-desktop` from the extracted directory (`assetcraft-desktop.exe` on Windows). The archives contain unsigned builds.
+
+Test installers for Windows (MSI), macOS (DMG), and Linux (DEB, RPM, and Arch `.pkg.tar.zst`) are available as workflow artifacts from the [Release workflow](https://github.com/Carbocode/AssetCraft/actions/workflows/release-preview.yml) after a successful installer build. Windows test installers are unsigned and the macOS disk image is not notarized.
 
 To build from source, install Rust 1.95 or newer and the platform C toolchain. On Linux, also install the native windowing, ALSA and PipeWire build dependencies listed in the [Linux CI workflow](.github/workflows/ci.yml).
 
