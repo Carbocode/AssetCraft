@@ -756,12 +756,6 @@ pub(super) fn empty() -> io::Result<()> {
                     }
                     let moved =
                         renameat_with(&files, &name, &stage_fd, "entry", RenameFlags::NOREPLACE);
-                    if matches!(moved, Err(Errno::NOENT)) && info.is_some() {
-                        // The payload vanished externally right after we moved its sidecar;
-                        // discard our freshly staged sidecar so the claim does not stay stuck.
-                        let sidecar = info_name(OsStr::from_bytes(name.to_bytes()));
-                        let _ = unlinkat(&metadata, &sidecar, AtFlags::empty());
-                    }
                     finish_empty_claim(&claims, &claim, &files, info.as_ref())?;
                     match moved {
                         Ok(()) | Err(Errno::NOENT) => Ok(()),

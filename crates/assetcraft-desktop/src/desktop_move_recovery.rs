@@ -88,9 +88,17 @@ impl MoveRecord {
         stage.as_file().sync_all()?;
         let path = dir.join(format!("{}.jsonl", uuid::Uuid::new_v4()));
         let file = stage.persist_noclobber(&path)?;
-        RealFs.sync_dir(dir)?;
-        if let Some(parent) = dir.parent() {
-            RealFs.sync_dir(parent)?;
+        let synced = (|| -> io::Result<()> {
+            RealFs.sync_dir(dir)?;
+            if let Some(parent) = dir.parent() {
+                RealFs.sync_dir(parent)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = synced {
+            drop(file);
+            let _ = fs::remove_file(&path);
+            return Err(error);
         }
         Ok(Self { file, path })
     }

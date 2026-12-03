@@ -654,8 +654,24 @@ fn sync_tree(root: &std::path::Path) -> std::io::Result<()> {
                 }
                 #[cfg(windows)]
                 {
-                    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path) {
-                        RealFs.sync(&file)?;
+                    let was_readonly = meta.permissions().readonly();
+                    if was_readonly {
+                        let mut perms = meta.permissions();
+                        perms.set_readonly(false);
+                        std::fs::set_permissions(&path, perms)?;
+                    }
+                    let sync_result = std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&path)
+                        .and_then(|file| RealFs.sync(&file));
+                    if was_readonly {
+                        let mut perms = meta.permissions();
+                        perms.set_readonly(true);
+                        let restore = std::fs::set_permissions(&path, perms);
+                        sync_result?;
+                        restore?;
+                    } else {
+                        sync_result?;
                     }
                 }
             }

@@ -253,7 +253,7 @@ fn strip_folder_prefix(path: &Path, prefix: &Path) -> Option<PathBuf> {
                 path_component.as_os_str().to_str(),
                 prefix_component.as_os_str().to_str(),
             ) {
-                (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
+                (Some(left), Some(right)) => left.to_lowercase() == right.to_lowercase(),
                 _ => path_component == prefix_component,
             };
             if !matches {

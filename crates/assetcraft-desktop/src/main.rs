@@ -1655,7 +1655,7 @@ impl Desktop {
         let failed = finished.result.as_ref().err().map(ToString::to_string);
         self.apply_work(finished.result, finished.key, None);
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        if !move_records.is_empty() || (had_file_transfer && failed.is_some()) {
+        if !move_records.is_empty() || had_file_transfer {
             // Release the worker locks. Only the user's acknowledgement retires these records.
             drop(move_records);
             use desktop_move_recovery as recovery;

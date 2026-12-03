@@ -107,10 +107,9 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
         [command, path, asset, x, y, body] if command == "comment-add" => {
             let asset = Uuid::parse_str(text_arg(asset)?)?;
             let point = [text_arg(x)?.parse()?, text_arg(y)?.parse()?];
+            let body = text_arg(body)?;
             let mut catalog = Catalog::open(Path::new(path)).await?;
-            let added = catalog
-                .add_point_comment(asset, point, text_arg(body)?)
-                .await;
+            let added = catalog.add_point_comment(asset, point, body).await;
             let closed = catalog.close().await;
             let comment = added?;
             closed?;
@@ -119,8 +118,9 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
         [command, path, asset, id, body] if command == "comment-edit" => {
             let asset = Uuid::parse_str(text_arg(asset)?)?;
             let id = text_arg(id)?.parse()?;
+            let body = text_arg(body)?;
             let mut catalog = Catalog::open(Path::new(path)).await?;
-            let edited = catalog.edit_point_comment(asset, id, text_arg(body)?).await;
+            let edited = catalog.edit_point_comment(asset, id, body).await;
             let closed = catalog.close().await;
             edited?;
             closed?;

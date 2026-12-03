@@ -36,7 +36,7 @@ pub(super) fn copy(
     destination: &Path,
     progress: &dyn Fn(u64) -> io::Result<()>,
 ) -> io::Result<()> {
-    copy_with_record(source, destination, None, progress)
+    copy_with_record(source, destination, None, progress).map(|_| ())
 }
 
 fn copy_with_record(
@@ -47,7 +47,7 @@ fn copy_with_record(
         &mut crate::desktop_move_recovery::MoveRecord,
     )>,
     progress: &dyn Fn(u64) -> io::Result<()>,
-) -> io::Result<()> {
+) -> io::Result<Option<String>> {
     use craft::atomic::{AtomicFs, RealFs};
     use std::io::Write;
     use std::os::unix::fs::MetadataExt;
@@ -106,9 +106,6 @@ fn copy_with_record(
             tracking.candidate(staged_info.dev(), staged_info.ino())?;
         }
         super::desktop_files::rename_entry(&entry, destination)?;
-        if moving {
-            let _ = RealFs.sync_dir(parent);
-        }
         Ok(())
     })();
     if let Err(error) = result {
@@ -124,7 +121,10 @@ fn copy_with_record(
         }
         return Err(error);
     }
-    Ok(())
+    if moving && let Err(error) = RealFs.sync_dir(parent) {
+        return Ok(Some(format!("Destination directory sync failed: {error}")));
+    }
+    Ok(None)
 }
 
 fn sync_entry(path: &Path) -> io::Result<()> {
@@ -179,12 +179,20 @@ pub(super) fn move_item(
         Err(error) => return Err(error),
     }
     let parent = source.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    let holding = tempfile::Builder::new()
+    let source_name = source.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let holding_dir = tempfile::Builder::new()
         .prefix("AssetCraft recovery-")
-        .tempdir_in(parent)?
-        .keep();
-    let original = holding.join(source.file_name().ok_or(io::ErrorKind::InvalidInput)?);
-    let record_path = holding.join("Recovery.txt");
+        .tempdir_in(parent)?;
+    let original = holding_dir.path().join(source_name);
+    let sidecar_name = if source_name
+        .to_str()
+        .is_some_and(|name| name.eq_ignore_ascii_case("Recovery.txt"))
+    {
+        "AssetCraft recovery.txt"
+    } else {
+        "Recovery.txt"
+    };
+    let record_path = holding_dir.path().join(sidecar_name);
     let mut record = std::fs::File::create_new(&record_path)?;
     writeln!(
         record,
@@ -201,37 +209,52 @@ pub(super) fn move_item(
         &original,
         destination,
     )?;
+    let holding = holding_dir.keep();
     if let Err(error) = super::desktop_files::rename_entry(source, &original) {
         let _ = std::fs::remove_file(&record_path);
         let _ = std::fs::remove_dir(&holding);
         tracking.discard();
         return Err(error);
     }
-    let _ = RealFs.sync_dir(&holding);
-    let _ = RealFs.sync_dir(parent);
-    if let Err(error) = copy_with_record(
-        &original,
-        destination,
-        Some((&mut record, &mut tracking)),
-        progress,
-    ) {
-        if let Err(rollback) = super::desktop_files::rename_entry(&original, source) {
-            return Err(io::Error::other(format!(
-                "{error}. Could not return the original: {rollback}. Original kept at {}",
-                original.display()
-            )));
+    let sync_warning = match RealFs
+        .sync_dir(&holding)
+        .and_then(|()| RealFs.sync_dir(parent))
+        .and_then(|()| {
+            copy_with_record(
+                &original,
+                destination,
+                Some((&mut record, &mut tracking)),
+                progress,
+            )
+        }) {
+        Ok(warning) => warning,
+        Err(error) => {
+            if let Err(rollback) = super::desktop_files::rename_entry(&original, source) {
+                return Err(io::Error::other(format!(
+                    "{error}. Could not return the original: {rollback}. Original kept at {}",
+                    original.display()
+                )));
+            }
+            if let Err(sync_error) = RealFs.sync_dir(parent) {
+                return Err(io::Error::other(format!(
+                    "{error}. Restored original at {}, but could not sync parent directory: {sync_error}",
+                    source.display()
+                )));
+            }
+            let _ = std::fs::remove_file(&record_path);
+            let _ = std::fs::remove_dir(&holding);
+            tracking.discard();
+            return Err(error);
         }
-        let _ = std::fs::remove_file(&record_path);
-        let _ = std::fs::remove_dir(&holding);
-        tracking.discard();
-        return Err(error);
+    };
+    let mut message = format!(
+        "Published {}. Original retained at {} to preserve writes through open handles.",
+        destination.display(),
+        original.display()
+    );
+    if let Some(warning) = sync_warning {
+        message.push(' ');
+        message.push_str(&warning);
     }
-    Ok(Some((
-        format!(
-            "Published {}. Original retained at {} to preserve writes through open handles.",
-            destination.display(),
-            original.display()
-        ),
-        tracking,
-    )))
+    Ok(Some((message, tracking)))
 }
