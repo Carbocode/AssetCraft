@@ -48,22 +48,25 @@ This document records the approved 4-phase plan for AssetCraft's local-first lib
 
 ---
 
-## Phase 2 — Local OCR (`NEXT`)
+## Phase 2 — Local OCR (`COMPLETED`)
 
-**Goal:** Extract searchable, copyable text from images, screenshots, UI mockups, and scanned PDFs 100% locally on CPU.
+**Status:** Implemented and verified (`117/117` workspace tests passing, `fmt` and `clippy --locked --workspace --all-targets -- -D warnings` clean).
 
-### Chosen Stack
-- **Default engine:** **`ocrs` + `rten`** (100% pure Rust, MIT/Apache-2.0 — same stack as `PdfCraft`).
-  - Models: ~15 MB total (`text-detection.rten`, `text-recognition.rten`), downloaded on-demand with explicit user consent and SHA-256 verification.
-  - Fast CPU SIMD (AVX2 / AVX-512 / NEON), covers Latin scripts (EN/IT/FR/DE/ES).
-- **Optional lightweight multilingual pack:** **PP-OCRv5 Mobile** (~20 MB ONNX on `rten`) for CJK / Cyrillic / Arabic without requiring a heavy VLM.
+**Goal:** Extract searchable, copyable text from images, screenshots, UI mockups, and scanned PDFs 100% locally on CPU, while introducing a unified per-stage asset reconciliation system so modified assets automatically re-trigger extraction across all phases.
 
-### Integration Plan
-1. Add model manager & download/consent flow (checking `craft-ai` / Craft Launcher shared model directory so models already downloaded for `PdfCraft` are reused).
-2. Add `ocr_indexed` tracking in `asset_meta` (schema v21) and `Catalog::ocr_unindexed(limit)` / `Catalog::ocr_asset(id)` writing into `asset_text.ocr_text` (already synced to FTS5 via `set_asset_ocr_text`).
-3. Add `IncrementalTask::Ocr` to `BackgroundJobManager` (automatically gets Jobs progress, Pause/Resume, parallel multi-library scheduling, and automatic resume on reopen).
-4. Show extracted OCR text in the Inspector (selectable/copyable) + on-demand `"Extract text (OCR)"` action.
-5. Add CLI `ocr` subcommand and Linked + Managed integration tests.
+### Approved Decisions
+1. **Engine (`1A`):** **`ocrs` + `rten`** (100% pure Rust, MIT/Apache-2.0 — same stack as `PdfCraft`), abstracted behind an `OcrEngine` trait in `assetcraft-core` with engine/version tracking in SQLite.
+   - Models: ~15 MB total (`text-detection.rten`, `text-recognition.rten`), fast CPU SIMD (AVX2 / AVX-512 / NEON), covering Latin scripts (IT/EN/FR/DE/ES).
+   - **Future follow-up (`1C`):** Add optional lightweight multilingual pack (**PP-OCRv5/v6 Mobile** in pure Rust, ~20–35 MB) behind `OcrEngine` for CJK / Cyrillic / Arabic and rotated/complex graphic text.
+2. **Model storage & consent (`2A`):** Standard Craft cache directory via `craft::settings::paths::cache_dir("craft")/models/ocrs` (checking `cache_dir("pdfcraft")` on read to reuse models already downloaded by `PdfCraft`), with explicit user consent before downloading, SHA-256 verification, and atomic writes.
+3. **Execution & Reconcile (`3`):**
+   - **Per-stage staleness & reconciliation (schema v21):** Track `(asset_id, stage)` with `(file_size, file_mtime_ms, engine_version, updated_at_unix_ms)` in `asset_stage_state` for `metadata`, `ocr` (and future `embeddings`, `caption`). A lightweight `stat()`-only reconcile pass runs on library open, after import/edits, on folder watcher events, and periodically in the background — invalidating modified assets identically on **Linked** and **Managed** libraries.
+   - **Minimal-impact automatic background OCR:** Once models are present, `IncrementalTask::Ocr` runs automatically in `BackgroundJobManager` for new/stale/unindexed assets with low CPU footprint (1 background OCR job at a time, capped `rten` worker threads, gentle pacing between assets), while preserving Pause/Resume/Cancel in `Jobs`, manual `Run OCR on library`, on-demand Inspector OCR, and a user toggle to disable Auto-OCR.
+4. **Supported formats (`4A`):** All decodable raster images + scanned/text-less PDFs (`native_text` empty or `< 20` chars), rendered via `craft::pdf` with a safe background cap (20 pages).
+5. **UI & CLI (`5A + 5F`):**
+   - Inspector `Text` section with selectable/copyable extracted text, `Copy` button, and `Extract text (OCR)` / `Re-run OCR` action (opening the model consent/download dialog if models are missing).
+   - `Has text` filter under `Filters ▸ Properties` (native or OCR text) + `SmartFolderRules` support.
+   - CLI `assetcraft ocr` subcommand and Linked + Managed integration tests.
 
 ---
 

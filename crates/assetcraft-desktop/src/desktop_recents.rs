@@ -30,7 +30,11 @@ impl RecentLibrary {
     }
 }
 
-#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct DesktopSettings {
     recent_libraries: Vec<RecentLibrary>,
@@ -38,6 +42,23 @@ struct DesktopSettings {
     pinned_folders: Vec<PinnedFolder>,
     #[cfg(target_os = "macos")]
     trash_access_intro_seen: bool,
+    ocr_prompt_seen: bool,
+    #[serde(default = "default_true")]
+    auto_ocr: bool,
+}
+
+impl Default for DesktopSettings {
+    fn default() -> Self {
+        Self {
+            recent_libraries: Vec::new(),
+            recent_appearances: BTreeMap::new(),
+            pinned_folders: Vec::new(),
+            #[cfg(target_os = "macos")]
+            trash_access_intro_seen: false,
+            ocr_prompt_seen: false,
+            auto_ocr: true,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -139,6 +160,28 @@ pub fn dismiss_trash_access_intro() -> Result<(), SettingsError> {
     let (mut store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
     store.update(|settings| settings.trash_access_intro_seen = true);
     store.flush()
+}
+
+pub fn ocr_prompt_seen() -> bool {
+    let (store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    store.get().ocr_prompt_seen
+}
+
+pub fn mark_ocr_prompt_seen() {
+    let (mut store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    store.update(|settings| settings.ocr_prompt_seen = true);
+    let _ = store.flush();
+}
+
+pub fn auto_ocr_enabled() -> bool {
+    let (store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    store.get().auto_ocr
+}
+
+pub fn set_auto_ocr_enabled(enabled: bool) {
+    let (mut store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    store.update(|settings| settings.auto_ocr = enabled);
+    let _ = store.flush();
 }
 
 pub fn set_folder_pin(path: PathBuf, pinned: bool) -> Result<Vec<PathBuf>, SettingsError> {

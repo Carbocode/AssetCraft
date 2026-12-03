@@ -21,7 +21,7 @@ basisu = "=0.1.0"
 cap-primitives = "=4.0.3"
 chrono = { version = "=0.4.45", default-features = false, features = ["clock", "std"] }
 cpal = { version = "=0.18.2", default-features = false }
-craft = { git = "https://github.com/storytold/craft-libs.git", rev = "90e14375a4a461fb42eba802846250b2473366f7", default-features = false, features = ["atomic", "color-transform", "image-codecs", "image-codecs-sgi", "image-codecs-sunraster", "metadata", "pdf-read", "sniff", "eps", "svg", "raw", "zip", "vectorcraft-format", "mesh-gltf", "mesh-obj", "xml", "mesh-fbx", "usd", "aep", "dxf", "dwg"] }
+craft = { git = "https://github.com/storytold/craft-libs.git", rev = "90e14375a4a461fb42eba802846250b2473366f7", default-features = false, features = ["atomic", "color-transform", "image-codecs", "image-codecs-sgi", "image-codecs-sunraster", "metadata", "pdf-read", "pdf-raster", "settings", "sniff", "eps", "svg", "raw", "zip", "vectorcraft-format", "mesh-gltf", "mesh-obj", "xml", "mesh-fbx", "usd", "aep", "dxf", "dwg"] }
 eframe = { version = "=0.37.0", default-features = false, features = ["accesskit"] }
 flate2 = { version = "=1.1.11", default-features = false }
 futures-executor = "=0.3.32"
@@ -29,6 +29,8 @@ harfrust = "=0.13.3"
 ktx2 = "=0.5.0"
 notify = "=8.2.0"
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "FoundationErrors", "NSError", "NSFileManager", "NSString", "NSURL"] }
+ocrs = { version = "=0.14.0", default-features = false, features = ["onnx", "rten"] }
+rten = { version = "=0.28.0", default-features = false, features = ["onnx_format", "rten_format"] }
 rustix = { version = "=1.1.6", features = ["fs", "process"] }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
@@ -36,6 +38,7 @@ sha2 = "=0.10.9"
 skrifa = "=0.47.0"
 sqlx = { version = "=0.9.0", default-features = false, features = ["sqlite-bundled", "sqlite-deserialize"] }
 tempfile = "=3.27.0"
+ureq = "=3.5.2"
 uuid = { version = "=1.27.0", default-features = false, features = ["v4"] }
 windows = { version = "=0.62.2", features = ["Win32_System_Com", "Win32_System_SystemServices", "Win32_UI_Shell_PropertiesSystem"] }
 wuff = { version = "=0.2.10", default-features = false, features = ["brotli"] }
@@ -66,3 +69,18 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = 0
+
+[profile.dev.package.rten]
+opt-level = 3
+
+[profile.dev.package.rten-tensor]
+opt-level = 3
+
+[profile.dev.package.rten-simd]
+opt-level = 3
+
+[profile.dev.package.rten-gemm]
+opt-level = 3
+
+[profile.dev.package.ocrs]
+opt-level = 2

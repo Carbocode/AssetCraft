@@ -50,3 +50,5 @@ The images under `docs/screenshots/` use window captures of AssetCraft v0.2.0 on
 | `vector.webp`, `texture.webp`, `lottie.webp`, `audio.webp` and the featured overviews | Orbital SVG illustration, Woven copper KTX, Orbit swatches Lottie and Orbital signal WAV are original generated demo material, Apache-2.0. |
 
 Directory watching uses notify 8.2.0 under CC0-1.0. Native transfers use objc2-foundation 0.3.2 under MIT or Apache-2.0 and atomicwrites 0.4.4 under MIT. [notify](https://docs.rs/crate/notify/8.2.0/source/) · [objc2-foundation](https://docs.rs/crate/objc2-foundation/0.3.2/source/) · [atomicwrites](https://docs.rs/crate/atomicwrites/0.4.4/source/)
+
+Local OCR uses `ocrs` 0.14.0 and `rten` 0.28.0 (and its companion `rten-*` crates) under MIT OR Apache-2.0, and on-demand model downloads use `ureq` 3.5.2 under MIT OR Apache-2.0. [ocrs](https://docs.rs/crate/ocrs/0.14.0/source/) · [rten](https://docs.rs/crate/rten/0.28.0/source/) · [ureq](https://docs.rs/crate/ureq/3.5.2/source/)

@@ -17,6 +17,7 @@ mod desktop_file_transfer_macos;
 mod desktop_files;
 mod desktop_models;
 mod desktop_movie_audio;
+mod desktop_ocr;
 mod desktop_operations;
 mod desktop_player;
 mod desktop_recents;
@@ -94,6 +95,7 @@ use desktop_background_jobs::{BackgroundJobManager, IncrementalTask};
 use desktop_comments::{CommentChange, CommentEdit};
 use desktop_file_browser::FileBrowser;
 use desktop_files::{Directory, Edit as FileEdit};
+use desktop_ocr::{OcrModelDownloadDialog, OnDemandOcrJob, PendingOcrAction};
 #[cfg(test)]
 use desktop_operations::{convert_library, publish_converted_library};
 use desktop_operations::{default_library_location, library_package_folder};
@@ -221,6 +223,7 @@ struct Filters {
     has_alpha: bool,
     is_animated: bool,
     is_hdr: bool,
+    has_text: bool,
 }
 
 impl Filters {
@@ -254,6 +257,10 @@ impl Filters {
         }
         if self.is_hdr {
             rules.is_hdr = Some(true);
+            any = true;
+        }
+        if self.has_text {
+            rules.has_text = Some(true);
             any = true;
         }
         any.then_some(rules)
@@ -458,6 +465,7 @@ fn library_dropdown(
     idle: bool,
     catalog_idle: bool,
     reveal_folder: Option<&std::path::Path>,
+    auto_ocr: bool,
 ) -> Option<LibraryMenuAction> {
     let icon = match appearance {
         Some(appearance) => appearance_icon(appearance),
@@ -521,6 +529,20 @@ fn library_dropdown(
                     .ran
                 {
                     action = Some(LibraryMenuAction::Reindex);
+                }
+                if MenuItem::new(Word::plain("Run OCR on library"))
+                    .icon(IconSpec::svg(IconId::new("search")))
+                    .show(ui)
+                    .ran
+                {
+                    action = Some(LibraryMenuAction::RunOcr);
+                }
+                if MenuItem::new(Word::plain("Auto-OCR in background"))
+                    .check(auto_ocr)
+                    .show(ui)
+                    .ran
+                {
+                    action = Some(LibraryMenuAction::ToggleAutoOcr);
                 }
                 if MenuItem::new(Word::plain("Find duplicates…"))
                     .icon(IconSpec::svg(IconId::new("search")))
@@ -1015,6 +1037,8 @@ enum LibraryMenuAction {
     RevealDefault(PathBuf),
     SetAppearance(Appearance),
     Reindex,
+    RunOcr,
+    ToggleAutoOcr,
     FindDuplicates,
 }
 
@@ -1311,6 +1335,13 @@ fn filter_menu(
         {
             filters.is_hdr = !filters.is_hdr;
         }
+        if MenuItem::new(Word::plain("Has text"))
+            .check(filters.has_text)
+            .show(ui)
+            .ran
+        {
+            filters.has_text = !filters.has_text;
+        }
     });
     if *filters != Filters::default() || can_save_smart_folder {
         Divider::horizontal().show(ui);
@@ -1437,6 +1468,7 @@ struct SmartFolderDraft {
     has_alpha: bool,
     is_animated: bool,
     is_hdr: bool,
+    has_text: bool,
     source_url_contains: String,
 }
 
@@ -1463,6 +1495,7 @@ impl SmartFolderDraft {
             has_alpha: false,
             is_animated: false,
             is_hdr: false,
+            has_text: false,
             source_url_contains: String::new(),
         }
     }
@@ -1501,6 +1534,7 @@ impl SmartFolderDraft {
             has_alpha: folder.rules.has_alpha == Some(true),
             is_animated: folder.rules.is_animated == Some(true),
             is_hdr: folder.rules.is_hdr == Some(true),
+            has_text: folder.rules.has_text == Some(true),
             source_url_contains: folder.rules.source_url_contains.clone(),
         }
     }
@@ -1529,6 +1563,7 @@ impl SmartFolderDraft {
         draft.has_alpha = browse.filters.has_alpha;
         draft.is_animated = browse.filters.is_animated;
         draft.is_hdr = browse.filters.is_hdr;
+        draft.has_text = browse.filters.has_text;
         draft
     }
 
@@ -1554,6 +1589,7 @@ impl SmartFolderDraft {
             has_alpha: self.has_alpha.then_some(true),
             is_animated: self.is_animated.then_some(true),
             is_hdr: self.is_hdr.then_some(true),
+            has_text: self.has_text.then_some(true),
             orientation: self.orientation,
             min_width: None,
             min_height: None,
@@ -1574,6 +1610,10 @@ struct Desktop {
     catalog_job: Option<CatalogJob>,
     queued_catalog_jobs: VecDeque<(CatalogJob, Operation)>,
     background_jobs: BackgroundJobManager,
+    auto_ocr: bool,
+    ocr_download_dialog: Option<OcrModelDownloadDialog>,
+    on_demand_ocr: Option<OnDemandOcrJob>,
+    last_reconcile_at: Instant,
     job_reports: Vec<(String, Status)>,
     job_history_open: bool,
     managed_resources: Option<ManagedResources>,
@@ -1699,6 +1739,12 @@ impl Desktop {
             catalog_job: None,
             queued_catalog_jobs: VecDeque::new(),
             background_jobs: BackgroundJobManager::default(),
+            auto_ocr: desktop_recents::auto_ocr_enabled(),
+            ocr_download_dialog: (!assetcraft::ocrs_model_status().installed
+                && !desktop_recents::ocr_prompt_seen())
+            .then(|| OcrModelDownloadDialog::new(None)),
+            on_demand_ocr: None,
+            last_reconcile_at: Instant::now(),
             job_reports: Vec::new(),
             job_history_open: false,
             managed_resources: None,
@@ -1780,9 +1826,112 @@ impl Desktop {
     }
 
     fn poll_background_jobs(&mut self, ctx: &Context) {
+        if let Some(dialog) = self.ocr_download_dialog.as_ref()
+            && let Some(outcome) = dialog.poll(ctx)
+        {
+            let pending = self
+                .ocr_download_dialog
+                .take()
+                .and_then(|d| d.pending_action);
+            match outcome {
+                Ok(()) => {
+                    self.background_jobs.shared_ocr_engine().clear();
+                    self.set_status(
+                        Tone::Good,
+                        "Local OCR models installed".to_owned(),
+                        Vec::new(),
+                    );
+                    if let Some(action) = pending {
+                        match action {
+                            PendingOcrAction::RunLibrary {
+                                path,
+                                library_name,
+                                force_reset,
+                            } => {
+                                self.background_jobs.enqueue(
+                                    path,
+                                    library_name,
+                                    IncrementalTask::Ocr,
+                                    force_reset,
+                                );
+                            }
+                            PendingOcrAction::RunAsset {
+                                path,
+                                asset_id,
+                                force_pdf,
+                            } => {
+                                self.on_demand_ocr = Some(OnDemandOcrJob::start(
+                                    path,
+                                    asset_id,
+                                    force_pdf,
+                                    self.background_jobs.shared_ocr_engine(),
+                                ));
+                            }
+                        }
+                    } else if self.auto_ocr
+                        && let Some(library) = &self.library
+                    {
+                        self.background_jobs.enqueue(
+                            library.path.clone(),
+                            library.library.name.clone(),
+                            IncrementalTask::Ocr,
+                            false,
+                        );
+                    }
+                }
+                Err(err) => {
+                    self.set_status(
+                        Tone::Warn,
+                        "OCR model download did not complete".to_owned(),
+                        vec![err],
+                    );
+                }
+            }
+        }
+
+        if let Some(job) = self.on_demand_ocr.as_ref()
+            && let Some(done) = job.poll(ctx)
+        {
+            self.on_demand_ocr = None;
+            match done.text {
+                Ok(text) => {
+                    self.organization
+                        .assets
+                        .entry(done.asset_id)
+                        .or_default()
+                        .text
+                        .ocr_text = text.clone();
+                    let summary = if text.is_empty() {
+                        "OCR complete (no text detected)".to_owned()
+                    } else {
+                        "OCR text extracted".to_owned()
+                    };
+                    self.set_status(Tone::Good, summary, Vec::new());
+                }
+                Err(err) => {
+                    self.set_status(Tone::Bad, "OCR failed".to_owned(), vec![err]);
+                }
+            }
+        }
+
+        // Periodic lightweight stat()-only reconcile every 5 minutes when idle.
+        const RECONCILE_INTERVAL: Duration = Duration::from_secs(300);
+        if self.idle()
+            && self.last_reconcile_at.elapsed() >= RECONCILE_INTERVAL
+            && let Some(library) = &self.library
+        {
+            self.last_reconcile_at = Instant::now();
+            self.background_jobs.enqueue(
+                library.path.clone(),
+                library.library.name.clone(),
+                IncrementalTask::Reconcile,
+                false,
+            );
+        }
+
         let busy_catalog = self.catalog_job.as_ref().map(|job| job.catalog.as_path());
         let mut should_refresh = false;
-        for done in self.background_jobs.poll(ctx, busy_catalog) {
+        for done in self.background_jobs.poll(ctx, busy_catalog, self.auto_ocr) {
             if matches!(done.tone, Tone::Good) {
                 should_refresh = true;
             }
@@ -1804,6 +1953,44 @@ impl Desktop {
                 Operation::Find(library.path.clone(), self.browse.clone()),
                 Word::plain("Refreshing library…"),
             );
+        }
+    }
+
+    fn request_library_ocr(&mut self, path: PathBuf, library_name: String, force_reset: bool) {
+        if assetcraft::ocrs_model_status().installed {
+            self.background_jobs
+                .enqueue(path, library_name, IncrementalTask::Ocr, force_reset);
+        } else {
+            self.ocr_download_dialog = Some(OcrModelDownloadDialog::new(Some(
+                PendingOcrAction::RunLibrary {
+                    path,
+                    library_name,
+                    force_reset,
+                },
+            )));
+        }
+    }
+
+    fn request_asset_ocr(&mut self, asset_id: Uuid, force_pdf: bool) {
+        let Some(library) = &self.library else {
+            return;
+        };
+        let path = library.path.clone();
+        if assetcraft::ocrs_model_status().installed {
+            self.on_demand_ocr = Some(OnDemandOcrJob::start(
+                path,
+                asset_id,
+                force_pdf,
+                self.background_jobs.shared_ocr_engine(),
+            ));
+        } else {
+            self.ocr_download_dialog = Some(OcrModelDownloadDialog::new(Some(
+                PendingOcrAction::RunAsset {
+                    path,
+                    asset_id,
+                    force_pdf,
+                },
+            )));
         }
     }
 
@@ -2418,8 +2605,12 @@ impl Desktop {
                 let opened_name = library.library.name.clone();
                 self.library = Some(library);
                 self.reset_library_state();
-                self.background_jobs
-                    .enqueue_library_defaults(opened_path, opened_name);
+                self.last_reconcile_at = Instant::now();
+                self.background_jobs.enqueue_library_defaults(
+                    opened_path,
+                    opened_name,
+                    self.auto_ocr,
+                );
                 self.library_needs_reload = needs_reload;
                 self.restore_grid_focus = false;
                 self.categories = categories;
@@ -2813,6 +3004,15 @@ impl Desktop {
                 self.replace_rows(rows);
             }
             Err(error) => details.push(format!("Could not refresh the list: {error}")),
+        }
+        if imported > 0
+            && let Some(library) = &self.library
+        {
+            self.background_jobs.enqueue_library_defaults(
+                library.path.clone(),
+                library.library.name.clone(),
+                self.auto_ocr,
+            );
         }
         let tone = if details.is_empty() {
             Tone::Good
@@ -3596,9 +3796,16 @@ impl Desktop {
         };
         let row = &self.rows[at];
         if row.available && self.viewer.asset().is_none() {
+            let is_animated = row.asset.format == Format::Gif
+                || self
+                    .organization
+                    .assets
+                    .get(&selected)
+                    .and_then(|d| d.meta.as_ref())
+                    .is_some_and(|m| m.is_animated);
             let label = if row.asset.format.is_model() {
                 "Open 3D preview"
-            } else if row.asset.format.is_video() || row.asset.format.is_audio() {
+            } else if row.asset.format.is_video() || row.asset.format.is_audio() || is_animated {
                 "Open player"
             } else if row.asset.format.is_font() {
                 "Open font specimen"
@@ -3643,7 +3850,9 @@ impl Desktop {
         }
 
         let state = row.state;
+        let format = row.asset.format;
         self.asset_metadata(ui, &assets);
+        self.inspector_text(ui, selected, format);
         self.file_properties(ui, &self.rows[at]);
         ui.add_space(gap.section);
         let idle = self.idle();
@@ -3798,6 +4007,84 @@ impl Desktop {
             if !exif.is_empty() {
                 property_table(ui, "Metadata", &exif);
             }
+        }
+    }
+
+    fn inspector_text(&mut self, ui: &mut Ui, asset_id: Uuid, format: Format) {
+        let ocr_eligible = assetcraft::is_ocr_eligible_format(format);
+        let text = self
+            .organization
+            .assets
+            .get(&asset_id)
+            .map(|details| details.text.clone())
+            .unwrap_or_default();
+        let combined = match (
+            text.ocr_text.trim().is_empty(),
+            text.native_text.trim().is_empty(),
+        ) {
+            (false, true) => text.ocr_text.trim().to_owned(),
+            (true, false) => text.native_text.trim().to_owned(),
+            (false, false) => format!("{}\n\n{}", text.ocr_text.trim(), text.native_text.trim()),
+            (true, true) => String::new(),
+        };
+        if !ocr_eligible && combined.is_empty() {
+            return;
+        }
+        let gap = Env::of(ui).tokens.space.gap.section;
+        ui.add_space(gap);
+        ui.horizontal(|ui| {
+            Text::new(Word::plain("Text"))
+                .role(TypeRole::SectionCaption)
+                .shade(Shade::Muted)
+                .show(ui);
+            if !combined.is_empty()
+                && Button::new(Word::plain("Copy"))
+                    .size(ControlSize::Sm)
+                    .show(ui)
+                    .clicked()
+            {
+                ui.ctx().copy_text(combined.clone());
+                self.set_status(
+                    Tone::Good,
+                    "Text copied to clipboard".to_owned(),
+                    Vec::new(),
+                );
+            }
+            if ocr_eligible {
+                let running = self
+                    .on_demand_ocr
+                    .as_ref()
+                    .is_some_and(|job| job.asset_id == asset_id);
+                let busy = self.on_demand_ocr.is_some();
+                let label = if running {
+                    "Extracting…"
+                } else if text.ocr_text.trim().is_empty() {
+                    "Extract text (OCR)"
+                } else {
+                    "Re-run OCR"
+                };
+                if Button::new(Word::plain(label))
+                    .size(ControlSize::Sm)
+                    .enabled(!busy && self.browse.view != AssetView::Trash)
+                    .show(ui)
+                    .clicked()
+                {
+                    self.request_asset_ocr(asset_id, true);
+                }
+            }
+        });
+        if !combined.is_empty() {
+            let mut display_text = combined;
+            craft::egui::ScrollArea::vertical()
+                .id_salt(("inspector-text", asset_id))
+                .max_height(140.0)
+                .show(ui, |ui| {
+                    ui.add(
+                        craft::egui::TextEdit::multiline(&mut display_text)
+                            .desired_width(f32::INFINITY)
+                            .interactive(true),
+                    );
+                });
         }
     }
 
@@ -4679,6 +4966,7 @@ impl Desktop {
         let file_manager_idle = self.file_manager_idle();
         let mut action = None;
         let mut show_list = false;
+        let auto_ocr = self.auto_ocr;
         let shown = Section::new(Word::plain("Library"))
             .id_salt("sidebar-library")
             .controls(|ui, _| {
@@ -4690,6 +4978,7 @@ impl Desktop {
                             file_manager_idle,
                             idle,
                             reveal_folder.as_deref(),
+                            auto_ocr,
                         )
                     })
                     .inner;
@@ -4800,6 +5089,28 @@ impl Desktop {
                         .enqueue(path, name, IncrementalTask::IndexMetadata, true);
                 }
             }
+            LibraryMenuAction::RunOcr => {
+                if let Some(library) = self.active_sidebar_library() {
+                    let path = library.path.clone();
+                    let name = library.library.name.clone();
+                    self.request_library_ocr(path, name, false);
+                }
+            }
+            LibraryMenuAction::ToggleAutoOcr => {
+                self.auto_ocr = !self.auto_ocr;
+                desktop_recents::set_auto_ocr_enabled(self.auto_ocr);
+                if self.auto_ocr
+                    && assetcraft::ocrs_model_status().installed
+                    && let Some(library) = &self.library
+                {
+                    self.background_jobs.enqueue(
+                        library.path.clone(),
+                        library.library.name.clone(),
+                        IncrementalTask::Ocr,
+                        false,
+                    );
+                }
+            }
             LibraryMenuAction::FindDuplicates => {
                 if let Some(library) = self.active_sidebar_library() {
                     let path = library.path.clone();
@@ -4863,6 +5174,7 @@ impl Desktop {
         let mut convert = None;
         let mut reveal = None;
         let mut reindex: Option<(PathBuf, String)> = None;
+        let mut run_ocr: Option<(PathBuf, String)> = None;
         let mut find_duplicates: Option<(PathBuf, String)> = None;
         if let Some(request) = menu {
             self.library_menu_target = Some(request.key);
@@ -4897,6 +5209,18 @@ impl Desktop {
                         .find(|entry| entry.path() == path)
                         .map_or_else(|| "Library".to_owned(), |entry| entry.name.clone());
                     reindex = Some((path.clone(), name));
+                }
+                if MenuItem::new(Word::plain("Run OCR on library"))
+                    .icon(IconSpec::svg(IconId::new("search")))
+                    .show(ui)
+                    .ran
+                {
+                    let name = self
+                        .recents
+                        .iter()
+                        .find(|entry| entry.path() == path)
+                        .map_or_else(|| "Library".to_owned(), |entry| entry.name.clone());
+                    run_ocr = Some((path.clone(), name));
                 }
                 if MenuItem::new(Word::plain("Find duplicates…"))
                     .icon(IconSpec::svg(IconId::new("search")))
@@ -4983,6 +5307,8 @@ impl Desktop {
         } else if let Some((path, name)) = reindex {
             self.background_jobs
                 .enqueue(path, name, IncrementalTask::IndexMetadata, true);
+        } else if let Some((path, name)) = run_ocr {
+            self.request_library_ocr(path, name, false);
         } else if let Some((path, name)) = find_duplicates {
             let kind = assetcraft::DuplicateKind::ExactSha256;
             self.duplicates = Some(DuplicatesState::new(path.clone(), name, kind));
@@ -6256,6 +6582,15 @@ impl ShellApp for Desktop {
                 .submit(Some("Folder refresh"), Priority::VISIBLE, move |_| {
                     block_on(operation.run(None))
                 });
+            if let Some(library) = &self.library {
+                self.last_reconcile_at = Instant::now();
+                self.background_jobs.enqueue(
+                    library.path.clone(),
+                    library.library.name.clone(),
+                    IncrementalTask::Reconcile,
+                    false,
+                );
+            }
         }
         if let Some(delay) = self
             .directory_watch
@@ -6395,6 +6730,7 @@ impl ShellApp for Desktop {
         self.smart_folder_dialog(ui);
         self.smart_folder_delete_dialog(ui);
         self.duplicates_dialog(ui);
+        self.ocr_download_dialog(ui);
         self.library_delete_dialog(ui);
         self.library_conversion_dialog(ui);
         self.jobs_dialog(ui);

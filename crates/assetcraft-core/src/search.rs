@@ -68,6 +68,8 @@ pub struct SmartFolderRules {
     #[serde(default)]
     pub is_hdr: Option<bool>,
     #[serde(default)]
+    pub has_text: Option<bool>,
+    #[serde(default)]
     pub orientation: Option<OrientationFilter>,
     #[serde(default)]
     pub min_width: Option<u32>,
@@ -118,6 +120,7 @@ pub struct ParsedQuery {
     pub has_alpha: Option<bool>,
     pub is_animated: Option<bool>,
     pub is_hdr: Option<bool>,
+    pub has_text: Option<bool>,
     pub min_rating: Option<u8>,
     pub orientation: Option<OrientationFilter>,
 }
@@ -134,6 +137,7 @@ impl ParsedQuery {
             && self.has_alpha.is_none()
             && self.is_animated.is_none()
             && self.is_hdr.is_none()
+            && self.has_text.is_none()
             && self.min_rating.is_none()
             && self.orientation.is_none()
     }
@@ -148,6 +152,7 @@ impl ParsedQuery {
             || self.has_alpha.is_some()
             || self.is_animated.is_some()
             || self.is_hdr.is_some()
+            || self.has_text.is_some()
             || self.min_rating.is_some()
             || self.orientation.is_some()
     }
@@ -235,6 +240,14 @@ pub fn parse_search_query(input: &str) -> ParsedQuery {
         }
         if lower == "is:hdr" {
             parsed.is_hdr = Some(true);
+            continue;
+        }
+        if lower == "has:text" || lower == "has:ocr" {
+            parsed.has_text = Some(true);
+            continue;
+        }
+        if lower == "-has:text" || lower == "no:text" {
+            parsed.has_text = Some(false);
             continue;
         }
         if let Some(rest) = lower

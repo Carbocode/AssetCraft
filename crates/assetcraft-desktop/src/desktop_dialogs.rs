@@ -459,6 +459,10 @@ impl Desktop {
                         .label(Word::plain("HDR"))
                         .enabled(idle)
                         .show(ui);
+                    Checkbox::new(Bind::bound(&mut draft.has_text))
+                        .label(Word::plain("Has text"))
+                        .enabled(idle)
+                        .show(ui);
                 });
             });
         if shown.output.closed.is_some() {
@@ -1837,6 +1841,68 @@ impl Desktop {
                 Operation::EmptyTrash(library.path.clone(), kind, self.browse.clone()),
                 Word::plain("Emptying trash…"),
             );
+        }
+    }
+
+    pub(super) fn ocr_download_dialog(&mut self, ui: &mut Ui) {
+        let Some(dialog) = self.ocr_download_dialog.as_mut() else {
+            return;
+        };
+        let downloading = dialog.is_downloading();
+        let snap = dialog.snapshot();
+        let mb = (dialog.approx_bytes as f64) / (1024.0 * 1024.0);
+        let install_dir = dialog.install_dir.clone();
+        let mut open = true;
+        let buttons = if downloading {
+            vec![FooterButton::new(Word::plain("Cancel"), DialogRole::Cancel)]
+        } else {
+            vec![
+                FooterButton::new(Word::plain("Download (~12 MB)"), DialogRole::Accept),
+                FooterButton::new(Word::plain("Cancel"), DialogRole::Cancel),
+            ]
+        };
+        let shown = Dialog::prompt(Word::plain("Download local OCR models"))
+            .opened(Bind::bound(&mut open))
+            .buttons(buttons)
+            .show(ui, |ui, _| {
+                Text::new(Word::plain(
+                    "AssetCraft uses local pure-Rust OCR (ocrs + rten) to extract searchable text from images and scanned PDFs 100% offline.",
+                ))
+                .show(ui);
+                ui.add_space(Env::of(ui).tokens.space.gap.row);
+                Text::new(format!(
+                    "Download size: ~{mb:.1} MB (verified with SHA-256)\nShared Craft cache: {install_dir}"
+                ))
+                .role(TypeRole::Caption)
+                .shade(Shade::Muted)
+                .show(ui);
+                if downloading {
+                    ui.add_space(Env::of(ui).tokens.space.gap.section);
+                    let pct = if snap.total_bytes > 0 {
+                        (snap.downloaded_bytes as f32 / snap.total_bytes as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let label = if snap.file_name.is_empty() {
+                        format!("Downloading… {:.0}%", pct * 100.0)
+                    } else {
+                        format!("Downloading {} ({:.0}%)", snap.file_name, pct * 100.0)
+                    };
+                    Text::new(label).role(TypeRole::Caption).show(ui);
+                    ui.add(craft::egui::ProgressBar::new(pct).animate(true));
+                }
+            });
+        if shown.output.closed.is_some() || !open {
+            if downloading {
+                dialog.cancel();
+                self.ocr_download_dialog = None;
+            } else if shown.output.picked == Some(0) {
+                desktop_recents::mark_ocr_prompt_seen();
+                dialog.start_download();
+            } else {
+                desktop_recents::mark_ocr_prompt_seen();
+                self.ocr_download_dialog = None;
+            }
         }
     }
 }

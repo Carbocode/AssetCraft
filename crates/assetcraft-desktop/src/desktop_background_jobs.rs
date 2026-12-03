@@ -1,5 +1,6 @@
 use super::Tone;
-use assetcraft::Catalog;
+use super::desktop_ocr::SharedOcrEngine;
+use assetcraft::{Catalog, DEFAULT_BACKGROUND_PDF_MAX_PAGES, ocrs_model_status};
 use craft::egui::Context;
 use futures_executor::block_on;
 use std::collections::VecDeque;
@@ -9,40 +10,61 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Unified enum of resumable, incremental per-library background tasks.
-/// Future phases (OCR, semantic embeddings, VLM captioning) simply add a variant here.
+/// Future phases (semantic embeddings, VLM captioning) simply add a variant here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum IncrementalTask {
+    Reconcile,
     IndexMetadata,
+    Ocr,
 }
 
 impl IncrementalTask {
     pub(super) fn title(self, library_name: &str) -> String {
         match self {
+            Self::Reconcile => format!("Checking changes in {library_name}"),
             Self::IndexMetadata => format!("Indexing {library_name}"),
+            Self::Ocr => format!("OCR {library_name}"),
         }
     }
 
     pub(super) fn report_title(self, library_name: &str) -> String {
         match self {
+            Self::Reconcile => format!("Check {library_name}"),
             Self::IndexMetadata => format!("Index {library_name}"),
+            Self::Ocr => format!("OCR {library_name}"),
         }
     }
 
     fn batch_size(self) -> usize {
         match self {
+            Self::Reconcile => 1,
             Self::IndexMetadata => 8,
+            // Process 1 asset per batch with gentle pacing so background OCR stays lightweight.
+            Self::Ocr => 1,
+        }
+    }
+
+    fn inter_batch_pause(self) -> Duration {
+        match self {
+            Self::Reconcile => Duration::ZERO,
+            Self::IndexMetadata => Duration::from_millis(20),
+            Self::Ocr => Duration::from_millis(250),
         }
     }
 
     async fn reset(self, catalog: &mut Catalog) -> Result<(), assetcraft::Error> {
         match self {
+            Self::Reconcile => Ok(()),
             Self::IndexMetadata => catalog.reset_index().await,
+            Self::Ocr => catalog.reset_ocr().await,
         }
     }
 
     async fn pending_count(self, catalog: &mut Catalog) -> Result<u64, assetcraft::Error> {
         match self {
+            Self::Reconcile => Ok(0),
             Self::IndexMetadata => catalog.unindexed_count().await,
+            Self::Ocr => catalog.ocr_pending_count().await,
         }
     }
 
@@ -50,9 +72,19 @@ impl IncrementalTask {
         self,
         catalog: &mut Catalog,
         limit: usize,
+        ocr_engine: &SharedOcrEngine,
     ) -> Result<usize, assetcraft::Error> {
         match self {
+            Self::Reconcile => Ok(0),
             Self::IndexMetadata => catalog.index_unindexed(limit).await,
+            Self::Ocr => {
+                let engine = ocr_engine
+                    .get_or_load()
+                    .map_err(|msg| assetcraft::Error::Io(std::io::Error::other(msg)))?;
+                catalog
+                    .ocr_unindexed(engine.as_ref(), limit, DEFAULT_BACKGROUND_PDF_MAX_PAGES)
+                    .await
+            }
         }
     }
 }
@@ -99,16 +131,18 @@ pub(super) struct RunningBackgroundJob {
     total: Arc<AtomicU64>,
     processed: Arc<AtomicU64>,
     remaining: Arc<AtomicU64>,
+    reconcile_found_stale: Arc<AtomicBool>,
     error: Arc<Mutex<Option<String>>>,
 }
 
 impl RunningBackgroundJob {
-    fn start(job: QueuedBackgroundJob) -> Self {
+    fn start(job: QueuedBackgroundJob, ocr_engine: SharedOcrEngine) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
         let total = Arc::new(AtomicU64::new(0));
         let processed = Arc::new(AtomicU64::new(0));
         let remaining = Arc::new(AtomicU64::new(0));
+        let reconcile_found_stale = Arc::new(AtomicBool::new(false));
         let error = Arc::new(Mutex::new(None));
 
         let w_cancel = cancel.clone();
@@ -116,6 +150,7 @@ impl RunningBackgroundJob {
         let w_total = total.clone();
         let w_processed = processed.clone();
         let w_remaining = remaining.clone();
+        let w_stale = reconcile_found_stale.clone();
         let w_error = error.clone();
         let path = job.path.clone();
         let task = job.task;
@@ -125,6 +160,10 @@ impl RunningBackgroundJob {
             .name("assetcraft-bg-job".to_owned())
             .spawn(move || {
                 block_on(async move {
+                    if task == IncrementalTask::Ocr && !ocrs_model_status().installed {
+                        w_done.store(true, Ordering::Relaxed);
+                        return;
+                    }
                     let mut catalog = match Catalog::open(&path).await {
                         Ok(catalog) => catalog,
                         Err(err) => {
@@ -135,6 +174,23 @@ impl RunningBackgroundJob {
                             return;
                         }
                     };
+                    if task == IncrementalTask::Reconcile {
+                        match catalog.reconcile_library().await {
+                            Ok(report) => {
+                                if report.stale_metadata > 0 || report.stale_ocr > 0 {
+                                    w_stale.store(true, Ordering::Relaxed);
+                                }
+                            }
+                            Err(err) => {
+                                if let Ok(mut guard) = w_error.lock() {
+                                    *guard = Some(err.to_string());
+                                }
+                            }
+                        }
+                        let _ = catalog.close().await;
+                        w_done.store(true, Ordering::Relaxed);
+                        return;
+                    }
                     if force_reset && let Err(err) = task.reset(&mut catalog).await {
                         if let Ok(mut guard) = w_error.lock() {
                             *guard = Some(err.to_string());
@@ -148,8 +204,9 @@ impl RunningBackgroundJob {
                     w_remaining.store(initial, Ordering::Relaxed);
                     if initial > 0 {
                         let batch = task.batch_size();
+                        let pause = task.inter_batch_pause();
                         while !w_cancel.load(Ordering::Relaxed) {
-                            match task.run_batch(&mut catalog, batch).await {
+                            match task.run_batch(&mut catalog, batch, &ocr_engine).await {
                                 Ok(0) => break,
                                 Err(err) => {
                                     if let Ok(mut guard) = w_error.lock() {
@@ -164,7 +221,9 @@ impl RunningBackgroundJob {
                                     if left == 0 {
                                         break;
                                     }
-                                    std::thread::sleep(Duration::from_millis(20));
+                                    if !pause.is_zero() {
+                                        std::thread::sleep(pause);
+                                    }
                                 }
                             }
                         }
@@ -184,6 +243,7 @@ impl RunningBackgroundJob {
             total,
             processed,
             remaining,
+            reconcile_found_stale,
             error,
         }
     }
@@ -228,20 +288,47 @@ pub(super) struct BackgroundJobCompletion {
 }
 
 const MAX_PARALLEL_JOBS: usize = 3;
+const MAX_PARALLEL_OCR_JOBS: usize = 1;
 
 /// Central orchestrator for all incremental, resumable per-library background jobs.
-/// Runs jobs for different libraries in parallel (up to `MAX_PARALLEL_JOBS`) while
-/// strictly serializing jobs targeting the same SQLite catalog to prevent lock
-/// collisions and deadlocks.
+/// Runs jobs for different libraries in parallel (up to `MAX_PARALLEL_JOBS`, capped
+/// at `MAX_PARALLEL_OCR_JOBS` for OCR to keep CPU impact minimal) while strictly
+/// serializing jobs targeting the same SQLite catalog to prevent lock collisions.
 #[derive(Default)]
 pub(super) struct BackgroundJobManager {
     next_id: u64,
     active: Vec<RunningBackgroundJob>,
     queued: VecDeque<QueuedBackgroundJob>,
     paused: Vec<PausedBackgroundJob>,
+    ocr_engine: SharedOcrEngine,
 }
 
 impl BackgroundJobManager {
+    pub(super) fn shared_ocr_engine(&self) -> SharedOcrEngine {
+        self.ocr_engine.clone()
+    }
+
+    fn ocr_busy(&self) -> bool {
+        self.active
+            .iter()
+            .filter(|job| job.task == IncrementalTask::Ocr && !job.is_done())
+            .count()
+            >= MAX_PARALLEL_OCR_JOBS
+    }
+
+    fn can_start(
+        &self,
+        job: &QueuedBackgroundJob,
+        external_busy: Option<&std::path::Path>,
+    ) -> bool {
+        if self.active.len() >= MAX_PARALLEL_JOBS || self.catalog_busy(&job.path, external_busy) {
+            return false;
+        }
+        if job.task == IncrementalTask::Ocr && self.ocr_busy() {
+            return false;
+        }
+        true
+    }
     fn catalog_busy(
         &self,
         path: &std::path::Path,
@@ -296,15 +383,35 @@ impl BackgroundJobManager {
             task,
             force_reset,
         };
-        if self.active.len() < MAX_PARALLEL_JOBS && !self.catalog_busy(&job.path, None) {
-            self.active.push(RunningBackgroundJob::start(job));
+        if self.can_start(&job, None) {
+            self.active
+                .push(RunningBackgroundJob::start(job, self.ocr_engine.clone()));
         } else {
             self.queued.push_back(job);
         }
     }
 
-    pub(super) fn enqueue_library_defaults(&mut self, path: PathBuf, library_name: String) {
-        self.enqueue(path, library_name, IncrementalTask::IndexMetadata, false);
+    pub(super) fn enqueue_library_defaults(
+        &mut self,
+        path: PathBuf,
+        library_name: String,
+        auto_ocr: bool,
+    ) {
+        self.enqueue(
+            path.clone(),
+            library_name.clone(),
+            IncrementalTask::Reconcile,
+            false,
+        );
+        self.enqueue(
+            path.clone(),
+            library_name.clone(),
+            IncrementalTask::IndexMetadata,
+            false,
+        );
+        if auto_ocr && ocrs_model_status().installed {
+            self.enqueue(path, library_name, IncrementalTask::Ocr, false);
+        }
     }
 
     pub(super) fn active_jobs(&self) -> Vec<&RunningBackgroundJob> {
@@ -360,8 +467,10 @@ impl BackgroundJobManager {
         &mut self,
         ctx: &Context,
         external_busy_catalog: Option<&std::path::Path>,
+        auto_ocr: bool,
     ) -> Vec<BackgroundJobCompletion> {
         let mut completions = Vec::new();
+        let mut followups: Vec<(PathBuf, String)> = Vec::new();
         let mut still_running = Vec::with_capacity(self.active.len());
         for job in self.active.drain(..) {
             if job.is_done() {
@@ -369,7 +478,12 @@ impl BackgroundJobManager {
                 let processed = job.processed.load(Ordering::Relaxed);
                 let remaining = job.remaining.load(Ordering::Relaxed);
                 let err = job.error.lock().ok().and_then(|mut g| g.take());
-                if let Some(err) = err {
+                if job.task == IncrementalTask::Reconcile
+                    && err.is_none()
+                    && job.reconcile_found_stale.load(Ordering::Relaxed)
+                {
+                    followups.push((job.path, job.library_name));
+                } else if let Some(err) = err {
                     completions.push(BackgroundJobCompletion {
                         title: job.task.report_title(&job.library_name),
                         tone: Tone::Bad,
@@ -401,13 +515,25 @@ impl BackgroundJobManager {
         }
         self.active = still_running;
 
+        for (path, library_name) in followups {
+            self.enqueue(
+                path.clone(),
+                library_name.clone(),
+                IncrementalTask::IndexMetadata,
+                false,
+            );
+            if auto_ocr && ocrs_model_status().installed {
+                self.enqueue(path, library_name, IncrementalTask::Ocr, false);
+            }
+        }
+
         // Start queued jobs in parallel for any non-busy catalog up to MAX_PARALLEL_JOBS.
         let mut idx = 0;
         while self.active.len() < MAX_PARALLEL_JOBS && idx < self.queued.len() {
-            let can_run = !self.catalog_busy(&self.queued[idx].path, external_busy_catalog);
-            if can_run {
+            if self.can_start(&self.queued[idx], external_busy_catalog) {
                 if let Some(next) = self.queued.remove(idx) {
-                    self.active.push(RunningBackgroundJob::start(next));
+                    self.active
+                        .push(RunningBackgroundJob::start(next, self.ocr_engine.clone()));
                 }
             } else {
                 idx += 1;

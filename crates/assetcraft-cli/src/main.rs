@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
-use assetcraft::{Added, Catalog};
+use assetcraft::{
+    Added, Catalog, DEFAULT_BACKGROUND_PDF_MAX_PAGES, OcrsEngine, download_ocrs_models,
+    ocrs_model_status,
+};
 use futures_executor::block_on;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
@@ -12,7 +15,9 @@ use uuid::Uuid;
 const USAGE: &str = "assetcraft-cli create <catalog> <name>\n\
                      assetcraft-cli add <catalog> <file>...\n\
                      assetcraft-cli find <catalog> <query>\n\
+                     assetcraft-cli reconcile <catalog>\n\
                      assetcraft-cli index <catalog> [limit]\n\
+                     assetcraft-cli ocr <catalog> [--download-models] [--force] [--asset <id>] [--limit <n>] [--max-pages <n>]\n\
                      assetcraft-cli colors <catalog> <asset-id>\n\
                      assetcraft-cli duplicates <catalog> [max-hamming]\n\
                      assetcraft-cli smart-folders <catalog>\n\
@@ -107,8 +112,20 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
                 );
             }
         }
+        [command, path] if command == "reconcile" => {
+            let mut catalog = Catalog::open(Path::new(path)).await?;
+            let report = catalog.reconcile_library().await;
+            let closed = catalog.close().await;
+            let report = report?;
+            closed?;
+            println!(
+                "reconciled\t{}\tstale_metadata\t{}\tstale_ocr\t{}",
+                report.checked, report.stale_metadata, report.stale_ocr
+            );
+        }
         [command, path] if command == "index" => {
             let mut catalog = Catalog::open(Path::new(path)).await?;
+            let _ = catalog.reconcile_library().await?;
             let indexed = catalog.index_unindexed(usize::MAX).await;
             let remaining = catalog.unindexed_count().await;
             let closed = catalog.close().await;
@@ -120,6 +137,7 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
         [command, path, limit] if command == "index" => {
             let limit: usize = text_arg(limit)?.parse()?;
             let mut catalog = Catalog::open(Path::new(path)).await?;
+            let _ = catalog.reconcile_library().await?;
             let indexed = catalog.index_unindexed(limit).await;
             let remaining = catalog.unindexed_count().await;
             let closed = catalog.close().await;
@@ -127,6 +145,78 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
             let remaining = remaining?;
             closed?;
             println!("indexed\t{indexed}\tremaining\t{remaining}");
+        }
+        [command, path, rest @ ..] if command == "ocr" => {
+            let mut download_models = false;
+            let mut force = false;
+            let mut asset_id: Option<Uuid> = None;
+            let mut limit = usize::MAX;
+            let mut max_pages = DEFAULT_BACKGROUND_PDF_MAX_PAGES;
+            let mut idx = 0usize;
+            while idx < rest.len() {
+                match text_arg(&rest[idx])? {
+                    "--download-models" => download_models = true,
+                    "--force" => force = true,
+                    "--asset" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --asset"))?;
+                        asset_id = Some(Uuid::parse_str(text_arg(raw)?)?);
+                    }
+                    "--limit" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --limit"))?;
+                        limit = text_arg(raw)?.parse()?;
+                    }
+                    "--max-pages" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --max-pages"))?;
+                        max_pages = text_arg(raw)?.parse()?;
+                    }
+                    other => {
+                        return Err(io::Error::other(format!("unknown ocr flag: {other}")).into());
+                    }
+                }
+                idx += 1;
+            }
+
+            if !ocrs_model_status().installed {
+                if download_models {
+                    eprintln!("Downloading OCR models (~12 MB)...");
+                    download_ocrs_models(|_| true)?;
+                } else {
+                    return Err(io::Error::other(
+                        "OCR models are not installed. Re-run with --download-models to download them (~12 MB).",
+                    )
+                    .into());
+                }
+            }
+            let engine = OcrsEngine::load_default()?;
+            let mut catalog = Catalog::open(Path::new(path)).await?;
+            if let Some(id) = asset_id {
+                let text = catalog.ocr_asset(id, &engine, max_pages, force).await;
+                let closed = catalog.close().await;
+                let text = text?;
+                closed?;
+                println!("{text}");
+            } else {
+                let _ = catalog.reconcile_library().await?;
+                if force {
+                    catalog.reset_ocr().await?;
+                }
+                let processed = catalog.ocr_unindexed(&engine, limit, max_pages).await;
+                let remaining = catalog.ocr_pending_count().await;
+                let closed = catalog.close().await;
+                let processed = processed?;
+                let remaining = remaining?;
+                closed?;
+                println!("ocr\t{processed}\tremaining\t{remaining}");
+            }
         }
         [command, path, asset] if command == "colors" => {
             let asset = Uuid::parse_str(text_arg(asset)?)?;

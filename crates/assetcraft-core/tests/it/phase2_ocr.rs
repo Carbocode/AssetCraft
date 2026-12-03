@@ -1,0 +1,255 @@
+use crate::common::{CATALOG, Fixture};
+use assetcraft::{
+    Added, Appearance, AssetView, Catalog, DEFAULT_BACKGROUND_PDF_MAX_PAGES, LibraryKind,
+    OcrEngine, OcrError, SmartFolderRules,
+};
+use futures_executor::block_on;
+use std::fs;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+fn make_solid_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                if crc & 1 != 0 {
+                    crc = (crc >> 1) ^ 0xedb8_8320;
+                } else {
+                    crc >>= 1;
+                }
+            }
+        }
+        !crc
+    }
+    fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        let mut crc_input = Vec::with_capacity(4 + payload.len());
+        crc_input.extend_from_slice(kind);
+        crc_input.extend_from_slice(payload);
+        out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+    }
+
+    let mut raw = Vec::with_capacity((h as usize) * (1 + (w as usize) * 4));
+    for _ in 0..h {
+        raw.push(0);
+        raw.extend(std::iter::repeat_n(rgba, w as usize).flatten());
+    }
+
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut encoder, &raw).unwrap();
+    let compressed = encoder.finish().unwrap();
+
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.push(8);
+    ihdr.push(6);
+    ihdr.push(0);
+    ihdr.push(0);
+    ihdr.push(0);
+
+    let mut out = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    push_chunk(&mut out, b"IHDR", &ihdr);
+    push_chunk(&mut out, b"IDAT", &compressed);
+    push_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+struct MockOcrEngine {
+    calls: AtomicUsize,
+}
+
+impl MockOcrEngine {
+    fn new() -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn call_count(&self) -> usize {
+        self.calls.load(Ordering::Relaxed)
+    }
+}
+
+impl OcrEngine for MockOcrEngine {
+    fn engine_id(&self) -> &'static str {
+        "mock-ocr-v1"
+    }
+
+    fn recognize_rgb8(&self, rgb: &[u8], width: u32, height: u32) -> Result<String, OcrError> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        // Deterministic output based on first pixel red channel so we can test updates.
+        if rgb.first().copied().unwrap_or(0) > 200 {
+            Ok(format!("Invoice Alpha {width}x{height}"))
+        } else if rgb.first().copied().unwrap_or(0) > 100 {
+            Ok(format!("Updated Banner {width}x{height}"))
+        } else {
+            Ok(String::new())
+        }
+    }
+}
+
+fn phase2_ocr_and_reconcile_workflow(kind: LibraryKind) {
+    block_on(async move {
+        let dir = Fixture::new();
+        let red_png = dir.0.join("invoice_scan.png");
+        let dark_png = dir.0.join("blank_bg.png");
+        let svg_file = dir.0.join("vector_icon.svg");
+
+        fs::write(&red_png, make_solid_png(16, 12, [240, 20, 20, 255])).unwrap();
+        fs::write(&dark_png, make_solid_png(16, 12, [20, 20, 20, 255])).unwrap();
+        fs::write(
+            &svg_file,
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"><rect width=\"10\" height=\"10\" fill=\"#00ff00\"/></svg>",
+        )
+        .unwrap();
+
+        let catalog_path = if kind == LibraryKind::Managed {
+            let package = dir.0.join("Phase2.assetcraft");
+            fs::create_dir(&package).unwrap();
+            package.join(CATALOG)
+        } else {
+            dir.0.join(CATALOG)
+        };
+        let mut catalog =
+            Catalog::create_with_kind(&catalog_path, "Phase2 Test", &Appearance::default(), kind)
+                .await
+                .unwrap();
+
+        let added = catalog
+            .add(&[red_png.clone(), dark_png.clone(), svg_file.clone()])
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        let mut asset_paths = Vec::new();
+        for item in added {
+            match item {
+                Added::Imported(asset) => {
+                    ids.push(asset.id);
+                    asset_paths.push(asset.path);
+                }
+                other => panic!("expected Imported, got {other:?}"),
+            }
+        }
+        let red_id = ids[0];
+        let dark_id = ids[1];
+        let red_stored_path = asset_paths[0].clone();
+
+        // Phase 1 indexing first.
+        assert_eq!(catalog.unindexed_count().await.unwrap(), 3);
+        assert_eq!(catalog.index_unindexed(10).await.unwrap(), 3);
+        assert_eq!(catalog.unindexed_count().await.unwrap(), 0);
+
+        // Only the 2 raster PNGs should be OCR-eligible (SVG is skipped by policy 4A).
+        assert_eq!(catalog.ocr_pending_count().await.unwrap(), 2);
+
+        let engine = MockOcrEngine::new();
+        let processed = catalog
+            .ocr_unindexed(&engine, 10, DEFAULT_BACKGROUND_PDF_MAX_PAGES)
+            .await
+            .unwrap();
+        assert_eq!(processed, 2);
+        assert_eq!(catalog.ocr_pending_count().await.unwrap(), 0);
+        assert_eq!(engine.call_count(), 2);
+
+        // Extracted OCR text is stored, engine recorded, and searchable via FTS5.
+        let red_text = catalog.asset_text(red_id).await.unwrap();
+        assert_eq!(red_text.ocr_text, "Invoice Alpha 16x12");
+        assert_eq!(
+            catalog.asset_ocr_engine(red_id).await.unwrap().as_deref(),
+            Some("mock-ocr-v1")
+        );
+        // Dark PNG yielded empty OCR text, yet its OCR stage is marked done so it isn't re-run.
+        let dark_text = catalog.asset_text(dark_id).await.unwrap();
+        assert!(dark_text.ocr_text.is_empty());
+        assert_eq!(
+            catalog.asset_ocr_engine(dark_id).await.unwrap().as_deref(),
+            Some("mock-ocr-v1")
+        );
+
+        let found = catalog.find("Alpha").await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, red_id);
+
+        // `has_text` filter works both via SmartFolderRules (5F) and query syntax.
+        let with_text = catalog
+            .find_filtered_with_rules(
+                AssetView::All,
+                "",
+                None,
+                true,
+                Some(&SmartFolderRules {
+                    has_text: Some(true),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(with_text.len(), 1);
+        assert_eq!(with_text[0].0.id, red_id);
+
+        let has_text_query = catalog.find("has:text").await.unwrap();
+        assert_eq!(has_text_query.len(), 1);
+        assert_eq!(has_text_query[0].id, red_id);
+
+        // Reconcile on unmodified files reports zero stale assets.
+        let clean = catalog.reconcile_library().await.unwrap();
+        assert_eq!(clean.checked, 3);
+        assert_eq!(clean.stale_metadata, 0);
+        assert_eq!(clean.stale_ocr, 0);
+
+        // Modify the stored image on disk (different size & content) — works identically on Linked & Managed!
+        fs::write(&red_stored_path, make_solid_png(24, 18, [150, 80, 20, 255])).unwrap();
+        let report = catalog.reconcile_library().await.unwrap();
+        assert_eq!(report.checked, 3);
+        assert_eq!(report.stale_metadata, 1);
+        assert_eq!(report.stale_ocr, 1);
+        assert_eq!(catalog.unindexed_count().await.unwrap(), 1);
+        assert_eq!(catalog.ocr_pending_count().await.unwrap(), 1);
+
+        // Re-running both stages refreshes metadata + OCR + FTS5.
+        assert_eq!(catalog.index_unindexed(10).await.unwrap(), 1);
+        assert_eq!(
+            catalog
+                .ocr_unindexed(&engine, 10, DEFAULT_BACKGROUND_PDF_MAX_PAGES)
+                .await
+                .unwrap(),
+            1
+        );
+        let refreshed_meta = catalog.asset_meta(red_id).await.unwrap().unwrap();
+        assert_eq!(refreshed_meta.width, Some(24));
+        assert_eq!(refreshed_meta.height, Some(18));
+        let refreshed_text = catalog.asset_text(red_id).await.unwrap();
+        assert_eq!(refreshed_text.ocr_text, "Updated Banner 24x18");
+        assert!(catalog.find("Alpha").await.unwrap().is_empty());
+        assert_eq!(catalog.find("Updated Banner").await.unwrap().len(), 1);
+
+        // Reset OCR clears OCR text & stage markers without touching Phase 1 metadata.
+        catalog.reset_ocr().await.unwrap();
+        assert_eq!(catalog.ocr_pending_count().await.unwrap(), 2);
+        assert_eq!(catalog.unindexed_count().await.unwrap(), 0);
+        assert!(
+            catalog
+                .asset_text(red_id)
+                .await
+                .unwrap()
+                .ocr_text
+                .is_empty()
+        );
+
+        catalog.close().await.unwrap();
+    });
+}
+
+#[test]
+fn phase2_ocr_and_reconcile_linked() {
+    phase2_ocr_and_reconcile_workflow(LibraryKind::Linked);
+}
+
+#[test]
+fn phase2_ocr_and_reconcile_managed() {
+    phase2_ocr_and_reconcile_workflow(LibraryKind::Managed);
+}

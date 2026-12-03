@@ -7,6 +7,7 @@ pub mod local_file;
 mod managed;
 mod managed_content;
 mod managed_resources;
+pub mod ocr;
 pub mod palette;
 mod phase1;
 pub mod phash;
@@ -16,7 +17,13 @@ pub use formats::Format;
 pub use indexer::{AssetMeta, AssetText, ExtractedIndex};
 pub use managed::VerifiedOriginals;
 pub use managed_content::{CompactedManaged, ManagedAssetFile, ManagedDependent};
+pub use ocr::{
+    DEFAULT_BACKGROUND_PDF_MAX_PAGES, OCRS_ENGINE_ID, OcrDownloadProgress, OcrEngine, OcrError,
+    OcrModelPaths, OcrModelStatus, OcrsEngine, PDF_NATIVE_TEXT_MIN_CHARS, STAGE_METADATA,
+    STAGE_OCR, download_ocrs_models, is_ocr_eligible_format, ocrs_model_status,
+};
 pub use palette::{PaletteColor, PaletteSummary};
+pub use phase1::ReconcileReport;
 pub use relink::{RelinkIssue, RelinkPlan};
 pub use search::{
     ColorFilter, DuplicateGroup, DuplicateKind, OrientationFilter, ParsedQuery, SmartFolder,
@@ -54,9 +61,11 @@ const SHARED_PRIMARY_VERSION: u32 = 16;
 const LIBRARY_FORMAT_SCHEMA_VERSION: u32 = 17;
 const CONTENT_LIBRARY_VERSION: u32 = 18;
 const PERFORMANCE_INDEXES_VERSION: u32 = 19;
-const SCHEMA_VERSION: u32 = 20;
+const PHASE1_INTELLIGENCE_VERSION: u32 = 20;
+const SCHEMA_VERSION: u32 = 21;
 const LIBRARY_FORMAT_VERSION: u32 = 1;
 const CONTENT_LIBRARY_FORMAT: u32 = 2;
+const PHASE2_OCR_STAGE_SCHEMA: &str = include_str!("../migrations/schema_21.sql");
 const PHASE1_INTELLIGENCE_SCHEMA: &str = include_str!("../migrations/schema_20.sql");
 const PERFORMANCE_INDEXES_SCHEMA: &str = include_str!("../migrations/schema_19.sql");
 const CONTENT_LIBRARY_SCHEMA: &str = include_str!("../migrations/schema_18.sql");
@@ -251,6 +260,7 @@ pub struct AssetDetails {
     pub categories: Vec<Uuid>,
     pub colors: Vec<PaletteColor>,
     pub meta: Option<AssetMeta>,
+    pub text: AssetText,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1391,6 +1401,20 @@ impl Catalog {
             let meta = phase1::read_asset_meta(&row)?;
             result.assets.entry(id).or_default().meta = Some(meta);
         }
+        let text_rows = sqlx::query(
+            "SELECT asset_id AS id, native_text, ocr_text
+             FROM asset_text
+             WHERE length(trim(native_text)) > 0 OR length(trim(ocr_text)) > 0",
+        )
+        .fetch_all(&mut *db)
+        .await?;
+        for row in text_rows {
+            let id = read_id(&row)?;
+            result.assets.entry(id).or_default().text = AssetText {
+                native_text: row.try_get("native_text")?,
+                ocr_text: row.try_get("ocr_text")?,
+            };
+        }
         let tag_meta_rows = sqlx::query(
             "SELECT name, color, parent FROM library_tag ORDER BY name COLLATE NOCASE ASC",
         )
@@ -1684,7 +1708,12 @@ async fn apply_migrations(db: &mut SqliteConnection, from_version: u32) -> Resul
             PERFORMANCE_INDEXES_SCHEMA,
             false,
         ),
-        (SCHEMA_VERSION, PHASE1_INTELLIGENCE_SCHEMA, false),
+        (
+            PHASE1_INTELLIGENCE_VERSION,
+            PHASE1_INTELLIGENCE_SCHEMA,
+            false,
+        ),
+        (SCHEMA_VERSION, PHASE2_OCR_STAGE_SCHEMA, false),
     ];
     for &(target_version, sql, check_foreign_keys) in MIGRATIONS {
         if from_version < target_version {
@@ -1699,7 +1728,7 @@ async fn apply_migrations(db: &mut SqliteConnection, from_version: u32) -> Resul
             }
         }
     }
-    if from_version < SCHEMA_VERSION {
+    if from_version < PHASE1_INTELLIGENCE_VERSION {
         phase1::ensure_v20_columns(db).await?;
         phase1::rebuild_fts_in_tx(db).await?;
     }

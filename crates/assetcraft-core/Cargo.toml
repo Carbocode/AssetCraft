@@ -20,12 +20,15 @@ chrono.workspace = true
 craft.workspace = true
 flate2.workspace = true
 futures-executor.workspace = true
+ocrs.workspace = true
+rten.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 skrifa.workspace = true
 sqlx.workspace = true
 tempfile.workspace = true
+ureq.workspace = true
 uuid.workspace = true
 
 [[test]]

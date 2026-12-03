@@ -466,7 +466,23 @@ impl Viewer {
                 continue;
             };
             (open.state, announcement) = match finished.result {
-                Ok(image) => (ImageState::Ready(image), Some(Word::plain("Preview ready"))),
+                Ok(image) => {
+                    if image.frames.len() > 1
+                        && let Some(format) = open.format
+                    {
+                        let frames = image.frames.into_iter().map(|f| f.pixels).collect();
+                        self.player.open_animation(
+                            open.path.clone(),
+                            format,
+                            frames,
+                            image.timestamps,
+                            image.duration_ns,
+                        );
+                        (ImageState::Loading, Some(Word::plain("Player ready")))
+                    } else {
+                        (ImageState::Ready(image), Some(Word::plain("Preview ready")))
+                    }
+                }
                 Err(ThumbError::Missing) => (
                     ImageState::Unavailable,
                     Some(Word::plain("Original unavailable")),
@@ -541,9 +557,10 @@ impl Viewer {
             || open.comments.editing()
             || open.comments.saving
             || (open.format.is_some_and(Format::is_font) && self.font.control_focused(ctx))
-            || (open
-                .format
-                .is_some_and(|format| format.is_audio() || format.is_video())
+            || ((self.player.is_active()
+                || open
+                    .format
+                    .is_some_and(|format| format.is_audio() || format.is_video()))
                 && self.player.control_focused(ctx))
             || (open.format.is_some_and(Format::is_model) && self.scene.projection_focused(ctx))
             || focus::focused_rec(ctx).is_some_and(|focused| focused.stop.text)
@@ -587,6 +604,7 @@ impl Viewer {
                 "Add point comment"
             };
             let comment_tool = in_library
+                && !self.player.is_active()
                 && format.is_some_and(|format| {
                     !format.is_model()
                         && !format.is_video()
@@ -654,6 +672,10 @@ impl Viewer {
     pub fn body(&mut self, ui: &mut Ui, name: &str, writable: bool) -> Option<ViewerAction> {
         let open = self.open.as_mut()?;
         let format = open.format;
+        if self.player.is_active() {
+            open.transport_slider = self.player.show(ui, name);
+            return None;
+        }
         if let Some(format) = format {
             if format.is_model() {
                 self.scene.show(ui, name);

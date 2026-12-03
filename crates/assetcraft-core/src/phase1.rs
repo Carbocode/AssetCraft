@@ -1,17 +1,78 @@
 use crate::indexer::{AssetMeta, AssetText, extract_asset_index};
+use crate::ocr::{
+    OcrEngine, PDF_NATIVE_TEXT_MIN_CHARS, STAGE_METADATA, STAGE_OCR, extract_text_from_asset,
+    is_ocr_eligible_format,
+};
 use crate::palette::{PaletteColor, format_hex, parse_hex_color};
 use crate::phash::hamming_distance;
 use crate::search::{
     ColorFilter, DuplicateGroup, DuplicateKind, OrientationFilter, ParsedQuery, SmartFolder,
     SmartFolderRules, TagInfo, parse_search_query,
 };
-use crate::{Appearance, Asset, AssetState, AssetView, Catalog, Error, read_asset, read_id};
+use crate::{
+    Appearance, Asset, AssetState, AssetView, Catalog, Error, Format, read_asset, read_id,
+};
 use chrono::Utc;
 use sqlx::sqlite::SqliteConnection;
 use sqlx::{Connection, Row};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::time::UNIX_EPOCH;
 use uuid::Uuid;
+
+const METADATA_STAGE_ENGINE: &str = "phase1-v1";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReconcileReport {
+    pub checked: usize,
+    pub stale_metadata: usize,
+    pub stale_ocr: usize,
+}
+
+fn file_fingerprint(path: &Path) -> Option<(i64, i64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0);
+    Some((size, mtime_ms))
+}
+
+async fn write_stage_state(
+    tx: &mut SqliteConnection,
+    asset_id: Uuid,
+    stage: &str,
+    fingerprint: Option<(i64, i64)>,
+    engine: &str,
+    updated_at_unix_ms: i64,
+) -> Result<(), Error> {
+    let (file_size, file_mtime_ms) = fingerprint.unwrap_or((0, 0));
+    sqlx::query(
+        "INSERT INTO asset_stage_state
+         (asset_id, stage, file_size, file_mtime_ms, engine, updated_at_unix_ms)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(asset_id, stage) DO UPDATE SET
+           file_size = excluded.file_size,
+           file_mtime_ms = excluded.file_mtime_ms,
+           engine = excluded.engine,
+           updated_at_unix_ms = excluded.updated_at_unix_ms",
+    )
+    .bind(asset_id.as_bytes().as_slice())
+    .bind(stage)
+    .bind(file_size)
+    .bind(file_mtime_ms)
+    .bind(engine)
+    .bind(updated_at_unix_ms)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
 
 impl Catalog {
     /// Extract and store Phase 1 metadata, OkLab palette, perceptual hash, and native text
@@ -23,8 +84,10 @@ impl Catalog {
             .await?
             .ok_or(Error::InvalidRecord("asset ID"))?;
         let asset = read_asset(&row, self.managed_root.as_deref())?;
+        let fingerprint = file_fingerprint(&asset.path);
         let mut extracted = extract_asset_index(&asset.path, asset.format);
-        extracted.meta.indexed_at_unix_ms = Utc::now().timestamp_millis();
+        let now_ms = Utc::now().timestamp_millis();
+        extracted.meta.indexed_at_unix_ms = now_ms;
 
         let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
         write_extracted_index(
@@ -33,6 +96,15 @@ impl Catalog {
             &extracted.meta,
             &extracted.colors,
             &extracted.native_text,
+        )
+        .await?;
+        write_stage_state(
+            &mut tx,
+            id,
+            STAGE_METADATA,
+            fingerprint,
+            METADATA_STAGE_ENGINE,
+            now_ms,
         )
         .await?;
         sync_fts_asset(&mut tx, id).await?;
@@ -65,8 +137,10 @@ impl Catalog {
 
         let mut indexed = 0usize;
         for asset in assets {
+            let fingerprint = file_fingerprint(&asset.path);
             let mut extracted = extract_asset_index(&asset.path, asset.format);
-            extracted.meta.indexed_at_unix_ms = Utc::now().timestamp_millis();
+            let now_ms = Utc::now().timestamp_millis();
+            extracted.meta.indexed_at_unix_ms = now_ms;
             let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
             write_extracted_index(
                 &mut tx,
@@ -74,6 +148,15 @@ impl Catalog {
                 &extracted.meta,
                 &extracted.colors,
                 &extracted.native_text,
+            )
+            .await?;
+            write_stage_state(
+                &mut tx,
+                asset.id,
+                STAGE_METADATA,
+                fingerprint,
+                METADATA_STAGE_ENGINE,
+                now_ms,
             )
             .await?;
             sync_fts_asset(&mut tx, asset.id).await?;
@@ -105,11 +188,331 @@ impl Catalog {
         sqlx::query("DELETE FROM asset_meta")
             .execute(&mut *tx)
             .await?;
+        sqlx::query("DELETE FROM asset_stage_state WHERE stage = ?")
+            .bind(STAGE_METADATA)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("UPDATE asset_text SET native_text = ''")
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Lightweight `stat()`-only reconciliation pass across all non-trashed assets
+    /// (identical on Linked and Managed libraries). Detects modified files via
+    /// `(file_size, file_mtime_ms)` and invalidates stale extraction stages so
+    /// metadata/palette/pHash, OCR, and future AI stages automatically re-run.
+    pub async fn reconcile_library(&mut self) -> Result<ReconcileReport, Error> {
+        let rows = sqlx::query(
+            "SELECT a.*,
+                    (m.asset_id IS NOT NULL) AS has_meta,
+                    sm.file_size AS meta_size,
+                    sm.file_mtime_ms AS meta_mtime,
+                    so.file_size AS ocr_size,
+                    so.file_mtime_ms AS ocr_mtime,
+                    (so.asset_id IS NOT NULL) AS has_ocr_stage
+             FROM asset a
+             LEFT JOIN asset_state s ON s.asset_id = a.id
+             LEFT JOIN asset_meta m ON m.asset_id = a.id
+             LEFT JOIN asset_stage_state sm ON sm.asset_id = a.id AND sm.stage = ?
+             LEFT JOIN asset_stage_state so ON so.asset_id = a.id AND so.stage = ?
+             WHERE COALESCE(s.trashed, 0) = 0",
+        )
+        .bind(STAGE_METADATA)
+        .bind(STAGE_OCR)
+        .fetch_all(&mut self.db)
+        .await?;
+
+        let mut report = ReconcileReport::default();
+        let mut stale_metadata_ids: Vec<Uuid> = Vec::new();
+        let mut stale_ocr_ids: Vec<Uuid> = Vec::new();
+        let mut backfill_meta: Vec<(Uuid, i64, i64)> = Vec::new();
+
+        for row in &rows {
+            let asset = read_asset(row, self.managed_root.as_deref())?;
+            report.checked += 1;
+            let Some((cur_size, cur_mtime)) = file_fingerprint(&asset.path) else {
+                continue;
+            };
+            let has_meta: bool = row.try_get::<i64, _>("has_meta")? != 0;
+            let meta_size: Option<i64> = row.try_get("meta_size")?;
+            let meta_mtime: Option<i64> = row.try_get("meta_mtime")?;
+            let has_ocr_stage: bool = row.try_get::<i64, _>("has_ocr_stage")? != 0;
+            let ocr_size: Option<i64> = row.try_get("ocr_size")?;
+            let ocr_mtime: Option<i64> = row.try_get("ocr_mtime")?;
+
+            match (meta_size, meta_mtime) {
+                (Some(rec_size), Some(rec_mtime)) => {
+                    if rec_size != cur_size || rec_mtime != cur_mtime {
+                        stale_metadata_ids.push(asset.id);
+                    }
+                }
+                _ if has_meta => {
+                    // Upgraded from schema v20: record current fingerprint without forced re-index.
+                    backfill_meta.push((asset.id, cur_size, cur_mtime));
+                }
+                _ => {}
+            }
+
+            if has_ocr_stage && (ocr_size != Some(cur_size) || ocr_mtime != Some(cur_mtime)) {
+                stale_ocr_ids.push(asset.id);
+            }
+        }
+
+        if stale_metadata_ids.is_empty() && stale_ocr_ids.is_empty() && backfill_meta.is_empty() {
+            return Ok(report);
+        }
+
+        let now_ms = Utc::now().timestamp_millis();
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        for (id, size, mtime) in backfill_meta {
+            write_stage_state(
+                &mut tx,
+                id,
+                STAGE_METADATA,
+                Some((size, mtime)),
+                METADATA_STAGE_ENGINE,
+                now_ms,
+            )
+            .await?;
+        }
+        for id in &stale_metadata_ids {
+            sqlx::query("DELETE FROM asset_color WHERE asset_id = ?")
+                .bind(id.as_bytes().as_slice())
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM asset_meta WHERE asset_id = ?")
+                .bind(id.as_bytes().as_slice())
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM asset_stage_state WHERE asset_id = ? AND stage = ?")
+                .bind(id.as_bytes().as_slice())
+                .bind(STAGE_METADATA)
+                .execute(&mut *tx)
+                .await?;
+        }
+        for id in &stale_ocr_ids {
+            sqlx::query("DELETE FROM asset_stage_state WHERE asset_id = ? AND stage = ?")
+                .bind(id.as_bytes().as_slice())
+                .bind(STAGE_OCR)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+
+        report.stale_metadata = stale_metadata_ids.len();
+        report.stale_ocr = stale_ocr_ids.len();
+        Ok(report)
+    }
+
+    /// Count non-trashed, OCR-eligible assets (raster images + scanned/text-less PDFs)
+    /// that do not have a completed OCR stage yet.
+    pub async fn ocr_pending_count(&mut self) -> Result<u64, Error> {
+        let rows = sqlx::query(
+            "SELECT a.format, COALESCE(t.native_text, '') AS native_text
+             FROM asset a
+             LEFT JOIN asset_state s ON s.asset_id = a.id
+             LEFT JOIN asset_text t ON t.asset_id = a.id
+             LEFT JOIN asset_stage_state so ON so.asset_id = a.id AND so.stage = ?
+             WHERE COALESCE(s.trashed, 0) = 0 AND so.asset_id IS NULL",
+        )
+        .bind(STAGE_OCR)
+        .fetch_all(&mut self.db)
+        .await?;
+
+        let mut count = 0u64;
+        for row in &rows {
+            let format_str: String = row.try_get("format")?;
+            let Some(format) = Format::from_id(&format_str) else {
+                continue;
+            };
+            if !is_ocr_eligible_format(format) {
+                continue;
+            }
+            if format == Format::Pdf {
+                let native_text: String = row.try_get("native_text")?;
+                if native_text.chars().filter(|c| !c.is_whitespace()).count()
+                    >= PDF_NATIVE_TEXT_MIN_CHARS
+                {
+                    continue;
+                }
+            }
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// Run OCR on a single asset on-demand (works identically for Linked and Managed).
+    /// When `force_pdf_with_native_text` is true, PDFs are OCR'd even if they already
+    /// have native text.
+    pub async fn ocr_asset(
+        &mut self,
+        id: Uuid,
+        engine: &dyn OcrEngine,
+        max_pdf_pages: usize,
+        force_pdf_with_native_text: bool,
+    ) -> Result<String, Error> {
+        let row = sqlx::query(
+            "SELECT a.*, COALESCE(t.native_text, '') AS native_text
+             FROM asset a
+             LEFT JOIN asset_text t ON t.asset_id = a.id
+             WHERE a.id = ?",
+        )
+        .bind(id.as_bytes().as_slice())
+        .fetch_optional(&mut self.db)
+        .await?
+        .ok_or(Error::InvalidRecord("asset ID"))?;
+        let asset = read_asset(&row, self.managed_root.as_deref())?;
+        let native_text: String = row.try_get("native_text")?;
+        let fingerprint = file_fingerprint(&asset.path);
+        let effective_native = if force_pdf_with_native_text {
+            ""
+        } else {
+            native_text.as_str()
+        };
+
+        let extracted = extract_text_from_asset(
+            engine,
+            &asset.path,
+            asset.format,
+            effective_native,
+            max_pdf_pages,
+        )
+        .map_err(|err| Error::Io(std::io::Error::other(err.to_string())))?;
+
+        let text = extracted.unwrap_or_default();
+        let now_ms = Utc::now().timestamp_millis();
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(
+            "INSERT INTO asset_text (asset_id, ocr_text) VALUES (?, ?)
+             ON CONFLICT(asset_id) DO UPDATE SET ocr_text = excluded.ocr_text",
+        )
+        .bind(id.as_bytes().as_slice())
+        .bind(text.trim())
+        .execute(&mut *tx)
+        .await?;
+        write_stage_state(
+            &mut tx,
+            id,
+            STAGE_OCR,
+            fingerprint,
+            engine.engine_id(),
+            now_ms,
+        )
+        .await?;
+        sync_fts_asset(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(text.trim().to_owned())
+    }
+
+    /// Run OCR on up to `limit` pending OCR-eligible non-trashed assets.
+    /// Returns the number of assets processed in this batch.
+    pub async fn ocr_unindexed(
+        &mut self,
+        engine: &dyn OcrEngine,
+        limit: usize,
+        max_pdf_pages: usize,
+    ) -> Result<usize, Error> {
+        if limit == 0 {
+            return Ok(0);
+        }
+        let rows = sqlx::query(
+            "SELECT a.*, COALESCE(t.native_text, '') AS native_text
+             FROM asset a
+             LEFT JOIN asset_state s ON s.asset_id = a.id
+             LEFT JOIN asset_text t ON t.asset_id = a.id
+             LEFT JOIN asset_stage_state so ON so.asset_id = a.id AND so.stage = ?
+             WHERE COALESCE(s.trashed, 0) = 0 AND so.asset_id IS NULL
+             ORDER BY a.imported_at_unix_ms DESC",
+        )
+        .bind(STAGE_OCR)
+        .fetch_all(&mut self.db)
+        .await?;
+
+        let mut candidates = Vec::new();
+        for row in &rows {
+            let asset = read_asset(row, self.managed_root.as_deref())?;
+            if !is_ocr_eligible_format(asset.format) {
+                continue;
+            }
+            let native_text: String = row.try_get("native_text")?;
+            if asset.format == Format::Pdf
+                && native_text.chars().filter(|c| !c.is_whitespace()).count()
+                    >= PDF_NATIVE_TEXT_MIN_CHARS
+            {
+                continue;
+            }
+            candidates.push((asset, native_text));
+            if candidates.len() >= limit {
+                break;
+            }
+        }
+
+        let mut processed = 0usize;
+        for (asset, native_text) in candidates {
+            let fingerprint = file_fingerprint(&asset.path);
+            let extracted = match extract_text_from_asset(
+                engine,
+                &asset.path,
+                asset.format,
+                &native_text,
+                max_pdf_pages,
+            ) {
+                Ok(text) => text.unwrap_or_default(),
+                Err(_) => String::new(),
+            };
+            let now_ms = Utc::now().timestamp_millis();
+            let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+            sqlx::query(
+                "INSERT INTO asset_text (asset_id, ocr_text) VALUES (?, ?)
+                 ON CONFLICT(asset_id) DO UPDATE SET ocr_text = excluded.ocr_text",
+            )
+            .bind(asset.id.as_bytes().as_slice())
+            .bind(extracted.trim())
+            .execute(&mut *tx)
+            .await?;
+            write_stage_state(
+                &mut tx,
+                asset.id,
+                STAGE_OCR,
+                fingerprint,
+                engine.engine_id(),
+                now_ms,
+            )
+            .await?;
+            sync_fts_asset(&mut tx, asset.id).await?;
+            tx.commit().await?;
+            processed += 1;
+        }
+        Ok(processed)
+    }
+
+    /// Clear extracted OCR text and OCR stage markers so OCR can run fresh on all assets.
+    pub async fn reset_ocr(&mut self) -> Result<(), Error> {
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("DELETE FROM asset_stage_state WHERE stage = ?")
+            .bind(STAGE_OCR)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE asset_text SET ocr_text = ''")
+            .execute(&mut *tx)
+            .await?;
+        rebuild_fts_in_tx(&mut tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Return the engine identifier that last ran OCR on `id`, if any.
+    pub async fn asset_ocr_engine(&mut self, id: Uuid) -> Result<Option<String>, Error> {
+        let engine: Option<String> = sqlx::query_scalar(
+            "SELECT engine FROM asset_stage_state WHERE asset_id = ? AND stage = ?",
+        )
+        .bind(id.as_bytes().as_slice())
+        .bind(STAGE_OCR)
+        .fetch_optional(&mut self.db)
+        .await?;
+        Ok(engine)
     }
 
     pub async fn asset_meta(&mut self, id: Uuid) -> Result<Option<AssetMeta>, Error> {
@@ -1182,6 +1585,9 @@ pub(crate) async fn query_assets_with_rules(
             if explicit.is_hdr.is_some() {
                 combined.is_hdr = explicit.is_hdr;
             }
+            if explicit.has_text.is_some() {
+                combined.has_text = explicit.has_text;
+            }
             if explicit.orientation.is_some() {
                 combined.orientation = explicit.orientation;
             }
@@ -1313,6 +1719,9 @@ pub(crate) async fn query_assets_with_rules(
                 .push(" AND COALESCE(asset_meta.is_hdr, 0) = ")
                 .push_bind(i64::from(is_hdr));
         }
+        if let Some(has_text) = r.has_text {
+            push_has_text_filter(&mut query, has_text);
+        }
         if let Some(orient) = r.orientation {
             push_orientation_filter(&mut query, orient);
         }
@@ -1432,6 +1841,9 @@ fn apply_parsed_query(
             .push(" AND COALESCE(asset_meta.is_hdr, 0) = ")
             .push_bind(i64::from(is_hdr));
     }
+    if let Some(has_text) = parsed.has_text {
+        push_has_text_filter(query, has_text);
+    }
     if let Some(min_rating) = parsed.min_rating {
         query
             .push(" AND COALESCE(asset_details.rating, 0) >= ")
@@ -1439,6 +1851,22 @@ fn apply_parsed_query(
     }
     if let Some(orient) = parsed.orientation {
         push_orientation_filter(query, orient);
+    }
+}
+
+fn push_has_text_filter(query: &mut sqlx::QueryBuilder<sqlx::Sqlite>, has_text: bool) {
+    if has_text {
+        query.push(
+            " AND EXISTS (SELECT 1 FROM asset_text t
+                          WHERE t.asset_id = asset.id
+                            AND (length(trim(t.native_text)) > 0 OR length(trim(t.ocr_text)) > 0))",
+        );
+    } else {
+        query.push(
+            " AND NOT EXISTS (SELECT 1 FROM asset_text t
+                              WHERE t.asset_id = asset.id
+                                AND (length(trim(t.native_text)) > 0 OR length(trim(t.ocr_text)) > 0))",
+        );
     }
 }
 
