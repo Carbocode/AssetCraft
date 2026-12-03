@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="AssetCraft" Manufacturer="Carbocode" Version="$(var.Version)"
+           Scope="perUser" UpgradeCode="F37D04F3-BB2C-47C3-A732-DAE825D567F9">
+    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of AssetCraft is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="AssetCraftIcon" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="AssetCraftIcon" />
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="AssetCraft">
+          <Component Id="Application" Guid="7E2DF16B-BB6C-4AF3-93FD-49CF275132A6">
+            <File Id="Desktop" Source="$(var.Staging)/assetcraft-desktop.exe" />
+            <File Source="$(var.Staging)/assetcraft-cli.exe" />
+            <File Source="$(var.Staging)/LICENSE" />
+            <File Source="$(var.Staging)/NOTICE" />
+            <File Source="$(var.Staging)/ATTRIBUTION.md" />
+            <Shortcut Id="StartMenu" Directory="ProgramMenuFolder" Name="AssetCraft"
+                      Target="[#Desktop]" WorkingDirectory="INSTALLFOLDER" Icon="AssetCraftIcon" />
+            <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+            <RemoveFolder Id="RemoveProgramsFolder" Directory="ProgramsFolder" On="uninstall" />
+            <RegistryValue Root="HKCU" Key="Software\Carbocode\AssetCraft\Installer"
+                           Name="Installed" Type="integer" Value="1" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+    <Feature Id="AssetCraft" Title="AssetCraft">
+      <ComponentRef Id="Application" />
+    </Feature>
+  </Package>
+</Wix>

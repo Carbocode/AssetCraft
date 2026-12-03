@@ -9,6 +9,7 @@ on:
       - ".github/scripts/render-branding.sh"
       - ".github/scripts/gallery/**"
       - "assets/icon.png"
+      - "packaging/**"
   workflow_dispatch:
 
 permissions:
@@ -22,11 +23,7 @@ jobs:
     needs: preview-git-sources
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@4ec2a14646b538253fd5ebe109bf463a3d31b061
     with:
-      # The gallery only consumes the Linux archive. Native platform CI tests macOS and Windows on PRs.
-      os: >-
-        ${{ github.event_name == 'pull_request'
-            && '["ubuntu-24.04"]'
-            || '["ubuntu-24.04","macos-15","windows-2025"]' }}
+      os: '["ubuntu-24.04","macos-15","windows-2025"]'
       packages: libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev libgtk-3-dev libasound2-dev libpipewire-0.3-dev libclang-dev
       craft-fonts-ref: ""
       targets: ""
@@ -68,6 +65,108 @@ jobs:
         else
           tar -czf "packages/assetcraft-$platform.tar.gz" -C staging .
         fi
+
+  build-installers:
+    needs: preview-build
+    if: github.event_name != 'push'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: assetcraft-preview-${{ matrix.os }}
+          path: portable
+      - name: Read the workspace version
+        id: version
+        shell: bash
+        run: |
+          version=$(awk -F '"' '/^version = / { print $2; exit }' Cargo.toml)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "value=$version" >> "$GITHUB_OUTPUT"
+      - name: Build and verify Linux packages
+        if: runner.os == 'Linux'
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rpm desktop-file-utils
+          bash packaging/linux/package.sh "$VERSION" portable/assetcraft-linux-x86_64.tar.gz installers
+          sudo apt-get install -y "$PWD/installers/assetcraft-linux-x86_64.deb"
+          assetcraft-cli --help
+          desktop-file-validate /usr/share/applications/assetcraft.desktop
+          sudo apt-get install -y --reinstall "$PWD/installers/assetcraft-linux-x86_64.deb"
+          assetcraft-cli --help
+          sudo apt-get remove -y assetcraft
+          test ! -e /usr/bin/assetcraft-desktop
+          test ! -e /usr/bin/assetcraft-cli
+          test ! -e /usr/share/applications/assetcraft.desktop
+          docker run --rm -v "$PWD/installers:/packages:ro" registry.fedoraproject.org/fedora:45 bash -euxc '
+            dnf install -y /packages/assetcraft-linux-x86_64.rpm
+            assetcraft-cli --help
+            test -x /usr/bin/assetcraft-desktop
+            test -f /usr/share/applications/assetcraft.desktop
+            dnf reinstall -y /packages/assetcraft-linux-x86_64.rpm
+            assetcraft-cli --help
+            dnf remove -y assetcraft
+            test ! -e /usr/bin/assetcraft-desktop
+            test ! -e /usr/bin/assetcraft-cli
+            test ! -e /usr/share/applications/assetcraft.desktop
+          '
+      - name: Build and verify the Arch Linux package
+        if: runner.os == 'Linux'
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          docker run --rm \
+            -v "$PWD/packaging/linux:/source/packaging/linux:ro" \
+            -v "$PWD/assets:/source/assets:ro" \
+            -v "$PWD/portable:/portable:ro" \
+            -v "$PWD/installers:/output" \
+            archlinux:base-devel bash /source/packaging/linux/arch/package-and-test.sh \
+            "$VERSION" /portable/assetcraft-linux-x86_64.tar.gz /output
+      - name: Build and verify the macOS disk image
+        if: runner.os == 'macOS'
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          set -euo pipefail
+          bash packaging/macos/package.sh "$VERSION" portable/assetcraft-macos-aarch64.tar.gz installers
+          work=$(mktemp -d)
+          mkdir "$work/mount"
+          trap 'rm -rf "$work"' EXIT
+          hdiutil attach -nobrowse -readonly -mountpoint "$work/mount" installers/assetcraft-macos-aarch64.dmg
+          trap 'hdiutil detach "$work/mount" >/dev/null && rm -rf "$work"' EXIT
+          test "$(readlink "$work/mount/Applications")" = /Applications
+          ditto "$work/mount/AssetCraft.app" "$work/AssetCraft.app"
+          codesign --verify --strict "$work/AssetCraft.app"
+          plutil -lint "$work/AssetCraft.app/Contents/Info.plist"
+          test -x "$work/AssetCraft.app/Contents/MacOS/assetcraft-desktop"
+      - name: Build and verify the Windows installer
+        if: runner.os == 'Windows'
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          ./packaging/windows/package.ps1 -Version $env:VERSION -Archive portable/assetcraft-windows-x86_64.zip -Output installers
+      - name: Checksum the installers
+        shell: bash
+        working-directory: installers
+        run: |
+          packages=(*)
+          sha256sum -- "${packages[@]}" > SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: >-
+            ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+                && 'assetcraft-test-installers' || 'assetcraft-ci-installers' }}-${{ matrix.os }}
+          path: installers/
+          if-no-files-found: error
 
   render-branding:
     runs-on: ubuntu-24.04
@@ -142,15 +241,7 @@ jobs:
           pattern: assetcraft-preview-*
           path: release-assets
           merge-multiple: true
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: assetcraft-branding
-          path: release-assets
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: assetcraft-gallery
-          path: release-assets
-      - name: Publish the verified tag, archives and branding
+      - name: Publish the verified tag and archives
         shell: bash
         working-directory: release-assets
         env:
@@ -159,11 +250,9 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          assets=(assetcraft-linux-x86_64.tar.gz assetcraft-macos-aarch64.tar.gz assetcraft-windows-x86_64.zip
-                  assetcraft-icon.png assetcraft-social-preview.png assetcraft-promo.png assetcraft-library.png
-                  assetcraft-3d.png assetcraft-media-and-fonts.png assetcraft-preview-gallery.zip)
+          assets=(assetcraft-linux-x86_64.tar.gz assetcraft-macos-aarch64.tar.gz assetcraft-windows-x86_64.zip)
           sha256sum "${assets[@]}" > SHA256SUMS
           gh release create "$TAG" --verify-tag --title "AssetCraft $TAG" \
             --generate-notes \
-            --notes 'Unsigned builds for Linux x64, macOS Apple Silicon, and Windows x64. Each archive contains the desktop app, CLI, and license notices. Extract the archive before running a binary. SHA256SUMS covers the archives, branding and screenshot gallery.' \
+            --notes 'Unsigned builds for Linux x64, macOS Apple Silicon, and Windows x64. Each archive contains the desktop app, CLI, and license notices. Extract the archive before running a binary. SHA256SUMS covers the application archives.' \
             "${assets[@]}" SHA256SUMS

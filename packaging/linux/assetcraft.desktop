@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=AssetCraft
+Comment=Organize and preview creative assets
+Exec=assetcraft-desktop
+Icon=assetcraft
+Terminal=false
+Categories=Graphics;Utility;
