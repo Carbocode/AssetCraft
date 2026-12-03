@@ -2,7 +2,8 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="AssetCraft" Manufacturer="Carbocode" Version="$(var.Version)"
            Scope="perUser" UpgradeCode="F37D04F3-BB2C-47C3-A732-DAE825D567F9">
-    <MajorUpgrade DowngradeErrorMessage="A newer version of AssetCraft is already installed." />
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer version of AssetCraft is already installed." />
     <MediaTemplate EmbedCab="yes" />
     <Icon Id="AssetCraftIcon" SourceFile="$(var.IconPath)" />
     <Property Id="ARPPRODUCTICON" Value="AssetCraftIcon" />
