@@ -213,6 +213,32 @@ const STANDARD_FILTER_COLORS: [(&str, [u8; 3]); 12] = [
     ("Black", [33, 33, 33]),
 ];
 
+fn rgb_to_hsl(rgb: [u8; 3]) -> (u16, u8, u8) {
+    let r = f32::from(rgb[0]) / 255.0;
+    let g = f32::from(rgb[1]) / 255.0;
+    let b = f32::from(rgb[2]) / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) * 0.5;
+    let d = max - min;
+    if d <= 1e-6 {
+        return (0, 0, (l * 100.0).round() as u8);
+    }
+    let s = d / (1.0 - (2.0 * l - 1.0).abs());
+    let h = if (max - r).abs() <= 1e-6 {
+        ((g - b) / d).rem_euclid(6.0) * 60.0
+    } else if (max - g).abs() <= 1e-6 {
+        (((b - r) / d) + 2.0) * 60.0
+    } else {
+        (((r - g) / d) + 4.0) * 60.0
+    };
+    (
+        h.round().rem_euclid(360.0) as u16,
+        (s * 100.0).round().clamp(0.0, 100.0) as u8,
+        (l * 100.0).round().clamp(0.0, 100.0) as u8,
+    )
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum AssetOrder {
     #[default]
@@ -3033,6 +3059,11 @@ impl Desktop {
             .role(TypeRole::BodyStrong)
             .elide(Elide::Middle)
             .show(ui);
+        self.inspector_palette(ui, selected);
+        let Some(&at) = self.positions.get(&selected) else {
+            return;
+        };
+        let row = &self.rows[at];
         if row.available && self.viewer.asset().is_none() {
             let label = if row.asset.format.is_model() {
                 "Open 3D preview"
@@ -3322,7 +3353,6 @@ impl Desktop {
         }
 
         if let [id] = ids {
-            self.inspector_palette(ui, *id);
             self.favorite_switch(ui, *id);
             self.edit_notes(ui, *id);
         }
@@ -3341,17 +3371,13 @@ impl Desktop {
         if colors.is_empty() {
             return;
         }
-        ui.add_space(Env::of(ui).tokens.space.gap.section);
-        Text::new(Word::plain("Palette"))
-            .role(TypeRole::SectionCaption)
-            .shade(Shade::Muted)
-            .show(ui);
+        ui.add_space(Env::of(ui).tokens.space.gap.row);
         let active_color = self.browse.filters.color;
-        let mut clicked_color: Option<[u8; 3]> = None;
-        let mut copied_hex: Option<String> = None;
+        let mut search_color: Option<[u8; 3]> = None;
+        let mut copied_value: Option<String> = None;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = craft::egui::vec2(6.0, 6.0);
-            for swatch in &colors {
+            for (idx, swatch) in colors.iter().enumerate() {
                 let fill =
                     craft::egui::Color32::from_rgb(swatch.rgb[0], swatch.rgb[1], swatch.rgb[2]);
                 let is_selected = active_color == Some(swatch.rgb);
@@ -3375,23 +3401,62 @@ impl Desktop {
                     craft::egui::StrokeKind::Inside,
                 );
                 let pct = (swatch.weight * 100.0).round() as u32;
-                let tip = format!(
-                    "{} · {pct}%\nClick to filter by this color · Right-click to copy hex",
-                    swatch.hex
+                let response = response.on_hover_text(format!("{} · {pct}%", swatch.hex));
+
+                let hex_str = swatch.hex.clone();
+                let rgb_str = format!(
+                    "rgb({}, {}, {})",
+                    swatch.rgb[0], swatch.rgb[1], swatch.rgb[2]
                 );
-                let response = response.on_hover_text(tip);
-                if response.clicked() {
-                    clicked_color = Some(swatch.rgb);
-                } else if response.secondary_clicked() {
-                    copied_hex = Some(swatch.hex.clone());
-                }
+                let (h, s, l) = rgb_to_hsl(swatch.rgb);
+                let hsl_str = format!("hsl({h}, {s}%, {l}%)");
+                let [ol, oa, ob] = swatch.oklab;
+                let c = (oa * oa + ob * ob).sqrt();
+                let hue = ob.atan2(oa).to_degrees().rem_euclid(360.0);
+                let oklch_str = format!("oklch({ol:.3} {c:.3} {hue:.1})");
+                let oklab_str = format!("oklab({ol:.3} {oa:.3} {ob:.3})");
+
+                let _ = Menu::new(Word::plain("Color swatch"))
+                    .id_salt(("inspector-swatch", id, idx))
+                    .opened_by(&response, Trigger::Click)
+                    .show(ui, |ui, _| {
+                        Menu::submenu_row(ui, Word::plain("Copy"), |ui, _| {
+                            for (label, value) in [
+                                (format!("HEX  ({hex_str})"), hex_str.as_str()),
+                                (format!("RGB  ({rgb_str})"), rgb_str.as_str()),
+                                (format!("HSL  ({hsl_str})"), hsl_str.as_str()),
+                                (format!("OKLCH  ({oklch_str})"), oklch_str.as_str()),
+                                (format!("OKLab  ({oklab_str})"), oklab_str.as_str()),
+                            ] {
+                                if MenuItem::new(label).show(ui).ran {
+                                    copied_value = Some(value.to_owned());
+                                }
+                            }
+                        });
+                        let search_label = if is_selected {
+                            Word::plain("Clear color filter")
+                        } else {
+                            Word::plain("Search by this color")
+                        };
+                        if MenuItem::new(search_label)
+                            .icon(IconSpec::swatch(craft::theme::Srgba::rgb(
+                                f32::from(swatch.rgb[0]) / 255.0,
+                                f32::from(swatch.rgb[1]) / 255.0,
+                                f32::from(swatch.rgb[2]) / 255.0,
+                            )))
+                            .show(ui)
+                            .ran
+                        {
+                            search_color = Some(swatch.rgb);
+                        }
+                    });
             }
         });
-        if let Some(hex) = copied_hex {
-            ui.ctx().copy_text(hex.clone());
-            self.set_status(Tone::Good, format!("Copied {hex}"), Vec::new());
+        if let Some(value) = copied_value {
+            ui.ctx().copy_text(value.clone());
+            self.set_status(Tone::Good, format!("Copied {value}"), Vec::new());
         }
-        if let Some(rgb) = clicked_color
+        if let Some(rgb) = search_color
             && self.idle()
             && let Some(library) = &self.library
         {
