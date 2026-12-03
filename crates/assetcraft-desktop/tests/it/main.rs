@@ -172,8 +172,15 @@ mod desktop_scene_render;
 )]
 mod desktop_trash;
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", windows))]
 #[path = "../../src/desktop_move_recovery.rs"]
+#[cfg_attr(
+    windows,
+    expect(
+        dead_code,
+        reason = "Move recovery read helpers are exercised on Linux; Windows tests import desktop_trash_windows"
+    )
+)]
 mod desktop_move_recovery;
 
 #[cfg(target_os = "linux")]

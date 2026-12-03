@@ -57,6 +57,10 @@ struct Locations {
 
 #[derive(Debug)]
 pub(crate) struct MoveRecord {
+    #[cfg_attr(
+        windows,
+        expect(dead_code, reason = "Keeps the exclusive file lock alive until drop")
+    )]
     file: File,
     path: PathBuf,
 }

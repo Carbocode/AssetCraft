@@ -94,7 +94,7 @@ fn copy_with_record(
             sync_entry(&entry)?;
         }
         progress(0)?;
-        if let Some((record, tracking)) = recovery_record.as_deref_mut() {
+        if let Some((record, tracking)) = recovery_record.as_mut() {
             let staged_info = entry.symlink_metadata()?;
             writeln!(
                 record,
