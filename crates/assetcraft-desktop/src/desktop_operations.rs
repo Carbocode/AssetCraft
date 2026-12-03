@@ -324,10 +324,11 @@ impl Operation {
             }
             Self::Find(path, browse) => {
                 let mut catalog = Catalog::open(&path).await?;
+                let effective_query = browse.effective_query();
                 let (assets, categories, organization) = catalog
                     .browse_snapshot(
                         browse.view.clone(),
-                        &browse.query,
+                        &effective_query,
                         browse.filters.tag.as_deref(),
                         !browse.hide_subcategories,
                     )
@@ -695,10 +696,11 @@ pub(super) async fn refresh(
 }
 
 pub(super) async fn lookup(catalog: &mut Catalog, browse: &Browse) -> Result<Vec<Row>, Error> {
+    let effective_query = browse.effective_query();
     let assets = catalog
         .find_filtered(
             browse.view.clone(),
-            &browse.query,
+            &effective_query,
             browse.filters.tag.as_deref(),
             !browse.hide_subcategories,
         )

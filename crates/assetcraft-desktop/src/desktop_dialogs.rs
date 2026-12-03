@@ -684,7 +684,7 @@ impl Desktop {
         let max_height = (viewport.height() * 0.55).clamp(48.0, 400.0);
         let active = usize::from(self.catalog_job.is_some())
             + usize::from(self.work.is_some())
-            + usize::from(self.background_jobs.is_active());
+            + self.background_jobs.active_count();
         let queued = self.queued_catalog_jobs.len() + self.background_jobs.queued().len();
         let paused = self.background_jobs.paused().len();
         let rows = active + queued + paused + self.job_reports.len();
@@ -695,7 +695,7 @@ impl Desktop {
             .sum();
         let height = (48.0 * rows.max(1) as f32 + 20.0 * detail_lines as f32).min(max_height);
         let mut open = true;
-        let mut pause_active_bg = false;
+        let mut pause_bg_id: Option<u64> = None;
         let mut cancel_queued_bg: Option<u64> = None;
         let mut resume_paused_bg: Option<u64> = None;
         let mut dismiss_paused_bg: Option<u64> = None;
@@ -760,7 +760,8 @@ impl Desktop {
                         if let Some(job) = &self.catalog_job {
                             row_with_actions(ui, "play", job.label(), "Running", &[], &mut |_| {});
                         }
-                        if let Some(job) = self.background_jobs.active() {
+                        for job in self.background_jobs.active_jobs() {
+                            let id = job.id;
                             let title = job.title();
                             let progress = job.progress_label();
                             let pausing = job.is_pausing();
@@ -770,7 +771,7 @@ impl Desktop {
                                     .show(ui)
                                     .clicked()
                                 {
-                                    pause_active_bg = true;
+                                    pause_bg_id = Some(id);
                                 }
                             });
                             ui.ctx().request_repaint_after(Duration::from_millis(200));
@@ -896,8 +897,8 @@ impl Desktop {
                         }
                     });
             });
-        if pause_active_bg {
-            self.background_jobs.pause_active();
+        if let Some(id) = pause_bg_id {
+            self.background_jobs.pause_job(id);
         }
         if let Some(id) = cancel_queued_bg {
             self.background_jobs.cancel_queued(id);

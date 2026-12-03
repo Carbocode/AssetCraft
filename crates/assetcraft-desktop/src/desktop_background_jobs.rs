@@ -227,16 +227,33 @@ pub(super) struct BackgroundJobCompletion {
     pub(super) details: Vec<String>,
 }
 
+const MAX_PARALLEL_JOBS: usize = 3;
+
 /// Central orchestrator for all incremental, resumable per-library background jobs.
+/// Runs jobs for different libraries in parallel (up to `MAX_PARALLEL_JOBS`) while
+/// strictly serializing jobs targeting the same SQLite catalog to prevent lock
+/// collisions and deadlocks.
 #[derive(Default)]
 pub(super) struct BackgroundJobManager {
     next_id: u64,
-    active: Option<RunningBackgroundJob>,
+    active: Vec<RunningBackgroundJob>,
     queued: VecDeque<QueuedBackgroundJob>,
     paused: Vec<PausedBackgroundJob>,
 }
 
 impl BackgroundJobManager {
+    fn catalog_busy(
+        &self,
+        path: &std::path::Path,
+        external_busy: Option<&std::path::Path>,
+    ) -> bool {
+        external_busy == Some(path)
+            || self
+                .active
+                .iter()
+                .any(|job| job.path == path && !job.is_done())
+    }
+
     pub(super) fn enqueue(
         &mut self,
         path: PathBuf,
@@ -252,8 +269,8 @@ impl BackgroundJobManager {
         if !force_reset
             && (self
                 .active
-                .as_ref()
-                .is_some_and(|job| job.path == path && job.task == task && !job.is_done())
+                .iter()
+                .any(|job| job.path == path && job.task == task && !job.is_done())
                 || self
                     .queued
                     .iter()
@@ -262,13 +279,10 @@ impl BackgroundJobManager {
             return;
         }
         if force_reset {
-            if self
-                .active
-                .as_ref()
-                .is_some_and(|job| job.path == path && job.task == task)
-                && let Some(active) = self.active.take()
-            {
-                active.pause();
+            for job in &self.active {
+                if job.path == path && job.task == task {
+                    job.pause();
+                }
             }
             self.queued
                 .retain(|job| !(job.path == path && job.task == task));
@@ -282,8 +296,8 @@ impl BackgroundJobManager {
             task,
             force_reset,
         };
-        if self.active.is_none() {
-            self.active = Some(RunningBackgroundJob::start(job));
+        if self.active.len() < MAX_PARALLEL_JOBS && !self.catalog_busy(&job.path, None) {
+            self.active.push(RunningBackgroundJob::start(job));
         } else {
             self.queued.push_back(job);
         }
@@ -293,12 +307,16 @@ impl BackgroundJobManager {
         self.enqueue(path, library_name, IncrementalTask::IndexMetadata, false);
     }
 
-    pub(super) fn active(&self) -> Option<&RunningBackgroundJob> {
-        self.active.as_ref().filter(|job| job.is_visible())
+    pub(super) fn active_jobs(&self) -> Vec<&RunningBackgroundJob> {
+        self.active.iter().filter(|job| job.is_visible()).collect()
+    }
+
+    pub(super) fn active_count(&self) -> usize {
+        self.active.iter().filter(|job| job.is_visible()).count()
     }
 
     pub(super) fn is_active(&self) -> bool {
-        self.active().is_some()
+        self.active_count() > 0
     }
 
     pub(super) fn queued(&self) -> &VecDeque<QueuedBackgroundJob> {
@@ -309,8 +327,8 @@ impl BackgroundJobManager {
         &self.paused
     }
 
-    pub(super) fn pause_active(&mut self) {
-        if let Some(job) = &self.active {
+    pub(super) fn pause_job(&mut self, id: u64) {
+        if let Some(job) = self.active.iter().find(|job| job.id == id) {
             job.pause();
         }
     }
@@ -331,57 +349,72 @@ impl BackgroundJobManager {
     }
 
     pub(super) fn stop_all(&mut self) {
-        if let Some(active) = self.active.take() {
+        for active in self.active.drain(..) {
             active.pause();
         }
         self.queued.clear();
         self.paused.clear();
     }
 
-    pub(super) fn poll(&mut self, ctx: &Context) -> Vec<BackgroundJobCompletion> {
+    pub(super) fn poll(
+        &mut self,
+        ctx: &Context,
+        external_busy_catalog: Option<&std::path::Path>,
+    ) -> Vec<BackgroundJobCompletion> {
         let mut completions = Vec::new();
-        if let Some(active) = &self.active {
-            if active.is_done() {
-                if let Some(finished) = self.active.take() {
-                    let total = finished.total.load(Ordering::Relaxed);
-                    let processed = finished.processed.load(Ordering::Relaxed);
-                    let remaining = finished.remaining.load(Ordering::Relaxed);
-                    let err = finished.error.lock().ok().and_then(|mut g| g.take());
-                    if let Some(err) = err {
+        let mut still_running = Vec::with_capacity(self.active.len());
+        for job in self.active.drain(..) {
+            if job.is_done() {
+                let total = job.total.load(Ordering::Relaxed);
+                let processed = job.processed.load(Ordering::Relaxed);
+                let remaining = job.remaining.load(Ordering::Relaxed);
+                let err = job.error.lock().ok().and_then(|mut g| g.take());
+                if let Some(err) = err {
+                    completions.push(BackgroundJobCompletion {
+                        title: job.task.report_title(&job.library_name),
+                        tone: Tone::Bad,
+                        summary: format!("Failed after {processed} assets"),
+                        details: vec![err],
+                    });
+                } else if total > 0 {
+                    if remaining == 0 {
                         completions.push(BackgroundJobCompletion {
-                            title: finished.task.report_title(&finished.library_name),
-                            tone: Tone::Bad,
-                            summary: format!("Failed after {processed} assets"),
-                            details: vec![err],
+                            title: job.task.report_title(&job.library_name),
+                            tone: Tone::Good,
+                            summary: format!("Completed ({processed} assets)"),
+                            details: Vec::new(),
                         });
-                    } else if total > 0 {
-                        if remaining == 0 {
-                            completions.push(BackgroundJobCompletion {
-                                title: finished.task.report_title(&finished.library_name),
-                                tone: Tone::Good,
-                                summary: format!("Completed ({processed} assets)"),
-                                details: Vec::new(),
-                            });
-                        } else {
-                            self.paused.push(PausedBackgroundJob {
-                                id: finished.id,
-                                path: finished.path,
-                                library_name: finished.library_name,
-                                task: finished.task,
-                                processed,
-                                remaining,
-                            });
-                        }
+                    } else {
+                        self.paused.push(PausedBackgroundJob {
+                            id: job.id,
+                            path: job.path,
+                            library_name: job.library_name,
+                            task: job.task,
+                            processed,
+                            remaining,
+                        });
                     }
                 }
             } else {
-                ctx.request_repaint_after(Duration::from_millis(150));
+                still_running.push(job);
             }
         }
-        if self.active.is_none()
-            && let Some(next) = self.queued.pop_front()
-        {
-            self.active = Some(RunningBackgroundJob::start(next));
+        self.active = still_running;
+
+        // Start queued jobs in parallel for any non-busy catalog up to MAX_PARALLEL_JOBS.
+        let mut idx = 0;
+        while self.active.len() < MAX_PARALLEL_JOBS && idx < self.queued.len() {
+            let can_run = !self.catalog_busy(&self.queued[idx].path, external_busy_catalog);
+            if can_run {
+                if let Some(next) = self.queued.remove(idx) {
+                    self.active.push(RunningBackgroundJob::start(next));
+                }
+            } else {
+                idx += 1;
+            }
+        }
+
+        if !self.active.is_empty() || !self.queued.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(150));
         }
         completions

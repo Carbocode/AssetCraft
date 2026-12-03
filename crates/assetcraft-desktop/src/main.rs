@@ -194,7 +194,23 @@ struct Filters {
     format: Option<FileFilter>,
     available: Option<bool>,
     tag: Option<String>,
+    color: Option<[u8; 3]>,
 }
+
+const STANDARD_FILTER_COLORS: [(&str, [u8; 3]); 12] = [
+    ("Red", [229, 57, 53]),
+    ("Orange", [251, 140, 0]),
+    ("Yellow", [253, 216, 53]),
+    ("Green", [67, 160, 71]),
+    ("Teal", [0, 172, 193]),
+    ("Blue", [30, 136, 229]),
+    ("Purple", [142, 36, 170]),
+    ("Pink", [216, 27, 96]),
+    ("Brown", [109, 76, 65]),
+    ("White", [245, 245, 245]),
+    ("Gray", [117, 117, 117]),
+    ("Black", [33, 33, 33]),
+];
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum AssetOrder {
@@ -217,6 +233,20 @@ struct Browse {
 }
 
 impl Browse {
+    fn effective_query(&self) -> String {
+        match self.filters.color {
+            Some([r, g, b]) => {
+                let color_tok = format!("color:#{r:02x}{g:02x}{b:02x}");
+                if self.query.trim().is_empty() {
+                    color_tok
+                } else {
+                    format!("{} {color_tok}", self.query.trim())
+                }
+            }
+            None => self.query.clone(),
+        }
+    }
+
     fn category(&self) -> Option<Uuid> {
         match self.view {
             AssetView::Category(id) => Some(id),
@@ -1151,6 +1181,7 @@ struct Desktop {
     files: FileBrowser,
     query: String,
     browse: Browse,
+    custom_color_draft: [u8; 3],
     categories: Vec<Category>,
     organization: Organization,
     notes_draft: Option<(Uuid, String)>,
@@ -1269,6 +1300,7 @@ impl Desktop {
             files: FileBrowser::new(),
             query: String::new(),
             browse: Browse::default(),
+            custom_color_draft: [30, 136, 229],
             categories: Vec::new(),
             organization: Organization::default(),
             notes_draft: None,
@@ -1316,7 +1348,12 @@ impl Desktop {
     }
 
     fn poll_background_jobs(&mut self, ctx: &Context) {
-        for done in self.background_jobs.poll(ctx) {
+        let busy_catalog = self.catalog_job.as_ref().map(|job| job.catalog.as_path());
+        let mut should_refresh = false;
+        for done in self.background_jobs.poll(ctx, busy_catalog) {
+            if matches!(done.tone, Tone::Good) {
+                should_refresh = true;
+            }
             self.record_job(
                 done.title,
                 Status {
@@ -1324,6 +1361,16 @@ impl Desktop {
                     summary: done.summary,
                     details: done.details,
                 },
+            );
+        }
+        if should_refresh
+            && self.idle()
+            && !self.browsing_files
+            && let Some(library) = &self.library
+        {
+            self.submit(
+                Operation::Find(library.path.clone(), self.browse.clone()),
+                Word::plain("Refreshing library…"),
             );
         }
     }
@@ -3220,11 +3267,90 @@ impl Desktop {
         }
 
         if let [id] = ids {
+            self.inspector_palette(ui, *id);
             self.favorite_switch(ui, *id);
             self.edit_notes(ui, *id);
         }
         if let Some(edit) = edit {
             self.edit_metadata(ids.to_vec(), edit);
+        }
+    }
+
+    fn inspector_palette(&mut self, ui: &mut Ui, id: Uuid) {
+        let colors: Vec<assetcraft::PaletteColor> = self
+            .organization
+            .assets
+            .get(&id)
+            .map(|details| details.colors.clone())
+            .unwrap_or_default();
+        if colors.is_empty() {
+            return;
+        }
+        ui.add_space(Env::of(ui).tokens.space.gap.section);
+        Text::new(Word::plain("Palette"))
+            .role(TypeRole::SectionCaption)
+            .shade(Shade::Muted)
+            .show(ui);
+        let active_color = self.browse.filters.color;
+        let mut clicked_color: Option<[u8; 3]> = None;
+        let mut copied_hex: Option<String> = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = craft::egui::vec2(6.0, 6.0);
+            for swatch in &colors {
+                let fill =
+                    craft::egui::Color32::from_rgb(swatch.rgb[0], swatch.rgb[1], swatch.rgb[2]);
+                let is_selected = active_color == Some(swatch.rgb);
+                let (rect, response) = ui.allocate_exact_size(
+                    craft::egui::vec2(26.0, 22.0),
+                    craft::egui::Sense::click(),
+                );
+                let stroke = if is_selected {
+                    craft::egui::Stroke::new(2.0, ui.visuals().selection.stroke.color)
+                } else {
+                    craft::egui::Stroke::new(
+                        1.0,
+                        ui.visuals().widgets.noninteractive.bg_stroke.color,
+                    )
+                };
+                ui.painter().rect(
+                    rect,
+                    craft::egui::CornerRadius::same(5),
+                    fill,
+                    stroke,
+                    craft::egui::StrokeKind::Inside,
+                );
+                let pct = (swatch.weight * 100.0).round() as u32;
+                let tip = format!(
+                    "{} · {pct}%\nClick to filter by this color · Right-click to copy hex",
+                    swatch.hex
+                );
+                let response = response.on_hover_text(tip);
+                if response.clicked() {
+                    clicked_color = Some(swatch.rgb);
+                } else if response.secondary_clicked() {
+                    copied_hex = Some(swatch.hex.clone());
+                }
+            }
+        });
+        if let Some(hex) = copied_hex {
+            ui.ctx().copy_text(hex.clone());
+            self.set_status(Tone::Good, format!("Copied {hex}"), Vec::new());
+        }
+        if let Some(rgb) = clicked_color
+            && self.idle()
+            && let Some(library) = &self.library
+        {
+            let mut next = self.browse.clone();
+            next.filters.color = if next.filters.color == Some(rgb) {
+                None
+            } else {
+                Some(rgb)
+            };
+            self.custom_color_draft = rgb;
+            self.submit(
+                Operation::Find(library.path.clone(), next),
+                Word::plain("Filtering by color…"),
+            );
         }
     }
 
@@ -4010,6 +4136,97 @@ impl Desktop {
                 .opened_by(&sort, Trigger::Click)
                 .show(ui, |ui, _| order_menu(ui, &mut next.order));
         }
+        let color_icon = match next.filters.color {
+            Some([r, g, b]) => IconSpec::swatch(craft::theme::Srgba::rgb(
+                f32::from(r) / 255.0,
+                f32::from(g) / 255.0,
+                f32::from(b) / 255.0,
+            )),
+            None => IconSpec::svg(IconId::new("sparkles")),
+        };
+        let color_opener = chrome_icon_with(color_icon, "Filter by color")
+            .selected(next.filters.color.is_some())
+            .popup(PopupKind::Menu)
+            .enabled(idle)
+            .show(ui);
+        let _ = Menu::new(Word::plain("Color filter"))
+            .opened_by(&color_opener, Trigger::Click)
+            .show(ui, |ui, _| {
+                Text::new(Word::plain("Standard colors"))
+                    .role(TypeRole::SectionCaption)
+                    .shade(Shade::Muted)
+                    .show(ui);
+                ui.add_space(4.0);
+                for chunk in STANDARD_FILTER_COLORS.chunks(6) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = craft::egui::vec2(6.0, 6.0);
+                        for &(label, rgb) in chunk {
+                            let fill = craft::egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                            let selected = next.filters.color == Some(rgb);
+                            let (rect, resp) = ui.allocate_exact_size(
+                                craft::egui::vec2(24.0, 24.0),
+                                craft::egui::Sense::click(),
+                            );
+                            let stroke = if selected {
+                                craft::egui::Stroke::new(2.0, ui.visuals().selection.stroke.color)
+                            } else {
+                                craft::egui::Stroke::new(
+                                    1.0,
+                                    ui.visuals().widgets.noninteractive.bg_stroke.color,
+                                )
+                            };
+                            ui.painter().rect(
+                                rect,
+                                craft::egui::CornerRadius::same(6),
+                                fill,
+                                stroke,
+                                craft::egui::StrokeKind::Inside,
+                            );
+                            if resp.on_hover_text(label).clicked() {
+                                next.filters.color = if selected { None } else { Some(rgb) };
+                                self.custom_color_draft = rgb;
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+                Divider::horizontal().show(ui);
+                Text::new(Word::plain("Custom color"))
+                    .role(TypeRole::SectionCaption)
+                    .shade(Shade::Muted)
+                    .show(ui);
+                ui.add_space(4.0);
+                let mut picker = craft::egui::Color32::from_rgb(
+                    self.custom_color_draft[0],
+                    self.custom_color_draft[1],
+                    self.custom_color_draft[2],
+                );
+                if craft::egui::color_picker::color_picker_color32(
+                    ui,
+                    &mut picker,
+                    craft::egui::color_picker::Alpha::Opaque,
+                ) {
+                    self.custom_color_draft = [picker.r(), picker.g(), picker.b()];
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if Button::new(Word::plain("Apply color"))
+                        .size(ControlSize::Sm)
+                        .show(ui)
+                        .clicked()
+                    {
+                        next.filters.color = Some(self.custom_color_draft);
+                    }
+                    if next.filters.color.is_some()
+                        && Button::new(Word::plain("Clear"))
+                            .size(ControlSize::Sm)
+                            .show(ui)
+                            .clicked()
+                    {
+                        next.filters.color = None;
+                    }
+                });
+            });
         let filters = chrome_icon("funnel", "Filters")
             .selected(
                 next.filters != Filters::default()
@@ -4310,7 +4527,7 @@ impl Desktop {
         self.poll_background_jobs(ui.ctx());
         let active = usize::from(self.catalog_job.is_some())
             + usize::from(self.work.is_some())
-            + usize::from(self.background_jobs.is_active());
+            + self.background_jobs.active_count();
         let queued = self.queued_catalog_jobs.len() + self.background_jobs.queued().len();
         if Button::new(Word::plain("Jobs"))
             .icon(IconSpec::svg(IconId::new("layers")))

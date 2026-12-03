@@ -249,6 +249,7 @@ pub struct AssetDetails {
     pub source_url: String,
     pub tags: Vec<String>,
     pub categories: Vec<Uuid>,
+    pub colors: Vec<PaletteColor>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1337,6 +1338,31 @@ impl Catalog {
                 .or_default()
                 .categories
                 .push(category);
+        }
+        let color_rows = sqlx::query(
+            "SELECT asset_id AS id, oklab_l, oklab_a, oklab_b, rgb_hex, weight
+             FROM asset_color ORDER BY asset_id, rank ASC",
+        )
+        .fetch_all(&mut *db)
+        .await?;
+        for row in color_rows {
+            let hex: String = row.try_get("rgb_hex")?;
+            let rgb = palette::parse_hex_color(&hex).unwrap_or([0, 0, 0]);
+            result
+                .assets
+                .entry(read_id(&row)?)
+                .or_default()
+                .colors
+                .push(PaletteColor {
+                    rgb,
+                    hex,
+                    oklab: [
+                        row.try_get::<f64, _>("oklab_l")? as f32,
+                        row.try_get::<f64, _>("oklab_a")? as f32,
+                        row.try_get::<f64, _>("oklab_b")? as f32,
+                    ],
+                    weight: row.try_get::<f64, _>("weight")? as f32,
+                });
         }
         Ok(result)
     }
