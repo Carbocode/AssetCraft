@@ -1109,27 +1109,46 @@ struct AddTagsDraft {
 const NOTE_DELAY: Duration = Duration::from_millis(400);
 
 struct BackgroundIndexer {
+    library_name: String,
     cancel: Arc<std::sync::atomic::AtomicBool>,
+    done: Arc<std::sync::atomic::AtomicBool>,
+    total: Arc<std::sync::atomic::AtomicU64>,
+    processed: Arc<std::sync::atomic::AtomicU64>,
+    remaining: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl BackgroundIndexer {
-    fn start(path: PathBuf) -> Self {
+    fn start(path: PathBuf, library_name: String) -> Self {
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let worker_cancel = cancel.clone();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let total = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let processed = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let remaining = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let w_cancel = cancel.clone();
+        let w_done = done.clone();
+        let w_total = total.clone();
+        let w_processed = processed.clone();
+        let w_remaining = remaining.clone();
         let _ = std::thread::Builder::new()
             .name("assetcraft-indexer".to_owned())
             .spawn(move || {
                 block_on(async move {
                     let Ok(mut catalog) = Catalog::open(&path).await else {
+                        w_done.store(true, Ordering::Relaxed);
                         return;
                     };
                     let initial = catalog.unindexed_count().await.unwrap_or(0);
+                    w_total.store(initial, Ordering::Relaxed);
+                    w_remaining.store(initial, Ordering::Relaxed);
                     if initial > 0 {
-                        while !worker_cancel.load(Ordering::Relaxed) {
+                        while !w_cancel.load(Ordering::Relaxed) {
                             match catalog.index_unindexed(8).await {
                                 Ok(0) | Err(_) => break,
-                                Ok(_) => {
-                                    if catalog.unindexed_count().await.unwrap_or(0) == 0 {
+                                Ok(count) => {
+                                    w_processed.fetch_add(count as u64, Ordering::Relaxed);
+                                    let left = catalog.unindexed_count().await.unwrap_or(0);
+                                    w_remaining.store(left, Ordering::Relaxed);
+                                    if left == 0 {
                                         break;
                                     }
                                     std::thread::sleep(Duration::from_millis(20));
@@ -1138,13 +1157,40 @@ impl BackgroundIndexer {
                         }
                     }
                     let _ = catalog.close().await;
+                    w_done.store(true, Ordering::Relaxed);
                 });
             });
-        Self { cancel }
+        Self {
+            library_name,
+            cancel,
+            done,
+            total,
+            processed,
+            remaining,
+        }
     }
 
     fn stop(&self) {
         self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    fn is_active(&self) -> bool {
+        !self.done.load(Ordering::Relaxed) && self.total.load(Ordering::Relaxed) > 0
+    }
+
+    fn is_done(&self) -> bool {
+        self.done.load(Ordering::Relaxed)
+    }
+
+    fn progress_label(&self) -> String {
+        let processed = self.processed.load(Ordering::Relaxed);
+        let total = self.total.load(Ordering::Relaxed);
+        let remaining = self.remaining.load(Ordering::Relaxed);
+        if self.cancel.load(Ordering::Relaxed) {
+            format!("Pausing… ({processed} / {total})")
+        } else {
+            format!("{processed} / {total} assets indexed ({remaining} remaining)")
+        }
     }
 }
 
@@ -1351,9 +1397,49 @@ impl Desktop {
         }
     }
 
-    fn start_background_indexer(&mut self, path: PathBuf) {
+    fn start_background_indexer(&mut self, path: PathBuf, library_name: String) {
         self.stop_background_indexer();
-        self.background_indexer = Some(BackgroundIndexer::start(path));
+        self.background_indexer = Some(BackgroundIndexer::start(path, library_name));
+    }
+
+    fn background_indexer_active(&self) -> bool {
+        self.background_indexer
+            .as_ref()
+            .is_some_and(BackgroundIndexer::is_active)
+    }
+
+    fn poll_background_indexer(&mut self, ctx: &Context) {
+        let Some(indexer) = &self.background_indexer else {
+            return;
+        };
+        if indexer.is_done() {
+            if let Some(finished) = self.background_indexer.take() {
+                let total = finished.total.load(Ordering::Relaxed);
+                let processed = finished.processed.load(Ordering::Relaxed);
+                let remaining = finished.remaining.load(Ordering::Relaxed);
+                if total > 0 {
+                    let title = format!("Index {}", finished.library_name);
+                    let status = if remaining == 0 {
+                        Status {
+                            tone: Tone::Good,
+                            summary: format!("Indexed {processed} assets"),
+                            details: Vec::new(),
+                        }
+                    } else {
+                        Status {
+                            tone: Tone::Warn,
+                            summary: format!(
+                                "Paused after {processed} assets ({remaining} remaining — resumes automatically)"
+                            ),
+                            details: Vec::new(),
+                        }
+                    };
+                    self.record_job(title, status);
+                }
+            }
+        } else if indexer.is_active() {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
     }
 
     fn reset_library_state(&mut self) {
@@ -1955,9 +2041,10 @@ impl Desktop {
                 }
                 self.library_view_revision += 1;
                 let opened_path = library.path.clone();
+                let opened_name = library.library.name.clone();
                 self.library = Some(library);
                 self.reset_library_state();
-                self.start_background_indexer(opened_path);
+                self.start_background_indexer(opened_path, opened_name);
                 self.library_needs_reload = needs_reload;
                 self.restore_grid_focus = false;
                 self.categories = categories;
@@ -4307,7 +4394,10 @@ impl Desktop {
     }
 
     fn jobs_status(&mut self, ui: &mut Ui) {
-        let active = usize::from(self.catalog_job.is_some()) + usize::from(self.work.is_some());
+        self.poll_background_indexer(ui.ctx());
+        let active = usize::from(self.catalog_job.is_some())
+            + usize::from(self.work.is_some())
+            + usize::from(self.background_indexer_active());
         let queued = self.queued_catalog_jobs.len();
         if Button::new(Word::plain("Jobs"))
             .icon(IconSpec::svg(IconId::new("layers")))

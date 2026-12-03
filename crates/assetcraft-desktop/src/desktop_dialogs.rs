@@ -682,7 +682,9 @@ impl Desktop {
         let viewport = ui.ctx().content_rect();
         let width = (viewport.width() - 72.0).clamp(120.0, 480.0);
         let max_height = (viewport.height() * 0.55).clamp(48.0, 400.0);
-        let active = usize::from(self.catalog_job.is_some()) + usize::from(self.work.is_some());
+        let active = usize::from(self.catalog_job.is_some())
+            + usize::from(self.work.is_some())
+            + usize::from(self.background_indexer_active());
         let queued = self.queued_catalog_jobs.len();
         let rows = active + queued + self.job_reports.len();
         let detail_lines: usize = self
@@ -726,6 +728,32 @@ impl Desktop {
                     .show_at(ui, area, |ui, _| {
                         if let Some(job) = &self.catalog_job {
                             row(ui, "play", job.label(), "Running", &[]);
+                        }
+                        if let Some(indexer) = &self.background_indexer
+                            && indexer.is_active()
+                        {
+                            let title = format!("Indexing {}", indexer.library_name);
+                            let progress = indexer.progress_label();
+                            row(ui, "play", title, &progress, &[]);
+                            if Button::new(Word::plain("Pause indexing"))
+                                .enabled(!indexer.cancel.load(Ordering::Relaxed))
+                                .show(ui)
+                                .clicked()
+                            {
+                                indexer.stop();
+                            }
+                            ui.ctx().request_repaint_after(Duration::from_millis(200));
+                        } else if let Some(library) = &self.library
+                            && self.job_reports.first().is_some_and(|(title, status)| {
+                                title.starts_with("Index ") && status.tone == Tone::Warn
+                            })
+                            && Button::new(Word::plain("Resume indexing"))
+                                .show(ui)
+                                .clicked()
+                        {
+                            let path = library.path.clone();
+                            let name = library.library.name.clone();
+                            self.start_background_indexer(path, name);
                         }
                         if let Some(work) = self.work {
                             let progress = self.file_transfer.as_ref().map_or_else(
