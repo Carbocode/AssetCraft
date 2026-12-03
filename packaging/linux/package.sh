@@ -26,7 +26,7 @@ Package: assetcraft
 Version: $version
 Architecture: amd64
 Maintainer: AssetCraft contributors <https://github.com/Carbocode/AssetCraft>
-Depends: libc6 (>= 2.39), libgcc-s1, libasound2t64, libpipewire-0.3-0t64, libvulkan1, libxkbcommon0, libwayland-client0, libx11-6, libxcursor1, libxi6, libxrandr2, libglib2.0-bin, coreutils (>= 9.4)
+Depends: libc6 (>= 2.39), libgcc-s1, libasound2t64, libpipewire-0.3-0t64, libvulkan1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libx11-6, libxcursor1, libxi6, libxrandr2, libglib2.0-bin, coreutils (>= 9.4)
 Description: Organize and preview creative assets
  AssetCraft desktop app and command-line tools for managing creative assets.
 CONTROL

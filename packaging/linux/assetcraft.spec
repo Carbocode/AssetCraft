@@ -8,6 +8,7 @@ Requires: /usr/bin/gio
 Requires: /usr/bin/mv
 Requires: vulkan-loader
 Requires: libxkbcommon
+Requires: libxkbcommon-x11
 Requires: libwayland-client.so.0()(64bit)
 Requires: libX11.so.6()(64bit)
 Requires: libXcursor.so.1()(64bit)
