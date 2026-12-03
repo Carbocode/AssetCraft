@@ -394,6 +394,13 @@ fn library_dropdown(
                 return;
             };
             if catalog_idle {
+                if MenuItem::new(Word::plain("Re-index library"))
+                    .icon(IconSpec::svg(IconId::new("refresh")))
+                    .show(ui)
+                    .ran
+                {
+                    action = Some(LibraryMenuAction::Reindex);
+                }
                 Menu::submenu_row(ui, Word::plain("Edit"), |ui, _| {
                     if let Some(appearance) = appearance_menu(ui, appearance) {
                         action = Some(LibraryMenuAction::SetAppearance(appearance));
@@ -878,6 +885,7 @@ enum LibraryMenuAction {
     Reveal(PathBuf),
     RevealDefault(PathBuf),
     SetAppearance(Appearance),
+    Reindex,
 }
 
 struct OpenLibrary {
@@ -3829,6 +3837,13 @@ impl Desktop {
                         Operation::SetLibraryAppearance(path, appearance),
                         Word::plain("Saving library appearance…"),
                     );
+                }
+            }
+            LibraryMenuAction::Reindex => {
+                if let Some(library) = self.active_sidebar_library() {
+                    let path = library.path.clone();
+                    let name = library.library.name.clone();
+                    self.start_background_indexer(path, name, true);
                 }
             }
         }
