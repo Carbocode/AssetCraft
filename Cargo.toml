@@ -21,7 +21,7 @@ basisu = "=0.1.0"
 cap-primitives = "=4.0.3"
 chrono = { version = "=0.4.45", default-features = false, features = ["clock", "std"] }
 cpal = { version = "=0.18.2", default-features = false }
-craft = { git = "https://github.com/storytold/craft-libs.git", rev = "90e14375a4a461fb42eba802846250b2473366f7", default-features = false, features = ["atomic", "image-codecs", "image-codecs-sgi", "image-codecs-sunraster", "sniff", "eps", "svg", "raw", "zip", "vectorcraft-format", "mesh-gltf", "mesh-obj", "xml", "mesh-fbx", "usd", "aep", "dxf", "dwg"] }
+craft = { git = "https://github.com/storytold/craft-libs.git", rev = "90e14375a4a461fb42eba802846250b2473366f7", default-features = false, features = ["atomic", "color-transform", "image-codecs", "image-codecs-sgi", "image-codecs-sunraster", "metadata", "pdf-read", "sniff", "eps", "svg", "raw", "zip", "vectorcraft-format", "mesh-gltf", "mesh-obj", "xml", "mesh-fbx", "usd", "aep", "dxf", "dwg"] }
 eframe = { version = "=0.37.0", default-features = false, features = ["accesskit"] }
 flate2 = { version = "=1.1.11", default-features = false }
 futures-executor = "=0.3.32"

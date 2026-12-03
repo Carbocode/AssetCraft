@@ -1,16 +1,27 @@
 #![forbid(unsafe_code)]
 
 mod formats;
+pub mod indexer;
 #[doc(hidden)]
 pub mod local_file;
 mod managed;
 mod managed_content;
 mod managed_resources;
+pub mod palette;
+mod phase1;
+pub mod phash;
 mod relink;
+pub mod search;
 pub use formats::Format;
+pub use indexer::{AssetMeta, AssetText, ExtractedIndex};
 pub use managed::VerifiedOriginals;
 pub use managed_content::{CompactedManaged, ManagedAssetFile, ManagedDependent};
+pub use palette::{PaletteColor, PaletteSummary};
 pub use relink::{RelinkIssue, RelinkPlan};
+pub use search::{
+    ColorFilter, DuplicateGroup, DuplicateKind, OrientationFilter, ParsedQuery, SmartFolder,
+    SmartFolderRules, TagInfo, parse_search_query,
+};
 
 use chrono::Utc;
 use craft::atomic::{AtomicFs, RealFs};
@@ -42,9 +53,11 @@ const MANAGED_CONTENT_VERSION: u32 = 15;
 const SHARED_PRIMARY_VERSION: u32 = 16;
 const LIBRARY_FORMAT_SCHEMA_VERSION: u32 = 17;
 const CONTENT_LIBRARY_VERSION: u32 = 18;
-const SCHEMA_VERSION: u32 = 19;
+const PERFORMANCE_INDEXES_VERSION: u32 = 19;
+const SCHEMA_VERSION: u32 = 20;
 const LIBRARY_FORMAT_VERSION: u32 = 1;
 const CONTENT_LIBRARY_FORMAT: u32 = 2;
+const PHASE1_INTELLIGENCE_SCHEMA: &str = include_str!("../migrations/schema_20.sql");
 const PERFORMANCE_INDEXES_SCHEMA: &str = include_str!("../migrations/schema_19.sql");
 const CONTENT_LIBRARY_SCHEMA: &str = include_str!("../migrations/schema_18.sql");
 const SCHEMA: &str = include_str!("../migrations/schema.sql");
@@ -194,6 +207,7 @@ pub enum AssetView {
     Trash,
     Category(Uuid),
     Tag(String),
+    SmartFolder(Uuid),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -232,6 +246,7 @@ pub struct AssetState {
 pub struct AssetDetails {
     pub rating: u8,
     pub notes: String,
+    pub source_url: String,
     pub tags: Vec<String>,
     pub categories: Vec<Uuid>,
 }
@@ -263,6 +278,7 @@ pub enum MetadataEdit {
     },
     Rating(u8),
     Notes(String),
+    SourceUrl(String),
 }
 
 #[derive(Debug)]
@@ -604,6 +620,7 @@ impl Catalog {
         .await?
         .pop()
         .ok_or(Error::InvalidRecord("new comment"))?;
+        phase1::sync_fts_asset(&mut self.db, asset).await?;
         Ok(PointComment {
             id,
             point,
@@ -628,6 +645,7 @@ impl Catalog {
         .await?
         .pop()
         .ok_or(Error::CommentMissing)?;
+        phase1::sync_fts_asset(&mut self.db, asset).await?;
         Ok(PointComment {
             id,
             point: [x, y],
@@ -665,6 +683,7 @@ impl Catalog {
         if deleted.rows_affected() == 0 {
             return Err(Error::CommentMissing);
         }
+        phase1::sync_fts_asset(&mut self.db, asset).await?;
         Ok(())
     }
 
@@ -866,6 +885,11 @@ impl Catalog {
                         .bind(asset.id.as_bytes().as_slice())
                         .execute(&mut *transaction)
                         .await?;
+                }
+            }
+            for outcome in &outcomes {
+                if let Added::Imported(asset) = outcome {
+                    phase1::sync_fts_asset(&mut transaction, asset.id).await?;
                 }
             }
             Ok::<_, Error>(outcomes)
@@ -1095,14 +1119,24 @@ impl Catalog {
                     .execute(&mut *transaction)
                     .await?
                     .rows_affected();
+                phase1::delete_fts_asset(&mut transaction, asset.id).await?;
             }
         } else {
+            let trashed_rows =
+                sqlx::query("SELECT asset_id AS id FROM asset_state WHERE trashed = 1")
+                    .fetch_all(&mut *transaction)
+                    .await?;
             outcome.removed = sqlx::query(
                 "DELETE FROM asset WHERE id IN (SELECT asset_id FROM asset_state WHERE trashed = 1)",
             )
             .execute(&mut *transaction)
             .await?
             .rows_affected();
+            for row in trashed_rows {
+                if let Ok(id) = read_id(&row) {
+                    phase1::delete_fts_asset(&mut transaction, id).await?;
+                }
+            }
         }
 
         transaction.commit().await?;
@@ -1202,73 +1236,16 @@ impl Catalog {
         tag: Option<&str>,
         include_subcategories: bool,
     ) -> Result<Vec<(Asset, AssetState)>, Error> {
-        let mut query = sqlx::QueryBuilder::new(
-            "SELECT asset.*, COALESCE(favorite, 0) AS favorite, COALESCE(trashed, 0) AS trashed
-             FROM asset LEFT JOIN asset_state ON asset_state.asset_id = asset.id
-             WHERE COALESCE(trashed, 0) = ",
-        );
-        query
-            .push_bind(view == AssetView::Trash)
-            .push(" AND (instr(display_name, ")
-            .push_bind(needle)
-            .push(") > 0 OR EXISTS (SELECT 1 FROM asset_tag WHERE asset_tag.asset_id = asset.id AND instr(tag, ")
-            .push_bind(needle)
-            .push(") > 0))");
-        match &view {
-            AssetView::Recent => {
-                let cutoff = Utc::now() - chrono::Duration::days(30);
-                query
-                    .push(" AND imported_at_unix_ms >= ")
-                    .push_bind(cutoff.timestamp_millis());
-            }
-            AssetView::Favorites => {
-                query.push(" AND favorite = 1");
-            }
-            AssetView::Untagged => {
-                query.push(
-                    " AND NOT EXISTS (SELECT 1 FROM asset_tag WHERE asset_tag.asset_id = asset.id)",
-                );
-            }
-            AssetView::Category(id) => {
-                query.push(" AND EXISTS (SELECT 1 FROM folder_asset WHERE folder_asset.asset_id = asset.id AND ");
-                if include_subcategories {
-                    query.push("folder_id IN (WITH RECURSIVE descendants(id) AS (SELECT ")
-                        .push_bind(id.as_bytes().to_vec())
-                        .push(" UNION SELECT folder.id FROM folder JOIN descendants ON folder.parent_id = descendants.id) SELECT id FROM descendants))");
-                } else {
-                    query
-                        .push("folder_id = ")
-                        .push_bind(id.as_bytes().to_vec())
-                        .push(")");
-                }
-            }
-            AssetView::Tag(tag) => {
-                query.push(" AND EXISTS (SELECT 1 FROM asset_tag WHERE asset_tag.asset_id = asset.id AND tag = ")
-                    .push_bind(tag).push(")");
-            }
-            AssetView::All | AssetView::Random | AssetView::Trash => {}
-        }
-        if let Some(tag) = tag {
-            query.push(" AND EXISTS (SELECT 1 FROM asset_tag WHERE asset_tag.asset_id = asset.id AND tag = ")
-                .push_bind(tag).push(")");
-        }
-        if view == AssetView::Recent {
-            query.push(" ORDER BY imported_at_unix_ms DESC, display_name, path");
-        } else {
-            query.push(" ORDER BY display_name, path");
-        }
-        let rows = query.build().fetch_all(db).await?;
-        rows.iter()
-            .map(|row| {
-                Ok((
-                    read_asset(row, managed_root)?,
-                    AssetState {
-                        favorite: row.try_get("favorite")?,
-                        trashed: row.try_get("trashed")?,
-                    },
-                ))
-            })
-            .collect()
+        phase1::query_assets_with_rules(
+            db,
+            managed_root,
+            view,
+            needle,
+            tag,
+            include_subcategories,
+            None,
+        )
+        .await
     }
 
     pub async fn organization(&mut self) -> Result<Organization, Error> {
@@ -1305,15 +1282,17 @@ impl Catalog {
                 .counts
                 .insert(view, totals.try_get::<i64, _>(field)? as u64);
         }
-        let details = sqlx::query("SELECT asset_id AS id, rating, notes FROM asset_details")
-            .fetch_all(&mut *db)
-            .await?;
+        let details =
+            sqlx::query("SELECT asset_id AS id, rating, notes, source_url FROM asset_details")
+                .fetch_all(&mut *db)
+                .await?;
         for row in details {
             result.assets.insert(
                 read_id(&row)?,
                 AssetDetails {
                     rating: row.try_get("rating")?,
                     notes: row.try_get("notes")?,
+                    source_url: row.try_get("source_url")?,
                     ..AssetDetails::default()
                 },
             );
@@ -1403,8 +1382,8 @@ impl Catalog {
                 }
             }
         }
-        for id in assets {
-            let id = id.as_bytes().as_slice();
+        for id_uuid in assets {
+            let id = id_uuid.as_bytes().as_slice();
             match edit {
                 MetadataEdit::Tags { add, remove } => {
                     for tag in remove {
@@ -1449,6 +1428,16 @@ impl Catalog {
                     sqlx::query("INSERT INTO asset_details (asset_id, notes) VALUES (?, ?) ON CONFLICT(asset_id) DO UPDATE SET notes = excluded.notes")
                         .bind(id).bind(notes).execute(&mut *transaction).await?;
                 }
+                MetadataEdit::SourceUrl(url) => {
+                    sqlx::query("INSERT INTO asset_details (asset_id, source_url) VALUES (?, ?) ON CONFLICT(asset_id) DO UPDATE SET source_url = excluded.source_url")
+                        .bind(id).bind(url.trim()).execute(&mut *transaction).await?;
+                }
+            }
+            if matches!(
+                edit,
+                MetadataEdit::Tags { .. } | MetadataEdit::Notes(_) | MetadataEdit::SourceUrl(_)
+            ) {
+                phase1::sync_fts_asset(&mut transaction, *id_uuid).await?;
             }
         }
         transaction.commit().await?;
@@ -1573,7 +1562,12 @@ async fn apply_migrations(db: &mut SqliteConnection, from_version: u32) -> Resul
         (SHARED_PRIMARY_VERSION, SHARED_PRIMARY_SCHEMA, false),
         (LIBRARY_FORMAT_SCHEMA_VERSION, LIBRARY_FORMAT_SCHEMA, false),
         (CONTENT_LIBRARY_VERSION, CONTENT_LIBRARY_SCHEMA, false),
-        (SCHEMA_VERSION, PERFORMANCE_INDEXES_SCHEMA, false),
+        (
+            PERFORMANCE_INDEXES_VERSION,
+            PERFORMANCE_INDEXES_SCHEMA,
+            false,
+        ),
+        (SCHEMA_VERSION, PHASE1_INTELLIGENCE_SCHEMA, false),
     ];
     for &(target_version, sql, check_foreign_keys) in MIGRATIONS {
         if from_version < target_version {
@@ -1587,6 +1581,10 @@ async fn apply_migrations(db: &mut SqliteConnection, from_version: u32) -> Resul
                 return Err(Error::InvalidRecord("foreign keys"));
             }
         }
+    }
+    if from_version < SCHEMA_VERSION {
+        phase1::ensure_v20_columns(db).await?;
+        phase1::rebuild_fts_in_tx(db).await?;
     }
     Ok(())
 }

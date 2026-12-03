@@ -290,6 +290,11 @@ impl Operation {
                 let (outcomes, originals) = catalog
                     .add_to_category_tracking_originals(&import.paths, import.browse.category())
                     .await?;
+                for outcome in &outcomes {
+                    if let Added::Imported(asset) = outcome {
+                        let _ = catalog.index_asset(asset.id).await;
+                    }
+                }
                 let warnings = if trash_originals && catalog.library().kind == LibraryKind::Managed
                 {
                     originals

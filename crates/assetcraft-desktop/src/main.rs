@@ -3833,6 +3833,7 @@ impl Desktop {
                 .map(|category| category_path(&self.categories, category))
                 .unwrap_or_else(|| "Category".to_owned()),
             AssetView::Tag(tag) => tag.clone(),
+            AssetView::SmartFolder(_) => "Smart folder".to_owned(),
             view => NAVIGATION_ITEMS
                 .iter()
                 .find(|(candidate, _, _)| candidate.as_ref() == Some(view))
@@ -4324,6 +4325,7 @@ impl Desktop {
                 AssetView::Trash => "Trash is empty",
                 AssetView::Category(_) => "This category is empty",
                 AssetView::Tag(_) => "No files with this tag",
+                AssetView::SmartFolder(_) => "No files match this smart folder",
             }
         }
     }

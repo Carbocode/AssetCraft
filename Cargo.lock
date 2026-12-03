@@ -338,6 +338,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "skrifa 0.47.0",
  "sqlx",
  "tempfile",
  "uuid",
@@ -1202,6 +1203,7 @@ dependencies = [
  "craft-behavior",
  "craft-browse",
  "craft-color",
+ "craft-color-transform",
  "craft-color-ui",
  "craft-designcraft-format",
  "craft-dialogs",
@@ -1219,6 +1221,7 @@ dependencies = [
  "craft-materialx",
  "craft-media",
  "craft-mesh",
+ "craft-metadata",
  "craft-pages",
  "craft-palette",
  "craft-pcraft-format",
@@ -1379,6 +1382,16 @@ name = "craft-color"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs.git?rev=90e14375a4a461fb42eba802846250b2473366f7#90e14375a4a461fb42eba802846250b2473366f7"
 dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "craft-color-transform"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs.git?rev=90e14375a4a461fb42eba802846250b2473366f7#90e14375a4a461fb42eba802846250b2473366f7"
+dependencies = [
+ "craft-cms",
+ "craft-color",
  "serde",
 ]
 

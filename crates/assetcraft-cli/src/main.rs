@@ -12,6 +12,11 @@ use uuid::Uuid;
 const USAGE: &str = "assetcraft-cli create <catalog> <name>\n\
                      assetcraft-cli add <catalog> <file>...\n\
                      assetcraft-cli find <catalog> <query>\n\
+                     assetcraft-cli index <catalog> [limit]\n\
+                     assetcraft-cli colors <catalog> <asset-id>\n\
+                     assetcraft-cli duplicates <catalog> [max-hamming]\n\
+                     assetcraft-cli smart-folders <catalog>\n\
+                     assetcraft-cli rebuild-fts <catalog>\n\
                      assetcraft-cli compact-managed <catalog>\n\
                      assetcraft-cli comment-add <catalog> <asset-id> <relative-x> <relative-y> <text>\n\
                      assetcraft-cli comment-edit <catalog> <asset-id> <comment-id> <text>\n\
@@ -101,6 +106,81 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
                     asset.path
                 );
             }
+        }
+        [command, path] if command == "index" => {
+            let mut catalog = Catalog::open(Path::new(path)).await?;
+            let indexed = catalog.index_unindexed(usize::MAX).await;
+            let remaining = catalog.unindexed_count().await;
+            let closed = catalog.close().await;
+            let indexed = indexed?;
+            let remaining = remaining?;
+            closed?;
+            println!("indexed\t{indexed}\tremaining\t{remaining}");
+        }
+        [command, path, limit] if command == "index" => {
+            let limit: usize = text_arg(limit)?.parse()?;
+            let mut catalog = Catalog::open(Path::new(path)).await?;
+            let indexed = catalog.index_unindexed(limit).await;
+            let remaining = catalog.unindexed_count().await;
+            let closed = catalog.close().await;
+            let indexed = indexed?;
+            let remaining = remaining?;
+            closed?;
+            println!("indexed\t{indexed}\tremaining\t{remaining}");
+        }
+        [command, path, asset] if command == "colors" => {
+            let asset = Uuid::parse_str(text_arg(asset)?)?;
+            let mut catalog = Catalog::open(Path::new(path)).await?;
+            let colors = catalog.asset_colors(asset).await;
+            let closed = catalog.close().await;
+            let colors = colors?;
+            closed?;
+            for color in colors {
+                println!("{}\t{:.4}", color.hex, color.weight);
+            }
+        }
+        [command, path] | [command, path, _] if command == "duplicates" => {
+            let max_hamming: u32 = match args.get(2) {
+                Some(raw) => text_arg(raw)?.parse()?,
+                None => 6,
+            };
+            let mut catalog = Catalog::open(Path::new(path)).await?;
+            let groups = catalog.find_duplicates(max_hamming).await;
+            let closed = catalog.close().await;
+            let groups = groups?;
+            closed?;
+            for (idx, group) in groups.iter().enumerate() {
+                let kind = match group.kind {
+                    assetcraft::DuplicateKind::ExactSha256 => "exact".to_owned(),
+                    assetcraft::DuplicateKind::VisualPerceptual { max_distance } => {
+                        format!("visual:{max_distance}")
+                    }
+                };
+                for asset in &group.assets {
+                    println!(
+                        "group-{idx}\t{kind}\t{}\t{:?}",
+                        asset.id, asset.display_name
+                    );
+                }
+            }
+        }
+        [command, path] if command == "smart-folders" => {
+            let mut catalog = Catalog::open(Path::new(path)).await?;
+            let folders = catalog.smart_folders().await;
+            let closed = catalog.close().await;
+            let folders = folders?;
+            closed?;
+            for folder in folders {
+                println!("{}\t{:?}", folder.id, folder.name);
+            }
+        }
+        [command, path] if command == "rebuild-fts" => {
+            let mut catalog = Catalog::open(Path::new(path)).await?;
+            let rebuilt = catalog.rebuild_fts_index().await;
+            let closed = catalog.close().await;
+            rebuilt?;
+            closed?;
+            println!("rebuilt");
         }
         [command, path, asset, x, y, body] if command == "comment-add" => {
             let asset = Uuid::parse_str(text_arg(asset)?)?;

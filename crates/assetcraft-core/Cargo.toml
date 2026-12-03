@@ -12,7 +12,7 @@ name = "assetcraft"
 path = "src/lib.rs"
 
 [features]
-serde = ["dep:serde"]
+serde = []
 
 [dependencies]
 cap-primitives.workspace = true
@@ -20,9 +20,10 @@ chrono.workspace = true
 craft.workspace = true
 flate2.workspace = true
 futures-executor.workspace = true
-serde = { workspace = true, optional = true }
+serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+skrifa.workspace = true
 sqlx.workspace = true
 tempfile.workspace = true
 uuid.workspace = true
