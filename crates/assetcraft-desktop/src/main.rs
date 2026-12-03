@@ -1108,6 +1108,46 @@ struct AddTagsDraft {
 
 const NOTE_DELAY: Duration = Duration::from_millis(400);
 
+struct BackgroundIndexer {
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl BackgroundIndexer {
+    fn start(path: PathBuf) -> Self {
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let _ = std::thread::Builder::new()
+            .name("assetcraft-indexer".to_owned())
+            .spawn(move || {
+                block_on(async move {
+                    let Ok(mut catalog) = Catalog::open(&path).await else {
+                        return;
+                    };
+                    let initial = catalog.unindexed_count().await.unwrap_or(0);
+                    if initial > 0 {
+                        while !worker_cancel.load(Ordering::Relaxed) {
+                            match catalog.index_unindexed(8).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {
+                                    if catalog.unindexed_count().await.unwrap_or(0) == 0 {
+                                        break;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(20));
+                                }
+                            }
+                        }
+                    }
+                    let _ = catalog.close().await;
+                });
+            });
+        Self { cancel }
+    }
+
+    fn stop(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
 struct Desktop {
     host: Arc<Host>,
     environment: RootEnv,
@@ -1117,6 +1157,7 @@ struct Desktop {
     catalog_queue: JobQueue<(), Result<Update, Error>>,
     catalog_job: Option<CatalogJob>,
     queued_catalog_jobs: VecDeque<(CatalogJob, Operation)>,
+    background_indexer: Option<BackgroundIndexer>,
     job_reports: Vec<(String, Status)>,
     job_history_open: bool,
     managed_resources: Option<ManagedResources>,
@@ -1234,6 +1275,7 @@ impl Desktop {
             catalog_queue,
             catalog_job: None,
             queued_catalog_jobs: VecDeque::new(),
+            background_indexer: None,
             job_reports: Vec::new(),
             job_history_open: false,
             managed_resources: None,
@@ -1303,7 +1345,19 @@ impl Desktop {
         }
     }
 
+    fn stop_background_indexer(&mut self) {
+        if let Some(indexer) = self.background_indexer.take() {
+            indexer.stop();
+        }
+    }
+
+    fn start_background_indexer(&mut self, path: PathBuf) {
+        self.stop_background_indexer();
+        self.background_indexer = Some(BackgroundIndexer::start(path));
+    }
+
     fn reset_library_state(&mut self) {
+        self.stop_background_indexer();
         self.library_needs_reload = false;
         self.selection = Selection::default();
         self.library_draft = None;
@@ -1900,8 +1954,10 @@ impl Desktop {
                     self.library_list_open = false;
                 }
                 self.library_view_revision += 1;
+                let opened_path = library.path.clone();
                 self.library = Some(library);
                 self.reset_library_state();
+                self.start_background_indexer(opened_path);
                 self.library_needs_reload = needs_reload;
                 self.restore_grid_focus = false;
                 self.categories = categories;
@@ -5011,6 +5067,7 @@ impl ShellApp for Desktop {
     }
 
     fn close_requested(&mut self) -> CloseDecision {
+        self.stop_background_indexer();
         if self.viewer.saving_comment()
             || self.catalog_job.is_some()
             || self.work.is_some()
