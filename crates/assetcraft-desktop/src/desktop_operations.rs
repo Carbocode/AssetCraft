@@ -657,6 +657,10 @@ fn sync_tree(root: &std::path::Path) -> std::io::Result<()> {
                     let was_readonly = meta.permissions().readonly();
                     if was_readonly {
                         let mut perms = meta.permissions();
+                        #[expect(
+                            clippy::permissions_set_readonly_false,
+                            reason = "Windows-only: temporarily clears FILE_ATTRIBUTE_READONLY so FlushFileBuffers can run"
+                        )]
                         perms.set_readonly(false);
                         std::fs::set_permissions(&path, perms)?;
                     }
