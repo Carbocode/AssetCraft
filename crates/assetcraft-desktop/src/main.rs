@@ -3881,6 +3881,7 @@ impl Desktop {
         let mut delete = None;
         let mut convert = None;
         let mut reveal = None;
+        let mut reindex: Option<(PathBuf, String)> = None;
         if let Some(request) = menu {
             self.library_menu_target = Some(request.key);
         }
@@ -3901,6 +3902,19 @@ impl Desktop {
                         .ran
                 {
                     reveal = Some(folder.to_path_buf());
+                }
+                if MenuItem::new(Word::plain("Re-index library"))
+                    .icon(IconSpec::svg(IconId::new("refresh")))
+                    .enabled(!self.background_indexer_active())
+                    .show(ui)
+                    .ran
+                {
+                    let name = self
+                        .recents
+                        .iter()
+                        .find(|entry| entry.path() == path)
+                        .map_or_else(|| "Library".to_owned(), |entry| entry.name.clone());
+                    reindex = Some((path.clone(), name));
                 }
                 if self
                     .recents
@@ -3940,6 +3954,7 @@ impl Desktop {
             if shown.output.closed.is_some()
                 || reveal.is_some()
                 || open.is_some()
+                || reindex.is_some()
                 || convert.is_some()
                 || remove.is_some()
                 || delete.is_some()
@@ -3970,6 +3985,8 @@ impl Desktop {
         }
         if let Some(folder) = reveal {
             self.browse_directory(folder);
+        } else if let Some((path, name)) = reindex {
+            self.start_background_indexer(path, name, true);
         } else if let Some(path) = convert {
             self.trash_conversion_originals = false;
             self.convert_library = Some(path);

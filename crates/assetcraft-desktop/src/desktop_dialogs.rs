@@ -692,8 +692,16 @@ impl Desktop {
             .iter()
             .map(|(_, status)| status.details.len())
             .sum();
-        let has_index_action = self.background_indexer_active() || self.library.is_some();
-        let extra_action_height = if has_index_action { 36.0 } else { 0.0 };
+        let paused_index = self.library.is_some()
+            && !self.background_indexer_active()
+            && self.job_reports.first().is_some_and(|(title, status)| {
+                title.starts_with("Index ") && status.tone == Tone::Warn
+            });
+        let extra_action_height = if self.background_indexer_active() || paused_index {
+            36.0
+        } else {
+            0.0
+        };
         let height = (48.0 * rows.max(1) as f32 + 20.0 * detail_lines as f32 + extra_action_height)
             .min(max_height);
         let mut open = true;
@@ -751,20 +759,15 @@ impl Desktop {
                                 indexer.stop();
                             }
                             ui.ctx().request_repaint_after(Duration::from_millis(200));
-                        } else if let Some(library) = &self.library {
-                            let paused = self.job_reports.first().is_some_and(|(title, status)| {
-                                title.starts_with("Index ") && status.tone == Tone::Warn
-                            });
-                            let label = if paused {
-                                "Resume indexing"
-                            } else {
-                                "Re-index library"
-                            };
-                            if Button::new(Word::plain(label)).show(ui).clicked() {
-                                let path = library.path.clone();
-                                let name = library.library.name.clone();
-                                self.start_background_indexer(path, name, !paused);
-                            }
+                        } else if paused_index
+                            && let Some(library) = &self.library
+                            && Button::new(Word::plain("Resume indexing"))
+                                .show(ui)
+                                .clicked()
+                        {
+                            let path = library.path.clone();
+                            let name = library.library.name.clone();
+                            self.start_background_indexer(path, name, false);
                         }
                         if let Some(work) = self.work {
                             let progress = self.file_transfer.as_ref().map_or_else(
