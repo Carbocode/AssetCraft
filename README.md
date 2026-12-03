@@ -70,6 +70,12 @@ Release archives are available for Linux x64, macOS Apple Silicon and Windows x6
 
 For testing, download the `assetcraft-test-installers-*` artifact from a maintainer-run [Release workflow on main](https://github.com/Carbocode/AssetCraft/actions/workflows/release-preview.yml?query=branch%3Amain+event%3Aworkflow_dispatch). The workflow builds Windows MSI, macOS DMG, and Linux DEB, RPM, and Arch `.pkg.tar.zst` packages. The `assetcraft-ci-installers-*` artifacts are for CI validation. Windows test installers are unsigned and the macOS disk image is not notarized.
 
+Linux test builds can share the same package version. To replace a same-version build, run the command for your package from the download directory:
+
+- DEB: `sudo apt install --reinstall ./assetcraft-linux-x86_64.deb`
+- RPM: `sudo dnf reinstall ./assetcraft-linux-x86_64.rpm`
+- Arch: `sudo pacman -U ./assetcraft-<version>-1-x86_64.pkg.tar.zst` (use the downloaded filename and confirm reinstallation).
+
 To build from source, install Rust 1.95 or newer and the platform C toolchain. On Linux, also install the native windowing, ALSA and PipeWire build dependencies listed in the [Linux CI workflow](.github/workflows/ci.yml).
 
 ```sh
