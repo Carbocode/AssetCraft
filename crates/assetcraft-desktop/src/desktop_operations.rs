@@ -376,12 +376,38 @@ impl Operation {
                 let recents = desktop_recents::forget(&path);
                 Ok(Update::LibraryForgotten(path, true, recents))
             }
-            Self::CreateTag(path, name) => {
+            Self::CreateTag(path, name, color, parent, aliases) => {
                 let mut catalog = Catalog::open(&path).await?;
                 catalog.create_tag(&name).await?;
+                if color.is_some() || parent.is_some() {
+                    catalog
+                        .set_tag_metadata(&name, color.as_deref(), parent.as_deref())
+                        .await?;
+                }
+                for alias in &aliases {
+                    let trimmed = alias.trim();
+                    if !trimmed.is_empty() {
+                        let _ = catalog.add_tag_alias(&name, trimmed).await;
+                    }
+                }
                 let organization = catalog.organization().await?;
                 catalog.close().await?;
-                Ok(Update::TagCreated(organization))
+                Ok(Update::TagCreated(name, organization))
+            }
+            Self::UpdateTag(path, old_name, new_name, color, parent, aliases) => {
+                let mut catalog = Catalog::open(&path).await?;
+                catalog
+                    .update_tag(
+                        &old_name,
+                        &new_name,
+                        color.as_deref(),
+                        parent.as_deref(),
+                        &aliases,
+                    )
+                    .await?;
+                let organization = catalog.organization().await?;
+                catalog.close().await?;
+                Ok(Update::TagsUpdated(organization, "Tag saved"))
             }
             Self::SaveNote(path, id, text) => {
                 let result = async {
@@ -447,6 +473,87 @@ impl Operation {
                     rows,
                     organization,
                 ))
+            }
+            Self::CreateSmartFolder(path, name, appearance, rules) => {
+                let mut catalog = Catalog::open(&path).await?;
+                let folder = catalog
+                    .create_smart_folder(&name, appearance, &rules)
+                    .await?;
+                let organization = catalog.organization().await?;
+                catalog.close().await?;
+                Ok(Update::SmartFolderSaved(folder, organization, None))
+            }
+            Self::UpdateSmartFolder(path, id, name, appearance, rules, browse) => {
+                let mut catalog = Catalog::open(&path).await?;
+                catalog
+                    .update_smart_folder(id, &name, appearance.clone(), &rules)
+                    .await?;
+                let refreshed = if browse.view == AssetView::SmartFolder(id) {
+                    let (rows, organization) = refresh(&mut catalog, &browse).await?;
+                    Some((browse, rows, organization))
+                } else {
+                    None
+                };
+                let (organization, view_update) = match refreshed {
+                    Some((browse, rows, org)) => (org, Some((browse, rows))),
+                    None => (catalog.organization().await?, None),
+                };
+                catalog.close().await?;
+                Ok(Update::SmartFolderSaved(
+                    assetcraft::SmartFolder {
+                        id,
+                        name,
+                        appearance,
+                        rules,
+                    },
+                    organization,
+                    view_update,
+                ))
+            }
+            Self::DeleteSmartFolder(path, id, mut browse) => {
+                let mut catalog = Catalog::open(&path).await?;
+                catalog.delete_smart_folder(id).await?;
+                if browse.view == AssetView::SmartFolder(id) {
+                    browse.view = AssetView::All;
+                    browse.query.clear();
+                }
+                let (rows, organization) = refresh(&mut catalog, &browse).await?;
+                catalog.close().await?;
+                Ok(Update::SmartFolderDeleted(browse, rows, organization))
+            }
+            Self::FindDuplicates(path, kind) => {
+                let mut catalog = Catalog::open(&path).await?;
+                let max_hamming = match kind {
+                    assetcraft::DuplicateKind::ExactSha256 => 0,
+                    assetcraft::DuplicateKind::VisualPerceptual { max_distance } => max_distance,
+                };
+                let groups = catalog
+                    .find_duplicates(max_hamming)
+                    .await?
+                    .into_iter()
+                    .filter(|group| match kind {
+                        assetcraft::DuplicateKind::ExactSha256 => {
+                            matches!(group.kind, assetcraft::DuplicateKind::ExactSha256)
+                        }
+                        assetcraft::DuplicateKind::VisualPerceptual { .. } => {
+                            matches!(
+                                group.kind,
+                                assetcraft::DuplicateKind::VisualPerceptual { .. }
+                            )
+                        }
+                    })
+                    .collect();
+                catalog.close().await?;
+                Ok(Update::DuplicatesFound(path, kind, groups))
+            }
+            Self::MergeDuplicates(path, keep, others, trash_others, browse) => {
+                let mut catalog = Catalog::open(&path).await?;
+                catalog
+                    .merge_duplicates(keep, &others, trash_others)
+                    .await?;
+                let result = refresh(&mut catalog, &browse).await;
+                catalog.close().await?;
+                Ok(Update::DuplicatesMerged(others.len(), trash_others, result))
             }
             Self::Edit(path, id, edit, browse) => {
                 let mut catalog = Catalog::open(&path).await?;

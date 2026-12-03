@@ -74,6 +74,648 @@ impl Desktop {
         }
     }
 
+    pub(super) fn smart_folder_dialog(&mut self, ui: &mut Ui) {
+        let idle = self.idle();
+        let Some(mut draft) = self.smart_folder_draft.take() else {
+            return;
+        };
+        let mut open = true;
+        let title = if draft.editing.is_some() {
+            Word::plain("Edit Smart Folder")
+        } else {
+            Word::plain("New Smart Folder")
+        };
+        let accept_label = if draft.editing.is_some() {
+            Word::plain("Save")
+        } else {
+            Word::plain("Create")
+        };
+        let buttons = [
+            FooterButton::new(accept_label, DialogRole::Accept)
+                .enabled(idle && !draft.name.trim().is_empty()),
+            FooterButton::new(Word::plain("Cancel"), DialogRole::Cancel),
+        ];
+        let shown = Dialog::prompt(title)
+            .opened(Bind::bound(&mut open))
+            .buttons(buttons)
+            .show(ui, |ui, _| {
+                ui.set_min_width(460.0);
+                ui.set_max_width(500.0);
+
+                Text::new(Word::plain("Name"))
+                    .role(TypeRole::Caption)
+                    .shade(Shade::Muted)
+                    .show(ui);
+                TextField::new(Word::plain("Name"), Bind::bound(&mut draft.name))
+                    .placeholder(Word::plain("e.g. Transparent PNGs"))
+                    .sizing(Sizing::FillWidth)
+                    .enabled(idle)
+                    .show(ui);
+
+                ui.add_space(6.0);
+                Text::new(Word::plain("Search text (optional)"))
+                    .role(TypeRole::Caption)
+                    .shade(Shade::Muted)
+                    .show(ui);
+                TextField::new(Word::plain("Search text"), Bind::bound(&mut draft.query))
+                    .placeholder(Word::plain("Keywords, filename, notes, or text"))
+                    .sizing(Sizing::FillWidth)
+                    .enabled(idle)
+                    .show(ui);
+
+                ui.add_space(6.0);
+                Text::new(Word::plain("Source URL contains (optional)"))
+                    .role(TypeRole::Caption)
+                    .shade(Shade::Muted)
+                    .show(ui);
+                TextField::new(
+                    Word::plain("Source URL contains"),
+                    Bind::bound(&mut draft.source_url_contains),
+                )
+                .placeholder(Word::plain("e.g. unsplash.com"))
+                .sizing(Sizing::FillWidth)
+                .enabled(idle)
+                .show(ui);
+
+                ui.add_space(8.0);
+                Text::new(Word::plain("Filters"))
+                    .role(TypeRole::SectionCaption)
+                    .shade(Shade::Muted)
+                    .show(ui);
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    let include_label = if draft.include_tags.is_empty() {
+                        "Include tags: Any".to_owned()
+                    } else {
+                        format!("Include tags ({})", draft.include_tags.len())
+                    };
+                    let include_btn = Button::new(include_label)
+                        .size(ControlSize::Sm)
+                        .enabled(idle && !self.organization.tags.is_empty())
+                        .show(ui);
+                    let _ = Menu::new(Word::plain("Include tags"))
+                        .opened_by(&include_btn, Trigger::Click)
+                        .show(ui, |ui, _| {
+                            if !draft.include_tags.is_empty()
+                                && MenuItem::new(Word::plain("Clear included tags"))
+                                    .show(ui)
+                                    .ran
+                            {
+                                draft.include_tags.clear();
+                            }
+                            for tag in self.organization.tags.keys() {
+                                let selected = draft.include_tags.contains(tag);
+                                if MenuItem::new(tag.clone())
+                                    .icon(tag_icon(&self.organization.tag_infos, tag))
+                                    .check(selected)
+                                    .show(ui)
+                                    .ran
+                                {
+                                    if selected {
+                                        draft.include_tags.remove(tag);
+                                    } else {
+                                        draft.exclude_tags.remove(tag);
+                                        draft.include_tags.insert(tag.clone());
+                                    }
+                                }
+                            }
+                        });
+
+                    let exclude_label = if draft.exclude_tags.is_empty() {
+                        "Exclude tags: None".to_owned()
+                    } else {
+                        format!("Exclude tags ({})", draft.exclude_tags.len())
+                    };
+                    let exclude_btn = Button::new(exclude_label)
+                        .size(ControlSize::Sm)
+                        .enabled(idle && !self.organization.tags.is_empty())
+                        .show(ui);
+                    let _ = Menu::new(Word::plain("Exclude tags"))
+                        .opened_by(&exclude_btn, Trigger::Click)
+                        .show(ui, |ui, _| {
+                            if !draft.exclude_tags.is_empty()
+                                && MenuItem::new(Word::plain("Clear excluded tags"))
+                                    .show(ui)
+                                    .ran
+                            {
+                                draft.exclude_tags.clear();
+                            }
+                            for tag in self.organization.tags.keys() {
+                                let selected = draft.exclude_tags.contains(tag);
+                                if MenuItem::new(tag.clone())
+                                    .icon(tag_icon(&self.organization.tag_infos, tag))
+                                    .check(selected)
+                                    .show(ui)
+                                    .ran
+                                {
+                                    if selected {
+                                        draft.exclude_tags.remove(tag);
+                                    } else {
+                                        draft.include_tags.remove(tag);
+                                        draft.exclude_tags.insert(tag.clone());
+                                    }
+                                }
+                            }
+                        });
+
+                    let formats_label = if draft.formats.is_empty() {
+                        "Formats: Any".to_owned()
+                    } else {
+                        format!("Formats ({})", draft.formats.len())
+                    };
+                    let formats_btn = Button::new(formats_label)
+                        .size(ControlSize::Sm)
+                        .enabled(idle)
+                        .show(ui);
+                    let _ = Menu::new(Word::plain("Formats"))
+                        .opened_by(&formats_btn, Trigger::Click)
+                        .show(ui, |ui, _| {
+                            if !draft.formats.is_empty()
+                                && MenuItem::new(Word::plain("Any format")).show(ui).ran
+                            {
+                                draft.formats.clear();
+                            }
+                            for &fmt in Format::ALL {
+                                let key = fmt.as_str();
+                                let selected = draft.formats.contains(key);
+                                if MenuItem::new(Word::plain(fmt.name()))
+                                    .check(selected)
+                                    .show(ui)
+                                    .ran
+                                {
+                                    if selected {
+                                        draft.formats.remove(key);
+                                    } else {
+                                        draft.formats.insert(key.to_owned());
+                                    }
+                                }
+                            }
+                        });
+
+                    let color_label = match draft.color {
+                        Some([r, g, b]) => format!("Color: #{r:02x}{g:02x}{b:02x}"),
+                        None => "Color: Any".to_owned(),
+                    };
+                    let mut color_btn =
+                        Button::new(color_label).size(ControlSize::Sm).enabled(idle);
+                    if let Some([r, g, b]) = draft.color {
+                        color_btn = color_btn.icon(IconSpec::swatch(craft::theme::Srgba::rgb(
+                            f32::from(r) / 255.0,
+                            f32::from(g) / 255.0,
+                            f32::from(b) / 255.0,
+                        )));
+                    }
+                    let color_btn = color_btn.show(ui);
+                    if color_btn.clicked() {
+                        draft.color_picker_open = !draft.color_picker_open;
+                    }
+                    let mut close_picker = false;
+                    let _ = Popover::new(
+                        Word::plain("Smart folder color"),
+                        Bind::bound(&mut draft.color_picker_open),
+                    )
+                    .opened_by(&color_btn)
+                    .show(ui, |ui, _| {
+                        let _ = ColorPicker::new(
+                            Word::plain("Filter color"),
+                            Bind::bound(&mut draft.color_picked).policy(EditPolicy::WriteThrough),
+                        )
+                        .show(ui);
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if Button::new(Word::plain("Apply"))
+                                .size(ControlSize::Sm)
+                                .show(ui)
+                                .clicked()
+                            {
+                                let s = draft.color_picked.color;
+                                draft.color = Some([
+                                    (s.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+                                    (s.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+                                    (s.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+                                ]);
+                                close_picker = true;
+                            }
+                            if draft.color.is_some()
+                                && Button::new(Word::plain("Clear"))
+                                    .size(ControlSize::Sm)
+                                    .show(ui)
+                                    .clicked()
+                            {
+                                draft.color = None;
+                                close_picker = true;
+                            }
+                        });
+                    });
+                    if close_picker {
+                        draft.color_picker_open = false;
+                    }
+
+                    let orient_label = match draft.orientation {
+                        None => "Orientation: Any",
+                        Some(assetcraft::OrientationFilter::Landscape) => "Orientation: Landscape",
+                        Some(assetcraft::OrientationFilter::Portrait) => "Orientation: Portrait",
+                        Some(assetcraft::OrientationFilter::Square) => "Orientation: Square",
+                    };
+                    let orient_btn = Button::new(Word::plain(orient_label))
+                        .size(ControlSize::Sm)
+                        .enabled(idle)
+                        .show(ui);
+                    let _ = Menu::new(Word::plain("Orientation"))
+                        .opened_by(&orient_btn, Trigger::Click)
+                        .show(ui, |ui, _| {
+                            for (opt, lbl) in [
+                                (None, "Any orientation"),
+                                (Some(assetcraft::OrientationFilter::Landscape), "Landscape"),
+                                (Some(assetcraft::OrientationFilter::Portrait), "Portrait"),
+                                (Some(assetcraft::OrientationFilter::Square), "Square"),
+                            ] {
+                                if MenuItem::new(Word::plain(lbl))
+                                    .check(draft.orientation == opt)
+                                    .show(ui)
+                                    .ran
+                                {
+                                    draft.orientation = opt;
+                                }
+                            }
+                        });
+
+                    let rating_label = match draft.min_rating {
+                        None => "Rating: Any".to_owned(),
+                        Some(5) => "Rating: 5★".to_owned(),
+                        Some(r) => format!("Rating: {r}+★"),
+                    };
+                    let rating_btn = Button::new(rating_label)
+                        .size(ControlSize::Sm)
+                        .enabled(idle)
+                        .show(ui);
+                    let _ = Menu::new(Word::plain("Minimum rating"))
+                        .opened_by(&rating_btn, Trigger::Click)
+                        .show(ui, |ui, _| {
+                            for (opt, lbl) in [
+                                (None, "Any rating"),
+                                (Some(1), "1+ stars"),
+                                (Some(2), "2+ stars"),
+                                (Some(3), "3+ stars"),
+                                (Some(4), "4+ stars"),
+                                (Some(5), "5 stars"),
+                            ] {
+                                if MenuItem::new(Word::plain(lbl))
+                                    .check(draft.min_rating == opt)
+                                    .show(ui)
+                                    .ran
+                                {
+                                    draft.min_rating = opt;
+                                }
+                            }
+                        });
+                });
+
+                if !draft.include_tags.is_empty()
+                    || !draft.exclude_tags.is_empty()
+                    || !draft.formats.is_empty()
+                {
+                    let max_width = ui.available_width();
+                    let mut remove_inc = None;
+                    let mut remove_exc = None;
+                    let mut remove_fmt = None;
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for tag in &draft.include_tags {
+                            if membership_chip(
+                                ui,
+                                ("sf-inc-tag", tag),
+                                tag_icon(&self.organization.tag_infos, tag),
+                                format!("+{tag}"),
+                                format!("Remove included tag: {tag}"),
+                                max_width,
+                                idle,
+                            ) {
+                                remove_inc = Some(tag.clone());
+                            }
+                        }
+                        for tag in &draft.exclude_tags {
+                            if membership_chip(
+                                ui,
+                                ("sf-exc-tag", tag),
+                                tag_icon(&self.organization.tag_infos, tag),
+                                format!("-{tag}"),
+                                format!("Remove excluded tag: {tag}"),
+                                max_width,
+                                idle,
+                            ) {
+                                remove_exc = Some(tag.clone());
+                            }
+                        }
+                        for fmt in &draft.formats {
+                            if membership_chip(
+                                ui,
+                                ("sf-fmt", fmt),
+                                IconSpec::svg(IconId::new("file")),
+                                fmt.to_uppercase(),
+                                format!("Remove format: {fmt}"),
+                                max_width,
+                                idle,
+                            ) {
+                                remove_fmt = Some(fmt.clone());
+                            }
+                        }
+                    });
+                    if let Some(tag) = remove_inc {
+                        draft.include_tags.remove(&tag);
+                    }
+                    if let Some(tag) = remove_exc {
+                        draft.exclude_tags.remove(&tag);
+                    }
+                    if let Some(fmt) = remove_fmt {
+                        draft.formats.remove(&fmt);
+                    }
+                }
+
+                ui.add_space(6.0);
+                Text::new(Word::plain("Properties"))
+                    .role(TypeRole::SectionCaption)
+                    .shade(Shade::Muted)
+                    .show(ui);
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    Checkbox::new(Bind::bound(&mut draft.favorite_only))
+                        .label(Word::plain("Favorites only"))
+                        .enabled(idle)
+                        .show(ui);
+                    Checkbox::new(Bind::bound(&mut draft.untagged_only))
+                        .label(Word::plain("Untagged only"))
+                        .enabled(idle)
+                        .show(ui);
+                    Checkbox::new(Bind::bound(&mut draft.has_alpha))
+                        .label(Word::plain("Transparent"))
+                        .enabled(idle)
+                        .show(ui);
+                    Checkbox::new(Bind::bound(&mut draft.is_animated))
+                        .label(Word::plain("Animated"))
+                        .enabled(idle)
+                        .show(ui);
+                    Checkbox::new(Bind::bound(&mut draft.is_hdr))
+                        .label(Word::plain("HDR"))
+                        .enabled(idle)
+                        .show(ui);
+                });
+            });
+        if shown.output.closed.is_some() {
+            if shown.output.picked == Some(0)
+                && idle
+                && !draft.name.trim().is_empty()
+                && let Some(library) = &self.library
+            {
+                let name = draft.name.trim().to_owned();
+                let rules = draft.to_rules();
+                if let Some(id) = draft.editing {
+                    self.submit(
+                        Operation::UpdateSmartFolder(
+                            library.path.clone(),
+                            id,
+                            name,
+                            draft.appearance,
+                            rules,
+                            self.browse.clone(),
+                        ),
+                        Word::plain("Updating smart folder…"),
+                    );
+                } else {
+                    self.submit(
+                        Operation::CreateSmartFolder(
+                            library.path.clone(),
+                            name,
+                            draft.appearance,
+                            rules,
+                        ),
+                        Word::plain("Creating smart folder…"),
+                    );
+                }
+            }
+        } else {
+            self.smart_folder_draft = Some(draft);
+        }
+    }
+
+    pub(super) fn smart_folder_delete_dialog(&mut self, ui: &mut Ui) {
+        let visible = self.delete_smart_folder.is_some();
+        let mut open = visible;
+        let folder = self.delete_smart_folder.and_then(|id| {
+            self.organization
+                .smart_folders
+                .iter()
+                .find(|sf| sf.id == id)
+        });
+        let buttons = [
+            FooterButton::new(Word::plain("Delete smart folder"), DialogRole::Destructive)
+                .enabled(self.idle()),
+            FooterButton::new(Word::plain("Cancel"), DialogRole::Cancel),
+        ];
+        let shown = Dialog::prompt(Word::plain("Delete smart folder"))
+            .opened(Bind::bound(&mut open))
+            .buttons(buttons)
+            .show(ui, |ui, _| {
+                if let Some(folder) = folder {
+                    Text::new(format!("Delete smart folder \"{}\"?", folder.name)).show(ui);
+                    Text::new(Word::plain("The assets will stay in the library.")).show(ui);
+                }
+            });
+        if shown.output.closed.is_some() {
+            if shown.output.picked == Some(0)
+                && self.idle()
+                && let (Some(id), Some(library)) = (self.delete_smart_folder, &self.library)
+            {
+                self.submit(
+                    Operation::DeleteSmartFolder(library.path.clone(), id, self.browse.clone()),
+                    Word::plain("Deleting smart folder…"),
+                );
+            }
+            self.delete_smart_folder = None;
+        }
+    }
+
+    pub(super) fn duplicates_dialog(&mut self, ui: &mut Ui) {
+        let idle = self.idle();
+        let Some(mut state) = self.duplicates.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut rescan_kind: Option<assetcraft::DuplicateKind> = None;
+        let mut merge_request: Option<(Uuid, Vec<Uuid>, bool)> = None;
+        let title = format!("Duplicates · {}", state.library_name);
+        let buttons = [FooterButton::new(Word::plain("Close"), DialogRole::Cancel)];
+        let shown = Dialog::prompt(title)
+            .opened(Bind::bound(&mut open))
+            .buttons(buttons)
+            .show(ui, |ui, _| {
+                ui.set_min_width(520.0);
+                ui.set_max_width(560.0);
+                if let Some(status) = &self.status {
+                    Notice::new(status.tone, status.summary.clone()).show(ui);
+                }
+                ui.horizontal_wrapped(|ui| {
+                    for (kind, label) in [
+                        (assetcraft::DuplicateKind::ExactSha256, "Exact (SHA-256)"),
+                        (
+                            assetcraft::DuplicateKind::VisualPerceptual { max_distance: 6 },
+                            "Visual (Strict)",
+                        ),
+                        (
+                            assetcraft::DuplicateKind::VisualPerceptual { max_distance: 10 },
+                            "Visual (Balanced)",
+                        ),
+                        (
+                            assetcraft::DuplicateKind::VisualPerceptual { max_distance: 14 },
+                            "Visual (Loose)",
+                        ),
+                    ] {
+                        let active = state.kind == kind;
+                        let mut btn = Button::new(Word::plain(label))
+                            .size(ControlSize::Sm)
+                            .enabled(idle && !state.loading);
+                        if active {
+                            btn = btn.variant(Variant::PRIMARY);
+                        }
+                        if btn.show(ui).clicked() && !active {
+                            rescan_kind = Some(kind);
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                if state.loading {
+                    Text::new(Word::plain("Scanning for duplicates…"))
+                        .shade(Shade::Muted)
+                        .show(ui);
+                } else if state.groups.is_empty() {
+                    Text::new(Word::plain("No duplicates found for this mode."))
+                        .shade(Shade::Muted)
+                        .show(ui);
+                } else {
+                    Text::new(format!(
+                        "{} duplicate group(s) found. Select which asset to keep, then merge metadata.",
+                        state.groups.len()
+                    ))
+                    .role(TypeRole::Caption)
+                    .shade(Shade::Muted)
+                    .show(ui);
+                    ui.add_space(4.0);
+                    craft::egui::ScrollArea::vertical()
+                        .id_salt("duplicates-scroll")
+                        .max_height(360.0)
+                        .show(ui, |ui| {
+                            for (g_idx, group) in state.groups.iter().enumerate() {
+                                let kept_id = state
+                                    .kept
+                                    .get(&g_idx)
+                                    .copied()
+                                    .or_else(|| group.assets.first().map(|a| a.id));
+                                let kind_label = match group.kind {
+                                    assetcraft::DuplicateKind::ExactSha256 => "Exact match",
+                                    assetcraft::DuplicateKind::VisualPerceptual { .. } => {
+                                        "Visual match"
+                                    }
+                                };
+                                ui.push_id(("dup-group", g_idx), |ui| {
+                                    ui.add_space(4.0);
+                                    Text::new(format!(
+                                        "Group {} · {} ({} files)",
+                                        g_idx + 1,
+                                        kind_label,
+                                        group.assets.len()
+                                    ))
+                                    .role(TypeRole::SectionCaption)
+                                    .shade(Shade::Muted)
+                                    .show(ui);
+                                    for asset in &group.assets {
+                                        let is_kept = kept_id == Some(asset.id);
+                                        ui.horizontal(|ui| {
+                                            let mut keep_btn = Button::new(Word::plain(
+                                                if is_kept { "Kept" } else { "Keep" },
+                                            ))
+                                            .size(ControlSize::Sm)
+                                            .enabled(idle);
+                                            if is_kept {
+                                                keep_btn = keep_btn.variant(Variant::PRIMARY);
+                                            }
+                                            if keep_btn.show(ui).clicked() {
+                                                state.kept.insert(g_idx, asset.id);
+                                            }
+                                            Text::new(format!(
+                                                "{} ({})",
+                                                asset.display_name,
+                                                asset.format.name()
+                                            ))
+                                            .elide(Elide::Middle)
+                                            .show(ui)
+                                            .on_hover_text(asset.path.display().to_string());
+                                        });
+                                    }
+                                    if let Some(keep) = kept_id {
+                                        let others: Vec<Uuid> = group
+                                            .assets
+                                            .iter()
+                                            .map(|a| a.id)
+                                            .filter(|&id| id != keep)
+                                            .collect();
+                                        if !others.is_empty() {
+                                            ui.horizontal(|ui| {
+                                                if Button::new(Word::plain(
+                                                    "Merge metadata into kept",
+                                                ))
+                                                .size(ControlSize::Sm)
+                                                .enabled(idle)
+                                                .show(ui)
+                                                .clicked()
+                                                {
+                                                    merge_request =
+                                                        Some((keep, others.clone(), false));
+                                                }
+                                                if Button::new(Word::plain(
+                                                    "Merge & trash others",
+                                                ))
+                                                .size(ControlSize::Sm)
+                                                .enabled(idle)
+                                                .show(ui)
+                                                .clicked()
+                                                {
+                                                    merge_request = Some((keep, others, true));
+                                                }
+                                            });
+                                        }
+                                    }
+                                    Divider::horizontal().show(ui);
+                                });
+                            }
+                        });
+                }
+            });
+        if shown.output.closed.is_none() {
+            if let Some(kind) = rescan_kind {
+                state.kind = kind;
+                state.loading = true;
+                let catalog = state.catalog.clone();
+                self.submit(
+                    Operation::FindDuplicates(catalog, kind),
+                    Word::plain("Scanning duplicates…"),
+                );
+            } else if let Some((keep, others, trash_others)) = merge_request {
+                let catalog = state.catalog.clone();
+                self.submit(
+                    Operation::MergeDuplicates(
+                        catalog,
+                        keep,
+                        others,
+                        trash_others,
+                        self.browse.clone(),
+                    ),
+                    Word::plain("Merging duplicates…"),
+                );
+            }
+            self.duplicates = Some(state);
+        }
+    }
+
     pub(super) fn add_tags_dialog(&mut self, ui: &mut Ui) {
         let idle = self.idle();
         let Some(draft) = &mut self.add_tags_draft else {
@@ -149,71 +791,245 @@ impl Desktop {
         }
     }
 
-    pub(super) fn manage_tags_dialog(&mut self, ui: &mut Ui) {
-        const TAG_NAME: ColumnKey = ColumnKey::new("tag-name");
-        const TAG_USES: ColumnKey = ColumnKey::new("tag-uses");
-        let visible = self.tag_draft.is_some() && self.library.is_some();
-        let mut open = visible;
+    pub(super) fn tag_editor_dialog(&mut self, ui: &mut Ui) {
         let idle = self.idle();
-        let mut empty = String::new();
-        let draft = self.tag_draft.as_mut().unwrap_or(&mut empty);
+        let Some(mut draft) = self.tag_editor_draft.take() else {
+            return;
+        };
+        if self.library.is_none() {
+            return;
+        }
+        let is_editing = draft.editing.is_some();
+        let title = if is_editing {
+            Word::plain("Edit tag")
+        } else {
+            Word::plain("New tag")
+        };
+        let accept_label = if is_editing {
+            Word::plain("Save")
+        } else {
+            Word::plain("Create tag")
+        };
+        let mut open = true;
         let buttons = [
-            FooterButton::new(Word::plain("Create tag"), DialogRole::Accept)
-                .enabled(idle && !draft.trim().is_empty())
-                .stays_open(true),
-            FooterButton::new(Word::plain("Close"), DialogRole::Cancel),
+            FooterButton::new(accept_label, DialogRole::Accept)
+                .enabled(idle && !draft.name.trim().is_empty()),
+            FooterButton::new(Word::plain("Cancel"), DialogRole::Cancel),
         ];
-        let shown = Dialog::prompt(Word::plain("Manage tags"))
+        let shown = Dialog::prompt(title)
             .opened(Bind::bound(&mut open))
             .buttons(buttons)
             .show(ui, |ui, _| {
-                set_tag_dialog_width(ui);
-                if let Some(status) = &self.status {
-                    Notice::new(status.tone, status.summary.clone()).show(ui);
+                ui.set_min_width(420.0);
+                ui.set_max_width(460.0);
+                Text::new(Word::plain("Name"))
+                    .role(TypeRole::Caption)
+                    .shade(Shade::Muted)
+                    .show(ui);
+                TextField::new(Word::plain("Tag name"), Bind::bound(&mut draft.name))
+                    .placeholder(Word::plain("e.g. icons"))
+                    .enabled(idle)
+                    .sizing(Sizing::FillWidth)
+                    .show(ui);
+
+                ui.add_space(8.0);
+                Text::new(Word::plain("Appearance & hierarchy"))
+                    .role(TypeRole::Caption)
+                    .shade(Shade::Muted)
+                    .show(ui);
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    let color_label = draft
+                        .color
+                        .as_deref()
+                        .map(|hex| format!("Color: {hex}"))
+                        .unwrap_or_else(|| "Color: None".to_owned());
+                    let mut color_btn =
+                        Button::new(color_label).size(ControlSize::Sm).enabled(idle);
+                    if let Some(hex) = draft.color.as_deref()
+                        && let Some([r, g, b]) = assetcraft::palette::parse_hex_color(hex)
+                    {
+                        color_btn = color_btn.icon(IconSpec::swatch(craft::theme::Srgba::rgb(
+                            f32::from(r) / 255.0,
+                            f32::from(g) / 255.0,
+                            f32::from(b) / 255.0,
+                        )));
+                    }
+                    let color_btn = color_btn.show(ui);
+                    let _ = Menu::new(Word::plain("Tag color"))
+                        .opened_by(&color_btn, Trigger::Click)
+                        .show(ui, |ui, _| {
+                            if MenuItem::new(Word::plain("No color"))
+                                .check(draft.color.is_none())
+                                .show(ui)
+                                .ran
+                            {
+                                draft.color = None;
+                            }
+                            for &(label, [r, g, b]) in &STANDARD_FILTER_COLORS {
+                                let hex = format!("#{r:02x}{g:02x}{b:02x}");
+                                let swatch = IconSpec::swatch(craft::theme::Srgba::rgb(
+                                    f32::from(r) / 255.0,
+                                    f32::from(g) / 255.0,
+                                    f32::from(b) / 255.0,
+                                ));
+                                if MenuItem::new(Word::plain(label))
+                                    .icon(swatch)
+                                    .check(
+                                        draft
+                                            .color
+                                            .as_deref()
+                                            .is_some_and(|c| c.eq_ignore_ascii_case(&hex)),
+                                    )
+                                    .show(ui)
+                                    .ran
+                                {
+                                    draft.color = Some(hex);
+                                }
+                            }
+                        });
+
+                    let parent_label = draft
+                        .parent
+                        .as_deref()
+                        .map(|p| format!("Parent: {p}"))
+                        .unwrap_or_else(|| "Parent: None".to_owned());
+                    let has_other_tags = self
+                        .organization
+                        .tags
+                        .keys()
+                        .any(|candidate| draft.editing.as_deref() != Some(candidate.as_str()));
+                    let parent_btn = Button::new(parent_label)
+                        .size(ControlSize::Sm)
+                        .enabled(idle && has_other_tags)
+                        .show(ui);
+                    let _ = Menu::new(Word::plain("Parent tag"))
+                        .opened_by(&parent_btn, Trigger::Click)
+                        .show(ui, |ui, _| {
+                            if MenuItem::new(Word::plain("None"))
+                                .check(draft.parent.is_none())
+                                .show(ui)
+                                .ran
+                            {
+                                draft.parent = None;
+                            }
+                            for candidate in self.organization.tags.keys() {
+                                if draft.editing.as_deref() == Some(candidate.as_str()) {
+                                    continue;
+                                }
+                                if MenuItem::new(candidate.clone())
+                                    .icon(tag_icon(&self.organization.tag_infos, candidate))
+                                    .check(draft.parent.as_deref() == Some(candidate.as_str()))
+                                    .show(ui)
+                                    .ran
+                                {
+                                    draft.parent = Some(candidate.clone());
+                                }
+                            }
+                        });
+                });
+
+                ui.add_space(8.0);
+                Text::new(Word::plain("Aliases (optional)"))
+                    .role(TypeRole::Caption)
+                    .shade(Shade::Muted)
+                    .show(ui);
+                if !draft.aliases.is_empty() {
+                    let max_width = ui.available_width();
+                    let mut remove_idx = None;
+                    ui.horizontal_wrapped(|ui| {
+                        for (idx, alias) in draft.aliases.iter().enumerate() {
+                            if membership_chip(
+                                ui,
+                                ("tag-editor-alias", idx, alias),
+                                IconSpec::svg(IconId::new("bookmark")),
+                                alias.clone(),
+                                format!("Remove alias: {alias}"),
+                                max_width,
+                                idle,
+                            ) {
+                                remove_idx = Some(idx);
+                            }
+                        }
+                    });
+                    if let Some(idx) = remove_idx {
+                        draft.aliases.remove(idx);
+                    }
                 }
-                let entered = TextField::new(Word::plain("Tag name"), Bind::bound(&mut *draft))
-                    .placeholder(Word::plain("New tag name"))
+                ui.horizontal(|ui| {
+                    let submitted = TextField::new(
+                        Word::plain("Add alias"),
+                        Bind::bound(&mut draft.alias_input),
+                    )
+                    .placeholder(Word::plain("e.g. synonym or alternate spelling"))
                     .submits()
                     .enabled(idle)
                     .sizing(Sizing::FillWidth)
                     .show(ui)
                     .submitted;
-                let entries: Vec<_> = self.organization.tags.iter().collect();
-                let source = keyed(&entries, |(tag, _)| (*tag).clone())
-                    .with_text(|(tag, _)| Cow::Borrowed(tag.as_str()));
-                let columns = vec![
-                    ColumnSpec::new(TAG_NAME, Word::plain("Tag"), ColumnWidth::fill(1.0)),
-                    ColumnSpec::new(TAG_USES, Word::plain("Uses"), ColumnWidth::Content),
-                ];
-                List::new(Word::plain("Library tags"))
-                    .columns(columns)
-                    .header(false)
-                    .natural_height(true)
-                    .max_rows(8)
-                    .empty(Word::plain("No tags in this library"))
-                    .sizing(Sizing::FillWidth)
-                    .show_items(ui, &source, &mut |tag, cx| {
-                        ListRow::new(tag.clone())
-                            .cells(cx.cells())
-                            .cell(TAG_USES, self.organization.tags[tag].to_string())
-                            .cell_muted(TAG_USES)
-                            .tooltip(tag.clone())
-                    });
-                entered
+                    let trimmed = draft.alias_input.trim().to_owned();
+                    let can_add = idle
+                        && !trimmed.is_empty()
+                        && !draft
+                            .aliases
+                            .iter()
+                            .any(|existing| existing.eq_ignore_ascii_case(&trimmed));
+                    if (Button::new(Word::plain("Add"))
+                        .size(ControlSize::Sm)
+                        .enabled(can_add)
+                        .show(ui)
+                        .clicked()
+                        || submitted)
+                        && can_add
+                    {
+                        draft.aliases.push(trimmed);
+                        draft.alias_input.clear();
+                    }
+                });
             });
-        if visible && shown.output.closed.is_some() {
-            self.tag_draft = None;
-        } else if visible
-            && idle
-            && (shown.output.picked == Some(0) || shown.inner.unwrap_or(false))
-            && !draft.trim().is_empty()
-            && let Some(library) = &self.library
-        {
-            let tag = draft.trim().to_owned();
-            self.submit(
-                Operation::CreateTag(library.path.clone(), tag),
-                Word::plain("Creating tag…"),
-            );
+        if shown.output.closed.is_some() {
+            if shown.output.picked == Some(0)
+                && idle
+                && !draft.name.trim().is_empty()
+                && let Some(library) = &self.library
+            {
+                let mut aliases = draft.aliases;
+                let pending_alias = draft.alias_input.trim().to_owned();
+                if !pending_alias.is_empty()
+                    && !aliases
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(&pending_alias))
+                {
+                    aliases.push(pending_alias);
+                }
+                let new_name = draft.name.trim().to_owned();
+                if let Some(old_name) = draft.editing {
+                    self.submit(
+                        Operation::UpdateTag(
+                            library.path.clone(),
+                            old_name,
+                            new_name,
+                            draft.color,
+                            draft.parent,
+                            aliases,
+                        ),
+                        Word::plain("Saving tag…"),
+                    );
+                } else {
+                    self.submit(
+                        Operation::CreateTag(
+                            library.path.clone(),
+                            new_name,
+                            draft.color,
+                            draft.parent,
+                            aliases,
+                        ),
+                        Word::plain("Creating tag…"),
+                    );
+                }
+            }
+        } else {
+            self.tag_editor_draft = Some(draft);
         }
     }
 

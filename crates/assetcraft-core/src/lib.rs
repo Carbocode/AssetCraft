@@ -250,6 +250,7 @@ pub struct AssetDetails {
     pub tags: Vec<String>,
     pub categories: Vec<Uuid>,
     pub colors: Vec<PaletteColor>,
+    pub meta: Option<AssetMeta>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -265,6 +266,8 @@ pub struct Organization {
     pub assets: HashMap<Uuid, AssetDetails>,
     pub counts: HashMap<AssetView, u64>,
     pub tags: BTreeMap<String, u64>,
+    pub tag_infos: BTreeMap<String, TagInfo>,
+    pub smart_folders: Vec<SmartFolder>,
 }
 
 #[derive(Debug)]
@@ -1250,19 +1253,23 @@ impl Catalog {
         )
         .await?;
         let categories = Self::read_categories(&mut snapshot).await?;
-        let organization = Self::read_organization(&mut snapshot).await?;
+        let organization =
+            Self::read_organization(&mut snapshot, self.managed_root.as_deref()).await?;
         snapshot.commit().await?;
         Ok((rows, categories, organization))
     }
 
     pub async fn organization(&mut self) -> Result<Organization, Error> {
         let mut snapshot = self.db.begin().await?;
-        let result = Self::read_organization(&mut snapshot).await?;
+        let result = Self::read_organization(&mut snapshot, self.managed_root.as_deref()).await?;
         snapshot.commit().await?;
         Ok(result)
     }
 
-    async fn read_organization(db: &mut SqliteConnection) -> Result<Organization, Error> {
+    async fn read_organization(
+        db: &mut SqliteConnection,
+        managed_root: Option<&Path>,
+    ) -> Result<Organization, Error> {
         let mut result = Organization::default();
         let cutoff = Utc::now() - chrono::Duration::days(30);
         let totals = sqlx::query(
@@ -1369,6 +1376,84 @@ impl Catalog {
                     ],
                     weight: row.try_get::<f64, _>("weight")? as f32,
                 });
+        }
+        let meta_rows = sqlx::query(
+            "SELECT asset_id AS id, width, height, has_alpha, is_animated, is_hdr,
+                    color_space, captured_at, camera_make, camera_model, lens_model,
+                    artist, copyright, exif_title, exif_caption, exif_keywords,
+                    font_family, font_subfamily, avg_luma, avg_cct, phash, indexed_at_unix_ms
+             FROM asset_meta",
+        )
+        .fetch_all(&mut *db)
+        .await?;
+        for row in meta_rows {
+            let id = read_id(&row)?;
+            let meta = phase1::read_asset_meta(&row)?;
+            result.assets.entry(id).or_default().meta = Some(meta);
+        }
+        let tag_meta_rows = sqlx::query(
+            "SELECT name, color, parent FROM library_tag ORDER BY name COLLATE NOCASE ASC",
+        )
+        .fetch_all(&mut *db)
+        .await?;
+        let mut alias_map: HashMap<String, Vec<String>> = HashMap::new();
+        let alias_rows = sqlx::query("SELECT alias, tag FROM tag_alias ORDER BY alias ASC")
+            .fetch_all(&mut *db)
+            .await?;
+        for row in alias_rows {
+            let alias: String = row.try_get("alias")?;
+            let tag: String = row.try_get("tag")?;
+            alias_map.entry(tag).or_default().push(alias);
+        }
+        for row in tag_meta_rows {
+            let name: String = row.try_get("name")?;
+            let count = result.tags.get(&name).copied().unwrap_or(0);
+            let aliases = alias_map.remove(&name).unwrap_or_default();
+            result.tag_infos.insert(
+                name.clone(),
+                TagInfo {
+                    name,
+                    color: row.try_get("color")?,
+                    parent: row.try_get("parent")?,
+                    aliases,
+                    count,
+                },
+            );
+        }
+        for (name, &count) in &result.tags {
+            result
+                .tag_infos
+                .entry(name.clone())
+                .or_insert_with(|| TagInfo {
+                    name: name.clone(),
+                    color: None,
+                    parent: None,
+                    aliases: alias_map.remove(name).unwrap_or_default(),
+                    count,
+                });
+        }
+        let sf_rows = sqlx::query(
+            "SELECT id, name, icon, color, rules_json FROM smart_folder ORDER BY name COLLATE NOCASE ASC",
+        )
+        .fetch_all(&mut *db)
+        .await?;
+        for row in sf_rows {
+            result.smart_folders.push(phase1::read_smart_folder(&row)?);
+        }
+        for sf in &result.smart_folders {
+            let matched = phase1::query_assets_with_rules(
+                &mut *db,
+                managed_root,
+                AssetView::All,
+                "",
+                None,
+                true,
+                Some(&sf.rules),
+            )
+            .await?;
+            result
+                .counts
+                .insert(AssetView::SmartFolder(sf.id), matched.len() as u64);
         }
         Ok(result)
     }

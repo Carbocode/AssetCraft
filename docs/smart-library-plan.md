@@ -40,11 +40,11 @@ This document records the approved 4-phase plan for AssetCraft's local-first lib
     - Expanded **`Filters`** menu with `Color ▸` (12 standard OkLab swatches + `Custom color…` opening native `Popover` + `craft-color-ui::ColorPicker`), `Orientation ▸`, `Rating ▸`, and `Properties ▸` (Transparent, Animated, HDR).
     - Widened search bar (`rail * 8.0`).
 
-### Optional Phase 1 UI Follow-Ups (Pending Approval)
+### Phase 1 UI Follow-Ups (`COMPLETED`)
 - Inspector fields for `Source URL` and read-only EXIF/dimensions summary.
-- Sidebar **Smart Folders** section (create/edit/delete dynamic collections).
-- **Duplicates** review & metadata-merge dialog in Desktop.
-- Tag manager UI for tag colors, parent hierarchy, and aliases.
+- Sidebar **Smart Folders** section (create/edit/delete dynamic collections + *Save as smart folder…* from active filters).
+- **Duplicates** review & metadata-merge dialog in Desktop (Exact SHA-256 and Visual perceptual modes, keep-selection, metadata merge, and optional Trash).
+- **Tag manager** UI for tag colors, parent hierarchy, and aliases (with color swatches shown in the Tag Manager and Inspector tag chips).
 
 ---
 

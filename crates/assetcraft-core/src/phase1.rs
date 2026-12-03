@@ -247,6 +247,134 @@ impl Catalog {
         Ok(())
     }
 
+    pub async fn update_tag(
+        &mut self,
+        old_name: &str,
+        new_name: &str,
+        color: Option<&str>,
+        parent: Option<&str>,
+        aliases: &[String],
+    ) -> Result<(), Error> {
+        let old_name = old_name.trim();
+        let new_name = new_name.trim();
+        if old_name.is_empty() || new_name.is_empty() {
+            return Err(Error::EmptyTagName);
+        }
+        let color = color.map(str::trim).filter(|s| !s.is_empty());
+        let parent = parent.map(str::trim).filter(|s| !s.is_empty());
+        let parent = if parent == Some(old_name) {
+            Some(new_name)
+        } else {
+            parent
+        };
+        if parent == Some(new_name) {
+            return Err(Error::InvalidRecord("tag cannot be its own parent"));
+        }
+
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM library_tag WHERE name = ?)")
+                .bind(old_name)
+                .fetch_one(&mut *tx)
+                .await?;
+        if !exists {
+            return Err(Error::UnknownTag);
+        }
+
+        if new_name != old_name {
+            let taken: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM library_tag WHERE name = ?)")
+                    .bind(new_name)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if taken {
+                return Err(Error::TagExists);
+            }
+            sqlx::query("INSERT INTO library_tag (name, color, parent) VALUES (?, NULL, NULL)")
+                .bind(new_name)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("UPDATE asset_tag SET tag = ? WHERE tag = ?")
+                .bind(new_name)
+                .bind(old_name)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("UPDATE library_tag SET parent = ? WHERE parent = ?")
+                .bind(new_name)
+                .bind(old_name)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("UPDATE tag_alias SET tag = ? WHERE tag = ?")
+                .bind(new_name)
+                .bind(old_name)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM library_tag WHERE name = ?")
+                .bind(old_name)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        if let Some(p) = parent {
+            let parent_exists: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM library_tag WHERE name = ?)")
+                    .bind(p)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if !parent_exists {
+                return Err(Error::UnknownTag);
+            }
+            let creates_cycle: bool = sqlx::query_scalar(
+                "WITH RECURSIVE anc(n) AS (
+                    SELECT parent FROM library_tag WHERE name = ?
+                    UNION ALL
+                    SELECT t.parent FROM library_tag t JOIN anc a ON t.name = a.n WHERE t.parent IS NOT NULL
+                )
+                SELECT EXISTS (SELECT 1 FROM anc WHERE n = ?)",
+            )
+            .bind(p)
+            .bind(new_name)
+            .fetch_one(&mut *tx)
+            .await?;
+            if creates_cycle {
+                return Err(Error::InvalidRecord("tag parent cycle"));
+            }
+        }
+
+        sqlx::query("UPDATE library_tag SET color = ?, parent = ? WHERE name = ?")
+            .bind(color)
+            .bind(parent)
+            .bind(new_name)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query("DELETE FROM tag_alias WHERE tag = ?")
+            .bind(new_name)
+            .execute(&mut *tx)
+            .await?;
+        let mut seen = HashSet::new();
+        for alias in aliases {
+            let trimmed = alias.trim();
+            if trimmed.is_empty() || !seen.insert(trimmed.to_ascii_lowercase()) {
+                continue;
+            }
+            let res = sqlx::query(
+                "INSERT INTO tag_alias (alias, tag) VALUES (?, ?) ON CONFLICT DO NOTHING",
+            )
+            .bind(trimmed)
+            .bind(new_name)
+            .execute(&mut *tx)
+            .await?;
+            if res.rows_affected() == 0 {
+                return Err(Error::TagExists);
+            }
+        }
+
+        rebuild_fts_in_tx(&mut tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn add_tag_alias(&mut self, tag: &str, alias: &str) -> Result<(), Error> {
         let tag = tag.trim();
         let alias = alias.trim();
@@ -1017,7 +1145,62 @@ pub(crate) async fn query_assets_with_rules(
     } else {
         None
     };
-    let rules = explicit_rules.or(loaded_rules.as_ref());
+    let merged_rules;
+    let rules = match (explicit_rules, loaded_rules.as_ref()) {
+        (Some(explicit), Some(loaded)) => {
+            let mut combined = loaded.clone();
+            if !explicit.query.trim().is_empty() {
+                if combined.query.trim().is_empty() {
+                    combined.query = explicit.query.clone();
+                } else {
+                    combined.query = format!("{} {}", combined.query, explicit.query);
+                }
+            }
+            combined
+                .include_tags
+                .extend(explicit.include_tags.iter().cloned());
+            combined
+                .exclude_tags
+                .extend(explicit.exclude_tags.iter().cloned());
+            combined.formats.extend(explicit.formats.iter().cloned());
+            combined.colors.extend(explicit.colors.iter().cloned());
+            if let Some(min_rating) = explicit.min_rating {
+                combined.min_rating = Some(
+                    combined
+                        .min_rating
+                        .map_or(min_rating, |r| r.max(min_rating)),
+                );
+            }
+            combined.favorite_only |= explicit.favorite_only;
+            combined.untagged_only |= explicit.untagged_only;
+            if explicit.has_alpha.is_some() {
+                combined.has_alpha = explicit.has_alpha;
+            }
+            if explicit.is_animated.is_some() {
+                combined.is_animated = explicit.is_animated;
+            }
+            if explicit.is_hdr.is_some() {
+                combined.is_hdr = explicit.is_hdr;
+            }
+            if explicit.orientation.is_some() {
+                combined.orientation = explicit.orientation;
+            }
+            if let Some(w) = explicit.min_width {
+                combined.min_width = Some(combined.min_width.map_or(w, |cur| cur.max(w)));
+            }
+            if let Some(h) = explicit.min_height {
+                combined.min_height = Some(combined.min_height.map_or(h, |cur| cur.max(h)));
+            }
+            if !explicit.source_url_contains.trim().is_empty() {
+                combined.source_url_contains = explicit.source_url_contains.clone();
+            }
+            merged_rules = combined;
+            Some(&merged_rules)
+        }
+        (Some(explicit), None) => Some(explicit),
+        (None, Some(loaded)) => Some(loaded),
+        (None, None) => None,
+    };
 
     let parsed = parse_search_query(needle);
     let rules_parsed = rules
@@ -1329,7 +1512,7 @@ fn push_orientation_filter(
     }
 }
 
-fn read_asset_meta(row: &sqlx::sqlite::SqliteRow) -> Result<AssetMeta, Error> {
+pub(crate) fn read_asset_meta(row: &sqlx::sqlite::SqliteRow) -> Result<AssetMeta, Error> {
     Ok(AssetMeta {
         width: row.try_get::<Option<i64>, _>("width")?.map(|v| v as u32),
         height: row.try_get::<Option<i64>, _>("height")?.map(|v| v as u32),
@@ -1355,7 +1538,7 @@ fn read_asset_meta(row: &sqlx::sqlite::SqliteRow) -> Result<AssetMeta, Error> {
     })
 }
 
-fn read_smart_folder(row: &sqlx::sqlite::SqliteRow) -> Result<SmartFolder, Error> {
+pub(crate) fn read_smart_folder(row: &sqlx::sqlite::SqliteRow) -> Result<SmartFolder, Error> {
     let id = read_id(row)?;
     let rules_json: String = row.try_get("rules_json")?;
     let rules: SmartFolderRules = serde_json::from_str(&rules_json)
