@@ -1634,15 +1634,29 @@ impl Desktop {
             return;
         };
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        let had_file_transfer = self.file_transfer.is_some();
+        let transfer_completed = !matches!(&finished.result, Ok(Update::DirectoryRefreshed(_)));
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        let move_records = self
-            .file_transfer
-            .as_ref()
-            .map(|transfer| {
-                std::mem::take(&mut *transfer.recovery.lock().unwrap_or_else(|e| e.into_inner()))
-            })
-            .unwrap_or_default();
+        let transfer_had_failure = transfer_completed
+            && self.file_transfer.is_some()
+            && match &finished.result {
+                Err(_) => true,
+                Ok(Update::FilesMoved(_, _, failures)) => !failures.is_empty(),
+                Ok(Update::DiskBatchEdited { failures, .. }) => !failures.is_empty(),
+                _ => false,
+            };
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        let move_records = if transfer_completed {
+            self.file_transfer
+                .as_ref()
+                .map(|transfer| {
+                    std::mem::take(
+                        &mut *transfer.recovery.lock().unwrap_or_else(|e| e.into_inner()),
+                    )
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let mut job_title = None;
         if !matches!(&finished.result, Ok(Update::DirectoryRefreshed(_))) {
             if std::mem::take(&mut self.record_file_job) {
@@ -1655,7 +1669,7 @@ impl Desktop {
         let failed = finished.result.as_ref().err().map(ToString::to_string);
         self.apply_work(finished.result, finished.key, None);
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        if !move_records.is_empty() || had_file_transfer {
+        if !move_records.is_empty() || transfer_had_failure {
             // Release the worker locks. Only the user's acknowledgement retires these records.
             drop(move_records);
             use desktop_move_recovery as recovery;

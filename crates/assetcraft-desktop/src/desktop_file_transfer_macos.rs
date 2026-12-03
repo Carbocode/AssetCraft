@@ -102,7 +102,7 @@ fn copy_with_record(
                 staged_info.dev(),
                 staged_info.ino()
             )?;
-            record.sync_all()?;
+            RealFs.sync(record)?;
             tracking.candidate(staged_info.dev(), staged_info.ino())?;
         }
         super::desktop_files::rename_entry(&entry, destination)?;
@@ -171,6 +171,7 @@ pub(super) fn move_item(
 ) -> io::Result<Option<(String, crate::desktop_move_recovery::MoveRecord)>> {
     use craft::atomic::{AtomicFs, RealFs};
     use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
     progress(0)?;
     match super::desktop_files::rename_entry(source, destination) {
@@ -182,6 +183,7 @@ pub(super) fn move_item(
     let source_name = source.file_name().ok_or(io::ErrorKind::InvalidInput)?;
     let holding_dir = tempfile::Builder::new()
         .prefix("AssetCraft recovery-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir_in(parent)?;
     let original = holding_dir.path().join(source_name);
     let sidecar_name = if source_name
@@ -193,7 +195,11 @@ pub(super) fn move_item(
         "Recovery.txt"
     };
     let record_path = holding_dir.path().join(sidecar_name);
-    let mut record = std::fs::File::create_new(&record_path)?;
+    let mut record = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&record_path)?;
     writeln!(
         record,
         "Source: {}\nDestination: {}\nRetained: {}",
@@ -201,7 +207,7 @@ pub(super) fn move_item(
         destination.display(),
         original.display()
     )?;
-    record.sync_all()?;
+    RealFs.sync(&record)?;
     let registry = crate::desktop_move_recovery::registry()?;
     let mut tracking = crate::desktop_move_recovery::MoveRecord::create(
         &registry,

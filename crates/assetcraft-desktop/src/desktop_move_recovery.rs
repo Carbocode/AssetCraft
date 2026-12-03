@@ -85,7 +85,7 @@ impl MoveRecord {
         };
         serde_json::to_writer(stage.as_file_mut(), &locations)?;
         writeln!(stage)?;
-        stage.as_file().sync_all()?;
+        RealFs.sync(stage.as_file())?;
         let path = dir.join(format!("{}.jsonl", uuid::Uuid::new_v4()));
         let file = stage.persist_noclobber(&path)?;
         let synced = (|| -> io::Result<()> {
@@ -107,7 +107,7 @@ impl MoveRecord {
     pub(crate) fn candidate(&mut self, device: u64, inode: u64) -> io::Result<()> {
         serde_json::to_writer(&mut self.file, &(device, inode))?;
         writeln!(self.file)?;
-        self.file.sync_all()
+        RealFs.sync(&self.file)
     }
 
     pub(crate) fn discard(self) {
