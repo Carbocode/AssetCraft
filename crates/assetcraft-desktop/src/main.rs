@@ -2,6 +2,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod desktop_audio;
+mod desktop_background_jobs;
 mod desktop_command;
 mod desktop_comments;
 mod desktop_dialogs;
@@ -88,6 +89,7 @@ use craft::window::Prefix;
 use craft::window::policy::{
     Backend, Frame as WindowFrame, Os, Runtime, TitleBarPref, WindowKind, decide, decide_for,
 };
+use desktop_background_jobs::{BackgroundJobManager, IncrementalTask};
 use desktop_comments::{CommentChange, CommentEdit};
 use desktop_file_browser::FileBrowser;
 use desktop_files::{Directory, Edit as FileEdit};
@@ -1116,116 +1118,6 @@ struct AddTagsDraft {
 
 const NOTE_DELAY: Duration = Duration::from_millis(400);
 
-struct BackgroundIndexer {
-    library_name: String,
-    cancel: Arc<std::sync::atomic::AtomicBool>,
-    done: Arc<std::sync::atomic::AtomicBool>,
-    total: Arc<std::sync::atomic::AtomicU64>,
-    processed: Arc<std::sync::atomic::AtomicU64>,
-    remaining: Arc<std::sync::atomic::AtomicU64>,
-    error: Arc<std::sync::Mutex<Option<String>>>,
-}
-
-impl BackgroundIndexer {
-    fn start(path: PathBuf, library_name: String, force_reindex: bool) -> Self {
-        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let total = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let processed = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let remaining = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let error = Arc::new(std::sync::Mutex::new(None));
-        let w_cancel = cancel.clone();
-        let w_done = done.clone();
-        let w_total = total.clone();
-        let w_processed = processed.clone();
-        let w_remaining = remaining.clone();
-        let w_error = error.clone();
-        let _ = std::thread::Builder::new()
-            .name("assetcraft-indexer".to_owned())
-            .spawn(move || {
-                block_on(async move {
-                    let mut catalog = match Catalog::open(&path).await {
-                        Ok(catalog) => catalog,
-                        Err(err) => {
-                            if let Ok(mut guard) = w_error.lock() {
-                                *guard = Some(err.to_string());
-                            }
-                            w_done.store(true, Ordering::Relaxed);
-                            return;
-                        }
-                    };
-                    if force_reindex && let Err(err) = catalog.reset_index().await {
-                        if let Ok(mut guard) = w_error.lock() {
-                            *guard = Some(err.to_string());
-                        }
-                        let _ = catalog.close().await;
-                        w_done.store(true, Ordering::Relaxed);
-                        return;
-                    }
-                    let initial = catalog.unindexed_count().await.unwrap_or(0);
-                    w_total.store(initial, Ordering::Relaxed);
-                    w_remaining.store(initial, Ordering::Relaxed);
-                    if initial > 0 {
-                        while !w_cancel.load(Ordering::Relaxed) {
-                            match catalog.index_unindexed(8).await {
-                                Ok(0) => break,
-                                Err(err) => {
-                                    if let Ok(mut guard) = w_error.lock() {
-                                        *guard = Some(err.to_string());
-                                    }
-                                    break;
-                                }
-                                Ok(count) => {
-                                    w_processed.fetch_add(count as u64, Ordering::Relaxed);
-                                    let left = catalog.unindexed_count().await.unwrap_or(0);
-                                    w_remaining.store(left, Ordering::Relaxed);
-                                    if left == 0 {
-                                        break;
-                                    }
-                                    std::thread::sleep(Duration::from_millis(20));
-                                }
-                            }
-                        }
-                    }
-                    let _ = catalog.close().await;
-                    w_done.store(true, Ordering::Relaxed);
-                });
-            });
-        Self {
-            library_name,
-            cancel,
-            done,
-            total,
-            processed,
-            remaining,
-            error,
-        }
-    }
-
-    fn stop(&self) {
-        self.cancel.store(true, Ordering::Relaxed);
-    }
-
-    fn is_active(&self) -> bool {
-        !self.done.load(Ordering::Relaxed) && self.total.load(Ordering::Relaxed) > 0
-    }
-
-    fn is_done(&self) -> bool {
-        self.done.load(Ordering::Relaxed)
-    }
-
-    fn progress_label(&self) -> String {
-        let processed = self.processed.load(Ordering::Relaxed);
-        let total = self.total.load(Ordering::Relaxed);
-        let remaining = self.remaining.load(Ordering::Relaxed);
-        if self.cancel.load(Ordering::Relaxed) {
-            format!("Pausing… ({processed} / {total})")
-        } else {
-            format!("{processed} / {total} assets indexed ({remaining} remaining)")
-        }
-    }
-}
-
 struct Desktop {
     host: Arc<Host>,
     environment: RootEnv,
@@ -1235,7 +1127,7 @@ struct Desktop {
     catalog_queue: JobQueue<(), Result<Update, Error>>,
     catalog_job: Option<CatalogJob>,
     queued_catalog_jobs: VecDeque<(CatalogJob, Operation)>,
-    background_indexer: Option<BackgroundIndexer>,
+    background_jobs: BackgroundJobManager,
     job_reports: Vec<(String, Status)>,
     job_history_open: bool,
     managed_resources: Option<ManagedResources>,
@@ -1353,7 +1245,7 @@ impl Desktop {
             catalog_queue,
             catalog_job: None,
             queued_catalog_jobs: VecDeque::new(),
-            background_indexer: None,
+            background_jobs: BackgroundJobManager::default(),
             job_reports: Vec::new(),
             job_history_open: false,
             managed_resources: None,
@@ -1423,74 +1315,21 @@ impl Desktop {
         }
     }
 
-    fn stop_background_indexer(&mut self) {
-        if let Some(indexer) = self.background_indexer.take() {
-            indexer.stop();
-        }
-    }
-
-    fn start_background_indexer(
-        &mut self,
-        path: PathBuf,
-        library_name: String,
-        force_reindex: bool,
-    ) {
-        self.stop_background_indexer();
-        self.background_indexer = Some(BackgroundIndexer::start(path, library_name, force_reindex));
-    }
-
-    fn background_indexer_active(&self) -> bool {
-        self.background_indexer
-            .as_ref()
-            .is_some_and(BackgroundIndexer::is_active)
-    }
-
-    fn poll_background_indexer(&mut self, ctx: &Context) {
-        let Some(indexer) = &self.background_indexer else {
-            return;
-        };
-        if indexer.is_done() {
-            if let Some(finished) = self.background_indexer.take() {
-                let total = finished.total.load(Ordering::Relaxed);
-                let processed = finished.processed.load(Ordering::Relaxed);
-                let remaining = finished.remaining.load(Ordering::Relaxed);
-                let err = finished.error.lock().ok().and_then(|mut g| g.take());
-                if let Some(err) = err {
-                    self.record_job(
-                        format!("Index {}", finished.library_name),
-                        Status {
-                            tone: Tone::Bad,
-                            summary: format!("Indexing failed after {processed} assets"),
-                            details: vec![err],
-                        },
-                    );
-                } else if total > 0 {
-                    let title = format!("Index {}", finished.library_name);
-                    let status = if remaining == 0 {
-                        Status {
-                            tone: Tone::Good,
-                            summary: format!("Indexed {processed} assets"),
-                            details: Vec::new(),
-                        }
-                    } else {
-                        Status {
-                            tone: Tone::Warn,
-                            summary: format!(
-                                "Paused after {processed} assets ({remaining} remaining — resumes automatically)"
-                            ),
-                            details: Vec::new(),
-                        }
-                    };
-                    self.record_job(title, status);
-                }
-            }
-        } else {
-            ctx.request_repaint_after(Duration::from_millis(150));
+    fn poll_background_jobs(&mut self, ctx: &Context) {
+        for done in self.background_jobs.poll(ctx) {
+            self.record_job(
+                done.title,
+                Status {
+                    tone: done.tone,
+                    summary: done.summary,
+                    details: done.details,
+                },
+            );
         }
     }
 
     fn reset_library_state(&mut self) {
-        self.stop_background_indexer();
+        self.background_jobs.stop_all();
         self.library_needs_reload = false;
         self.selection = Selection::default();
         self.library_draft = None;
@@ -2091,7 +1930,8 @@ impl Desktop {
                 let opened_name = library.library.name.clone();
                 self.library = Some(library);
                 self.reset_library_state();
-                self.start_background_indexer(opened_path, opened_name, false);
+                self.background_jobs
+                    .enqueue_library_defaults(opened_path, opened_name);
                 self.library_needs_reload = needs_reload;
                 self.restore_grid_focus = false;
                 self.categories = categories;
@@ -3843,7 +3683,8 @@ impl Desktop {
                 if let Some(library) = self.active_sidebar_library() {
                     let path = library.path.clone();
                     let name = library.library.name.clone();
-                    self.start_background_indexer(path, name, true);
+                    self.background_jobs
+                        .enqueue(path, name, IncrementalTask::IndexMetadata, true);
                 }
             }
         }
@@ -3920,7 +3761,7 @@ impl Desktop {
                 }
                 if MenuItem::new(Word::plain("Re-index library"))
                     .icon(IconSpec::svg(IconId::new("refresh")))
-                    .enabled(!self.background_indexer_active())
+                    .enabled(!self.background_jobs.is_active())
                     .show(ui)
                     .ran
                 {
@@ -4001,7 +3842,8 @@ impl Desktop {
         if let Some(folder) = reveal {
             self.browse_directory(folder);
         } else if let Some((path, name)) = reindex {
-            self.start_background_indexer(path, name, true);
+            self.background_jobs
+                .enqueue(path, name, IncrementalTask::IndexMetadata, true);
         } else if let Some(path) = convert {
             self.trash_conversion_originals = false;
             self.convert_library = Some(path);
@@ -4465,11 +4307,11 @@ impl Desktop {
     }
 
     fn jobs_status(&mut self, ui: &mut Ui) {
-        self.poll_background_indexer(ui.ctx());
+        self.poll_background_jobs(ui.ctx());
         let active = usize::from(self.catalog_job.is_some())
             + usize::from(self.work.is_some())
-            + usize::from(self.background_indexer_active());
-        let queued = self.queued_catalog_jobs.len();
+            + usize::from(self.background_jobs.is_active());
+        let queued = self.queued_catalog_jobs.len() + self.background_jobs.queued().len();
         if Button::new(Word::plain("Jobs"))
             .icon(IconSpec::svg(IconId::new("layers")))
             .show(ui)
@@ -5228,7 +5070,7 @@ impl ShellApp for Desktop {
     }
 
     fn close_requested(&mut self) -> CloseDecision {
-        self.stop_background_indexer();
+        self.background_jobs.stop_all();
         if self.viewer.saving_comment()
             || self.catalog_job.is_some()
             || self.work.is_some()

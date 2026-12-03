@@ -684,55 +684,27 @@ impl Desktop {
         let max_height = (viewport.height() * 0.55).clamp(48.0, 400.0);
         let active = usize::from(self.catalog_job.is_some())
             + usize::from(self.work.is_some())
-            + usize::from(self.background_indexer_active());
-        let queued = self.queued_catalog_jobs.len();
-        let rows = active + queued + self.job_reports.len();
+            + usize::from(self.background_jobs.is_active());
+        let queued = self.queued_catalog_jobs.len() + self.background_jobs.queued().len();
+        let paused = self.background_jobs.paused().len();
+        let rows = active + queued + paused + self.job_reports.len();
         let detail_lines: usize = self
             .job_reports
             .iter()
             .map(|(_, status)| status.details.len())
             .sum();
-        let paused_index = self.library.is_some()
-            && !self.background_indexer_active()
-            && self.job_reports.first().is_some_and(|(title, status)| {
-                title.starts_with("Index ") && status.tone == Tone::Warn
-            });
-        let extra_action_height = if self.background_indexer_active() || paused_index {
-            36.0
-        } else {
-            0.0
-        };
-        let height = (48.0 * rows.max(1) as f32 + 20.0 * detail_lines as f32 + extra_action_height)
-            .min(max_height);
+        let height = (48.0 * rows.max(1) as f32 + 20.0 * detail_lines as f32).min(max_height);
         let mut open = true;
+        let mut pause_active_bg = false;
+        let mut cancel_queued_bg: Option<u64> = None;
+        let mut resume_paused_bg: Option<u64> = None;
+        let mut dismiss_paused_bg: Option<u64> = None;
+        let mut dismiss_report: Option<usize> = None;
+        let mut cancel_transfer = false;
         let shown = Dialog::prompt(Word::plain("Jobs"))
             .opened(Bind::bound(&mut open))
             .buttons([FooterButton::new(Word::plain("Close"), DialogRole::Accept)])
             .show(ui, |ui, _| {
-                let row = |ui: &mut Ui, icon, title: String, status: &str, details: &[String]| {
-                    let row_width = ui.available_width();
-                    ui.horizontal_top(|ui| {
-                        ui.set_min_width(row_width);
-                        Icon::new(IconSpec::svg(IconId::new(icon)))
-                            .size(ControlSize::Sm)
-                            .show(ui);
-                        let text_width = ui.available_width();
-                        ui.vertical(|ui| {
-                            ui.set_min_width(text_width);
-                            Text::new(title).role(TypeRole::BodyStrong).show(ui);
-                            Text::new(status.to_owned())
-                                .role(TypeRole::Caption)
-                                .shade(Shade::Muted)
-                                .show(ui);
-                            if !details.is_empty() {
-                                let message = details.join("\n");
-                                SelectableText::new(Word::plain("Job details"), &message)
-                                    .multiline()
-                                    .show(ui);
-                            }
-                        });
-                    });
-                };
                 let (area, _) = ui.allocate_exact_size(
                     craft::egui::vec2(width, height),
                     craft::egui::Sense::hover(),
@@ -742,32 +714,66 @@ impl Desktop {
                     .scroll(Scroll::vertical())
                     .show_at(ui, area, |ui, _| {
                         ui.set_min_width(area.width());
+                        let row_with_actions =
+                            |ui: &mut Ui,
+                             icon: &'static str,
+                             title: String,
+                             status: &str,
+                             details: &[String],
+                             actions: &mut dyn FnMut(&mut Ui)| {
+                                let row_width = ui.available_width();
+                                ui.horizontal_top(|ui| {
+                                    ui.set_min_width(row_width);
+                                    Icon::new(IconSpec::svg(IconId::new(icon)))
+                                        .size(ControlSize::Sm)
+                                        .show(ui);
+                                    let rest_width = ui.available_width();
+                                    let action_reserve = 64.0;
+                                    let text_width = (rest_width - action_reserve).max(80.0);
+                                    ui.vertical(|ui| {
+                                        ui.set_min_width(text_width);
+                                        ui.set_max_width(text_width);
+                                        Text::new(title).role(TypeRole::BodyStrong).show(ui);
+                                        Text::new(status.to_owned())
+                                            .role(TypeRole::Caption)
+                                            .shade(Shade::Muted)
+                                            .show(ui);
+                                        if !details.is_empty() {
+                                            let message = details.join("\n");
+                                            SelectableText::new(
+                                                Word::plain("Job details"),
+                                                &message,
+                                            )
+                                            .multiline()
+                                            .show(ui);
+                                        }
+                                    });
+                                    ui.with_layout(
+                                        craft::egui::Layout::right_to_left(craft::egui::Align::TOP),
+                                        |ui| {
+                                            actions(ui);
+                                        },
+                                    );
+                                });
+                            };
+
                         if let Some(job) = &self.catalog_job {
-                            row(ui, "play", job.label(), "Running", &[]);
+                            row_with_actions(ui, "play", job.label(), "Running", &[], &mut |_| {});
                         }
-                        if let Some(indexer) = &self.background_indexer
-                            && indexer.is_active()
-                        {
-                            let title = format!("Indexing {}", indexer.library_name);
-                            let progress = indexer.progress_label();
-                            row(ui, "play", title, &progress, &[]);
-                            if Button::new(Word::plain("Pause indexing"))
-                                .enabled(!indexer.cancel.load(Ordering::Relaxed))
-                                .show(ui)
-                                .clicked()
-                            {
-                                indexer.stop();
-                            }
+                        if let Some(job) = self.background_jobs.active() {
+                            let title = job.title();
+                            let progress = job.progress_label();
+                            let pausing = job.is_pausing();
+                            row_with_actions(ui, "play", title, &progress, &[], &mut |ui| {
+                                if chrome_icon("pause", "Pause job")
+                                    .enabled(!pausing)
+                                    .show(ui)
+                                    .clicked()
+                                {
+                                    pause_active_bg = true;
+                                }
+                            });
                             ui.ctx().request_repaint_after(Duration::from_millis(200));
-                        } else if paused_index
-                            && let Some(library) = &self.library
-                            && Button::new(Word::plain("Resume indexing"))
-                                .show(ui)
-                                .clicked()
-                        {
-                            let path = library.path.clone();
-                            let name = library.library.name.clone();
-                            self.start_background_indexer(path, name, false);
                         }
                         if let Some(work) = self.work {
                             let progress = self.file_transfer.as_ref().map_or_else(
@@ -783,26 +789,82 @@ impl Desktop {
                                     }
                                 },
                             );
-                            row(ui, "play", work.english.to_owned(), &progress, &[]);
-                        }
-                        if let Some(transfer) = &self.file_transfer {
-                            if Button::new(Word::plain("Cancel transfer"))
-                                .enabled(!transfer.cancel.is_cancelled())
-                                .show(ui)
-                                .clicked()
-                            {
-                                transfer.cancel.cancel();
+                            let cancellable = self
+                                .file_transfer
+                                .as_ref()
+                                .map(|t| !t.cancel.is_cancelled());
+                            row_with_actions(
+                                ui,
+                                "play",
+                                work.english.to_owned(),
+                                &progress,
+                                &[],
+                                &mut |ui| {
+                                    if let Some(can_cancel) = cancellable
+                                        && chrome_icon("close", "Cancel transfer")
+                                            .enabled(can_cancel)
+                                            .show(ui)
+                                            .clicked()
+                                    {
+                                        cancel_transfer = true;
+                                    }
+                                },
+                            );
+                            if self.file_transfer.is_some() {
+                                ui.ctx().request_repaint_after(Duration::from_millis(150));
                             }
-                            ui.ctx().request_repaint_after(Duration::from_millis(150));
                         }
                         for (job, _) in &self.queued_catalog_jobs {
-                            row(ui, "clock", job.label(), "Queued", &[]);
+                            row_with_actions(ui, "clock", job.label(), "Queued", &[], &mut |_| {});
+                        }
+                        for job in self.background_jobs.queued() {
+                            let id = job.id;
+                            row_with_actions(
+                                ui,
+                                "clock",
+                                job.task.title(&job.library_name),
+                                "Queued",
+                                &[],
+                                &mut |ui| {
+                                    if chrome_icon("close", "Remove queued job").show(ui).clicked()
+                                    {
+                                        cancel_queued_bg = Some(id);
+                                    }
+                                },
+                            );
+                        }
+                        for job in self.background_jobs.paused() {
+                            let id = job.id;
+                            row_with_actions(
+                                ui,
+                                "pause",
+                                job.title(),
+                                &job.status_label(),
+                                &[],
+                                &mut |ui| {
+                                    if chrome_icon("close", "Dismiss paused job")
+                                        .show(ui)
+                                        .clicked()
+                                    {
+                                        dismiss_paused_bg = Some(id);
+                                    }
+                                    if chrome_icon("play", "Resume job").show(ui).clicked() {
+                                        resume_paused_bg = Some(id);
+                                    }
+                                },
+                            );
                         }
                         {
-                            if !self.job_reports.is_empty() && (active != 0 || queued != 0) {
+                            if !self.job_reports.is_empty()
+                                && (active != 0 || queued != 0 || paused != 0)
+                            {
                                 ui.separator();
                             }
-                            if self.job_reports.is_empty() && active == 0 && queued == 0 {
+                            if self.job_reports.is_empty()
+                                && active == 0
+                                && queued == 0
+                                && paused == 0
+                            {
                                 Text::new(Word::plain("No recent jobs"))
                                     .role(TypeRole::Caption)
                                     .show(ui);
@@ -814,12 +876,46 @@ impl Desktop {
                                     _ => "info",
                                 };
                                 ui.push_id(("job-report", index), |ui| {
-                                    row(ui, icon, title.clone(), &status.summary, &status.details);
+                                    row_with_actions(
+                                        ui,
+                                        icon,
+                                        title.clone(),
+                                        &status.summary,
+                                        &status.details,
+                                        &mut |ui| {
+                                            if chrome_icon("close", "Dismiss notification")
+                                                .show(ui)
+                                                .clicked()
+                                            {
+                                                dismiss_report = Some(index);
+                                            }
+                                        },
+                                    );
                                 });
                             }
                         }
                     });
             });
+        if pause_active_bg {
+            self.background_jobs.pause_active();
+        }
+        if let Some(id) = cancel_queued_bg {
+            self.background_jobs.cancel_queued(id);
+        }
+        if let Some(id) = resume_paused_bg {
+            self.background_jobs.resume_paused(id);
+        }
+        if let Some(id) = dismiss_paused_bg {
+            self.background_jobs.dismiss_paused(id);
+        }
+        if let Some(index) = dismiss_report
+            && index < self.job_reports.len()
+        {
+            self.job_reports.remove(index);
+        }
+        if cancel_transfer && let Some(transfer) = &self.file_transfer {
+            transfer.cancel.cancel();
+        }
         if shown.output.closed.is_some() || shown.output.picked.is_some() {
             self.job_history_open = false;
         }
