@@ -260,7 +260,7 @@ fn strip_folder_prefix(path: &Path, prefix: &Path) -> Option<PathBuf> {
                 return None;
             }
         }
-        return Some(path_components.as_path().to_path_buf());
+        Some(path_components.as_path().to_path_buf())
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     None

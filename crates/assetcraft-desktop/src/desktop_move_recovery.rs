@@ -1,6 +1,8 @@
 //! Cross-volume moves record their locations before vacating the source.
 use std::ffi::OsStr;
-use std::fs::{self, File, TryLockError};
+#[cfg(windows)]
+use std::fs::TryLockError;
+use std::fs::{self, File};
 use std::io::{self, BufRead, Write};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
@@ -11,6 +13,8 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 use craft::atomic::{AtomicFs, RealFs};
+#[cfg(unix)]
+use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 
 pub(crate) fn registry() -> io::Result<PathBuf> {
@@ -66,6 +70,9 @@ impl MoveRecord {
     ) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
         let mut stage = tempfile::NamedTempFile::new_in(dir)?;
+        #[cfg(unix)]
+        flock(stage.as_file(), FlockOperation::LockExclusive)?;
+        #[cfg(windows)]
         stage.as_file().lock()?;
         let locations = Locations {
             source: encode_path(source),
@@ -111,12 +118,24 @@ impl RecoveryNotice {
 }
 
 fn describe(path: &Path) -> io::Result<Option<String>> {
-    let file = File::open(path)?;
-    match file.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => return Ok(None),
-        Err(TryLockError::Error(error)) => return Err(error),
-    }
+    #[cfg(unix)]
+    let file = {
+        let file = File::open(path)?;
+        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => file,
+            Err(rustix::io::Errno::AGAIN) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+    };
+    #[cfg(windows)]
+    let file = {
+        let file = fs::OpenOptions::new().read(true).write(true).open(path)?;
+        match file.try_lock() {
+            Ok(()) => file,
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    };
     let mut lines = io::BufReader::new(file).lines();
     let locations: Locations = serde_json::from_str(
         &lines
