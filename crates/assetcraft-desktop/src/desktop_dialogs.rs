@@ -743,17 +743,20 @@ impl Desktop {
                                 indexer.stop();
                             }
                             ui.ctx().request_repaint_after(Duration::from_millis(200));
-                        } else if let Some(library) = &self.library
-                            && self.job_reports.first().is_some_and(|(title, status)| {
+                        } else if let Some(library) = &self.library {
+                            let paused = self.job_reports.first().is_some_and(|(title, status)| {
                                 title.starts_with("Index ") && status.tone == Tone::Warn
-                            })
-                            && Button::new(Word::plain("Resume indexing"))
-                                .show(ui)
-                                .clicked()
-                        {
-                            let path = library.path.clone();
-                            let name = library.library.name.clone();
-                            self.start_background_indexer(path, name);
+                            });
+                            let label = if paused {
+                                "Resume indexing"
+                            } else {
+                                "Re-index library"
+                            };
+                            if Button::new(Word::plain(label)).show(ui).clicked() {
+                                let path = library.path.clone();
+                                let name = library.library.name.clone();
+                                self.start_background_indexer(path, name, !paused);
+                            }
                         }
                         if let Some(work) = self.work {
                             let progress = self.file_transfer.as_ref().map_or_else(

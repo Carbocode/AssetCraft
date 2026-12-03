@@ -95,6 +95,23 @@ impl Catalog {
         Ok(count.max(0) as u64)
     }
 
+    /// Clear extracted Phase 1 metadata and palettes so all assets can be re-indexed
+    /// (preserves user notes, tags, comments, and any OCR text).
+    pub async fn reset_index(&mut self) -> Result<(), Error> {
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("DELETE FROM asset_color")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM asset_meta")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE asset_text SET native_text = ''")
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn asset_meta(&mut self, id: Uuid) -> Result<Option<AssetMeta>, Error> {
         let row = sqlx::query("SELECT * FROM asset_meta WHERE asset_id = ?")
             .bind(id.as_bytes().as_slice())

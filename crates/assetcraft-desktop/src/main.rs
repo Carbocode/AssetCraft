@@ -1115,35 +1115,58 @@ struct BackgroundIndexer {
     total: Arc<std::sync::atomic::AtomicU64>,
     processed: Arc<std::sync::atomic::AtomicU64>,
     remaining: Arc<std::sync::atomic::AtomicU64>,
+    error: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl BackgroundIndexer {
-    fn start(path: PathBuf, library_name: String) -> Self {
+    fn start(path: PathBuf, library_name: String, force_reindex: bool) -> Self {
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let total = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let processed = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let remaining = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let error = Arc::new(std::sync::Mutex::new(None));
         let w_cancel = cancel.clone();
         let w_done = done.clone();
         let w_total = total.clone();
         let w_processed = processed.clone();
         let w_remaining = remaining.clone();
+        let w_error = error.clone();
         let _ = std::thread::Builder::new()
             .name("assetcraft-indexer".to_owned())
             .spawn(move || {
                 block_on(async move {
-                    let Ok(mut catalog) = Catalog::open(&path).await else {
+                    let mut catalog = match Catalog::open(&path).await {
+                        Ok(catalog) => catalog,
+                        Err(err) => {
+                            if let Ok(mut guard) = w_error.lock() {
+                                *guard = Some(err.to_string());
+                            }
+                            w_done.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                    };
+                    if force_reindex && let Err(err) = catalog.reset_index().await {
+                        if let Ok(mut guard) = w_error.lock() {
+                            *guard = Some(err.to_string());
+                        }
+                        let _ = catalog.close().await;
                         w_done.store(true, Ordering::Relaxed);
                         return;
-                    };
+                    }
                     let initial = catalog.unindexed_count().await.unwrap_or(0);
                     w_total.store(initial, Ordering::Relaxed);
                     w_remaining.store(initial, Ordering::Relaxed);
                     if initial > 0 {
                         while !w_cancel.load(Ordering::Relaxed) {
                             match catalog.index_unindexed(8).await {
-                                Ok(0) | Err(_) => break,
+                                Ok(0) => break,
+                                Err(err) => {
+                                    if let Ok(mut guard) = w_error.lock() {
+                                        *guard = Some(err.to_string());
+                                    }
+                                    break;
+                                }
                                 Ok(count) => {
                                     w_processed.fetch_add(count as u64, Ordering::Relaxed);
                                     let left = catalog.unindexed_count().await.unwrap_or(0);
@@ -1167,6 +1190,7 @@ impl BackgroundIndexer {
             total,
             processed,
             remaining,
+            error,
         }
     }
 
@@ -1397,9 +1421,14 @@ impl Desktop {
         }
     }
 
-    fn start_background_indexer(&mut self, path: PathBuf, library_name: String) {
+    fn start_background_indexer(
+        &mut self,
+        path: PathBuf,
+        library_name: String,
+        force_reindex: bool,
+    ) {
         self.stop_background_indexer();
-        self.background_indexer = Some(BackgroundIndexer::start(path, library_name));
+        self.background_indexer = Some(BackgroundIndexer::start(path, library_name, force_reindex));
     }
 
     fn background_indexer_active(&self) -> bool {
@@ -1417,7 +1446,17 @@ impl Desktop {
                 let total = finished.total.load(Ordering::Relaxed);
                 let processed = finished.processed.load(Ordering::Relaxed);
                 let remaining = finished.remaining.load(Ordering::Relaxed);
-                if total > 0 {
+                let err = finished.error.lock().ok().and_then(|mut g| g.take());
+                if let Some(err) = err {
+                    self.record_job(
+                        format!("Index {}", finished.library_name),
+                        Status {
+                            tone: Tone::Bad,
+                            summary: format!("Indexing failed after {processed} assets"),
+                            details: vec![err],
+                        },
+                    );
+                } else if total > 0 {
                     let title = format!("Index {}", finished.library_name);
                     let status = if remaining == 0 {
                         Status {
@@ -1437,8 +1476,8 @@ impl Desktop {
                     self.record_job(title, status);
                 }
             }
-        } else if indexer.is_active() {
-            ctx.request_repaint_after(Duration::from_millis(250));
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(150));
         }
     }
 
@@ -2044,7 +2083,7 @@ impl Desktop {
                 let opened_name = library.library.name.clone();
                 self.library = Some(library);
                 self.reset_library_state();
-                self.start_background_indexer(opened_path, opened_name);
+                self.start_background_indexer(opened_path, opened_name, false);
                 self.library_needs_reload = needs_reload;
                 self.restore_grid_focus = false;
                 self.categories = categories;
