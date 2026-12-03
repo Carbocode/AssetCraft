@@ -692,18 +692,25 @@ impl Desktop {
             .iter()
             .map(|(_, status)| status.details.len())
             .sum();
-        let height = (44.0 * rows.max(1) as f32 + 20.0 * detail_lines as f32).min(max_height);
+        let has_index_action = self.background_indexer_active() || self.library.is_some();
+        let extra_action_height = if has_index_action { 36.0 } else { 0.0 };
+        let height = (48.0 * rows.max(1) as f32 + 20.0 * detail_lines as f32 + extra_action_height)
+            .min(max_height);
         let mut open = true;
         let shown = Dialog::prompt(Word::plain("Jobs"))
             .opened(Bind::bound(&mut open))
             .buttons([FooterButton::new(Word::plain("Close"), DialogRole::Accept)])
             .show(ui, |ui, _| {
                 let row = |ui: &mut Ui, icon, title: String, status: &str, details: &[String]| {
+                    let row_width = ui.available_width();
                     ui.horizontal_top(|ui| {
+                        ui.set_min_width(row_width);
                         Icon::new(IconSpec::svg(IconId::new(icon)))
                             .size(ControlSize::Sm)
                             .show(ui);
+                        let text_width = ui.available_width();
                         ui.vertical(|ui| {
+                            ui.set_min_width(text_width);
                             Text::new(title).role(TypeRole::BodyStrong).show(ui);
                             Text::new(status.to_owned())
                                 .role(TypeRole::Caption)
@@ -726,6 +733,7 @@ impl Desktop {
                     .id_salt("jobs-list")
                     .scroll(Scroll::vertical())
                     .show_at(ui, area, |ui, _| {
+                        ui.set_min_width(area.width());
                         if let Some(job) = &self.catalog_job {
                             row(ui, "play", job.label(), "Running", &[]);
                         }
