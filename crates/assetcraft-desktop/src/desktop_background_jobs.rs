@@ -2,8 +2,8 @@ use super::Tone;
 use super::desktop_ocr::SharedOcrEngine;
 use super::desktop_semantic::{DesktopMediaProvider, SemanticPerfProfile, SharedSemanticEngine};
 use assetcraft::{
-    Catalog, DEFAULT_BACKGROUND_PDF_MAX_PAGES, SemanticModelProfile, ocrs_model_status,
-    semantic_audio_addon_status, semantic_model_status,
+    Catalog, ComputeDevicePreference, DEFAULT_BACKGROUND_PDF_MAX_PAGES, SemanticEngine,
+    SemanticModelProfile, ocrs_model_status, semantic_audio_addon_status, semantic_model_status,
 };
 use craft::egui::Context;
 use futures_executor::block_on;
@@ -12,6 +12,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+#[derive(Clone, Copy)]
+struct SemanticJobConfig {
+    profile: SemanticModelProfile,
+    perf: SemanticPerfProfile,
+    compute: ComputeDevicePreference,
+}
 
 /// Unified enum of resumable, incremental per-library background tasks.
 /// Future phases (semantic embeddings, VLM captioning) simply add a variant here.
@@ -110,8 +117,7 @@ impl IncrementalTask {
         limit: usize,
         ocr_engine: &SharedOcrEngine,
         semantic_engine: &SharedSemanticEngine,
-        semantic_profile: SemanticModelProfile,
-        semantic_perf: SemanticPerfProfile,
+        semantic: SemanticJobConfig,
     ) -> Result<usize, assetcraft::Error> {
         match self {
             Self::Reconcile => Ok(0),
@@ -126,14 +132,19 @@ impl IncrementalTask {
             }
             Self::SemanticEmbeddings => {
                 let engine = semantic_engine
-                    .get_or_load(semantic_profile, semantic_perf.eg2_soft_tokens())
+                    .get_or_load(
+                        semantic.profile,
+                        semantic.perf.eg2_soft_tokens(),
+                        semantic.compute,
+                    )
                     .map_err(|msg| assetcraft::Error::Io(std::io::Error::other(msg)))?;
+                let effective_limit = limit.max(engine.preferred_visual_batch_size());
                 let processed = catalog
                     .embed_unindexed_with_providers(
                         engine.as_ref(),
                         &DesktopMediaProvider,
                         &DesktopMediaProvider,
-                        limit,
+                        effective_limit,
                     )
                     .await?;
                 semantic_engine.touch();
@@ -196,6 +207,7 @@ impl RunningBackgroundJob {
         semantic_engine: SharedSemanticEngine,
         semantic_profile: SemanticModelProfile,
         semantic_perf: SemanticPerfProfile,
+        semantic_compute: ComputeDevicePreference,
     ) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
@@ -297,8 +309,11 @@ impl RunningBackgroundJob {
                                     batch,
                                     &ocr_engine,
                                     &semantic_engine,
-                                    semantic_profile,
-                                    semantic_perf,
+                                    SemanticJobConfig {
+                                        profile: semantic_profile,
+                                        perf: semantic_perf,
+                                        compute: semantic_compute,
+                                    },
                                 )
                                 .await
                             {
@@ -401,6 +416,7 @@ pub(super) struct BackgroundJobManager {
     semantic_engine: SharedSemanticEngine,
     semantic_profile: SemanticModelProfile,
     semantic_perf: SemanticPerfProfile,
+    semantic_compute: ComputeDevicePreference,
 }
 
 impl Default for BackgroundJobManager {
@@ -414,6 +430,7 @@ impl Default for BackgroundJobManager {
             semantic_engine: SharedSemanticEngine::default(),
             semantic_profile: SemanticModelProfile::CompactSiglip2,
             semantic_perf: SemanticPerfProfile::Balanced,
+            semantic_compute: ComputeDevicePreference::Auto,
         }
     }
 }
@@ -431,10 +448,14 @@ impl BackgroundJobManager {
         &mut self,
         profile: SemanticModelProfile,
         perf: SemanticPerfProfile,
+        compute: ComputeDevicePreference,
     ) {
-        let changed = self.semantic_profile != profile || self.semantic_perf != perf;
+        let changed = self.semantic_profile != profile
+            || self.semantic_perf != perf
+            || self.semantic_compute != compute;
         self.semantic_profile = profile;
         self.semantic_perf = perf;
+        self.semantic_compute = compute;
         if perf == SemanticPerfProfile::Off {
             for job in &self.active {
                 if job.task == IncrementalTask::SemanticEmbeddings {
@@ -537,6 +558,7 @@ impl BackgroundJobManager {
                 self.semantic_engine.clone(),
                 self.semantic_profile,
                 self.semantic_perf,
+                self.semantic_compute,
             ));
         } else {
             self.queued.push_back(job);
@@ -734,6 +756,7 @@ impl BackgroundJobManager {
                         self.semantic_engine.clone(),
                         self.semantic_profile,
                         self.semantic_perf,
+                        self.semantic_compute,
                     ));
                 }
             } else {

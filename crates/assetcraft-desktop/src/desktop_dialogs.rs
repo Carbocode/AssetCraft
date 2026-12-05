@@ -1921,6 +1921,10 @@ impl Desktop {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "Platform cache directory".to_owned());
         let ram_loaded = self.background_jobs.shared_semantic_engine().is_loaded();
+        let active_compute_info = self
+            .background_jobs
+            .shared_semantic_engine()
+            .active_device_info(self.semantic_compute);
         let audio_status = assetcraft::semantic_audio_addon_status();
         let audio_mb = (audio_status.total_download_bytes as f64) / (1024.0 * 1024.0);
         let lib_info = dialog.library.clone();
@@ -1934,6 +1938,7 @@ impl Desktop {
         let mut index_library_now = false;
         let mut new_profile = selected;
         let mut new_perf = self.semantic_perf;
+        let mut new_compute = self.semantic_compute;
 
         let buttons = if downloading {
             vec![FooterButton::new(Word::plain("Cancel"), DialogRole::Cancel)]
@@ -2184,10 +2189,56 @@ impl Desktop {
                 });
 
                 ui.add_space(gap_tight);
-                let mem_state = if ram_loaded {
-                    "Loaded in RAM"
+                ui.horizontal_wrapped(|ui| {
+                    Text::new(Word::plain("Compute:"))
+                        .role(TypeRole::Caption)
+                        .shade(Shade::Muted)
+                        .show(ui);
+                    for pref in assetcraft::ComputeDevicePreference::ALL {
+                        let active = new_compute == pref;
+                        let mut btn = Button::new(Word::plain(pref.label()))
+                            .size(ControlSize::Sm)
+                            .enabled(!downloading);
+                        if active {
+                            btn = btn.variant(Variant::PRIMARY);
+                        }
+                        if btn.show(ui).clicked() {
+                            new_compute = pref;
+                        }
+                    }
+                });
+
+                ui.add_space(gap_tight);
+                let compute_desc = if active_compute_info.is_gpu {
+                    let prec = if active_compute_info.supports_f16 {
+                        "FP16"
+                    } else {
+                        "FP32"
+                    };
+                    format!("Active compute: GPU · {} ({prec})", active_compute_info.label)
                 } else {
-                    "Unloaded (0 MB RAM)"
+                    format!("Active compute: {}", active_compute_info.label)
+                };
+                if active_compute_info.is_gpu {
+                    Text::new(compute_desc)
+                        .role(TypeRole::Caption)
+                        .tone(Tone::Good)
+                        .show(ui);
+                } else {
+                    Text::new(compute_desc)
+                        .role(TypeRole::Caption)
+                        .shade(Shade::Muted)
+                        .show(ui);
+                }
+
+                let mem_state = if ram_loaded {
+                    if active_compute_info.is_gpu {
+                        "Loaded in VRAM/RAM"
+                    } else {
+                        "Loaded in RAM"
+                    }
+                } else {
+                    "Unloaded (0 MB)"
                 };
                 Text::new(format!("Engine memory: {mem_state} · SHA-256 verified"))
                     .role(TypeRole::Caption)
@@ -2219,10 +2270,14 @@ impl Desktop {
                             pick_offline = true;
                         }
                         if ram_loaded
-                            && Button::new(Word::plain("Unload from RAM"))
-                                .size(ControlSize::Sm)
-                                .show(ui)
-                                .clicked()
+                            && Button::new(Word::plain(if active_compute_info.is_gpu {
+                                "Unload from VRAM/RAM"
+                            } else {
+                                "Unload from RAM"
+                            }))
+                            .size(ControlSize::Sm)
+                            .show(ui)
+                            .clicked()
                         {
                             unload_now = true;
                         }
@@ -2263,11 +2318,14 @@ impl Desktop {
         if new_perf != self.semantic_perf {
             self.set_semantic_perf(new_perf);
         }
+        if new_compute != self.semantic_compute {
+            self.set_semantic_compute(new_compute);
+        }
         if unload_now {
             self.background_jobs.shared_semantic_engine().unload();
             self.set_status(
                 Tone::Good,
-                "Semantic AI models unloaded from RAM".to_owned(),
+                "Semantic AI models unloaded from memory".to_owned(),
                 Vec::new(),
             );
         }

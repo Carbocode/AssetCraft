@@ -347,7 +347,7 @@ impl Operation {
                     ctx.engine.set_interactive_active(true);
                     let query_vec = ctx
                         .engine
-                        .get_or_load(ctx.profile, ctx.eg2_soft_tokens)
+                        .get_or_load(ctx.profile, ctx.eg2_soft_tokens, ctx.compute)
                         .and_then(|eng| {
                             let v = eng
                                 .embed_text_query(&browse.query)
@@ -401,7 +401,7 @@ impl Operation {
                 ctx.engine.set_interactive_active(true);
                 let engine = ctx
                     .engine
-                    .get_or_load(ctx.profile, ctx.eg2_soft_tokens)
+                    .get_or_load(ctx.profile, ctx.eg2_soft_tokens, ctx.compute)
                     .map_err(|msg| Error::Io(std::io::Error::other(msg)));
                 let result = match engine {
                     Ok(engine) => {
@@ -471,7 +471,7 @@ impl Operation {
                     let thumb = downscale_rgb8_for_banner(&rgb, w, h);
                     let engine = ctx
                         .engine
-                        .get_or_load(ctx.profile, ctx.eg2_soft_tokens)
+                        .get_or_load(ctx.profile, ctx.eg2_soft_tokens, ctx.compute)
                         .map_err(|msg| Error::Io(std::io::Error::other(msg)))?;
                     let vec = engine
                         .embed_rgb8(&rgb, w, h)

@@ -1,13 +1,14 @@
 use crate::{desktop_audio, desktop_thumbnails, desktop_video};
 use assetcraft::{
-    AudioPcmProvider, AudioSegment, Catalog, CoreVisualFrameProvider, DEFAULT_EG2_SOFT_TOKENS,
-    Format, GEMMA4_AUDIO_MAX_SAMPLES, MAX_EG2_SOFT_TOKENS, PrecomputedTagVector,
-    RtenSemanticEngine, SemanticDownloadProgress, SemanticEngine, SemanticError,
-    SemanticModelProfile, SemanticStats, TagSuggestion, VisualFrame, VisualFrameProvider,
-    delete_semantic_audio_addon, delete_semantic_models, download_semantic_audio_addon,
-    download_semantic_models, import_semantic_audio_addon_from_dir,
+    AudioPcmProvider, AudioSegment, Catalog, ComputeDeviceInfo, ComputeDevicePreference,
+    CoreVisualFrameProvider, DEFAULT_EG2_SOFT_TOKENS, Format, GEMMA4_AUDIO_MAX_SAMPLES,
+    LocalSemanticEngine, MAX_EG2_SOFT_TOKENS, PrecomputedTagVector, SemanticDownloadProgress,
+    SemanticEngine, SemanticError, SemanticModelProfile, SemanticStats, TagSuggestion, VisualFrame,
+    VisualFrameProvider, delete_semantic_audio_addon, delete_semantic_models,
+    download_semantic_audio_addon, download_semantic_models, import_semantic_audio_addon_from_dir,
     import_semantic_models_from_dir, is_rich_visual_format, is_visual_embedding_eligible,
-    local_file, rgba_to_rgb8_white_bg, semantic_audio_addon_status, semantic_model_status,
+    local_file, rgba_to_rgb8_white_bg, select_compute_device, semantic_audio_addon_status,
+    semantic_model_status,
 };
 use craft::egui::Context;
 use craft::host::queue::Cancel;
@@ -171,7 +172,8 @@ impl SemanticPerfProfile {
 struct LoadedSemanticSlot {
     profile: SemanticModelProfile,
     eg2_soft_tokens: usize,
-    engine: Arc<RtenSemanticEngine>,
+    compute: ComputeDevicePreference,
+    engine: Arc<LocalSemanticEngine>,
     last_used: Instant,
 }
 
@@ -181,10 +183,10 @@ struct CachedTagVocab {
     vectors: Vec<PrecomputedTagVector>,
 }
 
-/// Shared, lazily loaded `RtenSemanticEngine` reused across background indexing,
-/// interactive hybrid search, Find Similar, and zero-shot tag suggestions.
-/// Supports automatic RAM release after an idle timeout and yields background work
-/// whenever an interactive user query is running.
+/// Shared, lazily loaded `LocalSemanticEngine` (GPU via Burn/wgpu with automatic CPU fallback)
+/// reused across background indexing, interactive hybrid search, Find Similar, and zero-shot
+/// tag suggestions. Supports automatic RAM/VRAM release after an idle timeout and yields
+/// background work whenever an interactive user query is running.
 #[derive(Clone, Default)]
 pub(super) struct SharedSemanticEngine {
     slot: Arc<Mutex<Option<LoadedSemanticSlot>>>,
@@ -197,18 +199,20 @@ impl SharedSemanticEngine {
         &self,
         profile: SemanticModelProfile,
         eg2_soft_tokens: usize,
-    ) -> Result<Arc<RtenSemanticEngine>, String> {
+        compute: ComputeDevicePreference,
+    ) -> Result<Arc<LocalSemanticEngine>, String> {
         if let Ok(mut guard) = self.slot.lock()
             && let Some(slot) = guard.as_mut()
             && slot.profile == profile
             && slot.eg2_soft_tokens == eg2_soft_tokens
+            && slot.compute == compute
         {
             slot.last_used = Instant::now();
             return Ok(Arc::clone(&slot.engine));
         }
 
         let loaded = Arc::new(
-            RtenSemanticEngine::open_default(profile)
+            LocalSemanticEngine::open_default(profile, compute)
                 .map_err(|err| err.to_string())?
                 .with_eg2_max_soft_tokens(eg2_soft_tokens),
         );
@@ -219,11 +223,25 @@ impl SharedSemanticEngine {
             *guard = Some(LoadedSemanticSlot {
                 profile,
                 eg2_soft_tokens,
+                compute,
                 engine: Arc::clone(&loaded),
                 last_used: Instant::now(),
             });
         }
         Ok(loaded)
+    }
+
+    pub(super) fn active_device_info(
+        &self,
+        preference: ComputeDevicePreference,
+    ) -> ComputeDeviceInfo {
+        if let Ok(guard) = self.slot.lock()
+            && let Some(slot) = guard.as_ref()
+            && slot.compute == preference
+        {
+            return slot.engine.active_device();
+        }
+        select_compute_device(preference)
     }
 
     pub(super) fn touch(&self) {
@@ -628,6 +646,7 @@ impl OnDemandTagSuggestJob {
         asset_ids: Vec<Uuid>,
         profile: SemanticModelProfile,
         eg2_soft_tokens: usize,
+        compute: ComputeDevicePreference,
         shared_engine: SharedSemanticEngine,
     ) -> Self {
         let done = Arc::new(AtomicBool::new(false));
@@ -641,7 +660,7 @@ impl OnDemandTagSuggestJob {
             .spawn(move || {
                 shared_engine.set_interactive_active(true);
                 let engine_for_task = shared_engine.clone();
-                let outcome = match shared_engine.get_or_load(profile, eg2_soft_tokens) {
+                let outcome = match shared_engine.get_or_load(profile, eg2_soft_tokens, compute) {
                     Ok(engine) => block_on(async move {
                         let mut catalog = Catalog::open(&path).await.map_err(|e| e.to_string())?;
                         let vocab = engine_for_task

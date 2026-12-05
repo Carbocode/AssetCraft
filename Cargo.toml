@@ -18,6 +18,7 @@ publish = false
 assetcraft-core = { path = "crates/assetcraft-core" }
 atomicwrites = "=0.4.4"
 basisu = "=0.1.0"
+burn = { version = "=0.22.1", default-features = false, features = ["std", "wgpu", "fusion", "autotune"] }
 cap-primitives = "=4.0.3"
 chrono = { version = "=0.4.45", default-features = false, features = ["clock", "std"] }
 cpal = { version = "=0.18.2", default-features = false }
@@ -25,12 +26,14 @@ craft = { git = "https://github.com/storytold/craft-libs.git", rev = "90e14375a4
 eframe = { version = "=0.37.0", default-features = false, features = ["accesskit"] }
 flate2 = { version = "=1.1.11", default-features = false }
 futures-executor = "=0.3.32"
+half = { version = "=2.7.1", default-features = false, features = ["std"] }
 harfrust = "=0.13.3"
 ktx2 = "=0.5.0"
 notify = "=8.2.0"
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "FoundationErrors", "NSError", "NSFileManager", "NSString", "NSURL"] }
 ocrs = { version = "=0.14.0", default-features = false, features = ["onnx", "rten"] }
 rten = { version = "=0.28.0", default-features = false, features = ["contrib", "onnx_format", "rten_format"] }
+rten-onnx = "=0.28.0"
 rten-tensor = "=0.28.0"
 rustix = { version = "=1.1.6", features = ["fs", "process"] }
 serde = { version = "=1.0.229", features = ["derive"] }

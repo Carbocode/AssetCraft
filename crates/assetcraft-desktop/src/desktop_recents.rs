@@ -1,5 +1,8 @@
 use super::desktop_semantic::SemanticPerfProfile;
-use assetcraft::{Appearance, Library, LibraryKind, SearchMode, SemanticModelProfile, local_file};
+use assetcraft::{
+    Appearance, ComputeDevicePreference, Library, LibraryKind, SearchMode, SemanticModelProfile,
+    local_file,
+};
 use craft::settings::{Location, MergeRule, Settings, SettingsError, SettingsStore};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -55,6 +58,8 @@ struct DesktopSettings {
     #[serde(default)]
     semantic_perf: SemanticPerfProfile,
     #[serde(default)]
+    semantic_compute: ComputeDevicePreference,
+    #[serde(default)]
     semantic_search_mode: SearchMode,
 }
 
@@ -70,6 +75,7 @@ impl Default for DesktopSettings {
             auto_ocr: true,
             semantic_profile: SemanticModelProfile::CompactSiglip2,
             semantic_perf: SemanticPerfProfile::Balanced,
+            semantic_compute: ComputeDevicePreference::Auto,
             semantic_search_mode: SearchMode::Hybrid,
         }
     }
@@ -217,6 +223,17 @@ pub(super) fn semantic_perf() -> SemanticPerfProfile {
 pub(super) fn set_semantic_perf(perf: SemanticPerfProfile) {
     let (mut store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
     store.update(|settings| settings.semantic_perf = perf);
+    let _ = store.flush();
+}
+
+pub fn semantic_compute() -> ComputeDevicePreference {
+    let (store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    store.get().semantic_compute
+}
+
+pub fn set_semantic_compute(compute: ComputeDevicePreference) {
+    let (mut store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    store.update(|settings| settings.semantic_compute = compute);
     let _ = store.flush();
 }
 

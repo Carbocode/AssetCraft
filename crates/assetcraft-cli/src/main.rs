@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
 
 use assetcraft::{
-    Added, Catalog, DEFAULT_BACKGROUND_PDF_MAX_PAGES, DEFAULT_EG2_SOFT_TOKENS, EmbeddingModality,
-    OcrsEngine, RtenSemanticEngine, SearchMode, SemanticEngine, SemanticModelProfile,
-    SmartFolderRules, decode_external_image_rgb8, download_ocrs_models, download_semantic_models,
-    import_semantic_models_from_dir, ocrs_model_status, semantic_model_status,
+    Added, Catalog, ComputeDevicePreference, DEFAULT_BACKGROUND_PDF_MAX_PAGES,
+    DEFAULT_EG2_SOFT_TOKENS, EmbeddingModality, LocalSemanticEngine, OcrsEngine, SearchMode,
+    SemanticEngine, SemanticModelProfile, SmartFolderRules, decode_external_image_rgb8,
+    download_ocrs_models, download_semantic_models, import_semantic_models_from_dir,
+    ocrs_model_status, semantic_model_status,
 };
 use futures_executor::block_on;
 use std::error::Error;
@@ -16,13 +17,13 @@ use uuid::Uuid;
 
 const USAGE: &str = "assetcraft-cli create <catalog> <name>\n\
                      assetcraft-cli add <catalog> <file>...\n\
-                     assetcraft-cli find <catalog> <query> [--mode hybrid|keyword|semantic] [--model standard|max]\n\
+                     assetcraft-cli find <catalog> <query> [--mode hybrid|keyword|semantic] [--model standard|max] [--device auto|gpu|cpu]\n\
                      assetcraft-cli reconcile <catalog>\n\
                      assetcraft-cli index <catalog> [limit]\n\
                      assetcraft-cli ocr <catalog> [--download-models] [--force] [--asset <id>] [--limit <n>] [--max-pages <n>]\n\
-                     assetcraft-cli embed <catalog> [--model standard|max] [--download-models] [--import-models <dir>] [--reset] [--asset <id>] [--limit <n>] [--max-tokens <70|140|280>]\n\
-                     assetcraft-cli similar <catalog> <asset-id | image-path> [--model standard|max] [--limit <n>]\n\
-                     assetcraft-cli suggest-tags <catalog> <asset-id> [--model standard|max] [--library-only] [--limit <n>]\n\
+                     assetcraft-cli embed <catalog> [--model standard|max] [--device auto|gpu|cpu] [--download-models] [--import-models <dir>] [--reset] [--asset <id>] [--limit <n>] [--max-tokens <70|140|280>]\n\
+                     assetcraft-cli similar <catalog> <asset-id | image-path> [--model standard|max] [--device auto|gpu|cpu] [--limit <n>]\n\
+                     assetcraft-cli suggest-tags <catalog> <asset-id> [--model standard|max] [--device auto|gpu|cpu] [--library-only] [--limit <n>]\n\
                      assetcraft-cli colors <catalog> <asset-id>\n\
                      assetcraft-cli duplicates <catalog> [max-hamming]\n\
                      assetcraft-cli smart-folders <catalog>\n\
@@ -38,6 +39,15 @@ fn text_arg(argument: &OsStr) -> Result<&str, io::Error> {
     argument
         .to_str()
         .ok_or_else(|| io::Error::other("The argument must be UTF-8"))
+}
+
+fn parse_device_arg(raw: &str) -> Result<ComputeDevicePreference, io::Error> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(ComputeDevicePreference::Auto),
+        "gpu" => Ok(ComputeDevicePreference::Gpu),
+        "cpu" | "cpu_only" => Ok(ComputeDevicePreference::CpuOnly),
+        _ => Err(io::Error::other("expected --device auto|gpu|cpu")),
+    }
 }
 
 async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
@@ -102,6 +112,7 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
                 .ok_or_else(|| io::Error::other("The search query must be UTF-8"))?;
             let mut mode = SearchMode::Keyword;
             let mut profile = SemanticModelProfile::CompactSiglip2;
+            let mut device = ComputeDevicePreference::Auto;
             let mut idx = 0usize;
             while idx < rest.len() {
                 match text_arg(&rest[idx])? {
@@ -122,6 +133,13 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
                         profile = SemanticModelProfile::from_cli_name(text_arg(raw)?)
                             .ok_or_else(|| io::Error::other("expected --model standard|max"))?;
                     }
+                    "--device" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --device"))?;
+                        device = parse_device_arg(text_arg(raw)?)?;
+                    }
                     other => {
                         return Err(io::Error::other(format!("unknown find flag: {other}")).into());
                     }
@@ -131,7 +149,7 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
             let assets = if mode == SearchMode::Keyword {
                 Catalog::find_at(Path::new(path), query).await?
             } else {
-                let engine = RtenSemanticEngine::open_default(profile)?;
+                let engine = LocalSemanticEngine::open_default(profile, device)?;
                 let query_vec = engine.embed_text_query(query)?;
                 let mut catalog = Catalog::open(Path::new(path)).await?;
                 let rules = SmartFolderRules {
@@ -276,6 +294,7 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
         }
         [command, path, rest @ ..] if command == "embed" => {
             let mut profile = SemanticModelProfile::CompactSiglip2;
+            let mut device = ComputeDevicePreference::Auto;
             let mut download_models = false;
             let mut import_dir: Option<PathBuf> = None;
             let mut reset = false;
@@ -292,6 +311,13 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
                             .ok_or_else(|| io::Error::other("missing value for --model"))?;
                         profile = SemanticModelProfile::from_cli_name(text_arg(raw)?)
                             .ok_or_else(|| io::Error::other("expected --model standard|max"))?;
+                    }
+                    "--device" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --device"))?;
+                        device = parse_device_arg(text_arg(raw)?)?;
                     }
                     "--download-models" => download_models = true,
                     "--import-models" => {
@@ -352,8 +378,8 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
                 }
             }
 
-            let engine =
-                RtenSemanticEngine::open_default(profile)?.with_eg2_max_soft_tokens(max_tokens);
+            let engine = LocalSemanticEngine::open_default(profile, device)?
+                .with_eg2_max_soft_tokens(max_tokens);
             let mut catalog = Catalog::open(Path::new(path)).await?;
             if let Some(id) = asset_id {
                 let report = catalog.embed_asset(id, &engine).await;
@@ -386,6 +412,7 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
         }
         [command, path, target, rest @ ..] if command == "similar" => {
             let mut profile = SemanticModelProfile::CompactSiglip2;
+            let mut device = ComputeDevicePreference::Auto;
             let mut limit = 20usize;
             let mut idx = 0usize;
             while idx < rest.len() {
@@ -397,6 +424,13 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
                             .ok_or_else(|| io::Error::other("missing value for --model"))?;
                         profile = SemanticModelProfile::from_cli_name(text_arg(raw)?)
                             .ok_or_else(|| io::Error::other("expected --model standard|max"))?;
+                    }
+                    "--device" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --device"))?;
+                        device = parse_device_arg(text_arg(raw)?)?;
                     }
                     "--limit" => {
                         idx += 1;
@@ -420,7 +454,7 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
                     .find_similar_assets(asset_id, profile.model_id(), limit)
                     .await
             } else {
-                let engine = RtenSemanticEngine::open_default(profile)?;
+                let engine = LocalSemanticEngine::open_default(profile, device)?;
                 let (rgb, w, h) = decode_external_image_rgb8(Path::new(target))?;
                 let vec = engine.embed_rgb8(&rgb, w, h)?;
                 catalog
@@ -446,6 +480,7 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
         [command, path, asset, rest @ ..] if command == "suggest-tags" => {
             let asset_id = Uuid::parse_str(text_arg(asset)?)?;
             let mut profile = SemanticModelProfile::CompactSiglip2;
+            let mut device = ComputeDevicePreference::Auto;
             let mut include_builtin = true;
             let mut limit = 8usize;
             let mut idx = 0usize;
@@ -458,6 +493,13 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
                             .ok_or_else(|| io::Error::other("missing value for --model"))?;
                         profile = SemanticModelProfile::from_cli_name(text_arg(raw)?)
                             .ok_or_else(|| io::Error::other("expected --model standard|max"))?;
+                    }
+                    "--device" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --device"))?;
+                        device = parse_device_arg(text_arg(raw)?)?;
                     }
                     "--library-only" => include_builtin = false,
                     "--limit" => {
@@ -476,7 +518,7 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
                 }
                 idx += 1;
             }
-            let engine = RtenSemanticEngine::open_default(profile)?;
+            let engine = LocalSemanticEngine::open_default(profile, device)?;
             let mut catalog = Catalog::open(Path::new(path)).await?;
             let suggestions = catalog
                 .suggest_tags_for_asset(asset_id, &engine, include_builtin, limit)

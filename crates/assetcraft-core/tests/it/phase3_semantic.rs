@@ -1,10 +1,11 @@
 use crate::common::{CATALOG, Fixture};
 use assetcraft::{
-    Added, Appearance, AudioPcmProvider, AudioSegment, Catalog, ColorFilter, EmbeddingModality,
-    Format, LibraryKind, MetadataEdit, QuantizedEmbedding, SearchMode, SemanticEngine,
-    SemanticError, SemanticThresholds, SmartFolderRules, VisualFrame, VisualFrameProvider,
-    chunk_text_segments, compute_gemma4_log_mel_16k, cosine_similarity_f32_i8,
-    cosine_similarity_i8_pair, l2_normalize,
+    Added, Appearance, AudioPcmProvider, AudioSegment, Catalog, ColorFilter,
+    ComputeDevicePreference, EmbeddingModality, Format, LibraryKind, MetadataEdit,
+    QuantizedEmbedding, SearchMode, SemanticEngine, SemanticError, SemanticThresholds,
+    SmartFolderRules, VisualFrame, VisualFrameProvider, chunk_text_segments,
+    compute_gemma4_log_mel_16k, cosine_similarity_f32_i8, cosine_similarity_i8_pair, l2_normalize,
+    probe_compute_devices, select_compute_device,
 };
 use futures_executor::block_on;
 use std::fs;
@@ -827,6 +828,183 @@ fn phase3_multimodal_keyframes_chunked_text_and_audio_work_on_linked_and_managed
                 .unwrap();
             assert_eq!(stats_after_rec.audio_count, 0);
             assert_eq!(stats_after_rec.pending_assets, 1);
+
+            catalog.close().await.unwrap();
+        });
+    }
+}
+
+/// Mock engine exposing GPU-style batching (`preferred_visual_batch_size() == 4`) so we can
+/// verify batched visual/text indexing, within-batch SHA-256 deduplication, and batch-error
+/// fallback identically on both `Linked` and `Managed` libraries.
+struct MockBatchedGpuEngine {
+    inner: MockSemanticEngine,
+    batch_visual_calls: AtomicUsize,
+    batch_text_calls: AtomicUsize,
+    fail_batch_once: std::sync::atomic::AtomicBool,
+}
+
+impl MockBatchedGpuEngine {
+    fn new(fail_batch_once: bool) -> Self {
+        Self {
+            inner: MockSemanticEngine::new("mock-gpu-batch-v1"),
+            batch_visual_calls: AtomicUsize::new(0),
+            batch_text_calls: AtomicUsize::new(0),
+            fail_batch_once: std::sync::atomic::AtomicBool::new(fail_batch_once),
+        }
+    }
+}
+
+impl SemanticEngine for MockBatchedGpuEngine {
+    fn model_id(&self) -> &str {
+        self.inner.model_id()
+    }
+    fn dim(&self) -> usize {
+        self.inner.dim()
+    }
+    fn min_similarity_threshold(&self) -> f32 {
+        self.inner.min_similarity_threshold()
+    }
+    fn preferred_visual_batch_size(&self) -> usize {
+        4
+    }
+    fn embed_rgb8(&self, rgb: &[u8], width: u32, height: u32) -> Result<Vec<f32>, SemanticError> {
+        self.inner.embed_rgb8(rgb, width, height)
+    }
+    fn embed_rgb8_batch(
+        &self,
+        frames: &[(&[u8], u32, u32)],
+    ) -> Result<Vec<Vec<f32>>, SemanticError> {
+        self.batch_visual_calls.fetch_add(1, Ordering::Relaxed);
+        if self.fail_batch_once.swap(false, Ordering::Relaxed) {
+            return Err(SemanticError::Engine(
+                "simulated GPU batch failure".to_owned(),
+            ));
+        }
+        frames
+            .iter()
+            .map(|&(rgb, w, h)| self.inner.embed_rgb8(rgb, w, h))
+            .collect()
+    }
+    fn embed_text_query(&self, query: &str) -> Result<Vec<f32>, SemanticError> {
+        self.inner.embed_text_query(query)
+    }
+    fn embed_text_document(&self, title: &str, text: &str) -> Result<Vec<f32>, SemanticError> {
+        self.inner.embed_text_document(title, text)
+    }
+    fn embed_text_documents_batch(
+        &self,
+        docs: &[(&str, &str)],
+    ) -> Result<Vec<Vec<f32>>, SemanticError> {
+        self.batch_text_calls.fetch_add(1, Ordering::Relaxed);
+        docs.iter()
+            .map(|&(t, b)| self.inner.embed_text_document(t, b))
+            .collect()
+    }
+}
+
+#[test]
+fn compute_device_probing_excludes_software_and_honors_cpu_only() {
+    // Also exercise probing from inside an active `futures_executor::block_on` context
+    // (as CLI and Desktop background workers do) to ensure no nested `LocalPool` panic.
+    let devices = block_on(async { probe_compute_devices() });
+    assert!(
+        devices.iter().any(|d| !d.is_gpu),
+        "CPU fallback must always be listed"
+    );
+    for dev in &devices {
+        if dev.is_gpu {
+            let lower = dev.label.to_ascii_lowercase();
+            assert!(
+                !lower.contains("llvmpipe"),
+                "software adapter must be excluded"
+            );
+            assert!(
+                !lower.contains("lavapipe"),
+                "software adapter must be excluded"
+            );
+            assert!(
+                !lower.contains("swiftshader"),
+                "software adapter must be excluded"
+            );
+        }
+    }
+    let cpu = select_compute_device(ComputeDevicePreference::CpuOnly);
+    assert!(!cpu.is_gpu);
+    assert_eq!(cpu.backend, "CPU");
+    let _auto = select_compute_device(ComputeDevicePreference::Auto);
+}
+
+#[test]
+fn gpu_batched_indexing_and_within_batch_dedup_equal_on_linked_and_managed() {
+    for kind in [LibraryKind::Linked, LibraryKind::Managed] {
+        let f = Fixture::new();
+        let red_bytes = make_solid_png(16, 16, [230, 30, 30, 255]);
+        let red_a = f.0.join("sunset_a.png");
+        let red_dup = f.0.join("sunset_dup.png");
+        let green = f.0.join("forest.png");
+        let blue = f.0.join("ocean.png");
+        fs::write(&red_a, &red_bytes).unwrap();
+        fs::write(&red_dup, &red_bytes).unwrap();
+        fs::write(&green, make_solid_png(16, 16, [30, 220, 40, 255])).unwrap();
+        fs::write(&blue, make_solid_png(16, 16, [30, 60, 235, 255])).unwrap();
+
+        block_on(async {
+            let catalog_path = match kind {
+                LibraryKind::Linked => f.0.join(CATALOG),
+                LibraryKind::Managed => {
+                    let pkg = f.0.join("Batched.assetcraft");
+                    fs::create_dir(&pkg).unwrap();
+                    pkg.join(CATALOG)
+                }
+            };
+            let mut catalog =
+                Catalog::create_with_kind(&catalog_path, "Batched", &Appearance::default(), kind)
+                    .await
+                    .unwrap();
+            let added = catalog.add(&[red_a, red_dup, green, blue]).await.unwrap();
+            assert_eq!(added.len(), 4);
+
+            // 1) Normal batched pass: 4 assets -> 1 visual batch (3 unique images, 1 within-batch SHA-256 dedup!)
+            //    and 1 text batch.
+            let engine = MockBatchedGpuEngine::new(false);
+            let processed = catalog.embed_unindexed(&engine, 16).await.unwrap();
+            assert_eq!(processed, 4);
+            assert_eq!(
+                engine.batch_visual_calls.load(Ordering::Relaxed),
+                1,
+                "4 assets should execute in a single visual GPU batch for {kind:?}"
+            );
+            assert_eq!(
+                engine.inner.visual_calls(),
+                3,
+                "duplicate SHA-256 in same batch must be embedded once and reused for {kind:?}"
+            );
+            assert_eq!(
+                engine.batch_text_calls.load(Ordering::Relaxed),
+                1,
+                "4 assets should execute in a single text GPU batch for {kind:?}"
+            );
+            let stats = catalog.semantic_stats(engine.model_id()).await.unwrap();
+            assert_eq!(stats.visual_count, 4);
+            assert_eq!(stats.text_count, 4);
+            assert_eq!(stats.pending_assets, 0);
+
+            // 2) Reset and simulate a failing GPU batch call: per-frame fallback must still index all 4 assets!
+            catalog
+                .reset_semantic(Some(engine.model_id()))
+                .await
+                .unwrap();
+            let fallback_engine = MockBatchedGpuEngine::new(true);
+            let processed_fb = catalog.embed_unindexed(&fallback_engine, 16).await.unwrap();
+            assert_eq!(processed_fb, 4);
+            let stats_fb = catalog
+                .semantic_stats(fallback_engine.model_id())
+                .await
+                .unwrap();
+            assert_eq!(stats_fb.visual_count, 4);
+            assert_eq!(stats_fb.text_count, 4);
+            assert_eq!(stats_fb.pending_assets, 0);
 
             catalog.close().await.unwrap();
         });

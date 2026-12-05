@@ -15,6 +15,7 @@ pub mod phash;
 mod relink;
 pub mod search;
 pub mod semantic;
+pub mod semantic_gpu;
 pub use formats::Format;
 pub use indexer::{AssetMeta, AssetText, ExtractedIndex};
 pub use managed::VerifiedOriginals;
@@ -35,8 +36,9 @@ pub use search::{
     SmartFolder, SmartFolderRules, TagInfo, parse_search_query,
 };
 pub use semantic::{
-    AudioPcmProvider, AudioSegment, BUILTIN_TAG_VOCABULARY, CoreVisualFrameProvider,
-    DEFAULT_EG2_SOFT_TOKENS, EMBEDDINGGEMMA2_MODEL_ID, EmbeddingModality, GEMMA4_AUDIO_MAX_SAMPLES,
+    AudioPcmProvider, AudioSegment, BUILTIN_TAG_VOCABULARY, ComputeDeviceInfo,
+    ComputeDevicePreference, CoreVisualFrameProvider, DEFAULT_EG2_SOFT_TOKENS,
+    EMBEDDINGGEMMA2_MODEL_ID, EmbeddingModality, GEMMA4_AUDIO_MAX_SAMPLES,
     GEMMA4_AUDIO_SAMPLE_RATE, InMemoryVectorIndex, MAX_EG2_SOFT_TOKENS, NoopAudioProvider,
     QuantizedEmbedding, RtenSemanticEngine, SIGLIP2_MODEL_ID, STAGE_SEMANTIC_AUDIO,
     STAGE_SEMANTIC_TEXT, STAGE_SEMANTIC_VISUAL, SemanticAudioAddonStatus, SemanticDownloadProgress,
@@ -48,6 +50,9 @@ pub use semantic::{
     import_semantic_audio_addon_from_dir, import_semantic_models_from_dir, is_rich_visual_format,
     is_visual_embedding_eligible, l2_normalize, primary_semantic_model_dir, rgba_to_rgb8_white_bg,
     semantic_audio_addon_status, semantic_model_status,
+};
+pub use semantic_gpu::{
+    BurnSemanticEngine, LocalSemanticEngine, probe_compute_devices, select_compute_device,
 };
 
 use chrono::Utc;

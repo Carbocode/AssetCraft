@@ -38,6 +38,53 @@ const DECODE_LIMITS: Limits = Limits {
     max_alloc: 512 * 1024 * 1024,
 };
 
+/// User preference for local semantic AI compute acceleration.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum ComputeDevicePreference {
+    /// Automatically use the fastest hardware GPU (Discrete GPU, Apple Silicon Metal, or fast
+    /// integrated GPU), transparently falling back to CPU (`rten`) otherwise.
+    #[default]
+    Auto,
+    /// Prefer any available hardware GPU (Vulkan/Metal/DX12), falling back to CPU only if GPU
+    /// initialization fails.
+    Gpu,
+    /// Always run on CPU (`rten`), never initializing a GPU device.
+    CpuOnly,
+}
+
+impl ComputeDevicePreference {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Gpu, Self::CpuOnly];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (GPU)",
+            Self::Gpu => "Force GPU",
+            Self::CpuOnly => "CPU only",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Gpu => "gpu",
+            Self::CpuOnly => "cpu",
+        }
+    }
+}
+
+/// Information about a detected or active compute device (GPU via Burn/wgpu or CPU via `rten`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComputeDeviceInfo {
+    pub is_gpu: bool,
+    pub label: String,
+    pub backend: String,
+    pub is_discrete: bool,
+    pub supports_f16: bool,
+    pub auto_recommended: bool,
+}
+
 /// Per-modality cosine similarity floors and relative tail cutoff used during hybrid/semantic search.
 /// Separating visual (`text <-> image`) and text (`text <-> text`) thresholds prevents anisotropic
 /// cross-modal text towers (like SigLIP 2) from returning unrelated documents in the text branch.
@@ -98,7 +145,7 @@ impl SemanticModelProfile {
 
     pub fn min_similarity_threshold(self) -> f32 {
         match self {
-            Self::CompactSiglip2 => 0.095,
+            Self::CompactSiglip2 => 0.085,
             Self::MaxEmbeddingGemma2 => 0.44,
         }
     }
@@ -106,7 +153,7 @@ impl SemanticModelProfile {
     pub fn similarity_thresholds(self) -> SemanticThresholds {
         match self {
             Self::CompactSiglip2 => SemanticThresholds {
-                min_visual: 0.095,
+                min_visual: 0.085,
                 // SigLIP 2 text-to-text embeddings sit in a narrow high-cosine cone (~0.84-0.95
                 // even for unrelated strings), so keep text-branch semantic matches strict and
                 // let FTS5 + visual embeddings drive Hybrid results cleanly.
@@ -759,7 +806,22 @@ pub trait SemanticEngine: Send + Sync {
     fn supports_audio(&self) -> bool {
         false
     }
+    /// Preferred visual batch size for bulk indexing (`1` on CPU, `4..=8` on GPU).
+    fn preferred_visual_batch_size(&self) -> usize {
+        1
+    }
     fn embed_rgb8(&self, rgb: &[u8], width: u32, height: u32) -> Result<Vec<f32>, SemanticError>;
+    /// Embed a batch of RGB8 frames. Engines with GPU acceleration override this to amortize
+    /// shader dispatch and maximize throughput.
+    fn embed_rgb8_batch(
+        &self,
+        frames: &[(&[u8], u32, u32)],
+    ) -> Result<Vec<Vec<f32>>, SemanticError> {
+        frames
+            .iter()
+            .map(|&(rgb, w, h)| self.embed_rgb8(rgb, w, h))
+            .collect()
+    }
     fn embed_text_query(&self, query: &str) -> Result<Vec<f32>, SemanticError>;
     fn embed_text_document(&self, title: &str, text: &str) -> Result<Vec<f32>, SemanticError> {
         let combined = if title.trim().is_empty() {
@@ -770,6 +832,15 @@ pub trait SemanticEngine: Send + Sync {
             format!("{title} {text}")
         };
         self.embed_text_query(&combined)
+    }
+    /// Embed a batch of `(title, text)` documents.
+    fn embed_text_documents_batch(
+        &self,
+        docs: &[(&str, &str)],
+    ) -> Result<Vec<Vec<f32>>, SemanticError> {
+        docs.iter()
+            .map(|&(title, text)| self.embed_text_document(title, text))
+            .collect()
     }
     fn embed_audio_pcm16k(&self, _pcm_16k: &[f32]) -> Result<Vec<f32>, SemanticError> {
         Err(SemanticError::Engine(
@@ -1140,7 +1211,10 @@ impl RtenSemanticEngine {
         })
     }
 
-    fn run_eg2_audio(&self, pcm_16k: &[f32]) -> Result<Vec<f32>, SemanticError> {
+    pub(crate) fn extract_eg2_audio_features(
+        &self,
+        pcm_16k: &[f32],
+    ) -> Result<(Vec<f32>, usize), SemanticError> {
         let (mel_flat, num_frames) = compute_gemma4_log_mel_16k(pcm_16k);
         if num_frames == 0 {
             return Err(SemanticError::Engine(
@@ -1149,7 +1223,7 @@ impl RtenSemanticEngine {
         }
         let feat_t = NdTensor::from_data([1, num_frames, 128], mel_flat);
         let mask_t = NdTensor::from_data([1, num_frames], vec![1i32; num_frames]);
-        let aud_feat: Tensor<f32> = self.with_audio_model(|model| {
+        self.with_audio_model(|model| {
             let a_feat = model
                 .node_id("input_features")
                 .map_err(|err| SemanticError::Engine(err.to_string()))?;
@@ -1169,20 +1243,22 @@ impl RtenSemanticEngine {
                     None,
                 )
                 .map_err(|err| SemanticError::Engine(err.to_string()))?;
-            Ok(outputs[0]
-                .as_tensor_view::<f32>()
-                .ok_or_else(|| {
-                    SemanticError::Engine("expected f32 audio tensor output".to_owned())
-                })?
-                .to_tensor())
-        })?;
+            let view = outputs[0].as_tensor_view::<f32>().ok_or_else(|| {
+                SemanticError::Engine("expected f32 audio tensor output".to_owned())
+            })?;
+            let num_tokens = view.shape().first().copied().unwrap_or(0);
+            if num_tokens == 0 {
+                return Err(SemanticError::Engine(
+                    "EmbeddingGemma 2 audio encoder returned zero audio tokens".to_owned(),
+                ));
+            }
+            Ok((view.iter().copied().collect(), num_tokens))
+        })
+    }
 
-        let num_audio_tokens = aud_feat.shape().first().copied().unwrap_or(0);
-        if num_audio_tokens == 0 {
-            return Err(SemanticError::Engine(
-                "EmbeddingGemma 2 audio encoder returned zero audio tokens".to_owned(),
-            ));
-        }
+    fn run_eg2_audio(&self, pcm_16k: &[f32]) -> Result<Vec<f32>, SemanticError> {
+        let (aud_vec, num_audio_tokens) = self.extract_eg2_audio_features(pcm_16k)?;
+        let aud_feat = NdTensor::from_data([num_audio_tokens, 512], aud_vec);
         // <bos>=2, <|audio>=256000, <|audio|>=258881 * N, <audio|>=258883, <eos>=1
         let mut ids = Vec::with_capacity(num_audio_tokens + 4);
         ids.push(2i32);
@@ -1335,12 +1411,12 @@ impl SemanticEngine for RtenSemanticEngine {
     }
 }
 
-fn eg2_build_image_patches(
+pub(crate) fn eg2_build_image_patches_vec(
     rgb: &[u8],
     width: u32,
     height: u32,
     max_soft_tokens: usize,
-) -> (NdTensor<f32, 3>, NdTensor<i32, 3>) {
+) -> (Vec<f32>, Vec<i32>, usize, usize) {
     let w = f64::from(width.max(1));
     let h = f64::from(height.max(1));
     let patch_size = 16usize;
@@ -1383,6 +1459,18 @@ fn eg2_build_image_patches(
             }
         }
     }
+    (pixels, pos_ids, pw, ph)
+}
+
+fn eg2_build_image_patches(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    max_soft_tokens: usize,
+) -> (NdTensor<f32, 3>, NdTensor<i32, 3>) {
+    let (pixels, pos_ids, pw, ph) =
+        eg2_build_image_patches_vec(rgb, width, height, max_soft_tokens);
+    let num_patches = pw * ph;
     (
         NdTensor::from_data([1, num_patches, 768], pixels),
         NdTensor::from_data([1, num_patches, 2], pos_ids),
@@ -1995,7 +2083,13 @@ pub fn rgba_to_rgb8_white_bg(
     )
 }
 
-fn resize_rgb8_bilinear(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+pub(crate) fn resize_rgb8_bilinear(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<u8> {
     if src_w == dst_w && src_h == dst_h {
         return src.to_vec();
     }

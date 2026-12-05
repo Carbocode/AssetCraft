@@ -268,9 +268,29 @@ impl Catalog {
             } else {
                 match visual_provider.extract_frames(&asset.path, asset.format) {
                     Ok(frames) if !frames.is_empty() => {
-                        for (idx, frame) in frames.into_iter().enumerate() {
-                            if let Ok(vec) =
-                                engine.embed_rgb8(&frame.rgb, frame.width, frame.height)
+                        let vecs: Vec<Option<Vec<f32>>> = if frames.len() > 1 {
+                            let refs: Vec<(&[u8], u32, u32)> = frames
+                                .iter()
+                                .map(|f| (f.rgb.as_slice(), f.width, f.height))
+                                .collect();
+                            match engine.embed_rgb8_batch(&refs) {
+                                Ok(list) if list.len() == frames.len() => {
+                                    list.into_iter().map(Some).collect()
+                                }
+                                _ => frames
+                                    .iter()
+                                    .map(|f| engine.embed_rgb8(&f.rgb, f.width, f.height).ok())
+                                    .collect(),
+                            }
+                        } else {
+                            vec![
+                                engine
+                                    .embed_rgb8(&frames[0].rgb, frames[0].width, frames[0].height)
+                                    .ok(),
+                            ]
+                        };
+                        for (idx, (frame, maybe_vec)) in frames.into_iter().zip(vecs).enumerate() {
+                            if let Some(vec) = maybe_vec
                                 && !vec.is_empty()
                             {
                                 visual_segments.push((
@@ -320,8 +340,29 @@ impl Catalog {
                 mark_text_stage = true;
             } else {
                 let total_chunks = chunks.len();
-                for (idx, chunk) in chunks.into_iter().enumerate() {
-                    if let Ok(vec) = engine.embed_text_document(&asset.display_name, &chunk)
+                let vecs: Vec<Option<Vec<f32>>> = if total_chunks > 1 {
+                    let docs: Vec<(&str, &str)> = chunks
+                        .iter()
+                        .map(|c| (asset.display_name.as_str(), c.as_str()))
+                        .collect();
+                    match engine.embed_text_documents_batch(&docs) {
+                        Ok(list) if list.len() == total_chunks => {
+                            list.into_iter().map(Some).collect()
+                        }
+                        _ => chunks
+                            .iter()
+                            .map(|c| engine.embed_text_document(&asset.display_name, c).ok())
+                            .collect(),
+                    }
+                } else {
+                    vec![
+                        engine
+                            .embed_text_document(&asset.display_name, &chunks[0])
+                            .ok(),
+                    ]
+                };
+                for (idx, maybe_vec) in vecs.into_iter().enumerate() {
+                    if let Some(vec) = maybe_vec
                         && !vec.is_empty()
                     {
                         let seg_ref = if total_chunks > 1 {
@@ -560,13 +601,366 @@ impl Catalog {
         }
 
         let mut processed = 0usize;
-        for id in targets {
-            let _ = self
-                .embed_asset_with_providers(id, engine, visual_provider, audio_provider)
-                .await?;
-            processed += 1;
+        let batch_size = engine.preferred_visual_batch_size().max(1);
+        if batch_size > 1 && targets.len() > 1 {
+            for chunk in targets.chunks(batch_size) {
+                processed += self
+                    .embed_asset_batch_with_providers(
+                        chunk,
+                        engine,
+                        visual_provider,
+                        audio_provider,
+                    )
+                    .await?;
+            }
+        } else {
+            for id in targets {
+                let _ = self
+                    .embed_asset_with_providers(id, engine, visual_provider, audio_provider)
+                    .await?;
+                processed += 1;
+            }
         }
         Ok(processed)
+    }
+
+    /// Compute and persist multimodal embeddings for a small batch of assets in a single GPU
+    /// forward pass (visual + text) and a single SQLite transaction, preserving identical
+    /// behavior for both `Linked` and `Managed` libraries.
+    async fn embed_asset_batch_with_providers(
+        &mut self,
+        ids: &[Uuid],
+        engine: &dyn SemanticEngine,
+        visual_provider: &dyn VisualFrameProvider,
+        audio_provider: &dyn AudioPcmProvider,
+    ) -> Result<usize, Error> {
+        struct PendingBatchAsset {
+            id: Uuid,
+            sha256: [u8; 32],
+            display_name: String,
+            fingerprint: Option<(i64, i64)>,
+            visual_segments: Vec<(i64, String, QuantizedEmbedding)>,
+            mark_visual_stage: bool,
+            text_segments: Vec<(i64, String, QuantizedEmbedding)>,
+            mark_text_stage: bool,
+            audio_segments: Vec<(i64, String, QuantizedEmbedding)>,
+            mark_audio_stage: bool,
+        }
+
+        let model_id = engine.model_id();
+        let now_ms = Utc::now().timestamp_millis();
+        let mut items: Vec<PendingBatchAsset> = Vec::with_capacity(ids.len());
+        // Deferred GPU inference jobs across the batch.
+        let mut visual_jobs: Vec<(usize, i64, crate::semantic::VisualFrame)> = Vec::new();
+        let mut sha_visual_pending: HashMap<[u8; 32], usize> = HashMap::new();
+        let mut sha_visual_followers: Vec<(usize, usize)> = Vec::new();
+        let mut text_jobs: Vec<(usize, i64, String, String, String)> = Vec::new();
+
+        for &id in ids {
+            let row = sqlx::query(
+                "SELECT a.*,
+                        COALESCE(d.notes, '') AS notes,
+                        COALESCE(t.native_text, '') AS native_text,
+                        COALESCE(t.ocr_text, '') AS ocr_text,
+                        (sv.asset_id IS NOT NULL AND sv.engine = ?) AS has_visual,
+                        (st.asset_id IS NOT NULL AND st.engine = ?) AS has_text,
+                        (sa.asset_id IS NOT NULL AND sa.engine = ?) AS has_audio
+                 FROM asset a
+                 LEFT JOIN asset_details d ON d.asset_id = a.id
+                 LEFT JOIN asset_text t ON t.asset_id = a.id
+                 LEFT JOIN asset_stage_state sv ON sv.asset_id = a.id AND sv.stage = ?
+                 LEFT JOIN asset_stage_state st ON st.asset_id = a.id AND st.stage = ?
+                 LEFT JOIN asset_stage_state sa ON sa.asset_id = a.id AND sa.stage = ?
+                 WHERE a.id = ?",
+            )
+            .bind(model_id)
+            .bind(model_id)
+            .bind(model_id)
+            .bind(STAGE_SEMANTIC_VISUAL)
+            .bind(STAGE_SEMANTIC_TEXT)
+            .bind(STAGE_SEMANTIC_AUDIO)
+            .bind(id.as_bytes().as_slice())
+            .fetch_optional(&mut self.db)
+            .await?;
+
+            let Some(row) = row else {
+                continue;
+            };
+            let asset = read_asset(&row, self.managed_root.as_deref())?;
+            let notes: String = row.try_get("notes")?;
+            let native_text: String = row.try_get("native_text")?;
+            let ocr_text: String = row.try_get("ocr_text")?;
+            let has_visual = row.try_get::<i64, _>("has_visual")? != 0;
+            let has_text = row.try_get::<i64, _>("has_text")? != 0;
+            let has_audio = row.try_get::<i64, _>("has_audio")? != 0;
+            let tags: Vec<String> = sqlx::query_scalar(
+                "SELECT tag FROM asset_tag WHERE asset_id = ? ORDER BY tag COLLATE NOCASE",
+            )
+            .bind(id.as_bytes().as_slice())
+            .fetch_all(&mut self.db)
+            .await?;
+
+            let slot_idx = items.len();
+            let mut item = PendingBatchAsset {
+                id,
+                sha256: asset.sha256_at_import,
+                display_name: asset.display_name.clone(),
+                fingerprint: file_fingerprint(&asset.path),
+                visual_segments: Vec::new(),
+                mark_visual_stage: false,
+                text_segments: Vec::new(),
+                mark_text_stage: false,
+                audio_segments: Vec::new(),
+                mark_audio_stage: false,
+            };
+
+            if visual_provider.supports_format(asset.format) && !has_visual {
+                let cached = self
+                    .find_cached_embeddings_by_sha256(
+                        model_id,
+                        EmbeddingModality::Visual,
+                        &asset.sha256_at_import,
+                    )
+                    .await?;
+                if !cached.is_empty() {
+                    item.visual_segments = cached;
+                    item.mark_visual_stage = true;
+                } else if let Some(&leader_slot) = sha_visual_pending.get(&asset.sha256_at_import) {
+                    sha_visual_followers.push((slot_idx, leader_slot));
+                    item.mark_visual_stage = true;
+                } else {
+                    match visual_provider.extract_frames(&asset.path, asset.format) {
+                        Ok(frames) if !frames.is_empty() => {
+                            sha_visual_pending.insert(asset.sha256_at_import, slot_idx);
+                            for (idx, frame) in frames.into_iter().enumerate() {
+                                visual_jobs.push((slot_idx, idx as i64, frame));
+                            }
+                            item.mark_visual_stage = true;
+                        }
+                        Ok(_) | Err(_) => {
+                            item.mark_visual_stage = true;
+                        }
+                    }
+                }
+            }
+
+            if !has_text {
+                let body = compose_asset_text_body(&tags, &notes, &native_text, &ocr_text);
+                let (max_chars, overlap_chars, max_segments) = if engine.supports_long_text() {
+                    (2_400, 200, 8)
+                } else {
+                    (240, 40, 4)
+                };
+                let chunks = if body.is_empty() {
+                    if !asset.display_name.trim().is_empty() {
+                        vec![String::new()]
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    chunk_text_segments(&body, max_chars, overlap_chars, max_segments)
+                };
+                let total_chunks = chunks.len();
+                for (idx, chunk) in chunks.into_iter().enumerate() {
+                    let seg_ref = if total_chunks > 1 {
+                        format!("chunk-{}/{}", idx + 1, total_chunks)
+                    } else {
+                        String::new()
+                    };
+                    text_jobs.push((
+                        slot_idx,
+                        idx as i64,
+                        seg_ref,
+                        item.display_name.clone(),
+                        chunk,
+                    ));
+                }
+                item.mark_text_stage = true;
+            }
+
+            if engine.supports_audio() && audio_provider.supports_format(asset.format) && !has_audio
+            {
+                let cached = self
+                    .find_cached_embeddings_by_sha256(
+                        model_id,
+                        EmbeddingModality::Audio,
+                        &asset.sha256_at_import,
+                    )
+                    .await?;
+                if !cached.is_empty() {
+                    item.audio_segments = cached;
+                    item.mark_audio_stage = true;
+                } else {
+                    match audio_provider.extract_audio(&asset.path, asset.format) {
+                        Ok(segments) if !segments.is_empty() => {
+                            for (idx, seg) in segments.into_iter().enumerate() {
+                                if let Ok(vec) = engine.embed_audio_pcm16k(&seg.pcm_16k_mono)
+                                    && !vec.is_empty()
+                                {
+                                    item.audio_segments.push((
+                                        idx as i64,
+                                        seg.segment_ref,
+                                        QuantizedEmbedding::from_f32(&vec),
+                                    ));
+                                }
+                            }
+                            item.mark_audio_stage = true;
+                        }
+                        Ok(_) | Err(_) => {
+                            item.mark_audio_stage = true;
+                        }
+                    }
+                }
+            }
+
+            items.push(item);
+        }
+
+        // 1) Batched visual inference on GPU (with per-frame fallback on error).
+        if !visual_jobs.is_empty() {
+            let refs: Vec<(&[u8], u32, u32)> = visual_jobs
+                .iter()
+                .map(|(_, _, f)| (f.rgb.as_slice(), f.width, f.height))
+                .collect();
+            let vecs: Vec<Option<Vec<f32>>> = match engine.embed_rgb8_batch(&refs) {
+                Ok(list) if list.len() == visual_jobs.len() => list.into_iter().map(Some).collect(),
+                _ => visual_jobs
+                    .iter()
+                    .map(|(_, _, f)| engine.embed_rgb8(&f.rgb, f.width, f.height).ok())
+                    .collect(),
+            };
+            for ((slot_idx, seg_idx, frame), maybe_vec) in visual_jobs.into_iter().zip(vecs) {
+                if let Some(vec) = maybe_vec
+                    && !vec.is_empty()
+                {
+                    items[slot_idx].visual_segments.push((
+                        seg_idx,
+                        frame.segment_ref,
+                        QuantizedEmbedding::from_f32(&vec),
+                    ));
+                }
+            }
+            for (follower_slot, leader_slot) in sha_visual_followers {
+                items[follower_slot].visual_segments = items[leader_slot].visual_segments.clone();
+            }
+        }
+
+        // 2) Batched text inference on GPU (with per-item fallback on error).
+        if !text_jobs.is_empty() {
+            let docs: Vec<(&str, &str)> = text_jobs
+                .iter()
+                .map(|(_, _, _, title, chunk)| (title.as_str(), chunk.as_str()))
+                .collect();
+            let vecs: Vec<Option<Vec<f32>>> = match engine.embed_text_documents_batch(&docs) {
+                Ok(list) if list.len() == text_jobs.len() => list.into_iter().map(Some).collect(),
+                _ => text_jobs
+                    .iter()
+                    .map(|(_, _, _, title, chunk)| engine.embed_text_document(title, chunk).ok())
+                    .collect(),
+            };
+            for ((slot_idx, seg_idx, seg_ref, _, _), maybe_vec) in text_jobs.into_iter().zip(vecs) {
+                if let Some(vec) = maybe_vec
+                    && !vec.is_empty()
+                {
+                    items[slot_idx].text_segments.push((
+                        seg_idx,
+                        seg_ref,
+                        QuantizedEmbedding::from_f32(&vec),
+                    ));
+                }
+            }
+        }
+
+        // 3) Single SQLite transaction for the entire batch.
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        for item in &items {
+            if item.mark_visual_stage {
+                let count = item.visual_segments.len() as i64;
+                for (seg_idx, seg_ref, q) in &item.visual_segments {
+                    upsert_embedding(
+                        &mut tx,
+                        item.id,
+                        EmbeddingModality::Visual,
+                        *seg_idx,
+                        seg_ref,
+                        model_id,
+                        q,
+                        Some(&item.sha256),
+                        now_ms,
+                    )
+                    .await?;
+                }
+                prune_tail_embeddings(&mut tx, item.id, EmbeddingModality::Visual, model_id, count)
+                    .await?;
+                write_stage_state(
+                    &mut tx,
+                    item.id,
+                    STAGE_SEMANTIC_VISUAL,
+                    item.fingerprint,
+                    model_id,
+                    now_ms,
+                )
+                .await?;
+            }
+            if item.mark_text_stage {
+                let count = item.text_segments.len() as i64;
+                for (seg_idx, seg_ref, q) in &item.text_segments {
+                    upsert_embedding(
+                        &mut tx,
+                        item.id,
+                        EmbeddingModality::Text,
+                        *seg_idx,
+                        seg_ref,
+                        model_id,
+                        q,
+                        None,
+                        now_ms,
+                    )
+                    .await?;
+                }
+                prune_tail_embeddings(&mut tx, item.id, EmbeddingModality::Text, model_id, count)
+                    .await?;
+                write_stage_state(
+                    &mut tx,
+                    item.id,
+                    STAGE_SEMANTIC_TEXT,
+                    item.fingerprint,
+                    model_id,
+                    now_ms,
+                )
+                .await?;
+            }
+            if item.mark_audio_stage {
+                let count = item.audio_segments.len() as i64;
+                for (seg_idx, seg_ref, q) in &item.audio_segments {
+                    upsert_embedding(
+                        &mut tx,
+                        item.id,
+                        EmbeddingModality::Audio,
+                        *seg_idx,
+                        seg_ref,
+                        model_id,
+                        q,
+                        Some(&item.sha256),
+                        now_ms,
+                    )
+                    .await?;
+                }
+                prune_tail_embeddings(&mut tx, item.id, EmbeddingModality::Audio, model_id, count)
+                    .await?;
+                write_stage_state(
+                    &mut tx,
+                    item.id,
+                    STAGE_SEMANTIC_AUDIO,
+                    item.fingerprint,
+                    model_id,
+                    now_ms,
+                )
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(ids.len())
     }
 
     /// Reset semantic embeddings and stage markers (either for one `model_id` or all models).

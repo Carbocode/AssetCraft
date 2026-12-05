@@ -140,6 +140,7 @@ struct SemanticSearchCtx {
     engine: SharedSemanticEngine,
     profile: assetcraft::SemanticModelProfile,
     eg2_soft_tokens: usize,
+    compute: assetcraft::ComputeDevicePreference,
     mode: assetcraft::SearchMode,
 }
 
@@ -1726,6 +1727,7 @@ struct Desktop {
     on_demand_ocr: Option<OnDemandOcrJob>,
     semantic_profile: assetcraft::SemanticModelProfile,
     semantic_perf: SemanticPerfProfile,
+    semantic_compute: assetcraft::ComputeDevicePreference,
     semantic_search_mode: assetcraft::SearchMode,
     semantic_download_dialog: Option<SemanticModelDialog>,
     similar_label: Option<String>,
@@ -1850,9 +1852,10 @@ impl Desktop {
         let viewer = Viewer::new(&host, wake);
         let semantic_profile = desktop_recents::semantic_profile();
         let semantic_perf = desktop_recents::semantic_perf();
+        let semantic_compute = desktop_recents::semantic_compute();
         let semantic_search_mode = desktop_recents::semantic_search_mode();
         let mut background_jobs = BackgroundJobManager::default();
-        background_jobs.set_semantic_config(semantic_profile, semantic_perf);
+        background_jobs.set_semantic_config(semantic_profile, semantic_perf, semantic_compute);
         Self {
             host,
             environment: RootEnv::default().mode(ModeChoice::System).theme(
@@ -1872,6 +1875,7 @@ impl Desktop {
             on_demand_ocr: None,
             semantic_profile,
             semantic_perf,
+            semantic_compute,
             semantic_search_mode,
             semantic_download_dialog: None,
             similar_label: None,
@@ -2194,6 +2198,7 @@ impl Desktop {
             engine: self.background_jobs.shared_semantic_engine(),
             profile: self.semantic_profile,
             eg2_soft_tokens: self.semantic_perf.eg2_soft_tokens(),
+            compute: self.semantic_compute,
             mode: self.semantic_search_mode,
         })
     }
@@ -2201,16 +2206,22 @@ impl Desktop {
     fn set_semantic_profile(&mut self, profile: assetcraft::SemanticModelProfile) {
         self.semantic_profile = profile;
         desktop_recents::set_semantic_profile(profile);
-        self.background_jobs
-            .set_semantic_config(self.semantic_profile, self.semantic_perf);
+        self.background_jobs.set_semantic_config(
+            self.semantic_profile,
+            self.semantic_perf,
+            self.semantic_compute,
+        );
         self.suggested_tags = None;
     }
 
     fn set_semantic_perf(&mut self, perf: SemanticPerfProfile) {
         self.semantic_perf = perf;
         desktop_recents::set_semantic_perf(perf);
-        self.background_jobs
-            .set_semantic_config(self.semantic_profile, self.semantic_perf);
+        self.background_jobs.set_semantic_config(
+            self.semantic_profile,
+            self.semantic_perf,
+            self.semantic_compute,
+        );
         if perf != SemanticPerfProfile::Off
             && assetcraft::semantic_model_status(self.semantic_profile).installed
             && let Some(library) = &self.library
@@ -2222,6 +2233,16 @@ impl Desktop {
                 false,
             );
         }
+    }
+
+    fn set_semantic_compute(&mut self, compute: assetcraft::ComputeDevicePreference) {
+        self.semantic_compute = compute;
+        desktop_recents::set_semantic_compute(compute);
+        self.background_jobs.set_semantic_config(
+            self.semantic_profile,
+            self.semantic_perf,
+            self.semantic_compute,
+        );
     }
 
     fn run_pending_semantic_action(&mut self, action: Option<PendingSemanticAction>) {
@@ -2251,6 +2272,7 @@ impl Desktop {
                         engine: self.background_jobs.shared_semantic_engine(),
                         profile: self.semantic_profile,
                         eg2_soft_tokens: self.semantic_perf.eg2_soft_tokens(),
+                        compute: self.semantic_compute,
                         mode: self.semantic_search_mode,
                     };
                     self.submit(
@@ -2269,6 +2291,7 @@ impl Desktop {
                         engine: self.background_jobs.shared_semantic_engine(),
                         profile: self.semantic_profile,
                         eg2_soft_tokens: self.semantic_perf.eg2_soft_tokens(),
+                        compute: self.semantic_compute,
                         mode: self.semantic_search_mode,
                     };
                     self.submit(
@@ -2282,6 +2305,7 @@ impl Desktop {
                         asset_ids,
                         self.semantic_profile,
                         self.semantic_perf.eg2_soft_tokens(),
+                        self.semantic_compute,
                         self.background_jobs.shared_semantic_engine(),
                     ));
                 }
@@ -6890,14 +6914,28 @@ impl Desktop {
                 assetcraft::SearchMode::Semantic => "AI · Semantic".to_owned(),
             }
         };
+        let compute_info = self
+            .background_jobs
+            .shared_semantic_engine()
+            .active_device_info(self.semantic_compute);
+        let compute_tag = if compute_info.is_gpu {
+            format!("GPU · {}", compute_info.label)
+        } else {
+            compute_info.label
+        };
         let tooltip = format!(
-            "{} · {} · {}",
+            "{} · {} · {} · {}",
             self.semantic_profile.display_name(),
             self.semantic_perf.label(),
+            compute_tag,
             if ram_loaded {
-                "Loaded in RAM"
+                if compute_info.is_gpu {
+                    "Loaded in VRAM/RAM"
+                } else {
+                    "Loaded in RAM"
+                }
             } else {
-                "Unloaded (0 MB RAM)"
+                "Unloaded (0 MB)"
             }
         );
         let trigger = Button::new(label)

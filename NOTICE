@@ -702,3 +702,7 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+AssetCraft uses ocrs 0.14.0, rten 0.28.0 (and rten-onnx / rten-tensor 0.28.0),
+ureq 3.5.2, tokenizers 0.21.4, burn 0.22.1, cubecl 0.11.4, wgpu 30.0.2, and
+half 2.7.1 under the Apache License, Version 2.0 (or dual MIT / Apache-2.0).
