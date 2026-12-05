@@ -38,6 +38,28 @@ const DECODE_LIMITS: Limits = Limits {
     max_alloc: 512 * 1024 * 1024,
 };
 
+/// Per-modality cosine similarity floors and relative tail cutoff used during hybrid/semantic search.
+/// Separating visual (`text <-> image`) and text (`text <-> text`) thresholds prevents anisotropic
+/// cross-modal text towers (like SigLIP 2) from returning unrelated documents in the text branch.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SemanticThresholds {
+    pub min_visual: f32,
+    pub min_text: f32,
+    pub min_audio: f32,
+    pub relative_cutoff: f32,
+}
+
+impl SemanticThresholds {
+    pub const fn uniform(min_similarity: f32) -> Self {
+        Self {
+            min_visual: min_similarity,
+            min_text: min_similarity,
+            min_audio: min_similarity,
+            relative_cutoff: 0.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
@@ -76,8 +98,28 @@ impl SemanticModelProfile {
 
     pub fn min_similarity_threshold(self) -> f32 {
         match self {
-            Self::CompactSiglip2 => 0.065,
-            Self::MaxEmbeddingGemma2 => 0.42,
+            Self::CompactSiglip2 => 0.095,
+            Self::MaxEmbeddingGemma2 => 0.44,
+        }
+    }
+
+    pub fn similarity_thresholds(self) -> SemanticThresholds {
+        match self {
+            Self::CompactSiglip2 => SemanticThresholds {
+                min_visual: 0.095,
+                // SigLIP 2 text-to-text embeddings sit in a narrow high-cosine cone (~0.84-0.95
+                // even for unrelated strings), so keep text-branch semantic matches strict and
+                // let FTS5 + visual embeddings drive Hybrid results cleanly.
+                min_text: 0.965,
+                min_audio: 1.0,
+                relative_cutoff: 0.78,
+            },
+            Self::MaxEmbeddingGemma2 => SemanticThresholds {
+                min_visual: 0.44,
+                min_text: 0.48,
+                min_audio: 0.44,
+                relative_cutoff: 0.78,
+            },
         }
     }
 
@@ -708,6 +750,9 @@ pub trait SemanticEngine: Send + Sync {
     fn model_id(&self) -> &str;
     fn dim(&self) -> usize;
     fn min_similarity_threshold(&self) -> f32;
+    fn similarity_thresholds(&self) -> SemanticThresholds {
+        SemanticThresholds::uniform(self.min_similarity_threshold())
+    }
     fn supports_long_text(&self) -> bool {
         false
     }
@@ -1223,6 +1268,10 @@ impl SemanticEngine for RtenSemanticEngine {
 
     fn min_similarity_threshold(&self) -> f32 {
         self.profile.min_similarity_threshold()
+    }
+
+    fn similarity_thresholds(&self) -> SemanticThresholds {
+        self.profile.similarity_thresholds()
     }
 
     fn supports_long_text(&self) -> bool {

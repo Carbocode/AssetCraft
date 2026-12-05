@@ -40,14 +40,14 @@ pub use semantic::{
     GEMMA4_AUDIO_SAMPLE_RATE, InMemoryVectorIndex, MAX_EG2_SOFT_TOKENS, NoopAudioProvider,
     QuantizedEmbedding, RtenSemanticEngine, SIGLIP2_MODEL_ID, STAGE_SEMANTIC_AUDIO,
     STAGE_SEMANTIC_TEXT, STAGE_SEMANTIC_VISUAL, SemanticAudioAddonStatus, SemanticDownloadProgress,
-    SemanticEngine, SemanticError, SemanticModelProfile, SemanticModelStatus, StoredEmbedding,
-    VisualFrame, VisualFrameProvider, chunk_text_segments, compute_gemma4_log_mel_16k,
-    cosine_similarity_f32_i8, cosine_similarity_i8_pair, decode_asset_rgb8_for_embedding,
-    decode_external_image_rgb8, delete_semantic_audio_addon, delete_semantic_models,
-    download_semantic_audio_addon, download_semantic_models, import_semantic_audio_addon_from_dir,
-    import_semantic_models_from_dir, is_rich_visual_format, is_visual_embedding_eligible,
-    l2_normalize, primary_semantic_model_dir, rgba_to_rgb8_white_bg, semantic_audio_addon_status,
-    semantic_model_status,
+    SemanticEngine, SemanticError, SemanticModelProfile, SemanticModelStatus, SemanticThresholds,
+    StoredEmbedding, VisualFrame, VisualFrameProvider, chunk_text_segments,
+    compute_gemma4_log_mel_16k, cosine_similarity_f32_i8, cosine_similarity_i8_pair,
+    decode_asset_rgb8_for_embedding, decode_external_image_rgb8, delete_semantic_audio_addon,
+    delete_semantic_models, download_semantic_audio_addon, download_semantic_models,
+    import_semantic_audio_addon_from_dir, import_semantic_models_from_dir, is_rich_visual_format,
+    is_visual_embedding_eligible, l2_normalize, primary_semantic_model_dir, rgba_to_rgb8_white_bg,
+    semantic_audio_addon_status, semantic_model_status,
 };
 
 use chrono::Utc;

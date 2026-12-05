@@ -352,10 +352,10 @@ impl Operation {
                             let v = eng
                                 .embed_text_query(&browse.query)
                                 .map_err(|e| e.to_string())?;
-                            Ok((v, eng.model_id().to_owned(), eng.min_similarity_threshold()))
+                            Ok((v, eng.model_id().to_owned(), eng.similarity_thresholds()))
                         });
                     ctx.engine.set_interactive_active(false);
-                    if let Ok((q_vec, model_id, min_sim)) = query_vec {
+                    if let Ok((q_vec, model_id, thresholds)) = query_vec {
                         ctx.engine.touch();
                         // Scope candidate pool to the current view (e.g. Category / Favorites / Untagged).
                         let (view_scope, _, _) = catalog
@@ -374,12 +374,12 @@ impl Operation {
                             full_rules.include_tags.push(tag.clone());
                         }
                         if let Ok(hybrid_rows) = catalog
-                            .find_hybrid(
+                            .find_hybrid_with_thresholds(
                                 &full_rules,
                                 ctx.mode,
                                 Some(&q_vec),
                                 Some(&model_id),
-                                min_sim,
+                                thresholds,
                             )
                             .await
                         {

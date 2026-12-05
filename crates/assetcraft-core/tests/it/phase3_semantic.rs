@@ -2,8 +2,9 @@ use crate::common::{CATALOG, Fixture};
 use assetcraft::{
     Added, Appearance, AudioPcmProvider, AudioSegment, Catalog, ColorFilter, EmbeddingModality,
     Format, LibraryKind, MetadataEdit, QuantizedEmbedding, SearchMode, SemanticEngine,
-    SemanticError, SmartFolderRules, VisualFrame, VisualFrameProvider, chunk_text_segments,
-    compute_gemma4_log_mel_16k, cosine_similarity_f32_i8, cosine_similarity_i8_pair, l2_normalize,
+    SemanticError, SemanticThresholds, SmartFolderRules, VisualFrame, VisualFrameProvider,
+    chunk_text_segments, compute_gemma4_log_mel_16k, cosine_similarity_f32_i8,
+    cosine_similarity_i8_pair, l2_normalize,
 };
 use futures_executor::block_on;
 use std::fs;
@@ -268,6 +269,31 @@ fn phase3_semantic_indexing_hybrid_rrf_similar_and_tags_work_on_linked_and_manag
                 hybrid[0].0.display_name.starts_with("red_"),
                 "expected red asset at rank #1 for 'tramonto', got {}",
                 hybrid[0].0.display_name
+            );
+
+            // Relative cutoff & separate per-modality thresholds drop weak noisy tail matches.
+            let strict_thresholds = SemanticThresholds {
+                min_visual: 0.5,
+                min_text: 0.99,
+                min_audio: 1.0,
+                relative_cutoff: 0.85,
+            };
+            let strict_hits = catalog
+                .find_hybrid_with_thresholds(
+                    &rules,
+                    SearchMode::Hybrid,
+                    Some(&q_vec),
+                    Some(engine.model_id()),
+                    strict_thresholds,
+                )
+                .await
+                .unwrap();
+            assert_eq!(strict_hits.len(), 2);
+            assert!(
+                strict_hits
+                    .iter()
+                    .all(|(a, _)| a.display_name.starts_with("red_")),
+                "strict per-modality thresholds must keep only genuine red matches"
             );
 
             // Hybrid search MUST respect structured filters (e.g., green color filter excludes red).

@@ -219,6 +219,16 @@ enum FileFilter {
 }
 
 impl FileFilter {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Video => "Video",
+            Self::Audio => "Audio",
+            Self::Model => "3D Model",
+            Self::Cad => "CAD",
+            Self::Exact(fmt) => fmt.name(),
+        }
+    }
+
     fn matches(self, format: Format) -> bool {
         match self {
             Self::Video => format.is_video(),
@@ -6578,6 +6588,8 @@ impl Desktop {
                             Word::plain("Restoring view…"),
                         );
                     }
+                } else {
+                    self.active_search_bar(ui);
                 }
                 if self.viewing_tags_page() {
                     self.tags_page(ui);
@@ -6637,6 +6649,227 @@ impl Desktop {
             Text::new(Word::plain("Needs attention"))
                 .role(TypeRole::Caption)
                 .show(ui);
+        }
+    }
+
+    fn active_search_bar(&mut self, ui: &mut Ui) {
+        let query = self.browse.query.trim().to_owned();
+        let has_query = !query.is_empty();
+        let has_filters = self.browse.filters != Filters::default();
+        if !has_query && !has_filters {
+            return;
+        }
+        let idle = self.idle();
+        let ai_ready = self.semantic_perf != SemanticPerfProfile::Off
+            && assetcraft::semantic_model_status(self.semantic_profile).installed;
+        let result_count = self.rows.len();
+        let pad = panel_padding(ui);
+        let mut next = self.browse.clone();
+        let mut clear_all = false;
+        let mut new_mode = self.semantic_search_mode;
+
+        Frame::new()
+            .inner_margin(Margin::symmetric(pad, 6))
+            .show(ui, |ui| {
+                Frame::new()
+                    .fill(ui.visuals().faint_bg_color)
+                    .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                    .corner_radius(craft::egui::CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if has_query {
+                                let mode_title = if !ai_ready {
+                                    "Keyword search"
+                                } else {
+                                    match self.semantic_search_mode {
+                                        assetcraft::SearchMode::Hybrid => "Hybrid search",
+                                        assetcraft::SearchMode::Keyword => "Keyword search",
+                                        assetcraft::SearchMode::Semantic => "Semantic search",
+                                    }
+                                };
+                                Text::new(format!("{mode_title} for \"{query}\""))
+                                    .role(TypeRole::BodyStrong)
+                                    .show(ui);
+                            } else {
+                                Text::new(Word::plain("Filtered view"))
+                                    .role(TypeRole::BodyStrong)
+                                    .show(ui);
+                            }
+                            Text::new(format!(
+                                "· {result_count} {}",
+                                if result_count == 1 {
+                                    "result"
+                                } else {
+                                    "results"
+                                }
+                            ))
+                            .role(TypeRole::Caption)
+                            .shade(Shade::Muted)
+                            .show(ui);
+
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if Button::new(Word::plain("Clear"))
+                                    .size(ControlSize::Sm)
+                                    .enabled(idle)
+                                    .show(ui)
+                                    .clicked()
+                                {
+                                    clear_all = true;
+                                }
+                                if has_query && ai_ready {
+                                    for (mode, label) in [
+                                        (assetcraft::SearchMode::Semantic, "Semantic"),
+                                        (assetcraft::SearchMode::Keyword, "Keyword"),
+                                        (assetcraft::SearchMode::Hybrid, "Hybrid"),
+                                    ] {
+                                        let active = new_mode == mode;
+                                        let mut btn = Button::new(Word::plain(label))
+                                            .size(ControlSize::Sm)
+                                            .enabled(idle);
+                                        if active {
+                                            btn = btn.variant(Variant::PRIMARY);
+                                        }
+                                        if btn.show(ui).clicked() {
+                                            new_mode = mode;
+                                        }
+                                    }
+                                }
+                            });
+                        });
+
+                        if has_filters {
+                            ui.add_space(Env::of(ui).tokens.space.gap.tight);
+                            ui.horizontal_wrapped(|ui| {
+                                if let Some(fmt) = next.filters.format
+                                    && Button::new(format!("× Type: {}", fmt.label()))
+                                        .size(ControlSize::Sm)
+                                        .enabled(idle)
+                                        .show(ui)
+                                        .clicked()
+                                {
+                                    next.filters.format = None;
+                                }
+                                if let Some(avail) = next.filters.available
+                                    && Button::new(if avail {
+                                        "× Available only"
+                                    } else {
+                                        "× Missing only"
+                                    })
+                                    .size(ControlSize::Sm)
+                                    .enabled(idle)
+                                    .show(ui)
+                                    .clicked()
+                                {
+                                    next.filters.available = None;
+                                }
+                                if let Some(tag) = next.filters.tag.clone()
+                                    && Button::new(format!("× Tag: {tag}"))
+                                        .size(ControlSize::Sm)
+                                        .enabled(idle)
+                                        .show(ui)
+                                        .clicked()
+                                {
+                                    next.filters.tag = None;
+                                }
+                                if let Some([r, g, b]) = next.filters.color
+                                    && Button::new(format!("× #{r:02x}{g:02x}{b:02x}"))
+                                        .icon(IconSpec::swatch(craft::theme::Srgba::rgb(
+                                            f32::from(r) / 255.0,
+                                            f32::from(g) / 255.0,
+                                            f32::from(b) / 255.0,
+                                        )))
+                                        .size(ControlSize::Sm)
+                                        .enabled(idle)
+                                        .show(ui)
+                                        .clicked()
+                                {
+                                    next.filters.color = None;
+                                }
+                                if let Some(orient) = next.filters.orientation {
+                                    let label = match orient {
+                                        assetcraft::OrientationFilter::Landscape => "× Landscape",
+                                        assetcraft::OrientationFilter::Portrait => "× Portrait",
+                                        assetcraft::OrientationFilter::Square => "× Square",
+                                    };
+                                    if Button::new(Word::plain(label))
+                                        .size(ControlSize::Sm)
+                                        .enabled(idle)
+                                        .show(ui)
+                                        .clicked()
+                                    {
+                                        next.filters.orientation = None;
+                                    }
+                                }
+                                if let Some(rating) = next.filters.min_rating
+                                    && Button::new(format!("× {rating}★+"))
+                                        .size(ControlSize::Sm)
+                                        .enabled(idle)
+                                        .show(ui)
+                                        .clicked()
+                                {
+                                    next.filters.min_rating = None;
+                                }
+                                if next.filters.has_alpha
+                                    && Button::new(Word::plain("× Transparent"))
+                                        .size(ControlSize::Sm)
+                                        .enabled(idle)
+                                        .show(ui)
+                                        .clicked()
+                                {
+                                    next.filters.has_alpha = false;
+                                }
+                                if next.filters.is_animated
+                                    && Button::new(Word::plain("× Animated"))
+                                        .size(ControlSize::Sm)
+                                        .enabled(idle)
+                                        .show(ui)
+                                        .clicked()
+                                {
+                                    next.filters.is_animated = false;
+                                }
+                                if next.filters.is_hdr
+                                    && Button::new(Word::plain("× HDR"))
+                                        .size(ControlSize::Sm)
+                                        .enabled(idle)
+                                        .show(ui)
+                                        .clicked()
+                                {
+                                    next.filters.is_hdr = false;
+                                }
+                                if next.filters.has_text
+                                    && Button::new(Word::plain("× Has text"))
+                                        .size(ControlSize::Sm)
+                                        .enabled(idle)
+                                        .show(ui)
+                                        .clicked()
+                                {
+                                    next.filters.has_text = false;
+                                }
+                            });
+                        }
+                    });
+            });
+
+        let mode_changed = new_mode != self.semantic_search_mode;
+        if mode_changed {
+            self.semantic_search_mode = new_mode;
+            desktop_recents::set_semantic_search_mode(new_mode);
+        }
+        if clear_all {
+            self.query.clear();
+            next.query.clear();
+            next.filters = Filters::default();
+        }
+        if idle
+            && (clear_all || next != self.browse || mode_changed)
+            && let Some(library) = &self.library
+        {
+            let ctx = self.semantic_search_ctx();
+            self.submit(
+                Operation::Find(library.path.clone(), next, ctx),
+                Word::plain("Searching…"),
+            );
         }
     }
 

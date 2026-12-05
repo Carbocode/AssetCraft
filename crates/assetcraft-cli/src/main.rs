@@ -139,12 +139,12 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
                     ..SmartFolderRules::default()
                 };
                 let rows = catalog
-                    .find_hybrid(
+                    .find_hybrid_with_thresholds(
                         &rules,
                         mode,
                         Some(&query_vec),
                         Some(engine.model_id()),
-                        engine.min_similarity_threshold(),
+                        engine.similarity_thresholds(),
                     )
                     .await;
                 let closed = catalog.close().await;

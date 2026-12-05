@@ -2170,13 +2170,14 @@ impl Desktop {
                 ui.add_space(gap_tight);
                 ui.horizontal_wrapped(|ui| {
                     for perf in desktop_semantic::SemanticPerfProfile::ALL {
-                        if Button::new(Word::plain(perf.label()))
+                        let active = new_perf == perf;
+                        let mut btn = Button::new(Word::plain(perf.label()))
                             .size(ControlSize::Sm)
-                            .selected(new_perf == perf)
-                            .enabled(!downloading)
-                            .show(ui)
-                            .clicked()
-                        {
+                            .enabled(!downloading);
+                        if active {
+                            btn = btn.variant(Variant::PRIMARY);
+                        }
+                        if btn.show(ui).clicked() {
                             new_perf = perf;
                         }
                     }

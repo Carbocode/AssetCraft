@@ -3,9 +3,9 @@ use crate::search::{SearchMode, SmartFolderRules, parse_search_query};
 use crate::semantic::{
     AudioPcmProvider, BUILTIN_TAG_VOCABULARY, CoreVisualFrameProvider, EmbeddingModality,
     InMemoryVectorIndex, NoopAudioProvider, QuantizedEmbedding, STAGE_SEMANTIC_AUDIO,
-    STAGE_SEMANTIC_TEXT, STAGE_SEMANTIC_VISUAL, SemanticEngine, SemanticError, StoredEmbedding,
-    VisualFrameProvider, chunk_text_segments, cosine_similarity_f32_i8, is_rich_visual_format,
-    is_visual_embedding_eligible, l2_normalize,
+    STAGE_SEMANTIC_TEXT, STAGE_SEMANTIC_VISUAL, SemanticEngine, SemanticError, SemanticThresholds,
+    StoredEmbedding, VisualFrameProvider, chunk_text_segments, cosine_similarity_f32_i8,
+    is_rich_visual_format, is_visual_embedding_eligible, l2_normalize,
 };
 use crate::{Asset, AssetState, Catalog, Error, read_asset, read_id};
 use chrono::Utc;
@@ -703,8 +703,8 @@ impl Catalog {
     }
 
     /// Hybrid search combining FTS5 keyword search, semantic visual embeddings, and semantic
-    /// text embeddings via Reciprocal Rank Fusion (RRF, `k = 60`), while honoring all structured
-    /// filters in `SmartFolderRules` (`colors`, `tags`, `formats`, `rating`, `orientation`, etc.).
+    /// text/audio embeddings via Reciprocal Rank Fusion (RRF, `k = 60`), while honoring all
+    /// structured filters in `SmartFolderRules` (`colors`, `tags`, `formats`, `rating`, etc.).
     pub async fn find_hybrid(
         &mut self,
         rules: &SmartFolderRules,
@@ -712,6 +712,25 @@ impl Catalog {
         query_vector: Option<&[f32]>,
         model_id: Option<&str>,
         min_similarity: f32,
+    ) -> Result<Vec<(Asset, AssetState)>, Error> {
+        self.find_hybrid_with_thresholds(
+            rules,
+            mode,
+            query_vector,
+            model_id,
+            SemanticThresholds::uniform(min_similarity),
+        )
+        .await
+    }
+
+    /// Hybrid search with explicit per-modality thresholds and relative tail cutoff.
+    pub async fn find_hybrid_with_thresholds(
+        &mut self,
+        rules: &SmartFolderRules,
+        mode: SearchMode,
+        query_vector: Option<&[f32]>,
+        model_id: Option<&str>,
+        thresholds: SemanticThresholds,
     ) -> Result<Vec<(Asset, AssetState)>, Error> {
         let parsed = parse_search_query(&rules.query);
         let has_text_terms = !parsed.include_terms.is_empty();
@@ -745,36 +764,45 @@ impl Catalog {
             .map(|(a, s)| (a.id, (a, s)))
             .collect();
 
-        let vis_ranked: Vec<(Uuid, f32)> = index
-            .search_f32(
-                &query_unit,
-                Some(EmbeddingModality::Visual),
-                min_similarity,
-                0,
-            )
-            .into_iter()
-            .filter(|(id, _)| candidate_map.contains_key(id))
-            .collect();
-        let txt_ranked: Vec<(Uuid, f32)> = index
-            .search_f32(
-                &query_unit,
-                Some(EmbeddingModality::Text),
-                min_similarity,
-                0,
-            )
-            .into_iter()
-            .filter(|(id, _)| candidate_map.contains_key(id))
-            .collect();
-        let aud_ranked: Vec<(Uuid, f32)> = index
-            .search_f32(
-                &query_unit,
-                Some(EmbeddingModality::Audio),
-                min_similarity,
-                0,
-            )
-            .into_iter()
-            .filter(|(id, _)| candidate_map.contains_key(id))
-            .collect();
+        let vis_ranked = filter_modality_ranked(
+            index
+                .search_f32(
+                    &query_unit,
+                    Some(EmbeddingModality::Visual),
+                    thresholds.min_visual,
+                    0,
+                )
+                .into_iter()
+                .filter(|(id, _)| candidate_map.contains_key(id))
+                .collect(),
+            thresholds.relative_cutoff,
+        );
+        let txt_ranked = filter_modality_ranked(
+            index
+                .search_f32(
+                    &query_unit,
+                    Some(EmbeddingModality::Text),
+                    thresholds.min_text,
+                    0,
+                )
+                .into_iter()
+                .filter(|(id, _)| candidate_map.contains_key(id))
+                .collect(),
+            thresholds.relative_cutoff,
+        );
+        let aud_ranked = filter_modality_ranked(
+            index
+                .search_f32(
+                    &query_unit,
+                    Some(EmbeddingModality::Audio),
+                    thresholds.min_audio,
+                    0,
+                )
+                .into_iter()
+                .filter(|(id, _)| candidate_map.contains_key(id))
+                .collect(),
+            thresholds.relative_cutoff,
+        );
 
         if mode == SearchMode::Semantic {
             let mut best: HashMap<Uuid, f32> = HashMap::new();
@@ -1101,6 +1129,23 @@ async fn prune_tail_embeddings(
     .execute(&mut *tx)
     .await?;
     Ok(())
+}
+
+fn filter_modality_ranked(ranked: Vec<(Uuid, f32)>, relative_cutoff: f32) -> Vec<(Uuid, f32)> {
+    if relative_cutoff <= 0.0 || ranked.len() <= 1 {
+        return ranked;
+    }
+    let Some(&(_, top_score)) = ranked.first() else {
+        return ranked;
+    };
+    if top_score <= 0.0 {
+        return ranked;
+    }
+    let floor = top_score * relative_cutoff;
+    ranked
+        .into_iter()
+        .filter(|&(_, score)| score >= floor)
+        .collect()
 }
 
 fn compose_asset_text_body(
