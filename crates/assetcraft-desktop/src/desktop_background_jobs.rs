@@ -593,6 +593,19 @@ impl BackgroundJobManager {
         self.active_count() > 0
     }
 
+    pub(super) fn active_semantic_progress(&self) -> Option<(u64, u64)> {
+        self.active.iter().find_map(|job| {
+            if job.task == IncrementalTask::SemanticEmbeddings && job.is_visible() {
+                Some((
+                    job.processed.load(Ordering::Relaxed),
+                    job.total.load(Ordering::Relaxed),
+                ))
+            } else {
+                None
+            }
+        })
+    }
+
     pub(super) fn queued(&self) -> &VecDeque<QueuedBackgroundJob> {
         &self.queued
     }

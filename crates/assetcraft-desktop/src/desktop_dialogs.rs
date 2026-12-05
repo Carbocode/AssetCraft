@@ -1923,12 +1923,15 @@ impl Desktop {
         let ram_loaded = self.background_jobs.shared_semantic_engine().is_loaded();
         let audio_status = assetcraft::semantic_audio_addon_status();
         let audio_mb = (audio_status.total_download_bytes as f64) / (1024.0 * 1024.0);
+        let lib_info = dialog.library.clone();
+        let lib_stats = dialog.library_stats_for_selected(ui.ctx());
         let mut open = true;
         let mut pick_offline = false;
         let mut delete_cache = false;
         let mut unload_now = false;
         let mut download_audio_addon = false;
         let mut delete_audio_addon = false;
+        let mut index_library_now = false;
         let mut new_profile = selected;
         let mut new_perf = self.semantic_perf;
 
@@ -1950,41 +1953,222 @@ impl Desktop {
             .opened(Bind::bound(&mut open))
             .buttons(buttons)
             .show(ui, |ui, _| {
+                let gap_tight = Env::of(ui).tokens.space.gap.tight;
+                let gap_row = Env::of(ui).tokens.space.gap.row;
+                let gap_section = Env::of(ui).tokens.space.gap.section;
+
                 Text::new(Word::plain(
-                    "Choose a local, offline Apache-2.0 multimodal model for natural-language search, Find Similar, and zero-shot tag suggestions.",
+                    "100% local, offline Apache-2.0 models for natural-language search, Find Similar, and zero-shot tag suggestions.",
                 ))
+                .role(TypeRole::Caption)
+                .shade(Shade::Muted)
                 .show(ui);
-                ui.add_space(Env::of(ui).tokens.space.gap.row);
+                ui.add_space(gap_row);
+
+                // Section 1: Model profile cards (Standard vs Max).
+                Text::new(Word::plain("Model profile"))
+                    .role(TypeRole::SectionCaption)
+                    .shade(Shade::Muted)
+                    .show(ui);
+                ui.add_space(gap_tight);
 
                 for profile in assetcraft::SemanticModelProfile::ALL {
                     let p_status = assetcraft::semantic_model_status(profile);
                     let p_mb = (p_status.total_download_bytes as f64) / (1024.0 * 1024.0);
-                    let badge = if p_status.installed { "Installed" } else { "Not installed" };
-                    let desc = match profile {
-                        assetcraft::SemanticModelProfile::CompactSiglip2 => format!(
-                            "Standard — SigLIP 2 Base INT8 (~{p_mb:.0} MB, ~495 MB RAM, fast CPU) [{badge}]"
+                    let is_selected = new_profile == profile;
+                    let is_active = self.semantic_profile == profile && p_status.installed;
+                    let (title, subtitle, specs) = match profile {
+                        assetcraft::SemanticModelProfile::CompactSiglip2 => (
+                            "Standard · SigLIP 2 Base",
+                            "Fast CPU-first multimodal search across images, PDFs, 3D & video.",
+                            format!("~{p_mb:.0} MB download · ~495 MB RAM"),
                         ),
-                        assetcraft::SemanticModelProfile::MaxEmbeddingGemma2 => format!(
-                            "Max — EmbeddingGemma 2 (~{p_mb:.0} MB, ~1.9 GB RAM with auto-unload, top IT/EN & 8K text) [{badge}]"
+                        assetcraft::SemanticModelProfile::MaxEmbeddingGemma2 => (
+                            "Max · EmbeddingGemma 2",
+                            "Highest IT/EN accuracy, 8K chunked documents & optional audio search.",
+                            format!("~{p_mb:.0} MB download · ~1.9 GB RAM (auto-unload)"),
                         ),
                     };
-                    if ui
-                        .add_enabled(
-                            !downloading,
-                            craft::egui::RadioButton::new(new_profile == profile, desc),
-                        )
-                        .clicked()
-                    {
+                    let badge = if is_active {
+                        "Active"
+                    } else if p_status.installed {
+                        "Installed"
+                    } else {
+                        "Not installed"
+                    };
+
+                    let visuals = ui.visuals();
+                    let fill = if is_selected {
+                        visuals.selection.bg_fill.gamma_multiply(0.28)
+                    } else {
+                        visuals.faint_bg_color
+                    };
+                    let stroke = if is_selected {
+                        visuals.selection.stroke
+                    } else {
+                        visuals.widgets.noninteractive.bg_stroke
+                    };
+                    let card_resp = craft::egui::Frame::new()
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(craft::egui::CornerRadius::same(6))
+                        .inner_margin(craft::egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                Text::new(title).role(TypeRole::BodyStrong).show(ui);
+                                ui.with_layout(
+                                    Layout::right_to_left(Align::Center),
+                                    |ui| {
+                                        let tone = if is_active || p_status.installed {
+                                            Tone::Good
+                                        } else {
+                                            Tone::Info
+                                        };
+                                        Text::new(badge)
+                                            .role(TypeRole::Caption)
+                                            .tone(tone)
+                                            .show(ui);
+                                    },
+                                );
+                            });
+                            Text::new(subtitle)
+                                .role(TypeRole::Caption)
+                                .shade(Shade::Muted)
+                                .show(ui);
+                            Text::new(specs)
+                                .role(TypeRole::Caption)
+                                .shade(Shade::Muted)
+                                .show(ui);
+                        })
+                        .response
+                        .interact(craft::egui::Sense::click());
+                    if !downloading && card_resp.clicked() {
                         new_profile = profile;
+                    }
+                    ui.add_space(gap_tight);
+                }
+
+                // Optional Audio add-on nested cleanly under Max when installed.
+                if !downloading
+                    && selected == assetcraft::SemanticModelProfile::MaxEmbeddingGemma2
+                    && status.installed
+                {
+                    craft::egui::Frame::new()
+                        .fill(ui.visuals().faint_bg_color)
+                        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                        .corner_radius(craft::egui::CornerRadius::same(6))
+                        .inner_margin(craft::egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                let audio_label = if audio_status.installed {
+                                    "Audio search add-on: Installed (WAV/MP3/FLAC/M4A/OGG/AIFF)"
+                                        .to_owned()
+                                } else {
+                                    format!(
+                                        "Optional audio search add-on (~{audio_mb:.0} MB): natural-language search over audio"
+                                    )
+                                };
+                                Text::new(audio_label)
+                                    .role(TypeRole::Caption)
+                                    .shade(Shade::Muted)
+                                    .show(ui);
+                                if audio_status.installed {
+                                    if Button::new(Word::plain("Remove audio add-on"))
+                                        .size(ControlSize::Sm)
+                                        .variant(Variant::DANGER)
+                                        .show(ui)
+                                        .clicked()
+                                    {
+                                        delete_audio_addon = true;
+                                    }
+                                } else if Button::new(format!(
+                                    "Download audio add-on (~{audio_mb:.0} MB)"
+                                ))
+                                .size(ControlSize::Sm)
+                                .show(ui)
+                                .clicked()
+                                {
+                                    download_audio_addon = true;
+                                }
+                            });
+                        });
+                    ui.add_space(gap_tight);
+                }
+
+                // Section 2: Current open library live index status.
+                if let Some((_, ref lib_name)) = lib_info {
+                    ui.add_space(gap_tight);
+                    Divider::horizontal().show(ui);
+                    ui.add_space(gap_tight);
+                    Text::new(format!("Library index · {lib_name}"))
+                        .role(TypeRole::SectionCaption)
+                        .shade(Shade::Muted)
+                        .show(ui);
+                    ui.add_space(gap_tight);
+                    match &lib_stats {
+                        Some(Ok(stats)) => {
+                            let summary = if stats.audio_count > 0
+                                || (selected == assetcraft::SemanticModelProfile::MaxEmbeddingGemma2
+                                    && audio_status.installed)
+                            {
+                                format!(
+                                    "{} visual · {} text · {} audio indexed · {} pending",
+                                    stats.visual_count,
+                                    stats.text_count,
+                                    stats.audio_count,
+                                    stats.pending_assets
+                                )
+                            } else {
+                                format!(
+                                    "{} visual · {} text indexed · {} pending",
+                                    stats.visual_count, stats.text_count, stats.pending_assets
+                                )
+                            };
+                            ui.horizontal_wrapped(|ui| {
+                                Text::new(summary)
+                                    .role(TypeRole::Caption)
+                                    .shade(Shade::Muted)
+                                    .show(ui);
+                                if !downloading
+                                    && status.installed
+                                    && stats.pending_assets > 0
+                                    && Button::new(Word::plain("Index library now"))
+                                        .size(ControlSize::Sm)
+                                        .variant(Variant::PRIMARY)
+                                        .show(ui)
+                                        .clicked()
+                                {
+                                    index_library_now = true;
+                                }
+                            });
+                        }
+                        Some(Err(err)) => {
+                            Text::new(format!("Could not read library index stats: {err}"))
+                                .role(TypeRole::Caption)
+                                .tone(Tone::Warn)
+                                .show(ui);
+                        }
+                        None => {
+                            Text::new(Word::plain("Checking library index…"))
+                                .role(TypeRole::Caption)
+                                .shade(Shade::Muted)
+                                .show(ui);
+                        }
                     }
                 }
 
-                ui.add_space(Env::of(ui).tokens.space.gap.row);
+                // Section 3: Background performance & memory.
+                ui.add_space(gap_tight);
+                Divider::horizontal().show(ui);
+                ui.add_space(gap_tight);
+                Text::new(Word::plain("Performance & memory"))
+                    .role(TypeRole::SectionCaption)
+                    .shade(Shade::Muted)
+                    .show(ui);
+                ui.add_space(gap_tight);
                 ui.horizontal_wrapped(|ui| {
-                    Text::new(Word::plain("Background profile:"))
-                        .role(TypeRole::Caption)
-                        .shade(Shade::Muted)
-                        .show(ui);
                     for perf in desktop_semantic::SemanticPerfProfile::ALL {
                         if Button::new(Word::plain(perf.label()))
                             .size(ControlSize::Sm)
@@ -1998,17 +2182,25 @@ impl Desktop {
                     }
                 });
 
-                ui.add_space(Env::of(ui).tokens.space.gap.row);
-                let mem_state = if ram_loaded { "Loaded in RAM" } else { "Unloaded (0 MB RAM)" };
-                Text::new(format!(
-                    "Cache folder: {install_dir}\nEngine memory: {mem_state} (SHA-256 verified, 100% offline)"
-                ))
-                .role(TypeRole::Caption)
-                .shade(Shade::Muted)
-                .show(ui);
+                ui.add_space(gap_tight);
+                let mem_state = if ram_loaded {
+                    "Loaded in RAM"
+                } else {
+                    "Unloaded (0 MB RAM)"
+                };
+                Text::new(format!("Engine memory: {mem_state} · SHA-256 verified"))
+                    .role(TypeRole::Caption)
+                    .shade(Shade::Muted)
+                    .show(ui);
+                Text::new(format!("Cache: {install_dir}"))
+                    .role(TypeRole::Caption)
+                    .shade(Shade::Muted)
+                    .elide(Elide::Middle)
+                    .show(ui)
+                    .on_hover_text(install_dir.clone());
 
                 if let Some(note) = &dialog.status_note {
-                    ui.add_space(Env::of(ui).tokens.space.gap.tight);
+                    ui.add_space(gap_tight);
                     Text::new(note.clone())
                         .role(TypeRole::Caption)
                         .tone(Tone::Good)
@@ -2016,52 +2208,22 @@ impl Desktop {
                 }
 
                 if !downloading {
-                    if selected == assetcraft::SemanticModelProfile::MaxEmbeddingGemma2
-                        && status.installed
-                    {
-                        ui.add_space(Env::of(ui).tokens.space.gap.row);
-                        ui.horizontal_wrapped(|ui| {
-                            let audio_label = if audio_status.installed {
-                                "Audio search add-on: Installed (WAV/MP3/FLAC/M4A/OGG/AIFF)"
-                                    .to_owned()
-                            } else {
-                                format!(
-                                    "Audio search add-on (~{audio_mb:.0} MB): Optional, enables natural-language search over audio files"
-                                )
-                            };
-                            Text::new(audio_label)
-                                .role(TypeRole::Caption)
-                                .shade(Shade::Muted)
-                                .show(ui);
-                            if audio_status.installed {
-                                if Button::new(Word::plain("Remove audio add-on"))
-                                    .size(ControlSize::Sm)
-                                    .variant(Variant::DANGER)
-                                    .show(ui)
-                                    .clicked()
-                                {
-                                    delete_audio_addon = true;
-                                }
-                            } else if Button::new(format!(
-                                "Download audio add-on (~{audio_mb:.0} MB)"
-                            ))
-                            .size(ControlSize::Sm)
-                            .show(ui)
-                            .clicked()
-                            {
-                                download_audio_addon = true;
-                            }
-                        });
-                    }
-
-                    ui.add_space(Env::of(ui).tokens.space.gap.row);
-                    ui.horizontal(|ui| {
+                    ui.add_space(gap_row);
+                    ui.horizontal_wrapped(|ui| {
                         if Button::new(Word::plain("Import offline folder…"))
                             .size(ControlSize::Sm)
                             .show(ui)
                             .clicked()
                         {
                             pick_offline = true;
+                        }
+                        if ram_loaded
+                            && Button::new(Word::plain("Unload from RAM"))
+                                .size(ControlSize::Sm)
+                                .show(ui)
+                                .clicked()
+                        {
+                            unload_now = true;
                         }
                         if status.installed
                             && Button::new(Word::plain("Delete cached model"))
@@ -2072,19 +2234,11 @@ impl Desktop {
                         {
                             delete_cache = true;
                         }
-                        if ram_loaded
-                            && Button::new(Word::plain("Unload from RAM"))
-                                .size(ControlSize::Sm)
-                                .show(ui)
-                                .clicked()
-                        {
-                            unload_now = true;
-                        }
                     });
                 }
 
                 if downloading {
-                    ui.add_space(Env::of(ui).tokens.space.gap.section);
+                    ui.add_space(gap_section);
                     let pct = if snap.total_bytes > 0 {
                         (snap.downloaded_bytes as f32 / snap.total_bytes as f32).clamp(0.0, 1.0)
                     } else {
@@ -2103,6 +2257,7 @@ impl Desktop {
         if new_profile != selected {
             dialog.selected_profile = new_profile;
             dialog.status_note = None;
+            dialog.refresh_library_stats();
         }
         if new_perf != self.semantic_perf {
             self.set_semantic_perf(new_perf);
@@ -2128,10 +2283,11 @@ impl Desktop {
         }
         if delete_audio_addon {
             let shared = self.background_jobs.shared_semantic_engine();
-            if let Some(d) = self.semantic_download_dialog.as_mut()
-                && let Err(err) = d.delete_audio_addon(&shared)
-            {
-                self.failure(err);
+            if let Some(d) = self.semantic_download_dialog.as_mut() {
+                match d.delete_audio_addon(&shared) {
+                    Ok(()) => d.refresh_library_stats(),
+                    Err(err) => self.failure(err),
+                }
             }
         }
         if pick_offline {
@@ -2140,6 +2296,12 @@ impl Desktop {
                 PickRequest::folder("import-semantic-models")
                     .title("Choose folder containing downloaded model files"),
             );
+        }
+        if index_library_now && let Some((path, name)) = lib_info {
+            self.set_semantic_profile(new_profile);
+            self.semantic_download_dialog = None;
+            self.request_library_semantic(path, name, false);
+            return;
         }
 
         if shown.output.closed.is_some() || !open {

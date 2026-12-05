@@ -3,7 +3,7 @@ use assetcraft::{
     AudioPcmProvider, AudioSegment, Catalog, CoreVisualFrameProvider, DEFAULT_EG2_SOFT_TOKENS,
     Format, GEMMA4_AUDIO_MAX_SAMPLES, MAX_EG2_SOFT_TOKENS, PrecomputedTagVector,
     RtenSemanticEngine, SemanticDownloadProgress, SemanticEngine, SemanticError,
-    SemanticModelProfile, TagSuggestion, VisualFrame, VisualFrameProvider,
+    SemanticModelProfile, SemanticStats, TagSuggestion, VisualFrame, VisualFrameProvider,
     delete_semantic_audio_addon, delete_semantic_models, download_semantic_audio_addon,
     download_semantic_models, import_semantic_audio_addon_from_dir,
     import_semantic_models_from_dir, is_rich_visual_format, is_visual_embedding_eligible,
@@ -323,7 +323,7 @@ pub(super) enum PendingSemanticAction {
     },
     SuggestTags {
         path: PathBuf,
-        asset_id: Uuid,
+        asset_ids: Vec<Uuid>,
     },
 }
 
@@ -337,9 +337,14 @@ pub(super) struct SemanticDownloadSnapshot {
     pub(super) error: Option<String>,
 }
 
+type DialogLibraryStats = Option<(SemanticModelProfile, Result<SemanticStats, String>)>;
+
 pub(super) struct SemanticModelDialog {
     pub(super) selected_profile: SemanticModelProfile,
     pub(super) pending_action: Option<PendingSemanticAction>,
+    pub(super) library: Option<(PathBuf, String)>,
+    stats: Arc<Mutex<DialogLibraryStats>>,
+    stats_loading: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
     state: Arc<Mutex<SemanticDownloadSnapshot>>,
     started: bool,
@@ -351,16 +356,66 @@ impl SemanticModelDialog {
     pub(super) fn new(
         selected_profile: SemanticModelProfile,
         pending_action: Option<PendingSemanticAction>,
+        library: Option<(PathBuf, String)>,
     ) -> Self {
-        Self {
+        let dialog = Self {
             selected_profile,
             pending_action,
+            library,
+            stats: Arc::new(Mutex::new(None)),
+            stats_loading: Arc::new(AtomicBool::new(false)),
             cancel: Arc::new(AtomicBool::new(false)),
             state: Arc::new(Mutex::new(SemanticDownloadSnapshot::default())),
             started: false,
             audio_addon_download: false,
             status_note: None,
+        };
+        dialog.refresh_library_stats();
+        dialog
+    }
+
+    pub(super) fn refresh_library_stats(&self) {
+        let Some((path, _)) = self.library.clone() else {
+            return;
+        };
+        let profile = self.selected_profile;
+        let audio_enabled = profile == SemanticModelProfile::MaxEmbeddingGemma2
+            && semantic_audio_addon_status().installed;
+        self.stats_loading.store(true, Ordering::Relaxed);
+        let stats_slot = Arc::clone(&self.stats);
+        let loading = Arc::clone(&self.stats_loading);
+        let _ = std::thread::Builder::new()
+            .name("assetcraft-semantic-stats".to_owned())
+            .spawn(move || {
+                let res = block_on(async move {
+                    let mut catalog = Catalog::open(&path).await.map_err(|e| e.to_string())?;
+                    let s = catalog
+                        .semantic_stats_with_capabilities(profile.model_id(), true, audio_enabled)
+                        .await
+                        .map_err(|e| e.to_string());
+                    let _ = catalog.close().await;
+                    s
+                });
+                if let Ok(mut guard) = stats_slot.lock() {
+                    *guard = Some((profile, res));
+                }
+                loading.store(false, Ordering::Relaxed);
+            });
+    }
+
+    pub(super) fn library_stats_for_selected(
+        &self,
+        ctx: &Context,
+    ) -> Option<Result<SemanticStats, String>> {
+        if self.stats_loading.load(Ordering::Relaxed) {
+            ctx.request_repaint_after(Duration::from_millis(80));
         }
+        self.stats
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|(p, _)| *p == self.selected_profile)
+            .map(|(_, res)| res)
     }
 
     pub(super) fn is_downloading(&self) -> bool {
@@ -553,20 +608,22 @@ impl SemanticModelDialog {
 type TagSuggestOutcome = Result<Vec<TagSuggestion>, String>;
 
 pub(super) struct TagSuggestionResult {
-    pub(super) asset_id: Uuid,
+    pub(super) asset_ids: Vec<Uuid>,
     pub(super) suggestions: TagSuggestOutcome,
 }
 
 pub(super) struct OnDemandTagSuggestJob {
-    pub(super) asset_id: Uuid,
+    pub(super) asset_ids: Vec<Uuid>,
     done: Arc<AtomicBool>,
     result: Arc<Mutex<Option<TagSuggestOutcome>>>,
 }
 
+const MAX_BATCH_SUGGEST_ASSETS: usize = 24;
+
 impl OnDemandTagSuggestJob {
     pub(super) fn start(
         path: PathBuf,
-        asset_id: Uuid,
+        asset_ids: Vec<Uuid>,
         profile: SemanticModelProfile,
         eg2_soft_tokens: usize,
         shared_engine: SharedSemanticEngine,
@@ -575,6 +632,7 @@ impl OnDemandTagSuggestJob {
         let result = Arc::new(Mutex::new(None));
         let w_done = Arc::clone(&done);
         let w_result = Arc::clone(&result);
+        let targets = asset_ids.clone();
 
         let _ = std::thread::Builder::new()
             .name("assetcraft-suggest-tags".to_owned())
@@ -584,30 +642,102 @@ impl OnDemandTagSuggestJob {
                 let outcome = match shared_engine.get_or_load(profile, eg2_soft_tokens) {
                     Ok(engine) => block_on(async move {
                         let mut catalog = Catalog::open(&path).await.map_err(|e| e.to_string())?;
-                        let _ = catalog
-                            .embed_asset_with_providers(
-                                asset_id,
-                                engine.as_ref(),
-                                &DesktopMediaProvider,
-                                &DesktopMediaProvider,
-                            )
-                            .await
-                            .map_err(|e| e.to_string())?;
                         let vocab = engine_for_task.get_or_build_vocab(
                             &path,
                             &mut catalog,
                             engine.as_ref(),
                         )?;
-                        let res = catalog
-                            .suggest_tags_with_vocab(
-                                asset_id,
-                                engine.model_id(),
-                                &vocab,
-                                engine.min_similarity_threshold(),
-                                8,
-                            )
-                            .await
-                            .map_err(|e| e.to_string());
+                        let sample: Vec<Uuid> = targets
+                            .iter()
+                            .copied()
+                            .take(MAX_BATCH_SUGGEST_ASSETS)
+                            .collect();
+                        let res = if sample.len() == 1 {
+                            let id = sample[0];
+                            let _ = catalog
+                                .embed_asset_with_providers(
+                                    id,
+                                    engine.as_ref(),
+                                    &DesktopMediaProvider,
+                                    &DesktopMediaProvider,
+                                )
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            catalog
+                                .suggest_tags_with_vocab(
+                                    id,
+                                    engine.model_id(),
+                                    &vocab,
+                                    engine.min_similarity_threshold(),
+                                    8,
+                                )
+                                .await
+                                .map_err(|e| e.to_string())
+                        } else {
+                            use std::collections::HashMap;
+                            let mut accum: HashMap<String, (String, f32, usize, bool)> =
+                                HashMap::new();
+                            let threshold = engine.min_similarity_threshold();
+                            for id in &sample {
+                                let _ = catalog
+                                    .embed_asset_with_providers(
+                                        *id,
+                                        engine.as_ref(),
+                                        &DesktopMediaProvider,
+                                        &DesktopMediaProvider,
+                                    )
+                                    .await;
+                                if let Ok(list) = catalog
+                                    .suggest_tags_with_vocab(
+                                        *id,
+                                        engine.model_id(),
+                                        &vocab,
+                                        threshold,
+                                        12,
+                                    )
+                                    .await
+                                {
+                                    for item in list {
+                                        let key = item.tag.to_ascii_lowercase();
+                                        accum
+                                            .entry(key)
+                                            .and_modify(|e| {
+                                                e.1 += item.score;
+                                                e.2 += 1;
+                                                e.3 |= item.is_library_tag;
+                                            })
+                                            .or_insert((
+                                                item.tag,
+                                                item.score,
+                                                1,
+                                                item.is_library_tag,
+                                            ));
+                                    }
+                                }
+                            }
+                            let denom = sample.len().max(1) as f32;
+                            let mut merged: Vec<TagSuggestion> = accum
+                                .into_values()
+                                .map(|(tag, sum, count, is_library_tag)| {
+                                    // Weight both average confidence and coverage across selection.
+                                    let avg = sum / (count as f32);
+                                    let coverage = (count as f32) / denom;
+                                    TagSuggestion {
+                                        tag,
+                                        score: avg * (0.65 + 0.35 * coverage),
+                                        is_library_tag,
+                                    }
+                                })
+                                .collect();
+                            merged.sort_by(|a, b| {
+                                b.score
+                                    .total_cmp(&a.score)
+                                    .then_with(|| b.is_library_tag.cmp(&a.is_library_tag))
+                                    .then_with(|| a.tag.cmp(&b.tag))
+                            });
+                            merged.truncate(8);
+                            Ok(merged)
+                        };
                         let _ = catalog.close().await;
                         engine_for_task.touch();
                         res
@@ -622,7 +752,7 @@ impl OnDemandTagSuggestJob {
             });
 
         Self {
-            asset_id,
+            asset_ids,
             done,
             result,
         }
@@ -640,7 +770,7 @@ impl OnDemandTagSuggestJob {
             .and_then(|mut g| g.take())
             .unwrap_or_else(|| Err("Tag suggestion task terminated unexpectedly".to_owned()));
         Some(TagSuggestionResult {
-            asset_id: self.asset_id,
+            asset_ids: self.asset_ids.clone(),
             suggestions,
         })
     }

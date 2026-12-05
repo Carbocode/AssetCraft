@@ -397,7 +397,7 @@ impl Operation {
                 let rows = browse_rows(assets, &browse);
                 Ok(Update::Found(browse, rows, categories, organization))
             }
-            Self::FindSimilarAsset(path, asset_id, label, ctx) => {
+            Self::FindSimilarAsset(path, asset_id, label, ctx, browse) => {
                 ctx.engine.set_interactive_active(true);
                 let engine = ctx
                     .engine
@@ -406,14 +406,30 @@ impl Operation {
                 let result = match engine {
                     Ok(engine) => {
                         let mut catalog = Catalog::open(&path).await?;
+                        let provider = crate::desktop_semantic::DesktopMediaProvider;
                         let _ = catalog
                             .embed_asset_with_providers(
                                 asset_id,
                                 engine.as_ref(),
-                                &crate::desktop_semantic::DesktopMediaProvider,
-                                &crate::desktop_semantic::DesktopMediaProvider,
+                                &provider,
+                                &provider,
                             )
                             .await?;
+                        let thumb = catalog
+                            .find("")
+                            .await
+                            .ok()
+                            .and_then(|all| all.into_iter().find(|a| a.id == asset_id))
+                            .and_then(|a| {
+                                use assetcraft::VisualFrameProvider;
+                                provider
+                                    .extract_frames(&a.path, a.format)
+                                    .ok()
+                                    .and_then(|mut f| f.drain(..).next())
+                            })
+                            .and_then(|frame| {
+                                downscale_rgb8_for_banner(&frame.rgb, frame.width, frame.height)
+                            });
                         let matches = catalog
                             .find_similar_assets(asset_id, engine.model_id(), 60)
                             .await?;
@@ -421,11 +437,17 @@ impl Operation {
                         let organization = catalog.organization().await?;
                         catalog.close().await?;
                         ctx.engine.touch();
+                        let scores: HashMap<Uuid, f32> =
+                            matches.iter().map(|m| (m.asset.id, m.score)).collect();
                         let pairs: Vec<(Asset, AssetState)> =
                             matches.into_iter().map(|m| (m.asset, m.state)).collect();
-                        let rows = browse_rows(pairs, &Browse::default());
+                        let mut similar_browse = browse.clone();
+                        similar_browse.order = AssetOrder::ViewDefault;
+                        let rows = browse_rows(pairs, &similar_browse);
                         Ok(Update::SimilarFound {
                             label,
+                            thumb,
+                            scores,
                             rows,
                             categories,
                             organization,
@@ -436,7 +458,7 @@ impl Operation {
                 ctx.engine.set_interactive_active(false);
                 result
             }
-            Self::FindSimilarImage(path, image_path, ctx) => {
+            Self::FindSimilarImage(path, image_path, ctx, browse) => {
                 ctx.engine.set_interactive_active(true);
                 let label = image_path
                     .file_name()
@@ -446,6 +468,7 @@ impl Operation {
                 let result = async {
                     let (rgb, w, h) = assetcraft::decode_external_image_rgb8(&image_path)
                         .map_err(|err| Error::Io(std::io::Error::other(err.to_string())))?;
+                    let thumb = downscale_rgb8_for_banner(&rgb, w, h);
                     let engine = ctx
                         .engine
                         .get_or_load(ctx.profile, ctx.eg2_soft_tokens)
@@ -467,11 +490,17 @@ impl Operation {
                     let organization = catalog.organization().await?;
                     catalog.close().await?;
                     ctx.engine.touch();
+                    let scores: HashMap<Uuid, f32> =
+                        matches.iter().map(|m| (m.asset.id, m.score)).collect();
                     let pairs: Vec<(Asset, AssetState)> =
                         matches.into_iter().map(|m| (m.asset, m.state)).collect();
-                    let rows = browse_rows(pairs, &Browse::default());
+                    let mut similar_browse = browse.clone();
+                    similar_browse.order = AssetOrder::ViewDefault;
+                    let rows = browse_rows(pairs, &similar_browse);
                     Ok(Update::SimilarFound {
                         label,
+                        thumb,
+                        scores,
                         rows,
                         categories,
                         organization,
@@ -481,27 +510,35 @@ impl Operation {
                 ctx.engine.set_interactive_active(false);
                 result
             }
-            Self::ApplySuggestedTag(path, asset_id, tag, browse) => {
+            Self::ApplySuggestedTags(path, asset_ids, tags, browse) => {
                 let mut catalog = Catalog::open(&path).await?;
-                match catalog.create_tag(&tag).await {
-                    Ok(()) | Err(assetcraft::Error::TagExists) => {}
-                    Err(err) => {
-                        let _ = catalog.close().await;
-                        return Err(err);
+                for tag in &tags {
+                    match catalog.create_tag(tag).await {
+                        Ok(()) | Err(assetcraft::Error::TagExists) => {}
+                        Err(err) => {
+                            let _ = catalog.close().await;
+                            return Err(err);
+                        }
                     }
                 }
+                let applied_count = tags.len();
                 catalog
                     .edit_metadata(
-                        &[asset_id],
+                        &asset_ids,
                         &MetadataEdit::Tags {
-                            add: vec![tag],
+                            add: tags,
                             remove: Vec::new(),
                         },
                     )
                     .await?;
                 let result = refresh(&mut catalog, &browse).await;
                 catalog.close().await?;
-                Ok(Update::Edited("Tag applied", result))
+                let msg = if applied_count > 1 {
+                    "Tags applied"
+                } else {
+                    "Tag applied"
+                };
+                Ok(Update::Edited(msg, result))
             }
             Self::CreateCategory(path, category) => {
                 let mut catalog = Catalog::open(&path).await?;
@@ -1043,6 +1080,17 @@ pub(super) fn browse_rows(assets: Vec<(Asset, AssetState)>, browse: &Browse) -> 
         AssetOrder::Oldest => rows.sort_by_key(|row| row.asset.imported_at_unix_ms),
     }
     rows
+}
+
+fn downscale_rgb8_for_banner(rgb: &[u8], width: u32, height: u32) -> Option<(Vec<u8>, u32, u32)> {
+    if width == 0 || height == 0 || rgb.len() < (width as usize) * (height as usize) * 3 {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity((width as usize) * (height as usize) * 4);
+    for px in rgb.chunks_exact(3) {
+        rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+    }
+    Some(assetcraft::rgba_to_rgb8_white_bg(&rgba, width, height, 72))
 }
 
 #[cfg(test)]
