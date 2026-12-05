@@ -42,6 +42,9 @@ burn = { workspace = true, features = ["vulkan"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 burn = { workspace = true, features = ["metal"] }
 
+[dev-dependencies]
+proptest.workspace = true
+
 [[test]]
 name = "integration"
 path = "tests/it/main.rs"

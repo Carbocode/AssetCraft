@@ -32,6 +32,7 @@ ktx2 = "=0.5.0"
 notify = "=8.2.0"
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "FoundationErrors", "NSError", "NSFileManager", "NSString", "NSURL"] }
 ocrs = { version = "=0.14.0", default-features = false, features = ["onnx", "rten"] }
+proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
 rten = { version = "=0.28.0", default-features = false, features = ["contrib", "onnx_format", "rten_format"] }
 rten-onnx = "=0.28.0"
 rten-tensor = "=0.28.0"

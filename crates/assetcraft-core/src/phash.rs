@@ -14,7 +14,7 @@ pub fn compute_dhash_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<u64> {
     const GRID_W: usize = 9;
     const GRID_H: usize = 8;
 
-    let mut grid = [0.0f64; GRID_W * GRID_H];
+    let mut grid = [(0u128, 0u128); GRID_W * GRID_H];
     let w = width as usize;
     let h = height as usize;
 
@@ -25,27 +25,27 @@ pub fn compute_dhash_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<u64> {
             let x0 = gx * w / GRID_W;
             let x1 = ((gx + 1) * w / GRID_W).max(x0 + 1).min(w);
 
-            let mut sum = 0.0f64;
-            let mut count = 0usize;
+            let mut sum = 0u128;
+            let mut count = 0u128;
             for y in y0..y1 {
                 let row = y * w * 4;
                 for x in x0..x1 {
                     let idx = row + x * 4;
-                    let r = f64::from(rgba[idx]);
-                    let g = f64::from(rgba[idx + 1]);
-                    let b = f64::from(rgba[idx + 2]);
-                    let a = f64::from(rgba[idx + 3]) / 255.0;
-                    // Composite over mid-gray (128) so transparent icons hash stably.
-                    let cr = r * a + 128.0 * (1.0 - a);
-                    let cg = g * a + 128.0 * (1.0 - a);
-                    let cb = b * a + 128.0 * (1.0 - a);
-                    sum += 0.2126 * cr + 0.7152 * cg + 0.0722 * cb;
+                    let r = u128::from(rgba[idx]);
+                    let g = u128::from(rgba[idx + 1]);
+                    let b = u128::from(rgba[idx + 2]);
+                    let a = u128::from(rgba[idx + 3]);
+                    let inv_a = 255 - a;
+                    // Composite over mid-gray (128) in exact scaled integer arithmetic
+                    // (factor 255 * 10_000) so flat regions never suffer f64 rounding drift.
+                    let cr = r * a + 128 * inv_a;
+                    let cg = g * a + 128 * inv_a;
+                    let cb = b * a + 128 * inv_a;
+                    sum += 2126 * cr + 7152 * cg + 722 * cb;
                     count += 1;
                 }
             }
-            if count > 0 {
-                grid[gy * GRID_W + gx] = sum / (count as f64);
-            }
+            grid[gy * GRID_W + gx] = (sum, count);
         }
     }
 
@@ -54,7 +54,9 @@ pub fn compute_dhash_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<u64> {
     for gy in 0..GRID_H {
         let row = gy * GRID_W;
         for gx in 0..(GRID_W - 1) {
-            if grid[row + gx] > grid[row + gx + 1] {
+            let (left_sum, left_cnt) = grid[row + gx];
+            let (right_sum, right_cnt) = grid[row + gx + 1];
+            if left_sum * right_cnt > right_sum * left_cnt {
                 hash |= 1u64 << bit;
             }
             bit += 1;

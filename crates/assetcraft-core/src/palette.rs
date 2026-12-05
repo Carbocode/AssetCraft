@@ -80,6 +80,9 @@ pub fn format_hex(rgb: [u8; 3]) -> String {
 
 pub fn parse_hex_color(input: &str) -> Option<[u8; 3]> {
     let hex = input.trim().strip_prefix('#').unwrap_or(input.trim());
+    if !hex.is_ascii() {
+        return None;
+    }
     match hex.len() {
         6 => {
             let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
