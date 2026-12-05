@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
 use assetcraft::{
-    Added, Catalog, DEFAULT_BACKGROUND_PDF_MAX_PAGES, OcrsEngine, download_ocrs_models,
-    ocrs_model_status,
+    Added, Catalog, DEFAULT_BACKGROUND_PDF_MAX_PAGES, DEFAULT_EG2_SOFT_TOKENS, EmbeddingModality,
+    OcrsEngine, RtenSemanticEngine, SearchMode, SemanticEngine, SemanticModelProfile,
+    SmartFolderRules, decode_external_image_rgb8, download_ocrs_models, download_semantic_models,
+    import_semantic_models_from_dir, ocrs_model_status, semantic_model_status,
 };
 use futures_executor::block_on;
 use std::error::Error;
@@ -14,10 +16,13 @@ use uuid::Uuid;
 
 const USAGE: &str = "assetcraft-cli create <catalog> <name>\n\
                      assetcraft-cli add <catalog> <file>...\n\
-                     assetcraft-cli find <catalog> <query>\n\
+                     assetcraft-cli find <catalog> <query> [--mode hybrid|keyword|semantic] [--model standard|max]\n\
                      assetcraft-cli reconcile <catalog>\n\
                      assetcraft-cli index <catalog> [limit]\n\
                      assetcraft-cli ocr <catalog> [--download-models] [--force] [--asset <id>] [--limit <n>] [--max-pages <n>]\n\
+                     assetcraft-cli embed <catalog> [--model standard|max] [--download-models] [--import-models <dir>] [--reset] [--asset <id>] [--limit <n>] [--max-tokens <70|140|280>]\n\
+                     assetcraft-cli similar <catalog> <asset-id | image-path> [--model standard|max] [--limit <n>]\n\
+                     assetcraft-cli suggest-tags <catalog> <asset-id> [--model standard|max] [--library-only] [--limit <n>]\n\
                      assetcraft-cli colors <catalog> <asset-id>\n\
                      assetcraft-cli duplicates <catalog> [max-hamming]\n\
                      assetcraft-cli smart-folders <catalog>\n\
@@ -91,11 +96,62 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
                 compacted.removed_copies, compacted.removed_bytes
             );
         }
-        [command, path, query] if command == "find" => {
+        [command, path, query, rest @ ..] if command == "find" => {
             let query = query
                 .to_str()
                 .ok_or_else(|| io::Error::other("The search query must be UTF-8"))?;
-            let assets = Catalog::find_at(Path::new(path), query).await?;
+            let mut mode = SearchMode::Keyword;
+            let mut profile = SemanticModelProfile::CompactSiglip2;
+            let mut idx = 0usize;
+            while idx < rest.len() {
+                match text_arg(&rest[idx])? {
+                    "--mode" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --mode"))?;
+                        mode = SearchMode::from_cli_name(text_arg(raw)?).ok_or_else(|| {
+                            io::Error::other("expected --mode hybrid|keyword|semantic")
+                        })?;
+                    }
+                    "--model" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --model"))?;
+                        profile = SemanticModelProfile::from_cli_name(text_arg(raw)?)
+                            .ok_or_else(|| io::Error::other("expected --model standard|max"))?;
+                    }
+                    other => {
+                        return Err(io::Error::other(format!("unknown find flag: {other}")).into());
+                    }
+                }
+                idx += 1;
+            }
+            let assets = if mode == SearchMode::Keyword {
+                Catalog::find_at(Path::new(path), query).await?
+            } else {
+                let engine = RtenSemanticEngine::open_default(profile)?;
+                let query_vec = engine.embed_text_query(query)?;
+                let mut catalog = Catalog::open(Path::new(path)).await?;
+                let rules = SmartFolderRules {
+                    query: query.to_owned(),
+                    ..SmartFolderRules::default()
+                };
+                let rows = catalog
+                    .find_hybrid(
+                        &rules,
+                        mode,
+                        Some(&query_vec),
+                        Some(engine.model_id()),
+                        engine.min_similarity_threshold(),
+                    )
+                    .await;
+                let closed = catalog.close().await;
+                let rows = rows?;
+                closed?;
+                rows.into_iter().map(|(asset, _)| asset).collect()
+            };
             for asset in assets {
                 let availability = if asset.path.is_file() {
                     "available"
@@ -119,8 +175,8 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
             let report = report?;
             closed?;
             println!(
-                "reconciled\t{}\tstale_metadata\t{}\tstale_ocr\t{}",
-                report.checked, report.stale_metadata, report.stale_ocr
+                "reconciled\t{}\tstale_metadata\t{}\tstale_ocr\t{}\tstale_semantic\t{}",
+                report.checked, report.stale_metadata, report.stale_ocr, report.stale_semantic
             );
         }
         [command, path] if command == "index" => {
@@ -216,6 +272,225 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
                 let remaining = remaining?;
                 closed?;
                 println!("ocr\t{processed}\tremaining\t{remaining}");
+            }
+        }
+        [command, path, rest @ ..] if command == "embed" => {
+            let mut profile = SemanticModelProfile::CompactSiglip2;
+            let mut download_models = false;
+            let mut import_dir: Option<PathBuf> = None;
+            let mut reset = false;
+            let mut asset_id: Option<Uuid> = None;
+            let mut limit = usize::MAX;
+            let mut max_tokens = DEFAULT_EG2_SOFT_TOKENS;
+            let mut idx = 0usize;
+            while idx < rest.len() {
+                match text_arg(&rest[idx])? {
+                    "--model" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --model"))?;
+                        profile = SemanticModelProfile::from_cli_name(text_arg(raw)?)
+                            .ok_or_else(|| io::Error::other("expected --model standard|max"))?;
+                    }
+                    "--download-models" => download_models = true,
+                    "--import-models" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --import-models"))?;
+                        import_dir = Some(PathBuf::from(raw));
+                    }
+                    "--reset" => reset = true,
+                    "--asset" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --asset"))?;
+                        asset_id = Some(Uuid::parse_str(text_arg(raw)?)?);
+                    }
+                    "--limit" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --limit"))?;
+                        limit = text_arg(raw)?.parse()?;
+                    }
+                    "--max-tokens" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --max-tokens"))?;
+                        max_tokens = text_arg(raw)?.parse()?;
+                    }
+                    other => {
+                        return Err(io::Error::other(format!("unknown embed flag: {other}")).into());
+                    }
+                }
+                idx += 1;
+            }
+
+            if let Some(src_dir) = import_dir {
+                import_semantic_models_from_dir(profile, &src_dir)?;
+            } else if !semantic_model_status(profile).installed {
+                if download_models {
+                    let status = semantic_model_status(profile);
+                    let mb = status.total_download_bytes / (1024 * 1024);
+                    eprintln!(
+                        "Downloading {} semantic models (~{mb} MB)...",
+                        profile.display_name()
+                    );
+                    download_semantic_models(profile, |_| true)?;
+                } else {
+                    let status = semantic_model_status(profile);
+                    let mb = status.total_download_bytes / (1024 * 1024);
+                    return Err(io::Error::other(format!(
+                        "{} models are not installed (~{mb} MB). Re-run with --download-models or --import-models <dir>.",
+                        profile.display_name()
+                    ))
+                    .into());
+                }
+            }
+
+            let engine =
+                RtenSemanticEngine::open_default(profile)?.with_eg2_max_soft_tokens(max_tokens);
+            let mut catalog = Catalog::open(Path::new(path)).await?;
+            if let Some(id) = asset_id {
+                let report = catalog.embed_asset(id, &engine).await;
+                let closed = catalog.close().await;
+                let report = report?;
+                closed?;
+                println!(
+                    "embedded\t{}\tvisual\t{}\ttext\t{}\treused\t{}",
+                    engine.model_id(),
+                    report.visual_embedded,
+                    report.text_embedded,
+                    report.reused_by_hash
+                );
+            } else {
+                let _ = catalog.reconcile_library().await?;
+                if reset {
+                    catalog.reset_semantic(Some(engine.model_id())).await?;
+                }
+                let processed = catalog.embed_unindexed(&engine, limit).await;
+                let remaining = catalog.semantic_pending_count(engine.model_id()).await;
+                let closed = catalog.close().await;
+                let processed = processed?;
+                let remaining = remaining?;
+                closed?;
+                println!(
+                    "embedded\t{}\tprocessed\t{processed}\tremaining\t{remaining}",
+                    engine.model_id()
+                );
+            }
+        }
+        [command, path, target, rest @ ..] if command == "similar" => {
+            let mut profile = SemanticModelProfile::CompactSiglip2;
+            let mut limit = 20usize;
+            let mut idx = 0usize;
+            while idx < rest.len() {
+                match text_arg(&rest[idx])? {
+                    "--model" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --model"))?;
+                        profile = SemanticModelProfile::from_cli_name(text_arg(raw)?)
+                            .ok_or_else(|| io::Error::other("expected --model standard|max"))?;
+                    }
+                    "--limit" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --limit"))?;
+                        limit = text_arg(raw)?.parse()?;
+                    }
+                    other => {
+                        return Err(
+                            io::Error::other(format!("unknown similar flag: {other}")).into()
+                        );
+                    }
+                }
+                idx += 1;
+            }
+            let target_str = text_arg(target)?;
+            let mut catalog = Catalog::open(Path::new(path)).await?;
+            let matches = if let Ok(asset_id) = Uuid::parse_str(target_str) {
+                catalog
+                    .find_similar_assets(asset_id, profile.model_id(), limit)
+                    .await
+            } else {
+                let engine = RtenSemanticEngine::open_default(profile)?;
+                let (rgb, w, h) = decode_external_image_rgb8(Path::new(target))?;
+                let vec = engine.embed_rgb8(&rgb, w, h)?;
+                catalog
+                    .find_similar_to_vector(
+                        &vec,
+                        engine.model_id(),
+                        Some(EmbeddingModality::Visual),
+                        0.0,
+                        limit,
+                    )
+                    .await
+            };
+            let closed = catalog.close().await;
+            let matches = matches?;
+            closed?;
+            for m in matches {
+                println!(
+                    "{}\t{:.4}\t{:?}\t{:?}",
+                    m.asset.id, m.score, m.asset.display_name, m.asset.path
+                );
+            }
+        }
+        [command, path, asset, rest @ ..] if command == "suggest-tags" => {
+            let asset_id = Uuid::parse_str(text_arg(asset)?)?;
+            let mut profile = SemanticModelProfile::CompactSiglip2;
+            let mut include_builtin = true;
+            let mut limit = 8usize;
+            let mut idx = 0usize;
+            while idx < rest.len() {
+                match text_arg(&rest[idx])? {
+                    "--model" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --model"))?;
+                        profile = SemanticModelProfile::from_cli_name(text_arg(raw)?)
+                            .ok_or_else(|| io::Error::other("expected --model standard|max"))?;
+                    }
+                    "--library-only" => include_builtin = false,
+                    "--limit" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --limit"))?;
+                        limit = text_arg(raw)?.parse()?;
+                    }
+                    other => {
+                        return Err(io::Error::other(format!(
+                            "unknown suggest-tags flag: {other}"
+                        ))
+                        .into());
+                    }
+                }
+                idx += 1;
+            }
+            let engine = RtenSemanticEngine::open_default(profile)?;
+            let mut catalog = Catalog::open(Path::new(path)).await?;
+            let suggestions = catalog
+                .suggest_tags_for_asset(asset_id, &engine, include_builtin, limit)
+                .await;
+            let closed = catalog.close().await;
+            let suggestions = suggestions?;
+            closed?;
+            for s in suggestions {
+                let source = if s.is_library_tag {
+                    "library"
+                } else {
+                    "builtin"
+                };
+                println!("{}\t{:.4}\t{source}", s.tag, s.score);
             }
         }
         [command, path, asset] if command == "colors" => {

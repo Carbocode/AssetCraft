@@ -35,6 +35,26 @@ impl ColorFilter {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchMode {
+    #[default]
+    Hybrid,
+    Keyword,
+    Semantic,
+}
+
+impl SearchMode {
+    pub fn from_cli_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "hybrid" => Some(Self::Hybrid),
+            "keyword" | "exact" | "fts" => Some(Self::Keyword),
+            "semantic" | "vector" => Some(Self::Semantic),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OrientationFilter {

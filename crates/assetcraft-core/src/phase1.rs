@@ -9,6 +9,7 @@ use crate::search::{
     ColorFilter, DuplicateGroup, DuplicateKind, OrientationFilter, ParsedQuery, SmartFolder,
     SmartFolderRules, TagInfo, parse_search_query,
 };
+use crate::semantic::{STAGE_SEMANTIC_TEXT, STAGE_SEMANTIC_VISUAL};
 use crate::{
     Appearance, Asset, AssetState, AssetView, Catalog, Error, Format, read_asset, read_id,
 };
@@ -27,9 +28,10 @@ pub struct ReconcileReport {
     pub checked: usize,
     pub stale_metadata: usize,
     pub stale_ocr: usize,
+    pub stale_semantic: usize,
 }
 
-fn file_fingerprint(path: &Path) -> Option<(i64, i64)> {
+pub(crate) fn file_fingerprint(path: &Path) -> Option<(i64, i64)> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() {
         return None;
@@ -44,7 +46,7 @@ fn file_fingerprint(path: &Path) -> Option<(i64, i64)> {
     Some((size, mtime_ms))
 }
 
-async fn write_stage_state(
+pub(crate) async fn write_stage_state(
     tx: &mut SqliteConnection,
     asset_id: Uuid,
     stage: &str,
@@ -211,22 +213,34 @@ impl Catalog {
                     sm.file_mtime_ms AS meta_mtime,
                     so.file_size AS ocr_size,
                     so.file_mtime_ms AS ocr_mtime,
-                    (so.asset_id IS NOT NULL) AS has_ocr_stage
+                    (so.asset_id IS NOT NULL) AS has_ocr_stage,
+                    ssv.file_size AS sv_size,
+                    ssv.file_mtime_ms AS sv_mtime,
+                    (ssv.asset_id IS NOT NULL) AS has_sv_stage,
+                    sst.file_size AS st_size,
+                    sst.file_mtime_ms AS st_mtime,
+                    (sst.asset_id IS NOT NULL) AS has_st_stage
              FROM asset a
              LEFT JOIN asset_state s ON s.asset_id = a.id
              LEFT JOIN asset_meta m ON m.asset_id = a.id
              LEFT JOIN asset_stage_state sm ON sm.asset_id = a.id AND sm.stage = ?
              LEFT JOIN asset_stage_state so ON so.asset_id = a.id AND so.stage = ?
+             LEFT JOIN asset_stage_state ssv ON ssv.asset_id = a.id AND ssv.stage = ?
+             LEFT JOIN asset_stage_state sst ON sst.asset_id = a.id AND sst.stage = ?
              WHERE COALESCE(s.trashed, 0) = 0",
         )
         .bind(STAGE_METADATA)
         .bind(STAGE_OCR)
+        .bind(STAGE_SEMANTIC_VISUAL)
+        .bind(STAGE_SEMANTIC_TEXT)
         .fetch_all(&mut self.db)
         .await?;
 
         let mut report = ReconcileReport::default();
         let mut stale_metadata_ids: Vec<Uuid> = Vec::new();
         let mut stale_ocr_ids: Vec<Uuid> = Vec::new();
+        let mut stale_semantic_visual_ids: Vec<Uuid> = Vec::new();
+        let mut stale_semantic_text_ids: Vec<Uuid> = Vec::new();
         let mut backfill_meta: Vec<(Uuid, i64, i64)> = Vec::new();
 
         for row in &rows {
@@ -241,6 +255,12 @@ impl Catalog {
             let has_ocr_stage: bool = row.try_get::<i64, _>("has_ocr_stage")? != 0;
             let ocr_size: Option<i64> = row.try_get("ocr_size")?;
             let ocr_mtime: Option<i64> = row.try_get("ocr_mtime")?;
+            let has_sv_stage: bool = row.try_get::<i64, _>("has_sv_stage")? != 0;
+            let sv_size: Option<i64> = row.try_get("sv_size")?;
+            let sv_mtime: Option<i64> = row.try_get("sv_mtime")?;
+            let has_st_stage: bool = row.try_get::<i64, _>("has_st_stage")? != 0;
+            let st_size: Option<i64> = row.try_get("st_size")?;
+            let st_mtime: Option<i64> = row.try_get("st_mtime")?;
 
             match (meta_size, meta_mtime) {
                 (Some(rec_size), Some(rec_mtime)) => {
@@ -258,9 +278,20 @@ impl Catalog {
             if has_ocr_stage && (ocr_size != Some(cur_size) || ocr_mtime != Some(cur_mtime)) {
                 stale_ocr_ids.push(asset.id);
             }
+            if has_sv_stage && (sv_size != Some(cur_size) || sv_mtime != Some(cur_mtime)) {
+                stale_semantic_visual_ids.push(asset.id);
+            }
+            if has_st_stage && (st_size != Some(cur_size) || st_mtime != Some(cur_mtime)) {
+                stale_semantic_text_ids.push(asset.id);
+            }
         }
 
-        if stale_metadata_ids.is_empty() && stale_ocr_ids.is_empty() && backfill_meta.is_empty() {
+        if stale_metadata_ids.is_empty()
+            && stale_ocr_ids.is_empty()
+            && stale_semantic_visual_ids.is_empty()
+            && stale_semantic_text_ids.is_empty()
+            && backfill_meta.is_empty()
+        {
             return Ok(report);
         }
 
@@ -299,10 +330,36 @@ impl Catalog {
                 .execute(&mut *tx)
                 .await?;
         }
+        for id in &stale_semantic_visual_ids {
+            sqlx::query("DELETE FROM asset_embedding WHERE asset_id = ? AND modality = 'visual'")
+                .bind(id.as_bytes().as_slice())
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM asset_stage_state WHERE asset_id = ? AND stage = ?")
+                .bind(id.as_bytes().as_slice())
+                .bind(STAGE_SEMANTIC_VISUAL)
+                .execute(&mut *tx)
+                .await?;
+        }
+        for id in &stale_semantic_text_ids {
+            sqlx::query("DELETE FROM asset_embedding WHERE asset_id = ? AND modality = 'text'")
+                .bind(id.as_bytes().as_slice())
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM asset_stage_state WHERE asset_id = ? AND stage = ?")
+                .bind(id.as_bytes().as_slice())
+                .bind(STAGE_SEMANTIC_TEXT)
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
 
+        let mut stale_sem_unique: HashSet<Uuid> = HashSet::new();
+        stale_sem_unique.extend(stale_semantic_visual_ids);
+        stale_sem_unique.extend(stale_semantic_text_ids);
         report.stale_metadata = stale_metadata_ids.len();
         report.stale_ocr = stale_ocr_ids.len();
+        report.stale_semantic = stale_sem_unique.len();
         Ok(report)
     }
 
@@ -1358,8 +1415,25 @@ pub(crate) async fn write_extracted_index(
 }
 
 pub(crate) async fn sync_fts_asset(db: &mut SqliteConnection, id: Uuid) -> Result<(), Error> {
+    sync_fts_asset_inner(db, id, true).await
+}
+
+async fn sync_fts_asset_inner(
+    db: &mut SqliteConnection,
+    id: Uuid,
+    invalidate_semantic_text: bool,
+) -> Result<(), Error> {
     let id_hex = id.simple().to_string();
     let id_bytes = id.as_bytes().as_slice();
+    if invalidate_semantic_text {
+        // Updating OCR, native text, notes, tags, or display name invalidates ONLY the text
+        // semantic stage so visual embeddings remain intact.
+        sqlx::query("DELETE FROM asset_stage_state WHERE asset_id = ? AND stage = ?")
+            .bind(id_bytes)
+            .bind(STAGE_SEMANTIC_TEXT)
+            .execute(&mut *db)
+            .await?;
+    }
     sqlx::query("DELETE FROM asset_fts WHERE asset_id = ?")
         .bind(&id_hex)
         .execute(&mut *db)
@@ -1500,7 +1574,7 @@ pub(crate) async fn rebuild_fts_in_tx(db: &mut SqliteConnection) -> Result<(), E
         .await?;
     for row in rows {
         let id = read_id(&row)?;
-        sync_fts_asset(db, id).await?;
+        sync_fts_asset_inner(db, id, false).await?;
     }
     Ok(())
 }
@@ -1519,7 +1593,7 @@ async fn sync_fts_for_tag(db: &mut SqliteConnection, tag: &str) -> Result<(), Er
     .await?;
     for row in rows {
         let id = read_id(&row)?;
-        sync_fts_asset(db, id).await?;
+        sync_fts_asset_inner(db, id, false).await?;
     }
     Ok(())
 }

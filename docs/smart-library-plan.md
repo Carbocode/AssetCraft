@@ -70,19 +70,45 @@ This document records the approved 4-phase plan for AssetCraft's local-first lib
 
 ---
 
-## Phase 3 — Semantic Search, Reverse Image Search & Auto-Tagging
+## Phase 3 — Semantic Search, Reverse Image Search & Auto-Tagging (`STEPS 3.0–3.2 COMPLETED`)
 
-**Goal:** Natural-language concept search, visual similarity ("Find similar"), and zero-shot local auto-tagging on CPU.
+**Goal:** Local-first, privacy-first multimodal semantic indexing, hybrid search, visual similarity ("Find similar"), and non-invasive zero-shot auto-tagging — keeping AssetCraft lightweight, 100% pure Rust (MIT / Apache-2.0), offline after explicit model installation, and strictly equal across **Linked** and **Managed** libraries.
 
-### Chosen Stack
-- **Primary model (multilingual, native Italian + English):** **SigLIP 2 Base (`siglip2-base-patch16-224`) INT8 ONNX** (~94 MB vision + ~283 MB text = ~375 MB total, Apache-2.0).
-- **Ultra-light profile (older PCs / low RAM):** **MobileCLIP2-S0** (~72–105 MB, ~110 ms/image and ~10 ms/query on CPU), auto-recommended via `craft_ai::probe::MachineCaps`.
-- **Inference runtime:** **`rten`** (`craft-ai-engine-rten`, pure Rust CPU SIMD; optional `candle` Metal acceleration on macOS).
-- **Vector storage & hybrid search:**
-  - Store `int8`-quantized embeddings (512–768 bytes/asset → ~50–75 MB for 100k assets) in a SQLite table (`asset_embedding`, schema v22).
-  - Pure-Rust SIMD linear scan in memory (< 2–5 ms for 50k–100k assets, zero C extensions).
-  - **Reciprocal Rank Fusion (RRF)** combining FTS5 (keywords + OCR + metadata) + semantic vectors + OkLab color + structured filters.
-- **Pipeline:** Add `IncrementalTask::SemanticEmbeddings` to `BackgroundJobManager`; extend to video keyframes and rendered 3D thumbnails.
+### Step 3.0 PoC Measurements (`rten 0.28.0` + `tokenizers 0.21.4 fancy-regex`, 100% pure Rust CPU, Ryzen 5 7600X)
+- **`SigLIP 2 Base INT8` (`onnx-community/siglip2-base-patch16-224-ONNX`, Apache-2.0):** 394 MB download, 85 ms load, **~495 MB peak RSS** (~278 MB vision-only), **45.8 ms/img** (full CPU) / **91.1 ms/img** (2 threads), **16–39 ms/query**, 7/10 Top-1 on IT+EN screenshot benchmark (0% loss from `int8`).
+- **`EmbeddingGemma 2 FP16` (`onnx-community/embeddinggemma-2-ONNX`, Apache-2.0):** 868 MB download, 657 ms load, **~1.91–1.99 GB peak RSS** (`rten` expands FP16→F32; `GatherBlockQuantized` in INT8/Q4 is not yet in `rten 0.28`), **830 ms/img** (full CPU, 140 soft tokens) / **1936 ms/img** (2 threads), **22–40 ms/query**, **10/10 (100%) Top-1** on IT+EN screenshot benchmark with 0% loss from `int8`, plus 8K long-text context and future video/audio support.
+- **Tokenizer finding:** `rten-text 0.28.0` rejects Gemma 4 BPE `byte_fallback` (`MissingVocabEntry`), whereas `tokenizers = "=0.21.4"` with `default-features = false, features = ["fancy-regex"]` is 100% pure Rust (Apache-2.0, zero C `onig`) and loads both models natively.
+
+### Approved Decisions
+1. **Model Strategy (2 Apache-2.0 Profiles, Zero Non-Commercial Models):**
+   - **Standard / Compact (default for broad hardware compatibility):** **`SigLIP 2 Base INT8`** (`siglip2-base-p16-224-int8`, Apache-2.0, ~394 MB download, ~495 MB peak RAM, 768-dim `int8`, 45–91 ms/img on CPU).
+   - **Max / High Quality (for ≥ 8–16 GB RAM & full multimodal quality):** **`EmbeddingGemma 2`** (`embeddinggemma2-fp16`, Apache-2.0, ~868 MB download, ~1.9 GB peak RAM with automatic idle unload, full **768-dim `int8`** with zero MRL loss, `140` soft tokens on Eco/Balanced and `280` soft tokens on Performance, 8K text context, 100+ languages, future video & optional audio).
+   - **Optional future profile (behind the same `SemanticEngine` trait):** **`Clipstral 1B`** (`mistralai/Mistral-Multimodal-Embed-1B`, Apache-2.0, 1024-dim) once GPU acceleration (`burn/wgpu`) is wired in Step 3.3.
+   - *Explicitly excluded due to non-commercial licenses:* `MobileCLIP2-S0` (`apple-amlr`), `Jina-CLIP-v2` (`CC-BY-NC-4.0`), `MetaCLIP 2` (`CC-BY-NC-4.0`).
+2. **Runtime, GPU Acceleration & Lifecycle (100% Pure Rust):**
+   - Trait `SemanticEngine` in `assetcraft-core` (mirroring `OcrEngine`).
+   - **CPU universal path:** `rten = "=0.28.0"` (`onnx_format`, `rten_format`, `contrib`) + `rten-tensor = "=0.28.0"` + `tokenizers = "=0.21.4"` (`fancy-regex`, pure Rust).
+   - **GPU cross-platform path (dedicated & integrated GPUs) + CPU fallback:** `burn = "=0.22.1"` with `wgpu` (Vulkan / Metal / DirectX 12) + `ndarray`/`rayon`/`simd` fallback (aligned with `storytold/craft-ai-integrations`), planned in Step 3.3.
+   - **Explicit engine lifecycle:** `Unloaded → Loading → Ready → Processing → Idle → Unloading` (+ `Paused` / `Failed` / `Disabled`); lazy modular loading (never at app startup), automatic RAM/VRAM unload after idle timeout, and immediate release on library close/switch.
+   - **Model Manager:** shared Craft cache `craft::settings::paths::cache_dir("craft")/models/semantic/<model_id>/` (override `ASSETCRAFT_SEMANTIC_MODEL_DIR`), explicit consent, progress reporting, SHA-256 verification, atomic writes, cache deletion, and manual offline import.
+3. **Vector Storage (`schema_22.sql`), Granular Reconcile & In-Memory Search:**
+   - Table `asset_embedding(asset_id, modality, segment_index, segment_ref, model_id, dim, vector BLOB int8, scale REAL, content_sha256 BLOB, PRIMARY KEY (asset_id, modality, segment_index, model_id))` with `ON DELETE CASCADE`.
+   - Separate per-stage reconciliation in `asset_stage_state` (`semantic_visual`, `semantic_text`, optional `semantic_audio`): updating OCR, notes, or tags invalidates **only `semantic_text`**, never `semantic_visual`. File changes on Linked or Managed libraries automatically invalidate affected stages via `reconcile_library()`.
+   - Pure-Rust auto-vectorized in-memory linear scan (`i8` dot product, < 1–2 ms for 50k–100k assets; no C `sqlite-vec` extension).
+4. **Adaptive Scheduler & Performance Profiles (above `BackgroundJobManager`):**
+   - Extend `desktop_background_jobs.rs` with `IncrementalTask::SemanticEmbeddings`, shared AI budget (max 1 active AI job across `Ocr` and `SemanticEmbeddings`), and strict priority for interactive search / *Find similar* queries.
+   - Four user-facing profiles in `DesktopSettings`: `Off`, `Eco`, `Balanced` (default), `Performance`, plus model profile (`Standard` / `Max`) and GPU mode (`Auto` / `CPU only`).
+5. **Hybrid Search, Reverse Image Search, Auto-Tagging & CLI:**
+   - **Hybrid search (RRF, `k = 60`):** combines FTS5 + visual embeddings + text embeddings alongside all existing `Filters` and `SmartFolderRules`, with `Hybrid / Keyword / Semantic` mode selector in `Filters`.
+   - **Reverse Image Search:** `Find visually similar` (context menu + Inspector, with active `Similar to: <name>` banner) + `Search by image…` in `Filters`.
+   - **Non-invasive Zero-Shot Auto-Tagging:** library tags + curated built-in vocabulary pre-embedded per model, surfaced as clickable `Suggested tags` chips in the Inspector + explicit opt-in batch action for untagged assets.
+   - **CLI:** `assetcraft embed`, `assetcraft find --mode`, `assetcraft similar`, `assetcraft suggest-tags`.
+
+### Execution Steps
+- **Step 3.0 — PoC & Benchmark (`COMPLETED`):** Verified `SigLIP 2 Base INT8` and `EmbeddingGemma 2 FP16` in 100% pure Rust on `rten 0.28.0` + `tokenizers 0.21.4`.
+- **Step 3.1 — Core, Schema v22, Model Manager & CLI (`COMPLETED`):** `schema_22.sql`, `semantic.rs`, `phase3.rs`, `semantic_visual` / `semantic_text` reconcile, in-memory vector search, RRF hybrid search, CLI commands, Linked + Managed integration tests (`119/119` workspace tests passing, `fmt` and `clippy --locked --workspace --all-targets -- -D warnings` clean).
+- **Step 3.2 — Desktop UI, Adaptive Scheduler & Auto-Tagging (`COMPLETED`):** `desktop_semantic.rs`, `BackgroundJobManager` shared AI budget + `Off/Eco/Balanced/Performance` profiles + interactive query yield + idle RAM auto-unload, `SemanticModelDialog` (`Standard` / `Max`, offline import, cache delete), `Hybrid / Keyword / Semantic` search mode in `Filters`, *Find visually similar* (context menu + Inspector + banner) & *Search by image…*, and Inspector `Suggested tags` chips (`119/119` workspace tests passing, `fmt` and `clippy --locked --workspace --all-targets -- -D warnings` clean).
+- **Step 3.3 — Multimodal Extension, GPU (`burn/wgpu`) & Hardening:** Video representative keyframes, long-document chunking, 3D thumbnails, optional lazy Audio encoder, GPU acceleration & fallback hardening, license audit (`ATTRIBUTION.md` / `NOTICE`).
 
 ---
 

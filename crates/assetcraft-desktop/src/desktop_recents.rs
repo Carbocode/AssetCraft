@@ -1,4 +1,5 @@
-use assetcraft::{Appearance, Library, LibraryKind, local_file};
+use super::desktop_semantic::SemanticPerfProfile;
+use assetcraft::{Appearance, Library, LibraryKind, SearchMode, SemanticModelProfile, local_file};
 use craft::settings::{Location, MergeRule, Settings, SettingsError, SettingsStore};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -34,6 +35,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_semantic_profile() -> SemanticModelProfile {
+    SemanticModelProfile::CompactSiglip2
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct DesktopSettings {
@@ -45,6 +50,12 @@ struct DesktopSettings {
     ocr_prompt_seen: bool,
     #[serde(default = "default_true")]
     auto_ocr: bool,
+    #[serde(default = "default_semantic_profile")]
+    semantic_profile: SemanticModelProfile,
+    #[serde(default)]
+    semantic_perf: SemanticPerfProfile,
+    #[serde(default)]
+    semantic_search_mode: SearchMode,
 }
 
 impl Default for DesktopSettings {
@@ -57,6 +68,9 @@ impl Default for DesktopSettings {
             trash_access_intro_seen: false,
             ocr_prompt_seen: false,
             auto_ocr: true,
+            semantic_profile: SemanticModelProfile::CompactSiglip2,
+            semantic_perf: SemanticPerfProfile::Balanced,
+            semantic_search_mode: SearchMode::Hybrid,
         }
     }
 }
@@ -181,6 +195,39 @@ pub fn auto_ocr_enabled() -> bool {
 pub fn set_auto_ocr_enabled(enabled: bool) {
     let (mut store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
     store.update(|settings| settings.auto_ocr = enabled);
+    let _ = store.flush();
+}
+
+pub fn semantic_profile() -> SemanticModelProfile {
+    let (store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    store.get().semantic_profile
+}
+
+pub fn set_semantic_profile(profile: SemanticModelProfile) {
+    let (mut store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    store.update(|settings| settings.semantic_profile = profile);
+    let _ = store.flush();
+}
+
+pub(super) fn semantic_perf() -> SemanticPerfProfile {
+    let (store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    store.get().semantic_perf
+}
+
+pub(super) fn set_semantic_perf(perf: SemanticPerfProfile) {
+    let (mut store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    store.update(|settings| settings.semantic_perf = perf);
+    let _ = store.flush();
+}
+
+pub fn semantic_search_mode() -> SearchMode {
+    let (store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    store.get().semantic_search_mode
+}
+
+pub fn set_semantic_search_mode(mode: SearchMode) {
+    let (mut store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    store.update(|settings| settings.semantic_search_mode = mode);
     let _ = store.flush();
 }
 

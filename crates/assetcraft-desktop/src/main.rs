@@ -23,6 +23,7 @@ mod desktop_player;
 mod desktop_recents;
 mod desktop_scene_render;
 mod desktop_scene_viewer;
+mod desktop_semantic;
 mod desktop_sound;
 mod desktop_textures;
 mod desktop_thumbnails;
@@ -100,6 +101,10 @@ use desktop_ocr::{OcrModelDownloadDialog, OnDemandOcrJob, PendingOcrAction};
 use desktop_operations::{convert_library, publish_converted_library};
 use desktop_operations::{default_library_location, library_package_folder};
 use desktop_recents::RecentLibrary;
+use desktop_semantic::{
+    OnDemandTagSuggestJob, PendingSemanticAction, SemanticModelDialog, SemanticPerfProfile,
+    SharedSemanticEngine,
+};
 use desktop_thumbnails::{
     ManagedPreview, PreviewSurface, Previews, SelectionPreview, paint_file_icon,
     paint_selection_ring,
@@ -126,6 +131,16 @@ enum Pick {
     ConversionLocation,
     Add,
     RelinkFolder(PathBuf),
+    SearchByImage,
+    ImportSemanticModels,
+}
+
+#[derive(Clone)]
+struct SemanticSearchCtx {
+    engine: SharedSemanticEngine,
+    profile: assetcraft::SemanticModelProfile,
+    eg2_soft_tokens: usize,
+    mode: assetcraft::SearchMode,
 }
 
 enum Operation {
@@ -150,7 +165,10 @@ enum Operation {
     Add(ImportDraft, bool),
     CheckRelink(PathBuf, PathBuf, PathBuf),
     ApplyRelink(PathBuf, RelinkPlan, Browse),
-    Find(PathBuf, Browse),
+    Find(PathBuf, Browse, Option<SemanticSearchCtx>),
+    FindSimilarAsset(PathBuf, Uuid, String, SemanticSearchCtx),
+    FindSimilarImage(PathBuf, PathBuf, SemanticSearchCtx),
+    ApplySuggestedTag(PathBuf, Uuid, String, Browse),
     CreateCategory(PathBuf, Category),
     SetCategoryAppearance(PathBuf, Uuid, Appearance),
     SetLibraryAppearance(PathBuf, Appearance),
@@ -459,6 +477,7 @@ fn appearance_menu(ui: &mut Ui, current: &Appearance) -> Option<Appearance> {
 
 const SHOW_IN_FILE_MANAGER: Word = Word::plain("Show in File Manager");
 
+#[allow(clippy::too_many_arguments)]
 fn library_dropdown(
     ui: &mut Ui,
     appearance: Option<&Appearance>,
@@ -466,6 +485,8 @@ fn library_dropdown(
     catalog_idle: bool,
     reveal_folder: Option<&std::path::Path>,
     auto_ocr: bool,
+    semantic_perf: SemanticPerfProfile,
+    semantic_loaded: bool,
 ) -> Option<LibraryMenuAction> {
     let icon = match appearance {
         Some(appearance) => appearance_icon(appearance),
@@ -544,6 +565,47 @@ fn library_dropdown(
                 {
                     action = Some(LibraryMenuAction::ToggleAutoOcr);
                 }
+                Menu::submenu_row(ui, Word::plain("Semantic AI"), |ui, _| {
+                    if MenuItem::new(Word::plain("Run semantic indexing"))
+                        .icon(IconSpec::svg(IconId::new("search")))
+                        .show(ui)
+                        .ran
+                    {
+                        action = Some(LibraryMenuAction::RunSemantic);
+                    }
+                    if MenuItem::new(Word::plain("Re-index semantic embeddings"))
+                        .icon(IconSpec::svg(IconId::new("refresh")))
+                        .show(ui)
+                        .ran
+                    {
+                        action = Some(LibraryMenuAction::ReindexSemantic);
+                    }
+                    if MenuItem::new(Word::plain("Manage semantic models…"))
+                        .show(ui)
+                        .ran
+                    {
+                        action = Some(LibraryMenuAction::ManageSemanticModels);
+                    }
+                    Divider::horizontal().show(ui);
+                    Menu::submenu_row(ui, Word::plain("Background profile"), |ui, _| {
+                        for perf in SemanticPerfProfile::ALL {
+                            if MenuItem::new(Word::plain(perf.label()))
+                                .check(semantic_perf == perf)
+                                .show(ui)
+                                .ran
+                            {
+                                action = Some(LibraryMenuAction::SetSemanticPerf(perf));
+                            }
+                        }
+                    });
+                    if semantic_loaded
+                        && MenuItem::new(Word::plain("Unload AI models from RAM"))
+                            .show(ui)
+                            .ran
+                    {
+                        action = Some(LibraryMenuAction::UnloadSemanticModels);
+                    }
+                });
                 if MenuItem::new(Word::plain("Find duplicates…"))
                     .icon(IconSpec::svg(IconId::new("search")))
                     .show(ui)
@@ -1039,6 +1101,11 @@ enum LibraryMenuAction {
     Reindex,
     RunOcr,
     ToggleAutoOcr,
+    RunSemantic,
+    ReindexSemantic,
+    ManageSemanticModels,
+    SetSemanticPerf(SemanticPerfProfile),
+    UnloadSemanticModels,
     FindDuplicates,
 }
 
@@ -1092,6 +1159,12 @@ enum Update {
         Result<Vec<RecentLibrary>, craft::settings::SettingsError>,
     ),
     Found(Browse, Vec<Row>, Vec<Category>, Organization),
+    SimilarFound {
+        label: String,
+        rows: Vec<Row>,
+        categories: Vec<Category>,
+        organization: Organization,
+    },
     CategoryCreated(Uuid, Option<Uuid>, Vec<Category>),
     CategoryAppearanceChanged(Uuid, Appearance),
     LibraryAppearanceChanged(
@@ -1171,6 +1244,7 @@ impl CatalogJob {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn filter_menu(
     ui: &mut Ui,
     filters: &mut Filters,
@@ -1178,6 +1252,8 @@ fn filter_menu(
     open_custom_color: &mut bool,
     can_save_smart_folder: bool,
     save_smart_folder: &mut bool,
+    search_mode: &mut assetcraft::SearchMode,
+    search_by_image: &mut bool,
 ) {
     Menu::submenu_row(ui, Word::plain("File type"), |ui, _| {
         let groups = [
@@ -1343,6 +1419,29 @@ fn filter_menu(
             filters.has_text = !filters.has_text;
         }
     });
+    Divider::horizontal().show(ui);
+    Menu::submenu_row(ui, Word::plain("Search mode"), |ui, _| {
+        for (mode, label) in [
+            (assetcraft::SearchMode::Hybrid, "Hybrid (Keyword + AI)"),
+            (assetcraft::SearchMode::Keyword, "Keyword only"),
+            (assetcraft::SearchMode::Semantic, "Semantic AI only"),
+        ] {
+            if MenuItem::new(Word::plain(label))
+                .check(*search_mode == mode)
+                .show(ui)
+                .ran
+            {
+                *search_mode = mode;
+            }
+        }
+    });
+    if MenuItem::new(Word::plain("Search by image…"))
+        .icon(IconSpec::svg(IconId::new("search")))
+        .show(ui)
+        .ran
+    {
+        *search_by_image = true;
+    }
     if *filters != Filters::default() || can_save_smart_folder {
         Divider::horizontal().show(ui);
         if can_save_smart_folder
@@ -1613,6 +1712,13 @@ struct Desktop {
     auto_ocr: bool,
     ocr_download_dialog: Option<OcrModelDownloadDialog>,
     on_demand_ocr: Option<OnDemandOcrJob>,
+    semantic_profile: assetcraft::SemanticModelProfile,
+    semantic_perf: SemanticPerfProfile,
+    semantic_search_mode: assetcraft::SearchMode,
+    semantic_download_dialog: Option<SemanticModelDialog>,
+    similar_label: Option<String>,
+    tag_suggest_job: Option<OnDemandTagSuggestJob>,
+    suggested_tags: Option<(Uuid, Vec<assetcraft::TagSuggestion>)>,
     last_reconcile_at: Instant,
     job_reports: Vec<(String, Status)>,
     job_history_open: bool,
@@ -1727,6 +1833,11 @@ impl Desktop {
         let queue = JobQueue::new(host.jobs_shared().clone(), wake.clone(), options.clone());
         let catalog_queue = JobQueue::new(host.jobs_shared().clone(), wake.clone(), options);
         let viewer = Viewer::new(&host, wake);
+        let semantic_profile = desktop_recents::semantic_profile();
+        let semantic_perf = desktop_recents::semantic_perf();
+        let semantic_search_mode = desktop_recents::semantic_search_mode();
+        let mut background_jobs = BackgroundJobManager::default();
+        background_jobs.set_semantic_config(semantic_profile, semantic_perf);
         Self {
             host,
             environment: RootEnv::default().mode(ModeChoice::System).theme(
@@ -1738,12 +1849,19 @@ impl Desktop {
             catalog_queue,
             catalog_job: None,
             queued_catalog_jobs: VecDeque::new(),
-            background_jobs: BackgroundJobManager::default(),
+            background_jobs,
             auto_ocr: desktop_recents::auto_ocr_enabled(),
             ocr_download_dialog: (!assetcraft::ocrs_model_status().installed
                 && !desktop_recents::ocr_prompt_seen())
             .then(|| OcrModelDownloadDialog::new(None)),
             on_demand_ocr: None,
+            semantic_profile,
+            semantic_perf,
+            semantic_search_mode,
+            semantic_download_dialog: None,
+            similar_label: None,
+            tag_suggest_job: None,
+            suggested_tags: None,
             last_reconcile_at: Instant::now(),
             job_reports: Vec::new(),
             job_history_open: false,
@@ -1914,6 +2032,57 @@ impl Desktop {
             }
         }
 
+        if let Some(dialog) = self.semantic_download_dialog.as_ref()
+            && let Some(outcome) = dialog.poll(ctx)
+        {
+            let pending = self
+                .semantic_download_dialog
+                .take()
+                .and_then(|d| d.pending_action);
+            match outcome {
+                Ok(()) => {
+                    self.background_jobs.shared_semantic_engine().unload();
+                    self.set_status(
+                        Tone::Good,
+                        format!(
+                            "{} semantic models installed",
+                            self.semantic_profile.display_name()
+                        ),
+                        Vec::new(),
+                    );
+                    self.run_pending_semantic_action(pending);
+                }
+                Err(err) => {
+                    self.set_status(
+                        Tone::Warn,
+                        "Semantic model download did not complete".to_owned(),
+                        vec![err],
+                    );
+                }
+            }
+        }
+
+        if let Some(job) = self.tag_suggest_job.as_ref()
+            && let Some(done) = job.poll(ctx)
+        {
+            self.tag_suggest_job = None;
+            match done.suggestions {
+                Ok(tags) => {
+                    if tags.is_empty() {
+                        self.set_status(
+                            Tone::Warn,
+                            "No matching tag suggestions found".to_owned(),
+                            Vec::new(),
+                        );
+                    }
+                    self.suggested_tags = Some((done.asset_id, tags));
+                }
+                Err(err) => {
+                    self.set_status(Tone::Bad, "Tag suggestion failed".to_owned(), vec![err]);
+                }
+            }
+        }
+
         // Periodic lightweight stat()-only reconcile every 5 minutes when idle.
         const RECONCILE_INTERVAL: Duration = Duration::from_secs(300);
         if self.idle()
@@ -1947,12 +2116,203 @@ impl Desktop {
         if should_refresh
             && self.idle()
             && !self.browsing_files
+            && self.similar_label.is_none()
             && let Some(library) = &self.library
         {
+            let ctx = self.semantic_search_ctx();
             self.submit(
-                Operation::Find(library.path.clone(), self.browse.clone()),
+                Operation::Find(library.path.clone(), self.browse.clone(), ctx),
                 Word::plain("Refreshing library…"),
             );
+        }
+    }
+
+    fn semantic_search_ctx(&self) -> Option<SemanticSearchCtx> {
+        if self.semantic_perf == SemanticPerfProfile::Off {
+            return None;
+        }
+        Some(SemanticSearchCtx {
+            engine: self.background_jobs.shared_semantic_engine(),
+            profile: self.semantic_profile,
+            eg2_soft_tokens: self.semantic_perf.eg2_soft_tokens(),
+            mode: self.semantic_search_mode,
+        })
+    }
+
+    fn set_semantic_profile(&mut self, profile: assetcraft::SemanticModelProfile) {
+        self.semantic_profile = profile;
+        desktop_recents::set_semantic_profile(profile);
+        self.background_jobs
+            .set_semantic_config(self.semantic_profile, self.semantic_perf);
+        self.suggested_tags = None;
+    }
+
+    fn set_semantic_perf(&mut self, perf: SemanticPerfProfile) {
+        self.semantic_perf = perf;
+        desktop_recents::set_semantic_perf(perf);
+        self.background_jobs
+            .set_semantic_config(self.semantic_profile, self.semantic_perf);
+        if perf != SemanticPerfProfile::Off
+            && assetcraft::semantic_model_status(self.semantic_profile).installed
+            && let Some(library) = &self.library
+        {
+            self.background_jobs.enqueue(
+                library.path.clone(),
+                library.library.name.clone(),
+                IncrementalTask::SemanticEmbeddings,
+                false,
+            );
+        }
+    }
+
+    fn run_pending_semantic_action(&mut self, action: Option<PendingSemanticAction>) {
+        if let Some(action) = action {
+            match action {
+                PendingSemanticAction::RunLibrary {
+                    path,
+                    library_name,
+                    force_reset,
+                } => {
+                    if self.semantic_perf == SemanticPerfProfile::Off {
+                        self.set_semantic_perf(SemanticPerfProfile::Balanced);
+                    }
+                    self.background_jobs.enqueue(
+                        path,
+                        library_name,
+                        IncrementalTask::SemanticEmbeddings,
+                        force_reset,
+                    );
+                }
+                PendingSemanticAction::FindSimilarAsset {
+                    path,
+                    asset_id,
+                    label,
+                } => {
+                    let ctx = SemanticSearchCtx {
+                        engine: self.background_jobs.shared_semantic_engine(),
+                        profile: self.semantic_profile,
+                        eg2_soft_tokens: self.semantic_perf.eg2_soft_tokens(),
+                        mode: self.semantic_search_mode,
+                    };
+                    self.submit(
+                        Operation::FindSimilarAsset(path, asset_id, label, ctx),
+                        Word::plain("Finding visually similar assets…"),
+                    );
+                }
+                PendingSemanticAction::SearchByImage { path, image_path } => {
+                    let ctx = SemanticSearchCtx {
+                        engine: self.background_jobs.shared_semantic_engine(),
+                        profile: self.semantic_profile,
+                        eg2_soft_tokens: self.semantic_perf.eg2_soft_tokens(),
+                        mode: self.semantic_search_mode,
+                    };
+                    self.submit(
+                        Operation::FindSimilarImage(path, image_path, ctx),
+                        Word::plain("Searching by image…"),
+                    );
+                }
+                PendingSemanticAction::SuggestTags { path, asset_id } => {
+                    self.tag_suggest_job = Some(OnDemandTagSuggestJob::start(
+                        path,
+                        asset_id,
+                        self.semantic_profile,
+                        self.semantic_perf.eg2_soft_tokens(),
+                        self.background_jobs.shared_semantic_engine(),
+                    ));
+                }
+            }
+        } else if self.semantic_perf != SemanticPerfProfile::Off
+            && assetcraft::semantic_model_status(self.semantic_profile).installed
+            && let Some(library) = &self.library
+        {
+            self.background_jobs.enqueue(
+                library.path.clone(),
+                library.library.name.clone(),
+                IncrementalTask::SemanticEmbeddings,
+                false,
+            );
+        }
+    }
+
+    fn request_library_semantic(&mut self, path: PathBuf, library_name: String, force_reset: bool) {
+        if assetcraft::semantic_model_status(self.semantic_profile).installed {
+            if self.semantic_perf == SemanticPerfProfile::Off {
+                self.set_semantic_perf(SemanticPerfProfile::Balanced);
+            }
+            self.background_jobs.enqueue(
+                path,
+                library_name,
+                IncrementalTask::SemanticEmbeddings,
+                force_reset,
+            );
+        } else {
+            self.semantic_download_dialog = Some(SemanticModelDialog::new(
+                self.semantic_profile,
+                Some(PendingSemanticAction::RunLibrary {
+                    path,
+                    library_name,
+                    force_reset,
+                }),
+            ));
+        }
+    }
+
+    fn request_find_similar_asset(&mut self, asset_id: Uuid, label: String) {
+        let Some(library) = &self.library else {
+            return;
+        };
+        let path = library.path.clone();
+        if assetcraft::semantic_model_status(self.semantic_profile).installed {
+            self.run_pending_semantic_action(Some(PendingSemanticAction::FindSimilarAsset {
+                path,
+                asset_id,
+                label,
+            }));
+        } else {
+            self.semantic_download_dialog = Some(SemanticModelDialog::new(
+                self.semantic_profile,
+                Some(PendingSemanticAction::FindSimilarAsset {
+                    path,
+                    asset_id,
+                    label,
+                }),
+            ));
+        }
+    }
+
+    fn request_search_by_image(&mut self, image_path: PathBuf) {
+        let Some(library) = &self.library else {
+            return;
+        };
+        let path = library.path.clone();
+        if assetcraft::semantic_model_status(self.semantic_profile).installed {
+            self.run_pending_semantic_action(Some(PendingSemanticAction::SearchByImage {
+                path,
+                image_path,
+            }));
+        } else {
+            self.semantic_download_dialog = Some(SemanticModelDialog::new(
+                self.semantic_profile,
+                Some(PendingSemanticAction::SearchByImage { path, image_path }),
+            ));
+        }
+    }
+
+    fn request_suggest_tags(&mut self, asset_id: Uuid) {
+        let Some(library) = &self.library else {
+            return;
+        };
+        let path = library.path.clone();
+        if assetcraft::semantic_model_status(self.semantic_profile).installed {
+            self.run_pending_semantic_action(Some(PendingSemanticAction::SuggestTags {
+                path,
+                asset_id,
+            }));
+        } else {
+            self.semantic_download_dialog = Some(SemanticModelDialog::new(
+                self.semantic_profile,
+                Some(PendingSemanticAction::SuggestTags { path, asset_id }),
+            ));
         }
     }
 
@@ -2020,6 +2380,9 @@ impl Desktop {
         self.open_categories = OpenSet::new();
         self.collapsed_sections.clear();
         self.category_draft = None;
+        self.similar_label = None;
+        self.tag_suggest_job = None;
+        self.suggested_tags = None;
     }
 
     fn any_modal_open(&self) -> bool {
@@ -2035,6 +2398,8 @@ impl Desktop {
             || self.smart_folder_draft.is_some()
             || self.delete_smart_folder.is_some()
             || self.duplicates.is_some()
+            || self.ocr_download_dialog.is_some()
+            || self.semantic_download_dialog.is_some()
             || self.delete_library.is_some()
             || self.convert_library.is_some()
             || self.job_history_open
@@ -2220,6 +2585,28 @@ impl Desktop {
                             Operation::CheckRelink(library.path.clone(), source, destination),
                             Word::plain("Verifying originals…"),
                         );
+                    }
+                }
+                Pick::SearchByImage => {
+                    if let Some(image_path) = picked.first_path() {
+                        self.request_search_by_image(image_path);
+                    }
+                }
+                Pick::ImportSemanticModels => {
+                    if let Some(dir) = picked.first_path()
+                        && let Some(dialog) = self.semantic_download_dialog.as_mut()
+                    {
+                        match dialog.import_offline_dir(&dir) {
+                            Ok(()) => {
+                                self.background_jobs.shared_semantic_engine().unload();
+                                self.set_status(
+                                    Tone::Good,
+                                    "Semantic models imported from offline folder".to_owned(),
+                                    Vec::new(),
+                                );
+                            }
+                            Err(err) => self.failure(err),
+                        }
                     }
                 }
             },
@@ -2630,6 +3017,7 @@ impl Desktop {
                 }
             }
             Ok(Update::Found(browse, rows, categories, organization)) => {
+                self.similar_label = None;
                 if self.browsing_files || self.browse.view != browse.view {
                     self.library_view_revision += 1;
                 }
@@ -2650,6 +3038,22 @@ impl Desktop {
                 self.browse = browse;
                 self.replace_rows(rows);
                 self.announcement = Some(format!("{} results", self.rows.len()));
+            }
+            Ok(Update::SimilarFound {
+                label,
+                rows,
+                categories,
+                organization,
+            }) => {
+                self.browsing_files = false;
+                self.categories = categories;
+                self.organization = organization;
+                self.similar_label = Some(label.clone());
+                self.replace_rows(rows);
+                self.announcement = Some(format!(
+                    "{} visually similar results to {label}",
+                    self.rows.len()
+                ));
             }
             Ok(Update::CategoryCreated(id, parent, categories)) => {
                 self.categories = categories;
@@ -3307,6 +3711,7 @@ impl Desktop {
             self.close_file_viewer();
             self.browsing_files = false;
             self.category_draft = None;
+            let ctx = self.semantic_search_ctx();
             self.submit(
                 Operation::Find(
                     path,
@@ -3326,6 +3731,7 @@ impl Desktop {
                         hide_subcategories: false,
                         ..self.browse.clone()
                     },
+                    ctx,
                 ),
                 Word::plain("Opening view…"),
             );
@@ -3848,6 +4254,18 @@ impl Desktop {
             self.reveal_library_asset(at);
             return;
         }
+        if !row.state.trashed
+            && Button::new(Word::plain("Find visually similar"))
+                .size(ControlSize::Sm)
+                .icon(IconSpec::svg(IconId::new("search")))
+                .enabled(self.idle())
+                .show(ui)
+                .clicked()
+        {
+            let label = row.asset.display_name.clone();
+            self.request_find_similar_asset(selected, label);
+            return;
+        }
 
         let state = row.state;
         let format = row.asset.format;
@@ -4157,6 +4575,77 @@ impl Desktop {
             });
         }
 
+        // Non-invasive zero-shot tag suggestions for a single non-trashed asset.
+        if ids.len() == 1 && self.browse.view != AssetView::Trash {
+            let asset_id = ids[0];
+            let suggesting = self
+                .tag_suggest_job
+                .as_ref()
+                .is_some_and(|job| job.asset_id == asset_id);
+            let busy = self.tag_suggest_job.is_some();
+            ui.add_space(Env::of(ui).tokens.space.gap.tight);
+            let cached_for_asset = self
+                .suggested_tags
+                .as_ref()
+                .filter(|(id, _)| *id == asset_id)
+                .map(|(_, list)| list.clone());
+            ui.horizontal(|ui| {
+                let label = if suggesting {
+                    "Suggesting tags…"
+                } else if cached_for_asset.is_some() {
+                    "Refresh suggestions"
+                } else {
+                    "Suggest tags (AI)"
+                };
+                if Button::new(Word::plain(label))
+                    .size(ControlSize::Sm)
+                    .enabled(enabled && !busy)
+                    .show(ui)
+                    .clicked()
+                {
+                    self.request_suggest_tags(asset_id);
+                }
+            });
+            if let Some(suggestions) = cached_for_asset {
+                let remaining: Vec<_> = suggestions
+                    .into_iter()
+                    .filter(|s| !tag_counts.keys().any(|k| k.eq_ignore_ascii_case(&s.tag)))
+                    .collect();
+                if !remaining.is_empty() {
+                    let mut apply_tag: Option<String> = None;
+                    ui.horizontal_wrapped(|ui| {
+                        for s in &remaining {
+                            let label = format!("+ {}", s.tag);
+                            if Button::new(label)
+                                .size(ControlSize::Sm)
+                                .enabled(enabled)
+                                .show(ui)
+                                .clicked()
+                            {
+                                apply_tag = Some(s.tag.clone());
+                            }
+                        }
+                    });
+                    if let Some(tag) = apply_tag
+                        && let Some(library) = &self.library
+                    {
+                        self.background_jobs
+                            .shared_semantic_engine()
+                            .invalidate_vocab_cache();
+                        self.submit(
+                            Operation::ApplySuggestedTag(
+                                library.path.clone(),
+                                asset_id,
+                                tag,
+                                self.browse.clone(),
+                            ),
+                            Word::plain("Applying tag…"),
+                        );
+                    }
+                }
+            }
+        }
+
         ui.add_space(gap);
         Text::new(Word::plain("Categories"))
             .role(TypeRole::SectionCaption)
@@ -4370,8 +4859,9 @@ impl Desktop {
                 f32::from(rgb[1]) / 255.0,
                 f32::from(rgb[2]) / 255.0,
             ));
+            let ctx = self.semantic_search_ctx();
             self.submit(
-                Operation::Find(library.path.clone(), next),
+                Operation::Find(library.path.clone(), next, ctx),
                 Word::plain("Filtering by color…"),
             );
         }
@@ -4967,6 +5457,8 @@ impl Desktop {
         let mut action = None;
         let mut show_list = false;
         let auto_ocr = self.auto_ocr;
+        let semantic_perf = self.semantic_perf;
+        let semantic_loaded = self.background_jobs.shared_semantic_engine().is_loaded();
         let shown = Section::new(Word::plain("Library"))
             .id_salt("sidebar-library")
             .controls(|ui, _| {
@@ -4979,6 +5471,8 @@ impl Desktop {
                             idle,
                             reveal_folder.as_deref(),
                             auto_ocr,
+                            semantic_perf,
+                            semantic_loaded,
                         )
                     })
                     .inner;
@@ -5110,6 +5604,35 @@ impl Desktop {
                         false,
                     );
                 }
+            }
+            LibraryMenuAction::RunSemantic => {
+                if let Some(library) = self.active_sidebar_library() {
+                    let path = library.path.clone();
+                    let name = library.library.name.clone();
+                    self.request_library_semantic(path, name, false);
+                }
+            }
+            LibraryMenuAction::ReindexSemantic => {
+                if let Some(library) = self.active_sidebar_library() {
+                    let path = library.path.clone();
+                    let name = library.library.name.clone();
+                    self.request_library_semantic(path, name, true);
+                }
+            }
+            LibraryMenuAction::ManageSemanticModels => {
+                self.semantic_download_dialog =
+                    Some(SemanticModelDialog::new(self.semantic_profile, None));
+            }
+            LibraryMenuAction::SetSemanticPerf(perf) => {
+                self.set_semantic_perf(perf);
+            }
+            LibraryMenuAction::UnloadSemanticModels => {
+                self.background_jobs.shared_semantic_engine().unload();
+                self.set_status(
+                    Tone::Good,
+                    "Semantic AI models unloaded from RAM".to_owned(),
+                    Vec::new(),
+                );
             }
             LibraryMenuAction::FindDuplicates => {
                 if let Some(library) = self.active_sidebar_library() {
@@ -5498,6 +6021,8 @@ impl Desktop {
             .show(ui);
         let mut open_custom_color = false;
         let mut save_smart_folder = false;
+        let mut search_by_image = false;
+        let prev_search_mode = self.semantic_search_mode;
         let can_save_smart_folder = next.filters != Filters::default()
             || !self.query.trim().is_empty()
             || self.browse.view == AssetView::Favorites
@@ -5522,6 +6047,8 @@ impl Desktop {
                     &mut open_custom_color,
                     can_save_smart_folder,
                     &mut save_smart_folder,
+                    &mut self.semantic_search_mode,
+                    &mut search_by_image,
                 );
                 if combined {
                     Menu::submenu_row(ui, Word::plain("Sort"), |ui, _| {
@@ -5529,6 +6056,16 @@ impl Desktop {
                     });
                 }
             });
+        let search_mode_changed = self.semantic_search_mode != prev_search_mode;
+        if search_mode_changed {
+            desktop_recents::set_semantic_search_mode(self.semantic_search_mode);
+        }
+        if search_by_image && idle {
+            self.pick(
+                Pick::SearchByImage,
+                PickRequest::open("search-by-image").title("Choose an image to match"),
+            );
+        }
         if save_smart_folder && idle {
             let mut browse_for_draft = next.clone();
             browse_for_draft.query = self.query.clone();
@@ -5586,11 +6123,14 @@ impl Desktop {
             next.query.clone_from(&self.query);
         }
         if idle
-            && (submitted || next != self.browse)
+            && (submitted
+                || next != self.browse
+                || (search_mode_changed && !next.query.trim().is_empty()))
             && let Some(library) = &self.library
         {
+            let ctx = self.semantic_search_ctx();
             self.submit(
-                Operation::Find(library.path.clone(), next),
+                Operation::Find(library.path.clone(), next, ctx),
                 Word::plain("Searching…"),
             );
         }
@@ -5824,6 +6364,35 @@ impl Desktop {
                     return;
                 }
                 self.operation_status(ui);
+                if let Some(similar) = self.similar_label.clone() {
+                    let pad = panel_padding(ui);
+                    let mut clear_similar = false;
+                    Frame::new()
+                        .inner_margin(Margin::symmetric(pad, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                Text::new(format!("Visually similar to \"{similar}\""))
+                                    .role(TypeRole::BodyStrong)
+                                    .show(ui);
+                                if Button::new(Word::plain("Clear"))
+                                    .size(ControlSize::Sm)
+                                    .enabled(self.idle())
+                                    .show(ui)
+                                    .clicked()
+                                {
+                                    clear_similar = true;
+                                }
+                            });
+                        });
+                    if clear_similar && let Some(library) = &self.library {
+                        self.similar_label = None;
+                        let ctx = self.semantic_search_ctx();
+                        self.submit(
+                            Operation::Find(library.path.clone(), self.browse.clone(), ctx),
+                            Word::plain("Restoring view…"),
+                        );
+                    }
+                }
                 if self.viewing_tags_page() {
                     self.tags_page(ui);
                 } else if let Some(at) = viewed {
@@ -6307,20 +6876,34 @@ impl Desktop {
             return false;
         };
         let mut reveal = false;
+        let mut find_similar = false;
+        let trashed = self.rows[at].state.trashed;
         let shown = Menu::context(Word::plain("Asset actions"), response).show(ui, |ui, _| {
             reveal = MenuItem::new(SHOW_IN_FILE_MANAGER)
                 .icon(IconSpec::svg(IconId::new("folder_open")))
                 .enabled(self.file_manager_idle() && self.rows[at].asset.path.parent().is_some())
                 .show(ui)
                 .ran;
+            if !trashed {
+                find_similar = MenuItem::new(Word::plain("Find visually similar"))
+                    .icon(IconSpec::svg(IconId::new("search")))
+                    .enabled(self.idle())
+                    .show(ui)
+                    .ran;
+            }
         });
-        if reveal || shown.output.closed.is_some() {
+        if reveal || find_similar || shown.output.closed.is_some() {
             self.asset_menu_target = None;
         }
         if reveal {
             self.reveal_library_asset(at);
         }
-        reveal
+        if find_similar {
+            let asset_id = self.rows[at].asset.id;
+            let label = self.rows[at].asset.display_name.clone();
+            self.request_find_similar_asset(asset_id, label);
+        }
+        reveal || find_similar
     }
 }
 
@@ -6731,6 +7314,7 @@ impl ShellApp for Desktop {
         self.smart_folder_delete_dialog(ui);
         self.duplicates_dialog(ui);
         self.ocr_download_dialog(ui);
+        self.semantic_model_dialog(ui);
         self.library_delete_dialog(ui);
         self.library_conversion_dialog(ui);
         self.jobs_dialog(ui);

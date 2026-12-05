@@ -1905,4 +1905,215 @@ impl Desktop {
             }
         }
     }
+
+    pub(super) fn semantic_model_dialog(&mut self, ui: &mut Ui) {
+        let Some(dialog) = self.semantic_download_dialog.as_mut() else {
+            return;
+        };
+        let downloading = dialog.is_downloading();
+        let snap = dialog.snapshot();
+        let selected = dialog.selected_profile;
+        let status = assetcraft::semantic_model_status(selected);
+        let mb = (status.total_download_bytes as f64) / (1024.0 * 1024.0);
+        let install_dir = status
+            .install_dir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "Platform cache directory".to_owned());
+        let ram_loaded = self.background_jobs.shared_semantic_engine().is_loaded();
+        let mut open = true;
+        let mut pick_offline = false;
+        let mut delete_cache = false;
+        let mut unload_now = false;
+        let mut new_profile = selected;
+        let mut new_perf = self.semantic_perf;
+
+        let buttons = if downloading {
+            vec![FooterButton::new(Word::plain("Cancel"), DialogRole::Cancel)]
+        } else if status.installed {
+            vec![
+                FooterButton::new(Word::plain("Use this model"), DialogRole::Accept),
+                FooterButton::new(Word::plain("Close"), DialogRole::Cancel),
+            ]
+        } else {
+            vec![
+                FooterButton::new(format!("Download (~{mb:.0} MB)"), DialogRole::Accept),
+                FooterButton::new(Word::plain("Cancel"), DialogRole::Cancel),
+            ]
+        };
+
+        let shown = Dialog::prompt(Word::plain("Local Semantic AI Models"))
+            .opened(Bind::bound(&mut open))
+            .buttons(buttons)
+            .show(ui, |ui, _| {
+                Text::new(Word::plain(
+                    "Choose a local, offline Apache-2.0 multimodal model for natural-language search, Find Similar, and zero-shot tag suggestions.",
+                ))
+                .show(ui);
+                ui.add_space(Env::of(ui).tokens.space.gap.row);
+
+                for profile in assetcraft::SemanticModelProfile::ALL {
+                    let p_status = assetcraft::semantic_model_status(profile);
+                    let p_mb = (p_status.total_download_bytes as f64) / (1024.0 * 1024.0);
+                    let badge = if p_status.installed { "Installed" } else { "Not installed" };
+                    let desc = match profile {
+                        assetcraft::SemanticModelProfile::CompactSiglip2 => format!(
+                            "Standard — SigLIP 2 Base INT8 (~{p_mb:.0} MB, ~495 MB RAM, fast CPU) [{badge}]"
+                        ),
+                        assetcraft::SemanticModelProfile::MaxEmbeddingGemma2 => format!(
+                            "Max — EmbeddingGemma 2 (~{p_mb:.0} MB, ~1.9 GB RAM with auto-unload, top IT/EN & 8K text) [{badge}]"
+                        ),
+                    };
+                    if ui
+                        .add_enabled(
+                            !downloading,
+                            craft::egui::RadioButton::new(new_profile == profile, desc),
+                        )
+                        .clicked()
+                    {
+                        new_profile = profile;
+                    }
+                }
+
+                ui.add_space(Env::of(ui).tokens.space.gap.row);
+                ui.horizontal_wrapped(|ui| {
+                    Text::new(Word::plain("Background profile:"))
+                        .role(TypeRole::Caption)
+                        .shade(Shade::Muted)
+                        .show(ui);
+                    for perf in desktop_semantic::SemanticPerfProfile::ALL {
+                        if Button::new(Word::plain(perf.label()))
+                            .size(ControlSize::Sm)
+                            .selected(new_perf == perf)
+                            .enabled(!downloading)
+                            .show(ui)
+                            .clicked()
+                        {
+                            new_perf = perf;
+                        }
+                    }
+                });
+
+                ui.add_space(Env::of(ui).tokens.space.gap.row);
+                let mem_state = if ram_loaded { "Loaded in RAM" } else { "Unloaded (0 MB RAM)" };
+                Text::new(format!(
+                    "Cache folder: {install_dir}\nEngine memory: {mem_state} (SHA-256 verified, 100% offline)"
+                ))
+                .role(TypeRole::Caption)
+                .shade(Shade::Muted)
+                .show(ui);
+
+                if let Some(note) = &dialog.status_note {
+                    ui.add_space(Env::of(ui).tokens.space.gap.tight);
+                    Text::new(note.clone())
+                        .role(TypeRole::Caption)
+                        .tone(Tone::Good)
+                        .show(ui);
+                }
+
+                if !downloading {
+                    ui.add_space(Env::of(ui).tokens.space.gap.row);
+                    ui.horizontal(|ui| {
+                        if Button::new(Word::plain("Import offline folder…"))
+                            .size(ControlSize::Sm)
+                            .show(ui)
+                            .clicked()
+                        {
+                            pick_offline = true;
+                        }
+                        if status.installed
+                            && Button::new(Word::plain("Delete cached model"))
+                                .size(ControlSize::Sm)
+                                .variant(Variant::DANGER)
+                                .show(ui)
+                                .clicked()
+                        {
+                            delete_cache = true;
+                        }
+                        if ram_loaded
+                            && Button::new(Word::plain("Unload from RAM"))
+                                .size(ControlSize::Sm)
+                                .show(ui)
+                                .clicked()
+                        {
+                            unload_now = true;
+                        }
+                    });
+                }
+
+                if downloading {
+                    ui.add_space(Env::of(ui).tokens.space.gap.section);
+                    let pct = if snap.total_bytes > 0 {
+                        (snap.downloaded_bytes as f32 / snap.total_bytes as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let label = if snap.file_name.is_empty() {
+                        format!("Downloading… {:.0}%", pct * 100.0)
+                    } else {
+                        format!("Downloading {} ({:.0}%)", snap.file_name, pct * 100.0)
+                    };
+                    Text::new(label).role(TypeRole::Caption).show(ui);
+                    ui.add(craft::egui::ProgressBar::new(pct).animate(true));
+                }
+            });
+
+        if new_profile != selected {
+            dialog.selected_profile = new_profile;
+            dialog.status_note = None;
+        }
+        if new_perf != self.semantic_perf {
+            self.set_semantic_perf(new_perf);
+        }
+        if unload_now {
+            self.background_jobs.shared_semantic_engine().unload();
+            self.set_status(
+                Tone::Good,
+                "Semantic AI models unloaded from RAM".to_owned(),
+                Vec::new(),
+            );
+        }
+        if delete_cache {
+            let shared = self.background_jobs.shared_semantic_engine();
+            if let Some(d) = self.semantic_download_dialog.as_mut()
+                && let Err(err) = d.delete_selected_cache(&shared)
+            {
+                self.failure(err);
+            }
+        }
+        if pick_offline {
+            self.pick(
+                Pick::ImportSemanticModels,
+                PickRequest::folder("import-semantic-models")
+                    .title("Choose folder containing downloaded model files"),
+            );
+        }
+
+        if shown.output.closed.is_some() || !open {
+            if downloading {
+                if let Some(d) = self.semantic_download_dialog.as_ref() {
+                    d.cancel();
+                }
+                self.semantic_download_dialog = None;
+            } else if shown.output.picked == Some(0) {
+                let chosen_profile = self
+                    .semantic_download_dialog
+                    .as_ref()
+                    .map(|d| d.selected_profile)
+                    .unwrap_or(self.semantic_profile);
+                self.set_semantic_profile(chosen_profile);
+                if assetcraft::semantic_model_status(chosen_profile).installed {
+                    let pending = self
+                        .semantic_download_dialog
+                        .take()
+                        .and_then(|d| d.pending_action);
+                    self.run_pending_semantic_action(pending);
+                } else if let Some(d) = self.semantic_download_dialog.as_mut() {
+                    d.start_download();
+                }
+            } else {
+                self.semantic_download_dialog = None;
+            }
+        }
+    }
 }

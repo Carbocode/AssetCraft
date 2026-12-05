@@ -1,6 +1,10 @@
 use super::Tone;
 use super::desktop_ocr::SharedOcrEngine;
-use assetcraft::{Catalog, DEFAULT_BACKGROUND_PDF_MAX_PAGES, ocrs_model_status};
+use super::desktop_semantic::{SemanticPerfProfile, SharedSemanticEngine};
+use assetcraft::{
+    Catalog, DEFAULT_BACKGROUND_PDF_MAX_PAGES, SemanticModelProfile, ocrs_model_status,
+    semantic_model_status,
+};
 use craft::egui::Context;
 use futures_executor::block_on;
 use std::collections::VecDeque;
@@ -16,6 +20,7 @@ pub(super) enum IncrementalTask {
     Reconcile,
     IndexMetadata,
     Ocr,
+    SemanticEmbeddings,
 }
 
 impl IncrementalTask {
@@ -24,6 +29,7 @@ impl IncrementalTask {
             Self::Reconcile => format!("Checking changes in {library_name}"),
             Self::IndexMetadata => format!("Indexing {library_name}"),
             Self::Ocr => format!("OCR {library_name}"),
+            Self::SemanticEmbeddings => format!("Semantic AI {library_name}"),
         }
     }
 
@@ -32,39 +38,63 @@ impl IncrementalTask {
             Self::Reconcile => format!("Check {library_name}"),
             Self::IndexMetadata => format!("Index {library_name}"),
             Self::Ocr => format!("OCR {library_name}"),
+            Self::SemanticEmbeddings => format!("Semantic AI {library_name}"),
         }
+    }
+
+    fn is_ai_task(self) -> bool {
+        matches!(self, Self::Ocr | Self::SemanticEmbeddings)
     }
 
     fn batch_size(self) -> usize {
         match self {
             Self::Reconcile => 1,
             Self::IndexMetadata => 8,
-            // Process 1 asset per batch with gentle pacing so background OCR stays lightweight.
-            Self::Ocr => 1,
+            // Process 1 asset per batch with gentle pacing so background AI stays responsive.
+            Self::Ocr | Self::SemanticEmbeddings => 1,
         }
     }
 
-    fn inter_batch_pause(self) -> Duration {
+    fn inter_batch_pause(self, semantic_perf: SemanticPerfProfile) -> Duration {
         match self {
             Self::Reconcile => Duration::ZERO,
             Self::IndexMetadata => Duration::from_millis(20),
             Self::Ocr => Duration::from_millis(250),
+            Self::SemanticEmbeddings => semantic_perf.inter_batch_pause(),
         }
     }
 
-    async fn reset(self, catalog: &mut Catalog) -> Result<(), assetcraft::Error> {
+    async fn reset(
+        self,
+        catalog: &mut Catalog,
+        semantic_profile: SemanticModelProfile,
+    ) -> Result<(), assetcraft::Error> {
         match self {
             Self::Reconcile => Ok(()),
             Self::IndexMetadata => catalog.reset_index().await,
             Self::Ocr => catalog.reset_ocr().await,
+            Self::SemanticEmbeddings => {
+                catalog
+                    .reset_semantic(Some(semantic_profile.model_id()))
+                    .await
+            }
         }
     }
 
-    async fn pending_count(self, catalog: &mut Catalog) -> Result<u64, assetcraft::Error> {
+    async fn pending_count(
+        self,
+        catalog: &mut Catalog,
+        semantic_profile: SemanticModelProfile,
+    ) -> Result<u64, assetcraft::Error> {
         match self {
             Self::Reconcile => Ok(0),
             Self::IndexMetadata => catalog.unindexed_count().await,
             Self::Ocr => catalog.ocr_pending_count().await,
+            Self::SemanticEmbeddings => {
+                catalog
+                    .semantic_pending_count(semantic_profile.model_id())
+                    .await
+            }
         }
     }
 
@@ -73,6 +103,9 @@ impl IncrementalTask {
         catalog: &mut Catalog,
         limit: usize,
         ocr_engine: &SharedOcrEngine,
+        semantic_engine: &SharedSemanticEngine,
+        semantic_profile: SemanticModelProfile,
+        semantic_perf: SemanticPerfProfile,
     ) -> Result<usize, assetcraft::Error> {
         match self {
             Self::Reconcile => Ok(0),
@@ -84,6 +117,14 @@ impl IncrementalTask {
                 catalog
                     .ocr_unindexed(engine.as_ref(), limit, DEFAULT_BACKGROUND_PDF_MAX_PAGES)
                     .await
+            }
+            Self::SemanticEmbeddings => {
+                let engine = semantic_engine
+                    .get_or_load(semantic_profile, semantic_perf.eg2_soft_tokens())
+                    .map_err(|msg| assetcraft::Error::Io(std::io::Error::other(msg)))?;
+                let processed = catalog.embed_unindexed(engine.as_ref(), limit).await?;
+                semantic_engine.touch();
+                Ok(processed)
             }
         }
     }
@@ -136,7 +177,13 @@ pub(super) struct RunningBackgroundJob {
 }
 
 impl RunningBackgroundJob {
-    fn start(job: QueuedBackgroundJob, ocr_engine: SharedOcrEngine) -> Self {
+    fn start(
+        job: QueuedBackgroundJob,
+        ocr_engine: SharedOcrEngine,
+        semantic_engine: SharedSemanticEngine,
+        semantic_profile: SemanticModelProfile,
+        semantic_perf: SemanticPerfProfile,
+    ) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
         let total = Arc::new(AtomicU64::new(0));
@@ -164,6 +211,13 @@ impl RunningBackgroundJob {
                         w_done.store(true, Ordering::Relaxed);
                         return;
                     }
+                    if task == IncrementalTask::SemanticEmbeddings
+                        && (semantic_perf == SemanticPerfProfile::Off
+                            || !semantic_model_status(semantic_profile).installed)
+                    {
+                        w_done.store(true, Ordering::Relaxed);
+                        return;
+                    }
                     let mut catalog = match Catalog::open(&path).await {
                         Ok(catalog) => catalog,
                         Err(err) => {
@@ -177,7 +231,10 @@ impl RunningBackgroundJob {
                     if task == IncrementalTask::Reconcile {
                         match catalog.reconcile_library().await {
                             Ok(report) => {
-                                if report.stale_metadata > 0 || report.stale_ocr > 0 {
+                                if report.stale_metadata > 0
+                                    || report.stale_ocr > 0
+                                    || report.stale_semantic > 0
+                                {
                                     w_stale.store(true, Ordering::Relaxed);
                                 }
                             }
@@ -191,7 +248,9 @@ impl RunningBackgroundJob {
                         w_done.store(true, Ordering::Relaxed);
                         return;
                     }
-                    if force_reset && let Err(err) = task.reset(&mut catalog).await {
+                    if force_reset
+                        && let Err(err) = task.reset(&mut catalog, semantic_profile).await
+                    {
                         if let Ok(mut guard) = w_error.lock() {
                             *guard = Some(err.to_string());
                         }
@@ -199,14 +258,37 @@ impl RunningBackgroundJob {
                         w_done.store(true, Ordering::Relaxed);
                         return;
                     }
-                    let initial = task.pending_count(&mut catalog).await.unwrap_or(0);
+                    let initial = task
+                        .pending_count(&mut catalog, semantic_profile)
+                        .await
+                        .unwrap_or(0);
                     w_total.store(initial, Ordering::Relaxed);
                     w_remaining.store(initial, Ordering::Relaxed);
                     if initial > 0 {
                         let batch = task.batch_size();
-                        let pause = task.inter_batch_pause();
+                        let pause = task.inter_batch_pause(semantic_perf);
                         while !w_cancel.load(Ordering::Relaxed) {
-                            match task.run_batch(&mut catalog, batch, &ocr_engine).await {
+                            // Yield immediately whenever an interactive user query is running.
+                            while task.is_ai_task()
+                                && semantic_engine.is_interactive_active()
+                                && !w_cancel.load(Ordering::Relaxed)
+                            {
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
+                            if w_cancel.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            match task
+                                .run_batch(
+                                    &mut catalog,
+                                    batch,
+                                    &ocr_engine,
+                                    &semantic_engine,
+                                    semantic_profile,
+                                    semantic_perf,
+                                )
+                                .await
+                            {
                                 Ok(0) => break,
                                 Err(err) => {
                                     if let Ok(mut guard) = w_error.lock() {
@@ -216,7 +298,10 @@ impl RunningBackgroundJob {
                                 }
                                 Ok(count) => {
                                     w_processed.fetch_add(count as u64, Ordering::Relaxed);
-                                    let left = task.pending_count(&mut catalog).await.unwrap_or(0);
+                                    let left = task
+                                        .pending_count(&mut catalog, semantic_profile)
+                                        .await
+                                        .unwrap_or(0);
                                     w_remaining.store(left, Ordering::Relaxed);
                                     if left == 0 {
                                         break;
@@ -288,19 +373,36 @@ pub(super) struct BackgroundJobCompletion {
 }
 
 const MAX_PARALLEL_JOBS: usize = 3;
-const MAX_PARALLEL_OCR_JOBS: usize = 1;
+const MAX_PARALLEL_AI_JOBS: usize = 1;
 
 /// Central orchestrator for all incremental, resumable per-library background jobs.
-/// Runs jobs for different libraries in parallel (up to `MAX_PARALLEL_JOBS`, capped
-/// at `MAX_PARALLEL_OCR_JOBS` for OCR to keep CPU impact minimal) while strictly
-/// serializing jobs targeting the same SQLite catalog to prevent lock collisions.
-#[derive(Default)]
+/// Runs jobs for different libraries in parallel (up to `MAX_PARALLEL_JOBS`, with a shared
+/// AI budget of `MAX_PARALLEL_AI_JOBS` across OCR and SemanticEmbeddings so CPU/RAM stay
+/// bounded) while strictly serializing jobs targeting the same SQLite catalog.
 pub(super) struct BackgroundJobManager {
     next_id: u64,
     active: Vec<RunningBackgroundJob>,
     queued: VecDeque<QueuedBackgroundJob>,
     paused: Vec<PausedBackgroundJob>,
     ocr_engine: SharedOcrEngine,
+    semantic_engine: SharedSemanticEngine,
+    semantic_profile: SemanticModelProfile,
+    semantic_perf: SemanticPerfProfile,
+}
+
+impl Default for BackgroundJobManager {
+    fn default() -> Self {
+        Self {
+            next_id: 0,
+            active: Vec::new(),
+            queued: VecDeque::new(),
+            paused: Vec::new(),
+            ocr_engine: SharedOcrEngine::default(),
+            semantic_engine: SharedSemanticEngine::default(),
+            semantic_profile: SemanticModelProfile::CompactSiglip2,
+            semantic_perf: SemanticPerfProfile::Balanced,
+        }
+    }
 }
 
 impl BackgroundJobManager {
@@ -308,12 +410,44 @@ impl BackgroundJobManager {
         self.ocr_engine.clone()
     }
 
-    fn ocr_busy(&self) -> bool {
+    pub(super) fn shared_semantic_engine(&self) -> SharedSemanticEngine {
+        self.semantic_engine.clone()
+    }
+
+    pub(super) fn set_semantic_config(
+        &mut self,
+        profile: SemanticModelProfile,
+        perf: SemanticPerfProfile,
+    ) {
+        let changed = self.semantic_profile != profile || self.semantic_perf != perf;
+        self.semantic_profile = profile;
+        self.semantic_perf = perf;
+        if perf == SemanticPerfProfile::Off {
+            for job in &self.active {
+                if job.task == IncrementalTask::SemanticEmbeddings {
+                    job.pause();
+                }
+            }
+            self.queued
+                .retain(|job| job.task != IncrementalTask::SemanticEmbeddings);
+            self.semantic_engine.unload();
+        } else if changed {
+            self.semantic_engine.unload();
+        }
+    }
+
+    fn ai_busy(&self) -> bool {
         self.active
             .iter()
-            .filter(|job| job.task == IncrementalTask::Ocr && !job.is_done())
+            .filter(|job| job.task.is_ai_task() && !job.is_done())
             .count()
-            >= MAX_PARALLEL_OCR_JOBS
+            >= MAX_PARALLEL_AI_JOBS
+    }
+
+    fn semantic_running(&self) -> bool {
+        self.active
+            .iter()
+            .any(|job| job.task == IncrementalTask::SemanticEmbeddings && !job.is_done())
     }
 
     fn can_start(
@@ -324,7 +458,7 @@ impl BackgroundJobManager {
         if self.active.len() >= MAX_PARALLEL_JOBS || self.catalog_busy(&job.path, external_busy) {
             return false;
         }
-        if job.task == IncrementalTask::Ocr && self.ocr_busy() {
+        if job.task.is_ai_task() && self.ai_busy() {
             return false;
         }
         true
@@ -384,8 +518,13 @@ impl BackgroundJobManager {
             force_reset,
         };
         if self.can_start(&job, None) {
-            self.active
-                .push(RunningBackgroundJob::start(job, self.ocr_engine.clone()));
+            self.active.push(RunningBackgroundJob::start(
+                job,
+                self.ocr_engine.clone(),
+                self.semantic_engine.clone(),
+                self.semantic_profile,
+                self.semantic_perf,
+            ));
         } else {
             self.queued.push_back(job);
         }
@@ -410,7 +549,22 @@ impl BackgroundJobManager {
             false,
         );
         if auto_ocr && ocrs_model_status().installed {
-            self.enqueue(path, library_name, IncrementalTask::Ocr, false);
+            self.enqueue(
+                path.clone(),
+                library_name.clone(),
+                IncrementalTask::Ocr,
+                false,
+            );
+        }
+        if self.semantic_perf != SemanticPerfProfile::Off
+            && semantic_model_status(self.semantic_profile).installed
+        {
+            self.enqueue(
+                path,
+                library_name,
+                IncrementalTask::SemanticEmbeddings,
+                false,
+            );
         }
     }
 
@@ -461,6 +615,7 @@ impl BackgroundJobManager {
         }
         self.queued.clear();
         self.paused.clear();
+        self.semantic_engine.unload();
     }
 
     pub(super) fn poll(
@@ -523,7 +678,22 @@ impl BackgroundJobManager {
                 false,
             );
             if auto_ocr && ocrs_model_status().installed {
-                self.enqueue(path, library_name, IncrementalTask::Ocr, false);
+                self.enqueue(
+                    path.clone(),
+                    library_name.clone(),
+                    IncrementalTask::Ocr,
+                    false,
+                );
+            }
+            if self.semantic_perf != SemanticPerfProfile::Off
+                && semantic_model_status(self.semantic_profile).installed
+            {
+                self.enqueue(
+                    path,
+                    library_name,
+                    IncrementalTask::SemanticEmbeddings,
+                    false,
+                );
             }
         }
 
@@ -532,12 +702,23 @@ impl BackgroundJobManager {
         while self.active.len() < MAX_PARALLEL_JOBS && idx < self.queued.len() {
             if self.can_start(&self.queued[idx], external_busy_catalog) {
                 if let Some(next) = self.queued.remove(idx) {
-                    self.active
-                        .push(RunningBackgroundJob::start(next, self.ocr_engine.clone()));
+                    self.active.push(RunningBackgroundJob::start(
+                        next,
+                        self.ocr_engine.clone(),
+                        self.semantic_engine.clone(),
+                        self.semantic_profile,
+                        self.semantic_perf,
+                    ));
                 }
             } else {
                 idx += 1;
             }
+        }
+
+        // Release semantic AI weights from RAM automatically once idle past timeout.
+        if !self.semantic_running() && !self.semantic_engine.is_interactive_active() {
+            self.semantic_engine
+                .maybe_unload_idle(self.semantic_perf.idle_unload_timeout());
         }
 
         if !self.active.is_empty() || !self.queued.is_empty() {

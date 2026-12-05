@@ -167,7 +167,7 @@ fn migrating_version_eight_preserves_asset_associations_and_delete_cascades() {
             .fetch_one(&mut db)
             .await
             .unwrap();
-        assert_eq!(version, 21);
+        assert_eq!(version, 22);
         sqlx::query("DELETE FROM asset WHERE id = ?")
             .bind(asset.as_bytes().as_slice())
             .execute(&mut db)

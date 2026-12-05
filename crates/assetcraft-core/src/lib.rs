@@ -10,9 +10,11 @@ mod managed_resources;
 pub mod ocr;
 pub mod palette;
 mod phase1;
+mod phase3;
 pub mod phash;
 mod relink;
 pub mod search;
+pub mod semantic;
 pub use formats::Format;
 pub use indexer::{AssetMeta, AssetText, ExtractedIndex};
 pub use managed::VerifiedOriginals;
@@ -24,10 +26,23 @@ pub use ocr::{
 };
 pub use palette::{PaletteColor, PaletteSummary};
 pub use phase1::ReconcileReport;
+pub use phase3::{
+    PrecomputedTagVector, SemanticEmbedReport, SemanticStats, SimilarAssetMatch, TagSuggestion,
+};
 pub use relink::{RelinkIssue, RelinkPlan};
 pub use search::{
-    ColorFilter, DuplicateGroup, DuplicateKind, OrientationFilter, ParsedQuery, SmartFolder,
-    SmartFolderRules, TagInfo, parse_search_query,
+    ColorFilter, DuplicateGroup, DuplicateKind, OrientationFilter, ParsedQuery, SearchMode,
+    SmartFolder, SmartFolderRules, TagInfo, parse_search_query,
+};
+pub use semantic::{
+    BUILTIN_TAG_VOCABULARY, DEFAULT_EG2_SOFT_TOKENS, EMBEDDINGGEMMA2_MODEL_ID, EmbeddingModality,
+    InMemoryVectorIndex, MAX_EG2_SOFT_TOKENS, QuantizedEmbedding, RtenSemanticEngine,
+    SIGLIP2_MODEL_ID, STAGE_SEMANTIC_AUDIO, STAGE_SEMANTIC_TEXT, STAGE_SEMANTIC_VISUAL,
+    SemanticDownloadProgress, SemanticEngine, SemanticError, SemanticModelProfile,
+    SemanticModelStatus, StoredEmbedding, cosine_similarity_f32_i8, cosine_similarity_i8_pair,
+    decode_asset_rgb8_for_embedding, decode_external_image_rgb8, delete_semantic_models,
+    download_semantic_models, import_semantic_models_from_dir, is_visual_embedding_eligible,
+    l2_normalize, primary_semantic_model_dir, semantic_model_status,
 };
 
 use chrono::Utc;
@@ -62,9 +77,11 @@ const LIBRARY_FORMAT_SCHEMA_VERSION: u32 = 17;
 const CONTENT_LIBRARY_VERSION: u32 = 18;
 const PERFORMANCE_INDEXES_VERSION: u32 = 19;
 const PHASE1_INTELLIGENCE_VERSION: u32 = 20;
-const SCHEMA_VERSION: u32 = 21;
+const PHASE2_OCR_STAGE_VERSION: u32 = 21;
+const SCHEMA_VERSION: u32 = 22;
 const LIBRARY_FORMAT_VERSION: u32 = 1;
 const CONTENT_LIBRARY_FORMAT: u32 = 2;
+const PHASE3_SEMANTIC_SCHEMA: &str = include_str!("../migrations/schema_22.sql");
 const PHASE2_OCR_STAGE_SCHEMA: &str = include_str!("../migrations/schema_21.sql");
 const PHASE1_INTELLIGENCE_SCHEMA: &str = include_str!("../migrations/schema_20.sql");
 const PERFORMANCE_INDEXES_SCHEMA: &str = include_str!("../migrations/schema_19.sql");
@@ -1713,7 +1730,8 @@ async fn apply_migrations(db: &mut SqliteConnection, from_version: u32) -> Resul
             PHASE1_INTELLIGENCE_SCHEMA,
             false,
         ),
-        (SCHEMA_VERSION, PHASE2_OCR_STAGE_SCHEMA, false),
+        (PHASE2_OCR_STAGE_VERSION, PHASE2_OCR_STAGE_SCHEMA, false),
+        (SCHEMA_VERSION, PHASE3_SEMANTIC_SCHEMA, false),
     ];
     for &(target_version, sql, check_foreign_keys) in MIGRATIONS {
         if from_version < target_version {
