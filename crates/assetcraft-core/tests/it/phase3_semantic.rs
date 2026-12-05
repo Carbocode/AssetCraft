@@ -1,8 +1,9 @@
 use crate::common::{CATALOG, Fixture};
 use assetcraft::{
-    Added, Appearance, Catalog, ColorFilter, EmbeddingModality, LibraryKind, MetadataEdit,
-    QuantizedEmbedding, SearchMode, SemanticEngine, SemanticError, SmartFolderRules,
-    cosine_similarity_f32_i8, cosine_similarity_i8_pair, l2_normalize,
+    Added, Appearance, AudioPcmProvider, AudioSegment, Catalog, ColorFilter, EmbeddingModality,
+    Format, LibraryKind, MetadataEdit, QuantizedEmbedding, SearchMode, SemanticEngine,
+    SemanticError, SmartFolderRules, VisualFrame, VisualFrameProvider, chunk_text_segments,
+    compute_gemma4_log_mel_16k, cosine_similarity_f32_i8, cosine_similarity_i8_pair, l2_normalize,
 };
 use futures_executor::block_on;
 use std::fs;
@@ -426,6 +427,380 @@ fn phase3_semantic_indexing_hybrid_rrf_similar_and_tags_work_on_linked_and_manag
                     .unwrap(),
                 4
             );
+
+            catalog.close().await.unwrap();
+        });
+    }
+}
+
+fn make_minimal_wav_pcm16(sample_rate: u32, num_samples: usize) -> Vec<u8> {
+    let data_bytes = (num_samples * 2) as u32;
+    let riff_size = 36 + data_bytes;
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * 2).to_le_bytes()); // byte rate
+    out.extend_from_slice(&2u16.to_le_bytes()); // block align
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for i in 0..num_samples {
+        let t = (i as f32) / (sample_rate as f32);
+        let s = (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+        let sample = (s * 16_000.0) as i16;
+        out.extend_from_slice(&sample.to_le_bytes());
+    }
+    out
+}
+
+/// Multimodal mock engine supporting long text chunking and audio embeddings.
+/// Axis 0 = red/sunset, Axis 1 = green/forest, Axis 2 = blue/ocean, Axis 3 = invoice/doc, Axis 4 = audio/music.
+struct MultimodalMockEngine;
+
+impl SemanticEngine for MultimodalMockEngine {
+    fn model_id(&self) -> &str {
+        "mock-multimodal-v1"
+    }
+
+    fn dim(&self) -> usize {
+        5
+    }
+
+    fn min_similarity_threshold(&self) -> f32 {
+        0.5
+    }
+
+    fn supports_long_text(&self) -> bool {
+        true
+    }
+
+    fn supports_audio(&self) -> bool {
+        true
+    }
+
+    fn embed_rgb8(&self, rgb: &[u8], width: u32, height: u32) -> Result<Vec<f32>, SemanticError> {
+        let n = (width as usize * height as usize).max(1) as f32;
+        let (mut r, mut g, mut b) = (0.0f32, 0.0f32, 0.0f32);
+        for px in rgb.chunks_exact(3) {
+            r += f32::from(px[0]) / 255.0;
+            g += f32::from(px[1]) / 255.0;
+            b += f32::from(px[2]) / 255.0;
+        }
+        let mut v = vec![r / n, g / n, b / n, 0.01, 0.01];
+        l2_normalize(&mut v);
+        Ok(v)
+    }
+
+    fn embed_text_query(&self, query: &str) -> Result<Vec<f32>, SemanticError> {
+        let lower = query.to_ascii_lowercase();
+        let mut v = vec![0.01f32, 0.01, 0.01, 0.01, 0.01];
+        if lower.contains("red") || lower.contains("sunset") {
+            v[0] += 1.0;
+        }
+        if lower.contains("green") || lower.contains("forest") {
+            v[1] += 1.0;
+        }
+        if lower.contains("blue") || lower.contains("ocean") {
+            v[2] += 1.0;
+        }
+        if lower.contains("invoice") || lower.contains("fattura") {
+            v[3] += 1.0;
+        }
+        if lower.contains("guitar") || lower.contains("chitarra") || lower.contains("music") {
+            v[4] += 1.0;
+        }
+        l2_normalize(&mut v);
+        Ok(v)
+    }
+
+    fn embed_audio_pcm16k(&self, pcm_16k: &[f32]) -> Result<Vec<f32>, SemanticError> {
+        if pcm_16k.is_empty() {
+            return Err(SemanticError::Engine("empty audio".to_owned()));
+        }
+        let mut v = vec![0.01f32, 0.01, 0.01, 0.01, 1.0];
+        l2_normalize(&mut v);
+        Ok(v)
+    }
+}
+
+struct MultiFrameVisualProvider;
+
+impl VisualFrameProvider for MultiFrameVisualProvider {
+    fn supports_format(&self, format: Format) -> bool {
+        format == Format::Png
+    }
+
+    fn extract_frames(
+        &self,
+        _path: &std::path::Path,
+        _format: Format,
+    ) -> Result<Vec<VisualFrame>, SemanticError> {
+        // Simulate a 3-keyframe sequence where frame 0 is red, frame 1 is green, frame 2 is blue.
+        let make_frame = |rgb: [u8; 3], tag: &str| VisualFrame {
+            rgb: rgb.repeat(16),
+            width: 4,
+            height: 4,
+            segment_ref: tag.to_owned(),
+        };
+        Ok(vec![
+            make_frame([240, 10, 10], "t=0:01"),
+            make_frame([10, 240, 10], "t=0:05"),
+            make_frame([10, 10, 240], "t=0:10"),
+        ])
+    }
+}
+
+struct MockAudioProvider;
+
+impl AudioPcmProvider for MockAudioProvider {
+    fn supports_format(&self, format: Format) -> bool {
+        format.is_audio()
+    }
+
+    fn extract_audio(
+        &self,
+        _path: &std::path::Path,
+        _format: Format,
+    ) -> Result<Vec<AudioSegment>, SemanticError> {
+        Ok(vec![AudioSegment {
+            pcm_16k_mono: vec![0.25f32; 1600],
+            segment_ref: "0:00-0.1s".to_owned(),
+        }])
+    }
+}
+
+#[test]
+fn chunk_text_segments_respects_boundaries_overlap_and_unicode() {
+    let text = "Città d'arte italiana — ".repeat(40);
+    let chunks = chunk_text_segments(&text, 120, 20, 6);
+    assert!(chunks.len() >= 3);
+    assert!(chunks.len() <= 6);
+    for c in &chunks {
+        assert!(!c.is_empty());
+        assert!(c.chars().count() <= 120);
+    }
+    assert!(chunk_text_segments("   ", 100, 10, 4).is_empty());
+}
+
+#[test]
+fn gemma4_log_mel_16k_produces_expected_shape_and_finite_values() {
+    // 1 second of 440 Hz sine wave at 16 kHz.
+    let pcm: Vec<f32> = (0..16_000)
+        .map(|i| (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / 16_000.0).sin())
+        .collect();
+    let (features, num_frames) = compute_gemma4_log_mel_16k(&pcm);
+    // (16000 + 160 - 320) / 160 + 1 = 100 frames
+    assert_eq!(num_frames, 100);
+    assert_eq!(features.len(), num_frames * 128);
+    assert!(features.iter().all(|v| v.is_finite()));
+
+    // Verify spectral energy around 440 Hz (lower mel bins) is clearly stronger than high bins (~7 kHz).
+    let mid_frame = &features[50 * 128..51 * 128];
+    let peak_low = mid_frame[5..35]
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max);
+    let peak_high = mid_frame[105..125]
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        peak_low > peak_high + 2.0,
+        "expected stronger log-mel energy around 440 Hz ({peak_low}) than high frequencies ({peak_high})"
+    );
+}
+
+#[test]
+fn phase3_multimodal_keyframes_chunked_text_and_audio_work_on_linked_and_managed() {
+    for kind in [LibraryKind::Linked, LibraryKind::Managed] {
+        let fixture = Fixture::new();
+        let visual_path = fixture.0.join("clip_scene.png");
+        let audio_path = fixture.0.join("acoustic_loop.wav");
+        fs::write(&visual_path, make_solid_png(16, 16, [120, 120, 120, 255])).unwrap();
+        fs::write(&audio_path, make_minimal_wav_pcm16(16_000, 1_600)).unwrap();
+
+        let catalog_path = if kind == LibraryKind::Managed {
+            let package = fixture.0.join("Multimodal.assetcraft");
+            fs::create_dir(&package).unwrap();
+            package.join(CATALOG)
+        } else {
+            fixture.0.join(CATALOG)
+        };
+        let engine = MultimodalMockEngine;
+
+        block_on(async {
+            let mut catalog = Catalog::create_with_kind(
+                &catalog_path,
+                "MultimodalTest",
+                &Appearance::default(),
+                kind,
+            )
+            .await
+            .unwrap();
+            let outcomes = catalog
+                .add(&[visual_path.clone(), audio_path.clone()])
+                .await
+                .unwrap();
+            let ids: Vec<_> = outcomes
+                .into_iter()
+                .map(|o| match o {
+                    Added::Imported(a) | Added::Existing(a) => a.id,
+                    Added::Rejected { error, .. } => panic!("unexpected reject: {error}"),
+                })
+                .collect();
+            let clip_id = ids[0];
+            let wav_id = ids[1];
+
+            // Set long OCR text (> 5000 chars) where "fattura" ONLY appears in the final chunk.
+            let mut long_text = "lorem ipsum dolor sit amet ".repeat(140);
+            long_text.push_str(" fattura finale numero 42");
+            catalog
+                .set_asset_ocr_text(clip_id, &long_text)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                catalog
+                    .semantic_pending_count_with_capabilities(engine.model_id(), true, true)
+                    .await
+                    .unwrap(),
+                2
+            );
+            let processed = catalog
+                .embed_unindexed_with_providers(
+                    &engine,
+                    &MultiFrameVisualProvider,
+                    &MockAudioProvider,
+                    10,
+                )
+                .await
+                .unwrap();
+            assert_eq!(processed, 2);
+
+            let stats = catalog
+                .semantic_stats_with_capabilities(engine.model_id(), true, true)
+                .await
+                .unwrap();
+            assert_eq!(stats.visual_count, 1);
+            assert_eq!(stats.text_count, 2);
+            assert_eq!(stats.audio_count, 1);
+            assert_eq!(stats.pending_assets, 0);
+
+            // Inspect stored multi-segment index: clip_id must have 3 visual keyframes + >=2 text chunks.
+            let index = catalog.load_vector_index(engine.model_id()).await.unwrap();
+            let clip_visual_segs: Vec<_> = index
+                .entries
+                .iter()
+                .filter(|e| e.asset_id == clip_id && e.modality == EmbeddingModality::Visual)
+                .collect();
+            assert_eq!(clip_visual_segs.len(), 3);
+            let clip_text_segs: Vec<_> = index
+                .entries
+                .iter()
+                .filter(|e| e.asset_id == clip_id && e.modality == EmbeddingModality::Text)
+                .collect();
+            assert!(
+                clip_text_segs.len() >= 2,
+                "expected multi-segment text chunking for long document, got {}",
+                clip_text_segs.len()
+            );
+
+            // Query matching keyframe #2 ("ocean" = blue) finds clip_id!
+            let ocean_vec = engine.embed_text_query("ocean").unwrap();
+            let ocean_hits = catalog
+                .find_similar_to_vector(
+                    &ocean_vec,
+                    engine.model_id(),
+                    Some(EmbeddingModality::Visual),
+                    0.5,
+                    5,
+                )
+                .await
+                .unwrap();
+            assert_eq!(ocean_hits.first().map(|m| m.asset.id), Some(clip_id));
+
+            // Query matching ONLY the final text chunk ("fattura") finds clip_id!
+            let inv_vec = engine.embed_text_query("fattura").unwrap();
+            let inv_hits = catalog
+                .find_similar_to_vector(
+                    &inv_vec,
+                    engine.model_id(),
+                    Some(EmbeddingModality::Text),
+                    0.5,
+                    5,
+                )
+                .await
+                .unwrap();
+            assert_eq!(inv_hits.first().map(|m| m.asset.id), Some(clip_id));
+
+            // Shortening OCR text to short string MUST prune stale tail text segments!
+            catalog
+                .set_asset_ocr_text(clip_id, "short note")
+                .await
+                .unwrap();
+            catalog
+                .embed_asset_with_providers(
+                    clip_id,
+                    &engine,
+                    &MultiFrameVisualProvider,
+                    &MockAudioProvider,
+                )
+                .await
+                .unwrap();
+            let index_after = catalog.load_vector_index(engine.model_id()).await.unwrap();
+            let clip_text_segs_after = index_after
+                .entries
+                .iter()
+                .filter(|e| e.asset_id == clip_id && e.modality == EmbeddingModality::Text)
+                .count();
+            assert_eq!(
+                clip_text_segs_after, 1,
+                "shortening text must prune stale tail chunk embeddings"
+            );
+
+            // Hybrid RRF search for "chitarra" (not in filename!) finds wav_id via its audio embedding!
+            let guitar_vec = engine.embed_text_query("chitarra").unwrap();
+            let guitar_rules = SmartFolderRules {
+                query: "chitarra".to_owned(),
+                ..SmartFolderRules::default()
+            };
+            let hybrid_audio = catalog
+                .find_hybrid(
+                    &guitar_rules,
+                    SearchMode::Hybrid,
+                    Some(&guitar_vec),
+                    Some(engine.model_id()),
+                    engine.min_similarity_threshold(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(hybrid_audio.first().map(|(a, _)| a.id), Some(wav_id));
+
+            // Mutating the WAV file + reconcile_library() MUST invalidate STAGE_SEMANTIC_AUDIO
+            // and delete stale audio embeddings on BOTH Linked and Managed libraries!
+            let stored_wav = catalog
+                .find("")
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|a| a.id == wav_id)
+                .unwrap()
+                .path;
+            fs::write(&stored_wav, make_minimal_wav_pcm16(16_000, 3_200)).unwrap();
+            let rec = catalog.reconcile_library().await.unwrap();
+            assert_eq!(rec.stale_semantic, 1);
+            let stats_after_rec = catalog
+                .semantic_stats_with_capabilities(engine.model_id(), true, true)
+                .await
+                .unwrap();
+            assert_eq!(stats_after_rec.audio_count, 0);
+            assert_eq!(stats_after_rec.pending_assets, 1);
 
             catalog.close().await.unwrap();
         });

@@ -161,6 +161,24 @@ const EG2_FILES: &[ModelFileSpec] = &[
     },
 ];
 
+const EG2_AUDIO_FILES: &[ModelFileSpec] = &[
+    ModelFileSpec {
+        filename: "audio_encoder_fp16.onnx",
+        url: "https://huggingface.co/onnx-community/embeddinggemma-2-ONNX/resolve/main/onnx/audio_encoder_fp16.onnx",
+        sha256: "06237e04855d57053c3880f70f2575016dec1b1ce22f262fa76c6bd010616799",
+        bytes: 211_381,
+    },
+    ModelFileSpec {
+        filename: "audio_encoder_fp16.onnx_data",
+        url: "https://huggingface.co/onnx-community/embeddinggemma-2-ONNX/resolve/main/onnx/audio_encoder_fp16.onnx_data",
+        sha256: "3a9417444f3cb7bb868525b66859cc1d4b7a00128ea0b111f7aee2843739cd3b",
+        bytes: 586_694_912,
+    },
+];
+
+pub const GEMMA4_AUDIO_SAMPLE_RATE: u32 = 16_000;
+pub const GEMMA4_AUDIO_MAX_SAMPLES: usize = 16_000 * 30;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "lowercase"))]
@@ -388,6 +406,131 @@ pub fn import_semantic_models_from_dir(
     Ok(dest_dir)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemanticAudioAddonStatus {
+    pub installed: bool,
+    pub install_dir: Option<PathBuf>,
+    pub total_download_bytes: u64,
+    pub installed_bytes: u64,
+}
+
+/// Check whether the optional EmbeddingGemma 2 audio encoder add-on is installed locally.
+pub fn semantic_audio_addon_status() -> SemanticAudioAddonStatus {
+    let install_dir = primary_semantic_model_dir(SemanticModelProfile::MaxEmbeddingGemma2);
+    let total_download_bytes: u64 = EG2_AUDIO_FILES.iter().map(|s| s.bytes).sum();
+    let mut installed = false;
+    let mut installed_bytes = 0u64;
+
+    if let Some(ref dir) = install_dir {
+        let mut all_present = true;
+        for spec in EG2_AUDIO_FILES {
+            let path = dir.join(spec.filename);
+            if let Ok(meta) = fs::metadata(&path)
+                && meta.is_file()
+            {
+                installed_bytes = installed_bytes.saturating_add(meta.len());
+            } else {
+                all_present = false;
+            }
+        }
+        installed = all_present;
+    }
+
+    SemanticAudioAddonStatus {
+        installed,
+        install_dir,
+        total_download_bytes,
+        installed_bytes,
+    }
+}
+
+/// Download the optional EmbeddingGemma 2 audio encoder add-on (~560 MB) with SHA-256 verification.
+pub fn download_semantic_audio_addon<F>(mut on_progress: F) -> Result<PathBuf, SemanticError>
+where
+    F: FnMut(SemanticDownloadProgress) -> bool,
+{
+    let dir = primary_semantic_model_dir(SemanticModelProfile::MaxEmbeddingGemma2)
+        .ok_or(SemanticError::NoCacheDir)?;
+    fs::create_dir_all(&dir)?;
+
+    let total_expected: u64 = EG2_AUDIO_FILES.iter().map(|s| s.bytes).sum();
+    let mut completed_before: u64 = 0;
+    for (idx, spec) in EG2_AUDIO_FILES.iter().enumerate() {
+        let dest = dir.join(spec.filename);
+        if dest.is_file() && verify_file_sha256(&dest, spec.sha256).unwrap_or(false) {
+            completed_before = completed_before.saturating_add(spec.bytes);
+            continue;
+        }
+        download_verified_file(
+            spec,
+            &dir,
+            &dest,
+            idx,
+            EG2_AUDIO_FILES.len(),
+            completed_before,
+            total_expected,
+            &mut on_progress,
+        )?;
+        completed_before = completed_before.saturating_add(spec.bytes);
+    }
+    Ok(dir)
+}
+
+/// Import the optional EmbeddingGemma 2 audio encoder add-on from a local directory with SHA-256 verification.
+pub fn import_semantic_audio_addon_from_dir(source_dir: &Path) -> Result<PathBuf, SemanticError> {
+    let dest_dir = primary_semantic_model_dir(SemanticModelProfile::MaxEmbeddingGemma2)
+        .ok_or(SemanticError::NoCacheDir)?;
+    fs::create_dir_all(&dest_dir)?;
+
+    for spec in EG2_AUDIO_FILES {
+        let src = source_dir.join(spec.filename);
+        if !src.is_file() {
+            return Err(SemanticError::ModelsMissing {
+                profile: SemanticModelProfile::MaxEmbeddingGemma2,
+                dir: source_dir.to_path_buf(),
+            });
+        }
+        let mut reader = fs::File::open(&src)?;
+        let mut temp = NamedTempFile::new_in(&dest_dir)?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            temp.write_all(&buf[..n])?;
+            hasher.update(&buf[..n]);
+        }
+        temp.as_file().sync_all()?;
+        let actual = format_hex_digest(&hasher.finalize());
+        if !actual.eq_ignore_ascii_case(spec.sha256) {
+            return Err(SemanticError::ChecksumMismatch {
+                file: spec.filename.to_owned(),
+                expected: spec.sha256.to_owned(),
+                actual,
+            });
+        }
+        let dest = dest_dir.join(spec.filename);
+        temp.persist(&dest)
+            .map_err(|err| SemanticError::Io(err.error))?;
+    }
+    Ok(dest_dir)
+}
+
+/// Remove only the optional EmbeddingGemma 2 audio encoder files from disk, keeping base models intact.
+pub fn delete_semantic_audio_addon() -> Result<(), SemanticError> {
+    let dir = primary_semantic_model_dir(SemanticModelProfile::MaxEmbeddingGemma2)
+        .ok_or(SemanticError::NoCacheDir)?;
+    for spec in EG2_AUDIO_FILES {
+        let path = dir.join(spec.filename);
+        if path.exists() {
+            fs::remove_file(path)?;
+        }
+    }
+    Ok(())
+}
+
 /// Delete cached model files for `profile` from disk.
 pub fn delete_semantic_models(profile: SemanticModelProfile) -> Result<(), SemanticError> {
     let dir = primary_semantic_model_dir(profile).ok_or(SemanticError::NoCacheDir)?;
@@ -477,6 +620,88 @@ fn format_hex_digest(bytes: &[u8]) -> String {
     out
 }
 
+/// A decoded RGB8 visual frame with an optional segment identifier (e.g. `"t=12.5s"` for video).
+#[derive(Debug, Clone)]
+pub struct VisualFrame {
+    pub rgb: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub segment_ref: String,
+}
+
+/// Pluggable provider that renders/extracts visual frames from creative assets
+/// (implemented in `assetcraft-core` for raster + PDF and extended in `assetcraft-desktop`
+/// for SVG, Video keyframes, 3D models, PSD/XCF/RAW, CAD, and Lottie).
+pub trait VisualFrameProvider: Send + Sync {
+    fn supports_format(&self, format: Format) -> bool;
+    fn extract_frames(
+        &self,
+        path: &Path,
+        format: Format,
+    ) -> Result<Vec<VisualFrame>, SemanticError>;
+}
+
+/// Default core visual frame provider supporting direct raster codecs and PDF first page.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CoreVisualFrameProvider;
+
+impl VisualFrameProvider for CoreVisualFrameProvider {
+    fn supports_format(&self, format: Format) -> bool {
+        is_visual_embedding_eligible(format)
+    }
+
+    fn extract_frames(
+        &self,
+        path: &Path,
+        format: Format,
+    ) -> Result<Vec<VisualFrame>, SemanticError> {
+        match decode_asset_rgb8_for_embedding(path, format)? {
+            Some((rgb, width, height)) => Ok(vec![VisualFrame {
+                rgb,
+                width,
+                height,
+                segment_ref: String::new(),
+            }]),
+            None => Ok(Vec::new()),
+        }
+    }
+}
+
+/// A decoded 16 kHz mono PCM audio segment ready for audio semantic embedding.
+#[derive(Debug, Clone)]
+pub struct AudioSegment {
+    pub pcm_16k_mono: Vec<f32>,
+    pub segment_ref: String,
+}
+
+/// Pluggable provider that decodes and resamples audio assets into 16 kHz mono PCM.
+pub trait AudioPcmProvider: Send + Sync {
+    fn supports_format(&self, format: Format) -> bool;
+    fn extract_audio(
+        &self,
+        path: &Path,
+        format: Format,
+    ) -> Result<Vec<AudioSegment>, SemanticError>;
+}
+
+/// Default no-op audio provider for environments without audio decoding wired in.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopAudioProvider;
+
+impl AudioPcmProvider for NoopAudioProvider {
+    fn supports_format(&self, _format: Format) -> bool {
+        false
+    }
+
+    fn extract_audio(
+        &self,
+        _path: &Path,
+        _format: Format,
+    ) -> Result<Vec<AudioSegment>, SemanticError> {
+        Ok(Vec::new())
+    }
+}
+
 /// Pluggable multimodal semantic embedding engine abstraction.
 /// Future GPU backends (`burn/wgpu`) or additional models (`Clipstral 1B`) implement this trait.
 pub trait SemanticEngine: Send + Sync {
@@ -484,6 +709,9 @@ pub trait SemanticEngine: Send + Sync {
     fn dim(&self) -> usize;
     fn min_similarity_threshold(&self) -> f32;
     fn supports_long_text(&self) -> bool {
+        false
+    }
+    fn supports_audio(&self) -> bool {
         false
     }
     fn embed_rgb8(&self, rgb: &[u8], width: u32, height: u32) -> Result<Vec<f32>, SemanticError>;
@@ -498,6 +726,11 @@ pub trait SemanticEngine: Send + Sync {
         };
         self.embed_text_query(&combined)
     }
+    fn embed_audio_pcm16k(&self, _pcm_16k: &[f32]) -> Result<Vec<f32>, SemanticError> {
+        Err(SemanticError::Engine(
+            "audio embeddings are not supported by this model".to_owned(),
+        ))
+    }
 }
 
 /// Pure-Rust `rten 0.28` + `tokenizers` multimodal engine supporting both
@@ -508,6 +741,7 @@ pub struct RtenSemanticEngine {
     eg2_max_soft_tokens: usize,
     vision: Mutex<Option<Model>>,
     text: Mutex<Option<Model>>,
+    audio: Mutex<Option<Model>>,
     tokenizer: Mutex<Option<Tokenizer>>,
 }
 
@@ -539,6 +773,7 @@ impl RtenSemanticEngine {
             eg2_max_soft_tokens: DEFAULT_EG2_SOFT_TOKENS,
             vision: Mutex::new(None),
             text: Mutex::new(None),
+            audio: Mutex::new(None),
             tokenizer: Mutex::new(None),
         })
     }
@@ -564,6 +799,9 @@ impl RtenSemanticEngine {
         if let Ok(mut guard) = self.text.lock() {
             *guard = None;
         }
+        if let Ok(mut guard) = self.audio.lock() {
+            *guard = None;
+        }
         if let Ok(mut guard) = self.tokenizer.lock() {
             *guard = None;
         }
@@ -572,7 +810,40 @@ impl RtenSemanticEngine {
     pub fn is_loaded(&self) -> bool {
         let v = self.vision.lock().map(|g| g.is_some()).unwrap_or(false);
         let t = self.text.lock().map(|g| g.is_some()).unwrap_or(false);
-        v || t
+        let a = self.audio.lock().map(|g| g.is_some()).unwrap_or(false);
+        v || t || a
+    }
+
+    fn has_audio_addon(&self) -> bool {
+        self.profile == SemanticModelProfile::MaxEmbeddingGemma2
+            && EG2_AUDIO_FILES
+                .iter()
+                .all(|spec| self.model_dir.join(spec.filename).is_file())
+    }
+
+    fn with_audio_model<R>(
+        &self,
+        f: impl FnOnce(&Model) -> Result<R, SemanticError>,
+    ) -> Result<R, SemanticError> {
+        if !self.has_audio_addon() {
+            return Err(SemanticError::Engine(
+                "EmbeddingGemma 2 audio encoder add-on is not installed".to_owned(),
+            ));
+        }
+        let mut guard = self
+            .audio
+            .lock()
+            .map_err(|_| SemanticError::Engine("audio model lock poisoned".to_owned()))?;
+        if guard.is_none() {
+            let loaded = ModelOptions::with_all_ops()
+                .load_file(self.model_dir.join("audio_encoder_fp16.onnx"))
+                .map_err(|err| SemanticError::Engine(err.to_string()))?;
+            *guard = Some(loaded);
+        }
+        let model = guard
+            .as_ref()
+            .ok_or_else(|| SemanticError::Engine("audio model unavailable".to_owned()))?;
+        f(model)
     }
 
     fn with_vision_model<R>(
@@ -823,6 +1094,73 @@ impl RtenSemanticEngine {
             )
         })
     }
+
+    fn run_eg2_audio(&self, pcm_16k: &[f32]) -> Result<Vec<f32>, SemanticError> {
+        let (mel_flat, num_frames) = compute_gemma4_log_mel_16k(pcm_16k);
+        if num_frames == 0 {
+            return Err(SemanticError::Engine(
+                "audio clip is too short to produce mel frames".to_owned(),
+            ));
+        }
+        let feat_t = NdTensor::from_data([1, num_frames, 128], mel_flat);
+        let mask_t = NdTensor::from_data([1, num_frames], vec![1i32; num_frames]);
+        let aud_feat: Tensor<f32> = self.with_audio_model(|model| {
+            let a_feat = model
+                .node_id("input_features")
+                .map_err(|err| SemanticError::Engine(err.to_string()))?;
+            let a_mask = model
+                .node_id("input_features_mask")
+                .map_err(|err| SemanticError::Engine(err.to_string()))?;
+            let a_out = model
+                .node_id("audio_features")
+                .map_err(|err| SemanticError::Engine(err.to_string()))?;
+            let outputs = model
+                .run(
+                    vec![
+                        (a_feat, ValueOrView::from(feat_t.view())),
+                        (a_mask, ValueOrView::from(mask_t.view())),
+                    ],
+                    &[a_out],
+                    None,
+                )
+                .map_err(|err| SemanticError::Engine(err.to_string()))?;
+            Ok(outputs[0]
+                .as_tensor_view::<f32>()
+                .ok_or_else(|| {
+                    SemanticError::Engine("expected f32 audio tensor output".to_owned())
+                })?
+                .to_tensor())
+        })?;
+
+        let num_audio_tokens = aud_feat.shape().first().copied().unwrap_or(0);
+        if num_audio_tokens == 0 {
+            return Err(SemanticError::Engine(
+                "EmbeddingGemma 2 audio encoder returned zero audio tokens".to_owned(),
+            ));
+        }
+        // <bos>=2, <|audio>=256000, <|audio|>=258881 * N, <audio|>=258883, <eos>=1
+        let mut ids = Vec::with_capacity(num_audio_tokens + 4);
+        ids.push(2i32);
+        ids.push(256_000i32);
+        ids.resize(ids.len() + num_audio_tokens, 258_881i32);
+        ids.push(258_883i32);
+        ids.push(1i32);
+        let seq_len = ids.len();
+        let ids_t = NdTensor::from_data([1, seq_len], ids);
+        let att_mask = NdTensor::from_data([1, seq_len], vec![1i32; seq_len]);
+        let empty = NdTensor::<f32, 2>::zeros([0, 512]);
+
+        self.with_text_model(|model| {
+            run_eg2_backbone(
+                model,
+                ids_t.view(),
+                att_mask.view(),
+                ValueOrView::from(empty.view()),
+                ValueOrView::from(empty.view()),
+                ValueOrView::from(aud_feat.view()),
+            )
+        })
+    }
 }
 
 fn run_eg2_backbone(
@@ -889,6 +1227,19 @@ impl SemanticEngine for RtenSemanticEngine {
 
     fn supports_long_text(&self) -> bool {
         matches!(self.profile, SemanticModelProfile::MaxEmbeddingGemma2)
+    }
+
+    fn supports_audio(&self) -> bool {
+        self.has_audio_addon()
+    }
+
+    fn embed_audio_pcm16k(&self, pcm_16k: &[f32]) -> Result<Vec<f32>, SemanticError> {
+        match self.profile {
+            SemanticModelProfile::CompactSiglip2 => Err(SemanticError::Engine(
+                "audio embeddings require Max (EmbeddingGemma 2) with the audio add-on".to_owned(),
+            )),
+            SemanticModelProfile::MaxEmbeddingGemma2 => self.run_eg2_audio(pcm_16k),
+        }
     }
 
     fn embed_rgb8(&self, rgb: &[u8], width: u32, height: u32) -> Result<Vec<f32>, SemanticError> {
@@ -1174,9 +1525,262 @@ impl InMemoryVectorIndex {
 }
 
 /// Returns true if `format` can be decoded directly into an RGB8 image for visual embeddings
-/// (decodable raster formats + PDF first page).
+/// in `assetcraft-core` (decodable raster formats + PDF first page).
 pub fn is_visual_embedding_eligible(format: Format) -> bool {
     format == Format::Pdf || image_codec_for(format).is_some()
+}
+
+/// Returns true if `format` can yield a visual frame via a rich desktop preview provider
+/// (raster codecs, PDF, SVG, video keyframes, 3D models, CAD, PSD/XCF/RAW, KTX/DDS, Lottie).
+pub fn is_rich_visual_format(format: Format) -> bool {
+    is_visual_embedding_eligible(format)
+        || format.codec().is_some()
+        || format.is_video()
+        || format.is_model()
+        || format.is_cad()
+        || matches!(
+            format,
+            Format::Svg
+                | Format::Svgz
+                | Format::Eps
+                | Format::Raw
+                | Format::Psd
+                | Format::Psb
+                | Format::Ora
+                | Format::Kra
+                | Format::Pcraft
+                | Format::VectorCraft
+                | Format::DesignCraft
+                | Format::Xcf
+                | Format::Lottie
+                | Format::DotLottie
+                | Format::Sketch
+                | Format::Ktx
+                | Format::Ktx2
+                | Format::Basis
+        )
+}
+
+/// Split long document text into overlapping UTF-8-safe segments on natural word/line boundaries.
+pub fn chunk_text_segments(
+    text: &str,
+    max_chars: usize,
+    overlap_chars: usize,
+    max_segments: usize,
+) -> Vec<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || max_chars == 0 || max_segments == 0 {
+        return Vec::new();
+    }
+    let char_indices: Vec<(usize, char)> = trimmed.char_indices().collect();
+    let total_chars = char_indices.len();
+    if total_chars <= max_chars || max_segments == 1 {
+        let end_byte = if total_chars <= max_chars {
+            trimmed.len()
+        } else {
+            char_indices[max_chars].0
+        };
+        return vec![trimmed[..end_byte].trim().to_owned()];
+    }
+
+    let safe_overlap = overlap_chars.min(max_chars / 2);
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+
+    while start < total_chars && chunks.len() < max_segments {
+        let ideal_end = (start + max_chars).min(total_chars);
+        let end = if ideal_end < total_chars {
+            let min_break = start + (max_chars / 2);
+            let mut chosen = ideal_end;
+            for idx in (min_break..ideal_end).rev() {
+                let ch = char_indices[idx].1;
+                if ch == '\n' || ch.is_whitespace() {
+                    chosen = idx;
+                    break;
+                }
+            }
+            if chosen <= start { ideal_end } else { chosen }
+        } else {
+            total_chars
+        };
+
+        let start_byte = char_indices[start].0;
+        let end_byte = if end >= total_chars {
+            trimmed.len()
+        } else {
+            char_indices[end].0
+        };
+        let piece = trimmed[start_byte..end_byte].trim();
+        if !piece.is_empty() {
+            chunks.push(piece.to_owned());
+        }
+        if end >= total_chars {
+            break;
+        }
+        let next_start = end.saturating_sub(safe_overlap);
+        start = if next_start <= start { end } else { next_start };
+    }
+    chunks
+}
+
+/// Compute 128-bin HTK log-mel spectrogram matching `Gemma4AudioFeatureExtractor`
+/// (`16 kHz` mono PCM, semicausal left-pad 160, frame 320, hop 160, 512-pt FFT, `ln(mel + 0.001)`).
+/// Returns `(flat_features, num_frames)` with shape `[num_frames, 128]`.
+pub fn compute_gemma4_log_mel_16k(pcm_16k: &[f32]) -> (Vec<f32>, usize) {
+    const FRAME_LEN: usize = 320;
+    const HOP_LEN: usize = 160;
+    const FFT_LEN: usize = 512;
+    const NUM_BINS: usize = FFT_LEN / 2 + 1; // 257
+    const NUM_MELS: usize = 128;
+    const LOG_FLOOR: f32 = 0.001;
+
+    if pcm_16k.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let clipped = &pcm_16k[..pcm_16k.len().min(GEMMA4_AUDIO_MAX_SAMPLES)];
+    // Semicausal left-pad by `HOP_LEN` (160) zeros so frame 0 centers on sample 0.
+    let mut padded = Vec::with_capacity(clipped.len() + HOP_LEN);
+    padded.resize(HOP_LEN, 0.0f32);
+    padded.extend(clipped.iter().map(|&s| {
+        if s.is_finite() {
+            s.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        }
+    }));
+    if padded.len() < FRAME_LEN {
+        padded.resize(FRAME_LEN, 0.0f32);
+    }
+
+    let num_frames = (padded.len() - FRAME_LEN) / HOP_LEN + 1;
+    if num_frames == 0 {
+        return (Vec::new(), 0);
+    }
+
+    // Periodic Hann window of length 320.
+    let mut window = [0.0f32; FRAME_LEN];
+    for (n, w) in window.iter_mut().enumerate() {
+        let phase = 2.0 * std::f64::consts::PI * (n as f64) / (FRAME_LEN as f64);
+        *w = (0.5 - 0.5 * phase.cos()) as f32;
+    }
+
+    // Precompute sparse 128-bin HTK mel filterbank (0..8000 Hz, unnormalized).
+    let filterbank = build_htk_mel_filterbank(
+        NUM_MELS,
+        NUM_BINS,
+        f64::from(GEMMA4_AUDIO_SAMPLE_RATE),
+        0.0,
+        f64::from(GEMMA4_AUDIO_SAMPLE_RATE) * 0.5,
+    );
+
+    let mut out = Vec::with_capacity(num_frames * NUM_MELS);
+    let mut re = [0.0f32; FFT_LEN];
+    let mut im = [0.0f32; FFT_LEN];
+    let mut mag = [0.0f32; NUM_BINS];
+
+    for frame_idx in 0..num_frames {
+        let offset = frame_idx * HOP_LEN;
+        re.fill(0.0);
+        im.fill(0.0);
+        for n in 0..FRAME_LEN {
+            re[n] = padded[offset + n] * window[n];
+        }
+        fft_radix2_512(&mut re, &mut im);
+        for k in 0..NUM_BINS {
+            mag[k] = (re[k] * re[k] + im[k] * im[k]).sqrt();
+        }
+        for bin_weights in &filterbank {
+            let mut energy = 0.0f32;
+            for &(k, weight) in bin_weights {
+                energy += mag[k] * weight;
+            }
+            out.push((energy + LOG_FLOOR).ln());
+        }
+    }
+
+    (out, num_frames)
+}
+
+fn hz_to_htk_mel(hz: f64) -> f64 {
+    2595.0 * (1.0 + hz / 700.0).log10()
+}
+
+fn htk_mel_to_hz(mel: f64) -> f64 {
+    700.0 * (10.0f64.powf(mel / 2595.0) - 1.0)
+}
+
+fn build_htk_mel_filterbank(
+    num_mels: usize,
+    num_bins: usize,
+    sample_rate: f64,
+    min_hz: f64,
+    max_hz: f64,
+) -> Vec<Vec<(usize, f32)>> {
+    let mel_min = hz_to_htk_mel(min_hz);
+    let mel_max = hz_to_htk_mel(max_hz);
+    let mut mel_hz = Vec::with_capacity(num_mels + 2);
+    for i in 0..(num_mels + 2) {
+        let frac = (i as f64) / ((num_mels + 1) as f64);
+        mel_hz.push(htk_mel_to_hz(mel_min + frac * (mel_max - mel_min)));
+    }
+    let fft_len = (num_bins - 1) * 2;
+    let bin_hz = sample_rate / (fft_len as f64);
+
+    let mut bank = Vec::with_capacity(num_mels);
+    for m in 0..num_mels {
+        let left = mel_hz[m];
+        let center = mel_hz[m + 1];
+        let right = mel_hz[m + 2];
+        let mut weights = Vec::new();
+        for k in 0..num_bins {
+            let freq = (k as f64) * bin_hz;
+            let w = if freq > left && freq <= center && center > left {
+                (freq - left) / (center - left)
+            } else if freq > center && freq < right && right > center {
+                (right - freq) / (right - center)
+            } else {
+                0.0
+            };
+            if w > 0.0 {
+                weights.push((k, w as f32));
+            }
+        }
+        bank.push(weights);
+    }
+    bank
+}
+
+fn fft_radix2_512(re: &mut [f32; 512], im: &mut [f32; 512]) {
+    const N: usize = 512;
+    // Bit-reversal permutation for N = 512 (9 bits).
+    for i in 0..N {
+        let j = (i.reverse_bits()) >> (usize::BITS - 9);
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let mut len = 2usize;
+    while len <= N {
+        let half = len / 2;
+        let angle_step = -2.0 * std::f64::consts::PI / (len as f64);
+        for start in (0..N).step_by(len) {
+            for k in 0..half {
+                let angle = angle_step * (k as f64);
+                let wr = angle.cos() as f32;
+                let wi = angle.sin() as f32;
+                let u = start + k;
+                let v = start + k + half;
+                let tr = wr * re[v] - wi * im[v];
+                let ti = wr * im[v] + wi * re[v];
+                re[v] = re[u] - tr;
+                im[v] = im[u] - ti;
+                re[u] += tr;
+                im[u] += ti;
+            }
+        }
+        len *= 2;
+    }
 }
 
 fn image_codec_for(format: Format) -> Option<ImageCodec> {
@@ -1312,7 +1916,9 @@ fn read_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn rgba_to_rgb8_white_bg(
+/// Composite RGBA8 over an opaque white background and downscale (preserving aspect ratio)
+/// so the longest edge does not exceed `max_edge`.
+pub fn rgba_to_rgb8_white_bg(
     rgba: &[u8],
     width: u32,
     height: u32,

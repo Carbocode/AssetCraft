@@ -1921,10 +1921,14 @@ impl Desktop {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "Platform cache directory".to_owned());
         let ram_loaded = self.background_jobs.shared_semantic_engine().is_loaded();
+        let audio_status = assetcraft::semantic_audio_addon_status();
+        let audio_mb = (audio_status.total_download_bytes as f64) / (1024.0 * 1024.0);
         let mut open = true;
         let mut pick_offline = false;
         let mut delete_cache = false;
         let mut unload_now = false;
+        let mut download_audio_addon = false;
+        let mut delete_audio_addon = false;
         let mut new_profile = selected;
         let mut new_perf = self.semantic_perf;
 
@@ -2012,6 +2016,44 @@ impl Desktop {
                 }
 
                 if !downloading {
+                    if selected == assetcraft::SemanticModelProfile::MaxEmbeddingGemma2
+                        && status.installed
+                    {
+                        ui.add_space(Env::of(ui).tokens.space.gap.row);
+                        ui.horizontal_wrapped(|ui| {
+                            let audio_label = if audio_status.installed {
+                                "Audio search add-on: Installed (WAV/MP3/FLAC/M4A/OGG/AIFF)"
+                                    .to_owned()
+                            } else {
+                                format!(
+                                    "Audio search add-on (~{audio_mb:.0} MB): Optional, enables natural-language search over audio files"
+                                )
+                            };
+                            Text::new(audio_label)
+                                .role(TypeRole::Caption)
+                                .shade(Shade::Muted)
+                                .show(ui);
+                            if audio_status.installed {
+                                if Button::new(Word::plain("Remove audio add-on"))
+                                    .size(ControlSize::Sm)
+                                    .variant(Variant::DANGER)
+                                    .show(ui)
+                                    .clicked()
+                                {
+                                    delete_audio_addon = true;
+                                }
+                            } else if Button::new(format!(
+                                "Download audio add-on (~{audio_mb:.0} MB)"
+                            ))
+                            .size(ControlSize::Sm)
+                            .show(ui)
+                            .clicked()
+                            {
+                                download_audio_addon = true;
+                            }
+                        });
+                    }
+
                     ui.add_space(Env::of(ui).tokens.space.gap.row);
                     ui.horizontal(|ui| {
                         if Button::new(Word::plain("Import offline folder…"))
@@ -2077,6 +2119,17 @@ impl Desktop {
             let shared = self.background_jobs.shared_semantic_engine();
             if let Some(d) = self.semantic_download_dialog.as_mut()
                 && let Err(err) = d.delete_selected_cache(&shared)
+            {
+                self.failure(err);
+            }
+        }
+        if download_audio_addon && let Some(d) = self.semantic_download_dialog.as_mut() {
+            d.start_audio_addon_download();
+        }
+        if delete_audio_addon {
+            let shared = self.background_jobs.shared_semantic_engine();
+            if let Some(d) = self.semantic_download_dialog.as_mut()
+                && let Err(err) = d.delete_audio_addon(&shared)
             {
                 self.failure(err);
             }

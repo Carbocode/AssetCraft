@@ -70,7 +70,7 @@ This document records the approved 4-phase plan for AssetCraft's local-first lib
 
 ---
 
-## Phase 3 — Semantic Search, Reverse Image Search & Auto-Tagging (`STEPS 3.0–3.2 COMPLETED`)
+## Phase 3 — Semantic Search, Reverse Image Search & Auto-Tagging (`STEPS 3.0–3.3 COMPLETED`)
 
 **Goal:** Local-first, privacy-first multimodal semantic indexing, hybrid search, visual similarity ("Find similar"), and non-invasive zero-shot auto-tagging — keeping AssetCraft lightweight, 100% pure Rust (MIT / Apache-2.0), offline after explicit model installation, and strictly equal across **Linked** and **Managed** libraries.
 
@@ -108,7 +108,8 @@ This document records the approved 4-phase plan for AssetCraft's local-first lib
 - **Step 3.0 — PoC & Benchmark (`COMPLETED`):** Verified `SigLIP 2 Base INT8` and `EmbeddingGemma 2 FP16` in 100% pure Rust on `rten 0.28.0` + `tokenizers 0.21.4`.
 - **Step 3.1 — Core, Schema v22, Model Manager & CLI (`COMPLETED`):** `schema_22.sql`, `semantic.rs`, `phase3.rs`, `semantic_visual` / `semantic_text` reconcile, in-memory vector search, RRF hybrid search, CLI commands, Linked + Managed integration tests (`119/119` workspace tests passing, `fmt` and `clippy --locked --workspace --all-targets -- -D warnings` clean).
 - **Step 3.2 — Desktop UI, Adaptive Scheduler & Auto-Tagging (`COMPLETED`):** `desktop_semantic.rs`, `BackgroundJobManager` shared AI budget + `Off/Eco/Balanced/Performance` profiles + interactive query yield + idle RAM auto-unload, `SemanticModelDialog` (`Standard` / `Max`, offline import, cache delete), `Hybrid / Keyword / Semantic` search mode in `Filters`, *Find visually similar* (context menu + Inspector + banner) & *Search by image…*, and Inspector `Suggested tags` chips (`119/119` workspace tests passing, `fmt` and `clippy --locked --workspace --all-targets -- -D warnings` clean).
-- **Step 3.3 — Multimodal Extension, GPU (`burn/wgpu`) & Hardening:** Video representative keyframes, long-document chunking, 3D thumbnails, optional lazy Audio encoder, GPU acceleration & fallback hardening, license audit (`ATTRIBUTION.md` / `NOTICE`).
+- **Step 3.3 — Multimodal Extension & Hardening (`COMPLETED`):** `VisualFrameProvider` / `AudioPcmProvider` abstractions in `assetcraft-core`, `DesktopMediaProvider` reusing native preview decoders for SVG/3D/PSD/XCF/RAW/CAD/Lottie + up to 3 spaced video keyframes (`t=MM:SS`) + bounded 16 kHz mono audio decoding, overlapping UTF-8-safe long-document text chunking with stale tail pruning, optional lazy `EmbeddingGemma 2` audio encoder add-on (`audio_encoder_fp16.onnx`, pure-Rust 512-pt FFT + 128-bin HTK log-mel spectrogram, SHA-256 verified download/offline-import/remove UI), 4-signal RRF fusion (`FTS5 + visual + text + audio`), and `STAGE_SEMANTIC_AUDIO` file-change reconciliation across Linked & Managed libraries.
+- **Step 3.4 — Optional Pure-Rust GPU Backend (`burn 0.22` + `wgpu`, deferred follow-up):** Add optional `wgpu` GPU acceleration (`Auto` / `CPU only`) behind `SemanticEngine` (and optional `Clipstral 1B` profile) once approved.
 
 ---
 

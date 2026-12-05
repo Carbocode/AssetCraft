@@ -35,14 +35,19 @@ pub use search::{
     SmartFolder, SmartFolderRules, TagInfo, parse_search_query,
 };
 pub use semantic::{
-    BUILTIN_TAG_VOCABULARY, DEFAULT_EG2_SOFT_TOKENS, EMBEDDINGGEMMA2_MODEL_ID, EmbeddingModality,
-    InMemoryVectorIndex, MAX_EG2_SOFT_TOKENS, QuantizedEmbedding, RtenSemanticEngine,
-    SIGLIP2_MODEL_ID, STAGE_SEMANTIC_AUDIO, STAGE_SEMANTIC_TEXT, STAGE_SEMANTIC_VISUAL,
-    SemanticDownloadProgress, SemanticEngine, SemanticError, SemanticModelProfile,
-    SemanticModelStatus, StoredEmbedding, cosine_similarity_f32_i8, cosine_similarity_i8_pair,
-    decode_asset_rgb8_for_embedding, decode_external_image_rgb8, delete_semantic_models,
-    download_semantic_models, import_semantic_models_from_dir, is_visual_embedding_eligible,
-    l2_normalize, primary_semantic_model_dir, semantic_model_status,
+    AudioPcmProvider, AudioSegment, BUILTIN_TAG_VOCABULARY, CoreVisualFrameProvider,
+    DEFAULT_EG2_SOFT_TOKENS, EMBEDDINGGEMMA2_MODEL_ID, EmbeddingModality, GEMMA4_AUDIO_MAX_SAMPLES,
+    GEMMA4_AUDIO_SAMPLE_RATE, InMemoryVectorIndex, MAX_EG2_SOFT_TOKENS, NoopAudioProvider,
+    QuantizedEmbedding, RtenSemanticEngine, SIGLIP2_MODEL_ID, STAGE_SEMANTIC_AUDIO,
+    STAGE_SEMANTIC_TEXT, STAGE_SEMANTIC_VISUAL, SemanticAudioAddonStatus, SemanticDownloadProgress,
+    SemanticEngine, SemanticError, SemanticModelProfile, SemanticModelStatus, StoredEmbedding,
+    VisualFrame, VisualFrameProvider, chunk_text_segments, compute_gemma4_log_mel_16k,
+    cosine_similarity_f32_i8, cosine_similarity_i8_pair, decode_asset_rgb8_for_embedding,
+    decode_external_image_rgb8, delete_semantic_audio_addon, delete_semantic_models,
+    download_semantic_audio_addon, download_semantic_models, import_semantic_audio_addon_from_dir,
+    import_semantic_models_from_dir, is_rich_visual_format, is_visual_embedding_eligible,
+    l2_normalize, primary_semantic_model_dir, rgba_to_rgb8_white_bg, semantic_audio_addon_status,
+    semantic_model_status,
 };
 
 use chrono::Utc;

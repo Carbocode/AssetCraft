@@ -1,9 +1,9 @@
 use super::Tone;
 use super::desktop_ocr::SharedOcrEngine;
-use super::desktop_semantic::{SemanticPerfProfile, SharedSemanticEngine};
+use super::desktop_semantic::{DesktopMediaProvider, SemanticPerfProfile, SharedSemanticEngine};
 use assetcraft::{
     Catalog, DEFAULT_BACKGROUND_PDF_MAX_PAGES, SemanticModelProfile, ocrs_model_status,
-    semantic_model_status,
+    semantic_audio_addon_status, semantic_model_status,
 };
 use craft::egui::Context;
 use futures_executor::block_on;
@@ -91,8 +91,14 @@ impl IncrementalTask {
             Self::IndexMetadata => catalog.unindexed_count().await,
             Self::Ocr => catalog.ocr_pending_count().await,
             Self::SemanticEmbeddings => {
+                let audio_enabled = semantic_profile == SemanticModelProfile::MaxEmbeddingGemma2
+                    && semantic_audio_addon_status().installed;
                 catalog
-                    .semantic_pending_count(semantic_profile.model_id())
+                    .semantic_pending_count_with_capabilities(
+                        semantic_profile.model_id(),
+                        true,
+                        audio_enabled,
+                    )
                     .await
             }
         }
@@ -122,7 +128,14 @@ impl IncrementalTask {
                 let engine = semantic_engine
                     .get_or_load(semantic_profile, semantic_perf.eg2_soft_tokens())
                     .map_err(|msg| assetcraft::Error::Io(std::io::Error::other(msg)))?;
-                let processed = catalog.embed_unindexed(engine.as_ref(), limit).await?;
+                let processed = catalog
+                    .embed_unindexed_with_providers(
+                        engine.as_ref(),
+                        &DesktopMediaProvider,
+                        &DesktopMediaProvider,
+                        limit,
+                    )
+                    .await?;
                 semantic_engine.touch();
                 Ok(processed)
             }

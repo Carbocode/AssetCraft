@@ -1,17 +1,123 @@
+use crate::{desktop_audio, desktop_thumbnails, desktop_video};
 use assetcraft::{
-    Catalog, DEFAULT_EG2_SOFT_TOKENS, MAX_EG2_SOFT_TOKENS, PrecomputedTagVector,
+    AudioPcmProvider, AudioSegment, Catalog, CoreVisualFrameProvider, DEFAULT_EG2_SOFT_TOKENS,
+    Format, GEMMA4_AUDIO_MAX_SAMPLES, MAX_EG2_SOFT_TOKENS, PrecomputedTagVector,
     RtenSemanticEngine, SemanticDownloadProgress, SemanticEngine, SemanticError,
-    SemanticModelProfile, TagSuggestion, delete_semantic_models, download_semantic_models,
-    import_semantic_models_from_dir, semantic_model_status,
+    SemanticModelProfile, TagSuggestion, VisualFrame, VisualFrameProvider,
+    delete_semantic_audio_addon, delete_semantic_models, download_semantic_audio_addon,
+    download_semantic_models, import_semantic_audio_addon_from_dir,
+    import_semantic_models_from_dir, is_rich_visual_format, is_visual_embedding_eligible,
+    local_file, rgba_to_rgb8_white_bg, semantic_audio_addon_status, semantic_model_status,
 };
 use craft::egui::Context;
+use craft::host::queue::Cancel;
 use futures_executor::block_on;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+const DESKTOP_SEMANTIC_PREVIEW_EDGE: u32 = 512;
+const VIDEO_KEYFRAMES_PER_ASSET: usize = 3;
+
+/// Rich desktop multimodal provider reusing AssetCraft's native preview renderers for
+/// SVG, video keyframes (up to 3 spaced keyframes), 3D models, PSD/XCF/RAW, CAD, Lottie,
+/// and 16 kHz mono audio decoding.
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct DesktopMediaProvider;
+
+impl VisualFrameProvider for DesktopMediaProvider {
+    fn supports_format(&self, format: Format) -> bool {
+        is_rich_visual_format(format)
+    }
+
+    fn extract_frames(
+        &self,
+        path: &Path,
+        format: Format,
+    ) -> Result<Vec<VisualFrame>, SemanticError> {
+        if is_visual_embedding_eligible(format) {
+            return CoreVisualFrameProvider.extract_frames(path, format);
+        }
+        let cancel = Cancel::new();
+        if format.is_video() {
+            let file = local_file::open_read(path)?;
+            let keyframes = desktop_video::sample_keyframes(
+                file,
+                format,
+                DESKTOP_SEMANTIC_PREVIEW_EDGE,
+                VIDEO_KEYFRAMES_PER_ASSET,
+                &cancel,
+            );
+            let mut frames = Vec::with_capacity(keyframes.len());
+            for (segment_ref, img) in keyframes {
+                let w = img.width();
+                let h = img.height();
+                if w == 0 || h == 0 {
+                    continue;
+                }
+                let rgba = img.to_rgba8();
+                let (rgb, out_w, out_h) =
+                    rgba_to_rgb8_white_bg(&rgba, w, h, DESKTOP_SEMANTIC_PREVIEW_EDGE);
+                frames.push(VisualFrame {
+                    rgb,
+                    width: out_w,
+                    height: out_h,
+                    segment_ref,
+                });
+            }
+            return Ok(frames);
+        }
+        match desktop_thumbnails::decode_preview(path, format, &cancel) {
+            Ok(preview) => {
+                let w = preview.image.width();
+                let h = preview.image.height();
+                if w == 0 || h == 0 {
+                    return Ok(Vec::new());
+                }
+                let rgba = preview.image.to_rgba8();
+                let (rgb, out_w, out_h) =
+                    rgba_to_rgb8_white_bg(&rgba, w, h, DESKTOP_SEMANTIC_PREVIEW_EDGE);
+                Ok(vec![VisualFrame {
+                    rgb,
+                    width: out_w,
+                    height: out_h,
+                    segment_ref: String::new(),
+                }])
+            }
+            Err(_) => Ok(Vec::new()),
+        }
+    }
+}
+
+impl AudioPcmProvider for DesktopMediaProvider {
+    fn supports_format(&self, format: Format) -> bool {
+        format.is_audio()
+    }
+
+    fn extract_audio(
+        &self,
+        path: &Path,
+        format: Format,
+    ) -> Result<Vec<AudioSegment>, SemanticError> {
+        if !format.is_audio() {
+            return Ok(Vec::new());
+        }
+        let file = local_file::open_read(path)?;
+        let pcm = desktop_audio::decode_pcm_16k_mono(file, format, GEMMA4_AUDIO_MAX_SAMPLES)
+            .map_err(SemanticError::Engine)?;
+        if pcm.is_empty() {
+            return Ok(Vec::new());
+        }
+        let secs = (pcm.len() as f32) / (assetcraft::GEMMA4_AUDIO_SAMPLE_RATE as f32);
+        Ok(vec![AudioSegment {
+            pcm_16k_mono: pcm,
+            segment_ref: format!("0:00-{secs:.1}s"),
+        }])
+    }
+}
 
 /// User-facing adaptive performance profile controlling semantic background indexing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,6 +343,7 @@ pub(super) struct SemanticModelDialog {
     cancel: Arc<AtomicBool>,
     state: Arc<Mutex<SemanticDownloadSnapshot>>,
     started: bool,
+    audio_addon_download: bool,
     pub(super) status_note: Option<String>,
 }
 
@@ -251,12 +358,28 @@ impl SemanticModelDialog {
             cancel: Arc::new(AtomicBool::new(false)),
             state: Arc::new(Mutex::new(SemanticDownloadSnapshot::default())),
             started: false,
+            audio_addon_download: false,
             status_note: None,
         }
     }
 
     pub(super) fn is_downloading(&self) -> bool {
         self.started && !self.snapshot().done
+    }
+
+    pub(super) fn is_audio_addon_download(&self) -> bool {
+        self.audio_addon_download
+    }
+
+    pub(super) fn finish_audio_addon_download(&mut self, note: Option<String>) {
+        self.started = false;
+        self.audio_addon_download = false;
+        if let Ok(mut guard) = self.state.lock() {
+            *guard = SemanticDownloadSnapshot::default();
+        }
+        if let Some(msg) = note {
+            self.status_note = Some(msg);
+        }
     }
 
     pub(super) fn snapshot(&self) -> SemanticDownloadSnapshot {
@@ -268,6 +391,7 @@ impl SemanticModelDialog {
             return;
         }
         self.started = true;
+        self.audio_addon_download = false;
         self.status_note = None;
         self.cancel.store(false, Ordering::Relaxed);
         let profile = self.selected_profile;
@@ -311,16 +435,69 @@ impl SemanticModelDialog {
             });
     }
 
+    pub(super) fn start_audio_addon_download(&mut self) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+        self.audio_addon_download = true;
+        self.status_note = None;
+        self.cancel.store(false, Ordering::Relaxed);
+        let approx = semantic_audio_addon_status().total_download_bytes;
+        if let Ok(mut guard) = self.state.lock() {
+            *guard = SemanticDownloadSnapshot {
+                total_bytes: approx,
+                ..Default::default()
+            };
+        }
+        let cancel = Arc::clone(&self.cancel);
+        let state = Arc::clone(&self.state);
+        let _ = std::thread::Builder::new()
+            .name("assetcraft-semantic-audio-download".to_owned())
+            .spawn(move || {
+                let result = download_semantic_audio_addon(|progress: SemanticDownloadProgress| {
+                    if let Ok(mut guard) = state.lock() {
+                        guard.file_name = progress.file_name;
+                        guard.downloaded_bytes = progress.downloaded_bytes;
+                        guard.total_bytes = progress.total_bytes;
+                    }
+                    !cancel.load(Ordering::Relaxed)
+                });
+                if let Ok(mut guard) = state.lock() {
+                    match result {
+                        Ok(_) => {
+                            guard.downloaded_bytes = guard.total_bytes;
+                            guard.done = true;
+                        }
+                        Err(SemanticError::Cancelled) => {
+                            guard.cancelled = true;
+                            guard.done = true;
+                        }
+                        Err(err) => {
+                            guard.error = Some(err.to_string());
+                            guard.done = true;
+                        }
+                    }
+                }
+            });
+    }
+
     pub(super) fn import_offline_dir(&mut self, dir: &std::path::Path) -> Result<(), String> {
         import_semantic_models_from_dir(self.selected_profile, dir)
-            .map(|_| {
-                self.status_note = Some(format!(
-                    "Imported {} models from {}",
-                    self.selected_profile.display_name(),
-                    dir.display()
-                ));
-            })
-            .map_err(|err| err.to_string())
+            .map_err(|err| err.to_string())?;
+        let mut note = format!(
+            "Imported {} models from {}",
+            self.selected_profile.display_name(),
+            dir.display()
+        );
+        if self.selected_profile == SemanticModelProfile::MaxEmbeddingGemma2
+            && dir.join("audio_encoder_fp16.onnx").is_file()
+            && import_semantic_audio_addon_from_dir(dir).is_ok()
+        {
+            note.push_str(" (including audio encoder add-on)");
+        }
+        self.status_note = Some(note);
+        Ok(())
     }
 
     pub(super) fn delete_selected_cache(
@@ -334,6 +511,18 @@ impl SemanticModelDialog {
                     "Removed cached {} models",
                     self.selected_profile.display_name()
                 ));
+            })
+            .map_err(|err| err.to_string())
+    }
+
+    pub(super) fn delete_audio_addon(
+        &mut self,
+        shared_engine: &SharedSemanticEngine,
+    ) -> Result<(), String> {
+        shared_engine.unload();
+        delete_semantic_audio_addon()
+            .map(|_| {
+                self.status_note = Some("Removed EmbeddingGemma 2 audio encoder add-on".to_owned());
             })
             .map_err(|err| err.to_string())
     }
@@ -396,7 +585,12 @@ impl OnDemandTagSuggestJob {
                     Ok(engine) => block_on(async move {
                         let mut catalog = Catalog::open(&path).await.map_err(|e| e.to_string())?;
                         let _ = catalog
-                            .embed_asset(asset_id, engine.as_ref())
+                            .embed_asset_with_providers(
+                                asset_id,
+                                engine.as_ref(),
+                                &DesktopMediaProvider,
+                                &DesktopMediaProvider,
+                            )
                             .await
                             .map_err(|e| e.to_string())?;
                         let vocab = engine_for_task.get_or_build_vocab(

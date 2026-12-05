@@ -406,7 +406,14 @@ impl Operation {
                 let result = match engine {
                     Ok(engine) => {
                         let mut catalog = Catalog::open(&path).await?;
-                        let _ = catalog.embed_asset(asset_id, engine.as_ref()).await?;
+                        let _ = catalog
+                            .embed_asset_with_providers(
+                                asset_id,
+                                engine.as_ref(),
+                                &crate::desktop_semantic::DesktopMediaProvider,
+                                &crate::desktop_semantic::DesktopMediaProvider,
+                            )
+                            .await?;
                         let matches = catalog
                             .find_similar_assets(asset_id, engine.model_id(), 60)
                             .await?;

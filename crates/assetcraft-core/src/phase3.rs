@@ -1,9 +1,10 @@
 use crate::phase1::{file_fingerprint, write_stage_state};
 use crate::search::{SearchMode, SmartFolderRules, parse_search_query};
 use crate::semantic::{
-    BUILTIN_TAG_VOCABULARY, EmbeddingModality, InMemoryVectorIndex, QuantizedEmbedding,
-    STAGE_SEMANTIC_AUDIO, STAGE_SEMANTIC_TEXT, STAGE_SEMANTIC_VISUAL, SemanticEngine,
-    SemanticError, StoredEmbedding, cosine_similarity_f32_i8, decode_asset_rgb8_for_embedding,
+    AudioPcmProvider, BUILTIN_TAG_VOCABULARY, CoreVisualFrameProvider, EmbeddingModality,
+    InMemoryVectorIndex, NoopAudioProvider, QuantizedEmbedding, STAGE_SEMANTIC_AUDIO,
+    STAGE_SEMANTIC_TEXT, STAGE_SEMANTIC_VISUAL, SemanticEngine, SemanticError, StoredEmbedding,
+    VisualFrameProvider, chunk_text_segments, cosine_similarity_f32_i8, is_rich_visual_format,
     is_visual_embedding_eligible, l2_normalize,
 };
 use crate::{Asset, AssetState, Catalog, Error, read_asset, read_id};
@@ -16,11 +17,13 @@ const RRF_K: f32 = 60.0;
 const RRF_WEIGHT_FTS: f32 = 1.25;
 const RRF_WEIGHT_VISUAL: f32 = 1.0;
 const RRF_WEIGHT_TEXT: f32 = 0.85;
+const RRF_WEIGHT_AUDIO: f32 = 0.90;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SemanticEmbedReport {
     pub visual_embedded: usize,
     pub text_embedded: usize,
+    pub audio_embedded: usize,
     pub reused_by_hash: usize,
     pub skipped: usize,
 }
@@ -30,6 +33,7 @@ pub struct SemanticStats {
     pub model_id: String,
     pub visual_count: u64,
     pub text_count: u64,
+    pub audio_count: u64,
     pub pending_assets: u64,
 }
 
@@ -55,8 +59,22 @@ pub struct PrecomputedTagVector {
 }
 
 impl Catalog {
-    /// Return counts of stored visual/text embeddings and pending assets for `model_id`.
+    /// Return counts of stored visual/text/audio embeddings and pending assets for `model_id`
+    /// using core-only format eligibility.
     pub async fn semantic_stats(&mut self, model_id: &str) -> Result<SemanticStats, Error> {
+        self.semantic_stats_with_capabilities(model_id, false, false)
+            .await
+    }
+
+    /// Return counts of stored visual/text/audio embeddings and pending assets for `model_id`,
+    /// taking into account whether rich visual previews (SVG/video/3D/PSD/etc.) and/or audio
+    /// encoding are enabled in the caller's environment.
+    pub async fn semantic_stats_with_capabilities(
+        &mut self,
+        model_id: &str,
+        rich_visual: bool,
+        audio_enabled: bool,
+    ) -> Result<SemanticStats, Error> {
         let visual_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(DISTINCT e.asset_id)
              FROM asset_embedding e
@@ -77,31 +95,60 @@ impl Catalog {
         .fetch_one(&mut self.db)
         .await?;
 
-        let pending_assets = self.semantic_pending_count(model_id).await?;
+        let audio_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(DISTINCT e.asset_id)
+             FROM asset_embedding e
+             LEFT JOIN asset_state s ON s.asset_id = e.asset_id
+             WHERE e.model_id = ? AND e.modality = 'audio' AND COALESCE(s.trashed, 0) = 0",
+        )
+        .bind(model_id)
+        .fetch_one(&mut self.db)
+        .await?;
+
+        let pending_assets = self
+            .semantic_pending_count_with_capabilities(model_id, rich_visual, audio_enabled)
+            .await?;
         Ok(SemanticStats {
             model_id: model_id.to_owned(),
             visual_count: visual_count.max(0) as u64,
             text_count: text_count.max(0) as u64,
+            audio_count: audio_count.max(0) as u64,
             pending_assets,
         })
     }
 
-    /// Count non-trashed assets that still need visual or text semantic indexing for `model_id`.
+    /// Count non-trashed assets that still need visual or text semantic indexing for `model_id`
+    /// using core-only format eligibility.
     pub async fn semantic_pending_count(&mut self, model_id: &str) -> Result<u64, Error> {
+        self.semantic_pending_count_with_capabilities(model_id, false, false)
+            .await
+    }
+
+    /// Count non-trashed assets that still need visual, text, or audio semantic indexing.
+    pub async fn semantic_pending_count_with_capabilities(
+        &mut self,
+        model_id: &str,
+        rich_visual: bool,
+        audio_enabled: bool,
+    ) -> Result<u64, Error> {
         let rows = sqlx::query(
             "SELECT a.format,
                     (sv.asset_id IS NOT NULL AND sv.engine = ?) AS has_visual,
-                    (st.asset_id IS NOT NULL AND st.engine = ?) AS has_text
+                    (st.asset_id IS NOT NULL AND st.engine = ?) AS has_text,
+                    (sa.asset_id IS NOT NULL AND sa.engine = ?) AS has_audio
              FROM asset a
              LEFT JOIN asset_state s ON s.asset_id = a.id
              LEFT JOIN asset_stage_state sv ON sv.asset_id = a.id AND sv.stage = ?
              LEFT JOIN asset_stage_state st ON st.asset_id = a.id AND st.stage = ?
+             LEFT JOIN asset_stage_state sa ON sa.asset_id = a.id AND sa.stage = ?
              WHERE COALESCE(s.trashed, 0) = 0",
         )
         .bind(model_id)
         .bind(model_id)
+        .bind(model_id)
         .bind(STAGE_SEMANTIC_VISUAL)
         .bind(STAGE_SEMANTIC_TEXT)
+        .bind(STAGE_SEMANTIC_AUDIO)
         .fetch_all(&mut self.db)
         .await?;
 
@@ -110,23 +157,44 @@ impl Catalog {
             let format_str: String = row.try_get("format")?;
             let has_visual = row.try_get::<i64, _>("has_visual")? != 0;
             let has_text = row.try_get::<i64, _>("has_text")? != 0;
-            let visual_needed = crate::Format::from_id(&format_str)
-                .map(is_visual_embedding_eligible)
-                .unwrap_or(false)
-                && !has_visual;
-            if visual_needed || !has_text {
+            let has_audio = row.try_get::<i64, _>("has_audio")? != 0;
+            let format = crate::Format::from_id(&format_str);
+            let visual_eligible = format
+                .map(|fmt| {
+                    if rich_visual {
+                        is_rich_visual_format(fmt)
+                    } else {
+                        is_visual_embedding_eligible(fmt)
+                    }
+                })
+                .unwrap_or(false);
+            let audio_eligible = audio_enabled && format.map(|fmt| fmt.is_audio()).unwrap_or(false);
+            if (visual_eligible && !has_visual) || !has_text || (audio_eligible && !has_audio) {
                 pending += 1;
             }
         }
         Ok(pending)
     }
 
-    /// Compute and store visual and/or text embeddings for a single asset.
+    /// Compute and store visual and/or text embeddings for a single asset using core decoders.
     /// Reuses an existing visual embedding when another asset shares the exact SHA-256 content hash.
     pub async fn embed_asset(
         &mut self,
         id: Uuid,
         engine: &dyn SemanticEngine,
+    ) -> Result<SemanticEmbedReport, Error> {
+        self.embed_asset_with_providers(id, engine, &CoreVisualFrameProvider, &NoopAudioProvider)
+            .await
+    }
+
+    /// Compute and store multimodal (visual, chunked text, and optional audio) embeddings for a
+    /// single asset using custom visual frame and audio PCM providers.
+    pub async fn embed_asset_with_providers(
+        &mut self,
+        id: Uuid,
+        engine: &dyn SemanticEngine,
+        visual_provider: &dyn VisualFrameProvider,
+        audio_provider: &dyn AudioPcmProvider,
     ) -> Result<SemanticEmbedReport, Error> {
         let row = sqlx::query(
             "SELECT a.*,
@@ -134,18 +202,22 @@ impl Catalog {
                     COALESCE(t.native_text, '') AS native_text,
                     COALESCE(t.ocr_text, '') AS ocr_text,
                     (sv.asset_id IS NOT NULL AND sv.engine = ?) AS has_visual,
-                    (st.asset_id IS NOT NULL AND st.engine = ?) AS has_text
+                    (st.asset_id IS NOT NULL AND st.engine = ?) AS has_text,
+                    (sa.asset_id IS NOT NULL AND sa.engine = ?) AS has_audio
              FROM asset a
              LEFT JOIN asset_details d ON d.asset_id = a.id
              LEFT JOIN asset_text t ON t.asset_id = a.id
              LEFT JOIN asset_stage_state sv ON sv.asset_id = a.id AND sv.stage = ?
              LEFT JOIN asset_stage_state st ON st.asset_id = a.id AND st.stage = ?
+             LEFT JOIN asset_stage_state sa ON sa.asset_id = a.id AND sa.stage = ?
              WHERE a.id = ?",
         )
         .bind(engine.model_id())
         .bind(engine.model_id())
+        .bind(engine.model_id())
         .bind(STAGE_SEMANTIC_VISUAL)
         .bind(STAGE_SEMANTIC_TEXT)
+        .bind(STAGE_SEMANTIC_AUDIO)
         .bind(id.as_bytes().as_slice())
         .fetch_optional(&mut self.db)
         .await?;
@@ -163,6 +235,7 @@ impl Catalog {
         let ocr_text: String = row.try_get("ocr_text")?;
         let has_visual = row.try_get::<i64, _>("has_visual")? != 0;
         let has_text = row.try_get::<i64, _>("has_text")? != 0;
+        let has_audio = row.try_get::<i64, _>("has_audio")? != 0;
 
         let tags: Vec<String> = sqlx::query_scalar(
             "SELECT tag FROM asset_tag WHERE asset_id = ? ORDER BY tag COLLATE NOCASE",
@@ -176,40 +249,47 @@ impl Catalog {
         let model_id = engine.model_id();
         let mut report = SemanticEmbedReport::default();
 
-        // 1) Visual embedding (only for eligible raster/PDF assets when missing or stale).
-        let mut visual_quant: Option<QuantizedEmbedding> = None;
+        // 1) Visual embedding(s) (raster, PDF, SVG, video keyframes, 3D, PSD/XCF/RAW, CAD, Lottie).
+        let mut visual_segments: Vec<(i64, String, QuantizedEmbedding)> = Vec::new();
         let mut mark_visual_stage = false;
-        if is_visual_embedding_eligible(asset.format) && !has_visual {
-            if let Some(reused) = self
-                .find_cached_embedding_by_sha256(
+        if visual_provider.supports_format(asset.format) && !has_visual {
+            let cached = self
+                .find_cached_embeddings_by_sha256(
                     model_id,
                     EmbeddingModality::Visual,
                     &asset.sha256_at_import,
                 )
-                .await?
-            {
-                visual_quant = Some(reused);
+                .await?;
+            if !cached.is_empty() {
+                visual_segments = cached;
                 mark_visual_stage = true;
                 report.visual_embedded += 1;
                 report.reused_by_hash += 1;
             } else {
-                match decode_asset_rgb8_for_embedding(&asset.path, asset.format) {
-                    Ok(Some((rgb, w, h))) => {
-                        match engine.embed_rgb8(&rgb, w, h) {
-                            Ok(vec) if !vec.is_empty() => {
-                                visual_quant = Some(QuantizedEmbedding::from_f32(&vec));
-                                mark_visual_stage = true;
-                                report.visual_embedded += 1;
-                            }
-                            Ok(_) | Err(_) => {
-                                // Mark stage done so permanently undecodable/corrupt files
-                                // do not spin forever in background indexing.
-                                mark_visual_stage = true;
-                                report.skipped += 1;
+                match visual_provider.extract_frames(&asset.path, asset.format) {
+                    Ok(frames) if !frames.is_empty() => {
+                        for (idx, frame) in frames.into_iter().enumerate() {
+                            if let Ok(vec) =
+                                engine.embed_rgb8(&frame.rgb, frame.width, frame.height)
+                                && !vec.is_empty()
+                            {
+                                visual_segments.push((
+                                    idx as i64,
+                                    frame.segment_ref,
+                                    QuantizedEmbedding::from_f32(&vec),
+                                ));
                             }
                         }
+                        mark_visual_stage = true;
+                        if visual_segments.is_empty() {
+                            report.skipped += 1;
+                        } else {
+                            report.visual_embedded += 1;
+                        }
                     }
-                    Ok(None) | Err(_) => {
+                    Ok(_) | Err(_) => {
+                        // Mark stage done so permanently undecodable/corrupt files
+                        // do not spin forever in background indexing.
                         mark_visual_stage = true;
                         report.skipped += 1;
                     }
@@ -217,49 +297,121 @@ impl Catalog {
             }
         }
 
-        // 2) Text embedding (separated from visual so OCR/tag/note edits never invalidate visual).
-        let mut text_quant: Option<QuantizedEmbedding> = None;
+        // 2) Text embedding(s) with multi-segment overlapping chunking for long documents.
+        let mut text_segments: Vec<(i64, String, QuantizedEmbedding)> = Vec::new();
         let mut mark_text_stage = false;
         if !has_text {
             let body = compose_asset_text_body(&tags, &notes, &native_text, &ocr_text);
-            let has_meaningful_text = !body.is_empty() || !asset.display_name.trim().is_empty();
-            if has_meaningful_text {
-                match engine.embed_text_document(&asset.display_name, &body) {
-                    Ok(vec) if !vec.is_empty() => {
-                        text_quant = Some(QuantizedEmbedding::from_f32(&vec));
-                        mark_text_stage = true;
-                        report.text_embedded += 1;
-                    }
-                    Ok(_) | Err(_) => {
-                        mark_text_stage = true;
-                        report.skipped += 1;
-                    }
+            let (max_chars, overlap_chars, max_segments) = if engine.supports_long_text() {
+                (2_400, 200, 8)
+            } else {
+                (240, 40, 4)
+            };
+            let chunks = if body.is_empty() {
+                if !asset.display_name.trim().is_empty() {
+                    vec![String::new()]
+                } else {
+                    Vec::new()
                 }
             } else {
+                chunk_text_segments(&body, max_chars, overlap_chars, max_segments)
+            };
+            if chunks.is_empty() {
                 mark_text_stage = true;
+            } else {
+                let total_chunks = chunks.len();
+                for (idx, chunk) in chunks.into_iter().enumerate() {
+                    if let Ok(vec) = engine.embed_text_document(&asset.display_name, &chunk)
+                        && !vec.is_empty()
+                    {
+                        let seg_ref = if total_chunks > 1 {
+                            format!("chunk-{}/{}", idx + 1, total_chunks)
+                        } else {
+                            String::new()
+                        };
+                        text_segments.push((
+                            idx as i64,
+                            seg_ref,
+                            QuantizedEmbedding::from_f32(&vec),
+                        ));
+                    }
+                }
+                mark_text_stage = true;
+                if text_segments.is_empty() {
+                    report.skipped += 1;
+                } else {
+                    report.text_embedded += 1;
+                }
             }
         }
 
-        if !mark_visual_stage && !mark_text_stage {
+        // 3) Optional audio embedding(s) when supported by both engine and provider.
+        let mut audio_segments: Vec<(i64, String, QuantizedEmbedding)> = Vec::new();
+        let mut mark_audio_stage = false;
+        if engine.supports_audio() && audio_provider.supports_format(asset.format) && !has_audio {
+            let cached = self
+                .find_cached_embeddings_by_sha256(
+                    model_id,
+                    EmbeddingModality::Audio,
+                    &asset.sha256_at_import,
+                )
+                .await?;
+            if !cached.is_empty() {
+                audio_segments = cached;
+                mark_audio_stage = true;
+                report.audio_embedded += 1;
+                report.reused_by_hash += 1;
+            } else {
+                match audio_provider.extract_audio(&asset.path, asset.format) {
+                    Ok(segments) if !segments.is_empty() => {
+                        for (idx, seg) in segments.into_iter().enumerate() {
+                            if let Ok(vec) = engine.embed_audio_pcm16k(&seg.pcm_16k_mono)
+                                && !vec.is_empty()
+                            {
+                                audio_segments.push((
+                                    idx as i64,
+                                    seg.segment_ref,
+                                    QuantizedEmbedding::from_f32(&vec),
+                                ));
+                            }
+                        }
+                        mark_audio_stage = true;
+                        if audio_segments.is_empty() {
+                            report.skipped += 1;
+                        } else {
+                            report.audio_embedded += 1;
+                        }
+                    }
+                    Ok(_) | Err(_) => {
+                        mark_audio_stage = true;
+                        report.skipped += 1;
+                    }
+                }
+            }
+        }
+
+        if !mark_visual_stage && !mark_text_stage && !mark_audio_stage {
             return Ok(report);
         }
 
         let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
-        if let Some(q) = visual_quant {
-            upsert_embedding(
-                &mut tx,
-                id,
-                EmbeddingModality::Visual,
-                0,
-                "",
-                model_id,
-                &q,
-                Some(&asset.sha256_at_import),
-                now_ms,
-            )
-            .await?;
-        }
         if mark_visual_stage {
+            let count = visual_segments.len() as i64;
+            for (seg_idx, seg_ref, q) in &visual_segments {
+                upsert_embedding(
+                    &mut tx,
+                    id,
+                    EmbeddingModality::Visual,
+                    *seg_idx,
+                    seg_ref,
+                    model_id,
+                    q,
+                    Some(&asset.sha256_at_import),
+                    now_ms,
+                )
+                .await?;
+            }
+            prune_tail_embeddings(&mut tx, id, EmbeddingModality::Visual, model_id, count).await?;
             write_stage_state(
                 &mut tx,
                 id,
@@ -271,25 +423,55 @@ impl Catalog {
             .await?;
         }
 
-        if let Some(q) = text_quant {
-            upsert_embedding(
-                &mut tx,
-                id,
-                EmbeddingModality::Text,
-                0,
-                "",
-                model_id,
-                &q,
-                None,
-                now_ms,
-            )
-            .await?;
-        }
         if mark_text_stage {
+            let count = text_segments.len() as i64;
+            for (seg_idx, seg_ref, q) in &text_segments {
+                upsert_embedding(
+                    &mut tx,
+                    id,
+                    EmbeddingModality::Text,
+                    *seg_idx,
+                    seg_ref,
+                    model_id,
+                    q,
+                    None,
+                    now_ms,
+                )
+                .await?;
+            }
+            prune_tail_embeddings(&mut tx, id, EmbeddingModality::Text, model_id, count).await?;
             write_stage_state(
                 &mut tx,
                 id,
                 STAGE_SEMANTIC_TEXT,
+                fingerprint,
+                model_id,
+                now_ms,
+            )
+            .await?;
+        }
+
+        if mark_audio_stage {
+            let count = audio_segments.len() as i64;
+            for (seg_idx, seg_ref, q) in &audio_segments {
+                upsert_embedding(
+                    &mut tx,
+                    id,
+                    EmbeddingModality::Audio,
+                    *seg_idx,
+                    seg_ref,
+                    model_id,
+                    q,
+                    Some(&asset.sha256_at_import),
+                    now_ms,
+                )
+                .await?;
+            }
+            prune_tail_embeddings(&mut tx, id, EmbeddingModality::Audio, model_id, count).await?;
+            write_stage_state(
+                &mut tx,
+                id,
+                STAGE_SEMANTIC_AUDIO,
                 fingerprint,
                 model_id,
                 now_ms,
@@ -301,32 +483,55 @@ impl Catalog {
         Ok(report)
     }
 
-    /// Incrementally compute semantic embeddings for up to `limit` pending non-trashed assets.
-    /// Returns the number of assets processed.
+    /// Incrementally compute semantic embeddings for up to `limit` pending non-trashed assets
+    /// using core decoders. Returns the number of assets processed.
     pub async fn embed_unindexed(
         &mut self,
         engine: &dyn SemanticEngine,
+        limit: usize,
+    ) -> Result<usize, Error> {
+        self.embed_unindexed_with_providers(
+            engine,
+            &CoreVisualFrameProvider,
+            &NoopAudioProvider,
+            limit,
+        )
+        .await
+    }
+
+    /// Incrementally compute multimodal semantic embeddings for up to `limit` pending non-trashed
+    /// assets using custom visual frame and audio PCM providers.
+    pub async fn embed_unindexed_with_providers(
+        &mut self,
+        engine: &dyn SemanticEngine,
+        visual_provider: &dyn VisualFrameProvider,
+        audio_provider: &dyn AudioPcmProvider,
         limit: usize,
     ) -> Result<usize, Error> {
         if limit == 0 {
             return Ok(0);
         }
         let model_id = engine.model_id();
+        let audio_enabled = engine.supports_audio();
         let rows = sqlx::query(
             "SELECT a.id, a.format,
                     (sv.asset_id IS NOT NULL AND sv.engine = ?) AS has_visual,
-                    (st.asset_id IS NOT NULL AND st.engine = ?) AS has_text
+                    (st.asset_id IS NOT NULL AND st.engine = ?) AS has_text,
+                    (sa.asset_id IS NOT NULL AND sa.engine = ?) AS has_audio
              FROM asset a
              LEFT JOIN asset_state s ON s.asset_id = a.id
              LEFT JOIN asset_stage_state sv ON sv.asset_id = a.id AND sv.stage = ?
              LEFT JOIN asset_stage_state st ON st.asset_id = a.id AND st.stage = ?
+             LEFT JOIN asset_stage_state sa ON sa.asset_id = a.id AND sa.stage = ?
              WHERE COALESCE(s.trashed, 0) = 0
              ORDER BY a.imported_at_unix_ms DESC, a.display_name ASC",
         )
         .bind(model_id)
         .bind(model_id)
+        .bind(model_id)
         .bind(STAGE_SEMANTIC_VISUAL)
         .bind(STAGE_SEMANTIC_TEXT)
+        .bind(STAGE_SEMANTIC_AUDIO)
         .fetch_all(&mut self.db)
         .await?;
 
@@ -338,18 +543,27 @@ impl Catalog {
             let format_str: String = row.try_get("format")?;
             let has_visual = row.try_get::<i64, _>("has_visual")? != 0;
             let has_text = row.try_get::<i64, _>("has_text")? != 0;
-            let visual_needed = crate::Format::from_id(&format_str)
-                .map(is_visual_embedding_eligible)
+            let has_audio = row.try_get::<i64, _>("has_audio")? != 0;
+            let format = crate::Format::from_id(&format_str);
+            let visual_needed = format
+                .map(|fmt| visual_provider.supports_format(fmt))
                 .unwrap_or(false)
                 && !has_visual;
-            if visual_needed || !has_text {
+            let audio_needed = audio_enabled
+                && format
+                    .map(|fmt| audio_provider.supports_format(fmt))
+                    .unwrap_or(false)
+                && !has_audio;
+            if visual_needed || !has_text || audio_needed {
                 targets.push(read_id(&row)?);
             }
         }
 
         let mut processed = 0usize;
         for id in targets {
-            let _ = self.embed_asset(id, engine).await?;
+            let _ = self
+                .embed_asset_with_providers(id, engine, visual_provider, audio_provider)
+                .await?;
             processed += 1;
         }
         Ok(processed)
@@ -439,7 +653,7 @@ impl Catalog {
             "SELECT modality, vector, scale
              FROM asset_embedding
              WHERE asset_id = ? AND model_id = ?
-             ORDER BY CASE modality WHEN 'visual' THEN 0 WHEN 'text' THEN 1 ELSE 2 END,
+             ORDER BY CASE modality WHEN 'visual' THEN 0 WHEN 'audio' THEN 1 WHEN 'text' THEN 2 ELSE 3 END,
                       segment_index ASC
              LIMIT 1",
         )
@@ -551,10 +765,20 @@ impl Catalog {
             .into_iter()
             .filter(|(id, _)| candidate_map.contains_key(id))
             .collect();
+        let aud_ranked: Vec<(Uuid, f32)> = index
+            .search_f32(
+                &query_unit,
+                Some(EmbeddingModality::Audio),
+                min_similarity,
+                0,
+            )
+            .into_iter()
+            .filter(|(id, _)| candidate_map.contains_key(id))
+            .collect();
 
         if mode == SearchMode::Semantic {
             let mut best: HashMap<Uuid, f32> = HashMap::new();
-            for (id, score) in vis_ranked.into_iter().chain(txt_ranked) {
+            for (id, score) in vis_ranked.into_iter().chain(txt_ranked).chain(aud_ranked) {
                 best.entry(id)
                     .and_modify(|prev| {
                         if score > *prev {
@@ -574,7 +798,7 @@ impl Catalog {
             return Ok(out);
         }
 
-        // Hybrid RRF fusion: combine FTS5 keyword rank + visual semantic rank + text semantic rank.
+        // Hybrid RRF fusion: combine FTS5 keyword rank + visual + text + audio semantic ranks.
         let keyword_rows = self.find_by_rules(rules).await?;
         let mut rrf_scores: HashMap<Uuid, f32> = HashMap::new();
         for (rank, (asset, _)) in keyword_rows.iter().enumerate() {
@@ -588,6 +812,10 @@ impl Catalog {
         for (rank, (id, _)) in txt_ranked.iter().enumerate() {
             *rrf_scores.entry(*id).or_insert(0.0) +=
                 RRF_WEIGHT_TEXT / (RRF_K + (rank as f32) + 1.0);
+        }
+        for (rank, (id, _)) in aud_ranked.iter().enumerate() {
+            *rrf_scores.entry(*id).or_insert(0.0) +=
+                RRF_WEIGHT_AUDIO / (RRF_K + (rank as f32) + 1.0);
         }
 
         let mut fused: Vec<(Uuid, f32)> = rrf_scores.into_iter().collect();
@@ -664,7 +892,7 @@ impl Catalog {
             "SELECT vector, scale
              FROM asset_embedding
              WHERE asset_id = ? AND model_id = ?
-             ORDER BY CASE modality WHEN 'visual' THEN 0 WHEN 'text' THEN 1 ELSE 2 END,
+             ORDER BY CASE modality WHEN 'visual' THEN 0 WHEN 'audio' THEN 1 WHEN 'text' THEN 2 ELSE 3 END,
                       segment_index ASC
              LIMIT 1",
         )
@@ -738,14 +966,14 @@ impl Catalog {
         .map_err(|err| SemanticError::Engine(err.to_string()))
     }
 
-    async fn find_cached_embedding_by_sha256(
+    async fn find_cached_embeddings_by_sha256(
         &mut self,
         model_id: &str,
         modality: EmbeddingModality,
         sha256: &[u8; 32],
-    ) -> Result<Option<QuantizedEmbedding>, Error> {
-        let row = sqlx::query(
-            "SELECT vector, scale
+    ) -> Result<Vec<(i64, String, QuantizedEmbedding)>, Error> {
+        let source_asset: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT asset_id
              FROM asset_embedding
              WHERE model_id = ? AND modality = ? AND content_sha256 = ?
              LIMIT 1",
@@ -755,15 +983,37 @@ impl Catalog {
         .bind(sha256.as_slice())
         .fetch_optional(&mut self.db)
         .await?;
-        let Some(row) = row else {
-            return Ok(None);
+        let Some(source_asset) = source_asset else {
+            return Ok(Vec::new());
         };
-        let bytes: Vec<u8> = row.try_get("vector")?;
-        let scale: f64 = row.try_get("scale")?;
-        Ok(Some(QuantizedEmbedding {
-            bytes,
-            scale: scale as f32,
-        }))
+        let rows = sqlx::query(
+            "SELECT segment_index, segment_ref, vector, scale
+             FROM asset_embedding
+             WHERE asset_id = ? AND model_id = ? AND modality = ? AND content_sha256 = ?
+             ORDER BY segment_index ASC",
+        )
+        .bind(source_asset.as_slice())
+        .bind(model_id)
+        .bind(modality.as_str())
+        .bind(sha256.as_slice())
+        .fetch_all(&mut self.db)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let seg_idx: i64 = row.try_get("segment_index")?;
+            let seg_ref: String = row.try_get("segment_ref")?;
+            let bytes: Vec<u8> = row.try_get("vector")?;
+            let scale: f64 = row.try_get("scale")?;
+            out.push((
+                seg_idx,
+                seg_ref,
+                QuantizedEmbedding {
+                    bytes,
+                    scale: scale as f32,
+                },
+            ));
+        }
+        Ok(out)
     }
 
     async fn hydrate_scored_assets(
@@ -833,6 +1083,26 @@ async fn upsert_embedding(
     Ok(())
 }
 
+async fn prune_tail_embeddings(
+    tx: &mut sqlx::SqliteConnection,
+    asset_id: Uuid,
+    modality: EmbeddingModality,
+    model_id: &str,
+    keep_count: i64,
+) -> Result<(), Error> {
+    sqlx::query(
+        "DELETE FROM asset_embedding
+         WHERE asset_id = ? AND modality = ? AND model_id = ? AND segment_index >= ?",
+    )
+    .bind(asset_id.as_bytes().as_slice())
+    .bind(modality.as_str())
+    .bind(model_id)
+    .bind(keep_count)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
 fn compose_asset_text_body(
     tags: &[String],
     notes: &str,
@@ -845,15 +1115,15 @@ fn compose_asset_text_body(
     }
     let notes = notes.trim();
     if !notes.is_empty() {
-        parts.push(notes.to_owned());
+        parts.push(notes.chars().take(8_000).collect());
     }
     let native = native_text.trim();
     if !native.is_empty() {
-        parts.push(native.chars().take(4000).collect());
+        parts.push(native.chars().take(16_000).collect());
     }
     let ocr = ocr_text.trim();
     if !ocr.is_empty() {
-        parts.push(ocr.chars().take(4000).collect());
+        parts.push(ocr.chars().take(16_000).collect());
     }
     parts.join("\n")
 }

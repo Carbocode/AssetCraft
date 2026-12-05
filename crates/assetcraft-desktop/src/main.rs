@@ -2035,29 +2035,70 @@ impl Desktop {
         if let Some(dialog) = self.semantic_download_dialog.as_ref()
             && let Some(outcome) = dialog.poll(ctx)
         {
-            let pending = self
-                .semantic_download_dialog
-                .take()
-                .and_then(|d| d.pending_action);
-            match outcome {
-                Ok(()) => {
-                    self.background_jobs.shared_semantic_engine().unload();
-                    self.set_status(
-                        Tone::Good,
-                        format!(
-                            "{} semantic models installed",
-                            self.semantic_profile.display_name()
-                        ),
-                        Vec::new(),
-                    );
-                    self.run_pending_semantic_action(pending);
+            if dialog.is_audio_addon_download() {
+                match outcome {
+                    Ok(()) => {
+                        self.background_jobs.shared_semantic_engine().unload();
+                        if let Some(d) = self.semantic_download_dialog.as_mut() {
+                            d.finish_audio_addon_download(Some(
+                                "Audio encoder add-on installed (ready for audio search)"
+                                    .to_owned(),
+                            ));
+                        }
+                        self.set_status(
+                            Tone::Good,
+                            "EmbeddingGemma 2 audio encoder add-on installed".to_owned(),
+                            Vec::new(),
+                        );
+                        if self.semantic_profile
+                            == assetcraft::SemanticModelProfile::MaxEmbeddingGemma2
+                            && self.semantic_perf != SemanticPerfProfile::Off
+                            && let Some(library) = self.library.as_ref()
+                        {
+                            self.background_jobs.enqueue(
+                                library.path.clone(),
+                                library.library.name.clone(),
+                                IncrementalTask::SemanticEmbeddings,
+                                false,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(d) = self.semantic_download_dialog.as_mut() {
+                            d.finish_audio_addon_download(None);
+                        }
+                        self.set_status(
+                            Tone::Warn,
+                            "Audio encoder add-on download did not complete".to_owned(),
+                            vec![err],
+                        );
+                    }
                 }
-                Err(err) => {
-                    self.set_status(
-                        Tone::Warn,
-                        "Semantic model download did not complete".to_owned(),
-                        vec![err],
-                    );
+            } else {
+                let pending = self
+                    .semantic_download_dialog
+                    .take()
+                    .and_then(|d| d.pending_action);
+                match outcome {
+                    Ok(()) => {
+                        self.background_jobs.shared_semantic_engine().unload();
+                        self.set_status(
+                            Tone::Good,
+                            format!(
+                                "{} semantic models installed",
+                                self.semantic_profile.display_name()
+                            ),
+                            Vec::new(),
+                        );
+                        self.run_pending_semantic_action(pending);
+                    }
+                    Err(err) => {
+                        self.set_status(
+                            Tone::Warn,
+                            "Semantic model download did not complete".to_owned(),
+                            vec![err],
+                        );
+                    }
                 }
             }
         }

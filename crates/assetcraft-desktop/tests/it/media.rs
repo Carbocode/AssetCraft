@@ -133,6 +133,18 @@ fn extended_assets_keep_previews_after_migrating_a_version_twelve_catalog() {
             .iter()
             .any(|pixel| pixel != &waveform[..4])
     );
+    let pcm_16k = desktop_audio::decode_pcm_16k_mono(
+        fs::File::open(fixture.0.join("recording.wav")).unwrap(),
+        Format::Wav,
+        assetcraft::GEMMA4_AUDIO_MAX_SAMPLES,
+    )
+    .unwrap();
+    assert!(
+        (15_800..=16_200).contains(&pcm_16k.len()),
+        "expected ~16000 samples for 1s audio, got {}",
+        pcm_16k.len()
+    );
+    assert!(pcm_16k.iter().all(|s| s.is_finite()));
     assert!(
         fixture
             .ok(&["find", CATALOG, "existing.png"])
@@ -343,8 +355,12 @@ fn video_preview_seeks_past_large_media_and_catalogues_the_container() {
             .contains("\tmov\tavailable\t")
     );
 
-    let preview =
-        desktop_video::render(File::open(source).unwrap(), Format::Mov, 32, &Cancel::new());
+    let preview = desktop_video::render(
+        File::open(&source).unwrap(),
+        Format::Mov,
+        32,
+        &Cancel::new(),
+    );
     assert!(
         preview
             .properties
@@ -361,6 +377,17 @@ fn video_preview_seeks_past_large_media_and_catalogues_the_container() {
     assert_eq!(image.dimensions(), (32, 16));
     let pixels = image.to_rgba8();
     assert!(pixels[0] > pixels[1] && pixels[0] > pixels[2]);
+
+    let keyframes = desktop_video::sample_keyframes(
+        File::open(&source).unwrap(),
+        Format::Mov,
+        32,
+        3,
+        &Cancel::new(),
+    );
+    assert!(!keyframes.is_empty());
+    assert_eq!(keyframes[0].1.dimensions(), (32, 16));
+    assert!(!keyframes[0].0.is_empty());
 }
 
 #[test]

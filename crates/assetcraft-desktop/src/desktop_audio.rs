@@ -29,6 +29,78 @@ pub fn render(file: File, format: Format, edge: u32, cancel: &Cancel) -> StillPr
     }
 }
 
+/// Decode and linearly resample up to `max_samples` of 16 kHz mono PCM from an audio file
+/// for semantic audio embeddings (bounded memory, stops as soon as `max_samples` is reached).
+pub fn decode_pcm_16k_mono(
+    file: File,
+    format: Format,
+    max_samples: usize,
+) -> Result<Vec<f32>, String> {
+    if max_samples == 0 {
+        return Ok(Vec::new());
+    }
+    let meta = file.metadata().map_err(|err| err.to_string())?;
+    if meta.len() > crate::desktop_video::AUDIO_FALLBACK_MAX_BYTES {
+        return Err("audio file exceeds decode size bound".to_owned());
+    }
+    let mut decoder = Decoder::open(file, Some(format.as_str()), &DecodeOptions::default())
+        .map_err(|err| err.to_string())?;
+    let src_rate = decoder.info().sample_rate;
+    if src_rate == 0 {
+        return Err("audio stream has zero sample rate".to_owned());
+    }
+    let target_rate = f64::from(assetcraft::GEMMA4_AUDIO_SAMPLE_RATE);
+    let step = f64::from(src_rate) / target_rate;
+    let mut out = Vec::with_capacity(max_samples.min(16_000 * 10));
+    let mut carry_prev = 0.0f32;
+    let mut has_prev = false;
+    let mut next_pos = 0.0f64;
+
+    while out.len() < max_samples {
+        let Some(block) = decoder.next_block().map_err(|err| err.to_string())? else {
+            break;
+        };
+        let frames = block.frames();
+        if frames == 0 || block.channels.is_empty() {
+            continue;
+        }
+        let ch_count = block.channels.len() as f32;
+        let mut mono = Vec::with_capacity(frames);
+        for i in 0..frames {
+            let mut sum = 0.0f32;
+            for ch in &block.channels {
+                if let Some(&s) = ch.get(i)
+                    && s.is_finite()
+                {
+                    sum += s;
+                }
+            }
+            mono.push((sum / ch_count).clamp(-1.0, 1.0));
+        }
+
+        while next_pos < frames as f64 && out.len() < max_samples {
+            let sample = if next_pos < 0.0 {
+                let frac = (next_pos + 1.0) as f32;
+                let prev = if has_prev { carry_prev } else { mono[0] };
+                prev + (mono[0] - prev) * frac
+            } else {
+                let idx = next_pos.floor() as usize;
+                let frac = (next_pos - idx as f64) as f32;
+                let a = mono[idx.min(frames - 1)];
+                let b = mono[(idx + 1).min(frames - 1)];
+                a + (b - a) * frac
+            };
+            out.push(sample);
+            next_pos += step;
+        }
+        carry_prev = mono[frames - 1];
+        has_prev = true;
+        next_pos -= frames as f64;
+    }
+
+    Ok(out)
+}
+
 pub fn inspect(
     file: File,
     format: Format,

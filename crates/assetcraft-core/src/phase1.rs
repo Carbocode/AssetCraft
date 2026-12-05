@@ -9,7 +9,7 @@ use crate::search::{
     ColorFilter, DuplicateGroup, DuplicateKind, OrientationFilter, ParsedQuery, SmartFolder,
     SmartFolderRules, TagInfo, parse_search_query,
 };
-use crate::semantic::{STAGE_SEMANTIC_TEXT, STAGE_SEMANTIC_VISUAL};
+use crate::semantic::{STAGE_SEMANTIC_AUDIO, STAGE_SEMANTIC_TEXT, STAGE_SEMANTIC_VISUAL};
 use crate::{
     Appearance, Asset, AssetState, AssetView, Catalog, Error, Format, read_asset, read_id,
 };
@@ -219,7 +219,10 @@ impl Catalog {
                     (ssv.asset_id IS NOT NULL) AS has_sv_stage,
                     sst.file_size AS st_size,
                     sst.file_mtime_ms AS st_mtime,
-                    (sst.asset_id IS NOT NULL) AS has_st_stage
+                    (sst.asset_id IS NOT NULL) AS has_st_stage,
+                    ssa.file_size AS sa_size,
+                    ssa.file_mtime_ms AS sa_mtime,
+                    (ssa.asset_id IS NOT NULL) AS has_sa_stage
              FROM asset a
              LEFT JOIN asset_state s ON s.asset_id = a.id
              LEFT JOIN asset_meta m ON m.asset_id = a.id
@@ -227,12 +230,14 @@ impl Catalog {
              LEFT JOIN asset_stage_state so ON so.asset_id = a.id AND so.stage = ?
              LEFT JOIN asset_stage_state ssv ON ssv.asset_id = a.id AND ssv.stage = ?
              LEFT JOIN asset_stage_state sst ON sst.asset_id = a.id AND sst.stage = ?
+             LEFT JOIN asset_stage_state ssa ON ssa.asset_id = a.id AND ssa.stage = ?
              WHERE COALESCE(s.trashed, 0) = 0",
         )
         .bind(STAGE_METADATA)
         .bind(STAGE_OCR)
         .bind(STAGE_SEMANTIC_VISUAL)
         .bind(STAGE_SEMANTIC_TEXT)
+        .bind(STAGE_SEMANTIC_AUDIO)
         .fetch_all(&mut self.db)
         .await?;
 
@@ -241,6 +246,7 @@ impl Catalog {
         let mut stale_ocr_ids: Vec<Uuid> = Vec::new();
         let mut stale_semantic_visual_ids: Vec<Uuid> = Vec::new();
         let mut stale_semantic_text_ids: Vec<Uuid> = Vec::new();
+        let mut stale_semantic_audio_ids: Vec<Uuid> = Vec::new();
         let mut backfill_meta: Vec<(Uuid, i64, i64)> = Vec::new();
 
         for row in &rows {
@@ -261,6 +267,9 @@ impl Catalog {
             let has_st_stage: bool = row.try_get::<i64, _>("has_st_stage")? != 0;
             let st_size: Option<i64> = row.try_get("st_size")?;
             let st_mtime: Option<i64> = row.try_get("st_mtime")?;
+            let has_sa_stage: bool = row.try_get::<i64, _>("has_sa_stage")? != 0;
+            let sa_size: Option<i64> = row.try_get("sa_size")?;
+            let sa_mtime: Option<i64> = row.try_get("sa_mtime")?;
 
             match (meta_size, meta_mtime) {
                 (Some(rec_size), Some(rec_mtime)) => {
@@ -284,12 +293,16 @@ impl Catalog {
             if has_st_stage && (st_size != Some(cur_size) || st_mtime != Some(cur_mtime)) {
                 stale_semantic_text_ids.push(asset.id);
             }
+            if has_sa_stage && (sa_size != Some(cur_size) || sa_mtime != Some(cur_mtime)) {
+                stale_semantic_audio_ids.push(asset.id);
+            }
         }
 
         if stale_metadata_ids.is_empty()
             && stale_ocr_ids.is_empty()
             && stale_semantic_visual_ids.is_empty()
             && stale_semantic_text_ids.is_empty()
+            && stale_semantic_audio_ids.is_empty()
             && backfill_meta.is_empty()
         {
             return Ok(report);
@@ -352,11 +365,23 @@ impl Catalog {
                 .execute(&mut *tx)
                 .await?;
         }
+        for id in &stale_semantic_audio_ids {
+            sqlx::query("DELETE FROM asset_embedding WHERE asset_id = ? AND modality = 'audio'")
+                .bind(id.as_bytes().as_slice())
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM asset_stage_state WHERE asset_id = ? AND stage = ?")
+                .bind(id.as_bytes().as_slice())
+                .bind(STAGE_SEMANTIC_AUDIO)
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
 
         let mut stale_sem_unique: HashSet<Uuid> = HashSet::new();
         stale_sem_unique.extend(stale_semantic_visual_ids);
         stale_sem_unique.extend(stale_semantic_text_ids);
+        stale_sem_unique.extend(stale_semantic_audio_ids);
         report.stale_metadata = stale_metadata_ids.len();
         report.stale_ocr = stale_ocr_ids.len();
         report.stale_semantic = stale_sem_unique.len();
