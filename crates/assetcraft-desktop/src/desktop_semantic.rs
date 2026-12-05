@@ -277,7 +277,7 @@ impl SharedSemanticEngine {
         self.interactive_active.load(Ordering::Relaxed)
     }
 
-    pub(super) fn get_or_build_vocab(
+    pub(super) async fn get_or_build_vocab(
         &self,
         catalog_path: &PathBuf,
         catalog: &mut Catalog,
@@ -291,7 +291,9 @@ impl SharedSemanticEngine {
         {
             return Ok(cached.vectors.clone());
         }
-        let vectors = block_on(catalog.precompute_tag_vocabulary(engine, true))
+        let vectors = catalog
+            .precompute_tag_vocabulary(engine, true)
+            .await
             .map_err(|err| err.to_string())?;
         if let Ok(mut guard) = self.vocab_cache.lock() {
             *guard = Some(CachedTagVocab {
@@ -642,11 +644,9 @@ impl OnDemandTagSuggestJob {
                 let outcome = match shared_engine.get_or_load(profile, eg2_soft_tokens) {
                     Ok(engine) => block_on(async move {
                         let mut catalog = Catalog::open(&path).await.map_err(|e| e.to_string())?;
-                        let vocab = engine_for_task.get_or_build_vocab(
-                            &path,
-                            &mut catalog,
-                            engine.as_ref(),
-                        )?;
+                        let vocab = engine_for_task
+                            .get_or_build_vocab(&path, &mut catalog, engine.as_ref())
+                            .await?;
                         let sample: Vec<Uuid> = targets
                             .iter()
                             .copied()
