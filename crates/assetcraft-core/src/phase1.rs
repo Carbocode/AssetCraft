@@ -136,6 +136,23 @@ async fn ensure_ocr_refresh(
     Ok(())
 }
 
+/// True when an OCR stage was committed at or after `started_at_ms`, meaning a concurrent run
+/// produced a newer result that this extraction must not overwrite.
+async fn ocr_stage_updated_since(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    id: Uuid,
+    started_at_ms: i64,
+) -> Result<bool, Error> {
+    let updated_at: Option<i64> = sqlx::query_scalar(
+        "SELECT updated_at_unix_ms FROM asset_stage_state WHERE asset_id = ? AND stage = ?",
+    )
+    .bind(id.as_bytes().as_slice())
+    .bind(STAGE_OCR)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(updated_at.is_some_and(|updated| updated >= started_at_ms))
+}
+
 /// Stat the asset's *current* path from inside the reconciliation write transaction so a
 /// concurrent relink cannot make the recheck compare against a path the row no longer uses.
 async fn reloaded_file_fingerprint(
@@ -780,6 +797,7 @@ impl Catalog {
             return Err(Error::InvalidRecord("PDF OCR page limit"));
         }
 
+        let started_at_ms = Utc::now().timestamp_millis();
         let extracted = extract_text_from_asset(
             engine,
             &asset.path,
@@ -804,6 +822,11 @@ impl Catalog {
             return Err(Error::Io(std::io::Error::other(
                 "OCR input changed while reading; retry",
             )));
+        }
+        if ocr_stage_updated_since(&mut tx, id, started_at_ms).await? {
+            // A concurrent run already committed a newer result; keep it.
+            tx.rollback().await?;
+            return Ok(self.asset_text(id).await?.ocr_text.trim().to_owned());
         }
         sqlx::query(
             "INSERT INTO asset_text (asset_id, ocr_text) VALUES (?, ?)
@@ -1028,6 +1051,7 @@ impl Catalog {
                 }
 
                 let fingerprint = file_fingerprint(&asset.path);
+                let started_at_ms = Utc::now().timestamp_millis();
                 let extracted = match extract_text_from_asset(
                     engine,
                     &asset.path,
@@ -1057,6 +1081,12 @@ impl Catalog {
                     if first_error.is_none() {
                         first_error = Some("OCR input changed while reading".to_owned());
                     }
+                    continue;
+                }
+                if ocr_stage_updated_since(&mut tx, asset.id, started_at_ms).await? {
+                    // A concurrent run already committed a newer result; keep it.
+                    tx.rollback().await?;
+                    skip_ids.insert(asset.id);
                     continue;
                 }
                 sqlx::query(

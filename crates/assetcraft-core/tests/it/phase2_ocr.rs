@@ -4,6 +4,7 @@ use assetcraft::{
     OcrEngine, OcrError, SmartFolderRules,
 };
 use futures_executor::block_on;
+use sqlx::Connection;
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -572,4 +573,61 @@ fn bounded_forced_ocr_keeps_native_text_pdfs_resumable() {
             catalog.close().await.unwrap();
         });
     }
+}
+
+#[test]
+fn ocr_does_not_overwrite_a_newer_committed_result() {
+    let fixture = Fixture::new();
+    let image = fixture.0.join("scan.png");
+    fs::write(&image, make_solid_png(16, 16, [240, 10, 10, 255])).unwrap();
+    let engine = MockOcrEngine::new();
+    block_on(async {
+        let path = fixture.0.join(CATALOG);
+        let mut catalog = Catalog::create(&path, "Superseded OCR").await.unwrap();
+        let added = catalog.add(std::slice::from_ref(&image)).await.unwrap();
+        let id = match &added[0] {
+            Added::Imported(a) => a.id,
+            other => panic!("unexpected {other:?}"),
+        };
+        catalog.index_unindexed(10).await.unwrap();
+        catalog
+            .ocr_unindexed(&engine, 1, DEFAULT_BACKGROUND_PDF_MAX_PAGES)
+            .await
+            .unwrap();
+        catalog.close().await.unwrap();
+
+        // Simulate a concurrent run that committed a newer result after this call started.
+        let mut db = sqlx::SqliteConnection::connect_with(
+            &sqlx::sqlite::SqliteConnectOptions::new().filename(&path),
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE asset_text SET ocr_text = 'newer result' WHERE asset_id = ?")
+            .bind(id.as_bytes().as_slice())
+            .execute(&mut db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE asset_stage_state SET updated_at_unix_ms = ?
+             WHERE asset_id = ? AND stage = 'ocr'",
+        )
+        .bind(i64::MAX)
+        .bind(id.as_bytes().as_slice())
+        .execute(&mut db)
+        .await
+        .unwrap();
+        db.close().await.unwrap();
+
+        let mut catalog = Catalog::open(&path).await.unwrap();
+        let returned = catalog
+            .ocr_asset(id, &engine, DEFAULT_BACKGROUND_PDF_MAX_PAGES, false)
+            .await
+            .unwrap();
+        assert_eq!(returned, "newer result");
+        assert_eq!(
+            catalog.asset_text(id).await.unwrap().ocr_text,
+            "newer result"
+        );
+        catalog.close().await.unwrap();
+    });
 }
