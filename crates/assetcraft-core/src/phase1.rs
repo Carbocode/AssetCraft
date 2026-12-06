@@ -100,6 +100,42 @@ pub(crate) async fn write_ocr_refresh(
     Ok(())
 }
 
+/// Record OCR refresh intent for every eligible asset inside an existing transaction.
+/// Existing stage fingerprints are copied without touching engine provenance, and assets that
+/// never ran OCR (such as native-text PDFs) receive their current fingerprint.
+async fn ensure_ocr_refresh(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    managed_root: Option<&Path>,
+) -> Result<(), Error> {
+    sqlx::query(
+        "INSERT INTO asset_ocr_refresh (asset_id, file_size, file_mtime_ms)
+         SELECT asset_id, file_size, file_mtime_ms FROM asset_stage_state WHERE stage = ?
+         ON CONFLICT(asset_id) DO NOTHING",
+    )
+    .bind(STAGE_OCR)
+    .execute(&mut **tx)
+    .await?;
+    let rows = sqlx::query(
+        "SELECT a.* FROM asset a
+         LEFT JOIN asset_state s ON s.asset_id = a.id
+         LEFT JOIN asset_stage_state so ON so.asset_id = a.id AND so.stage = ?
+         LEFT JOIN asset_ocr_refresh ro ON ro.asset_id = a.id
+         WHERE COALESCE(s.trashed, 0) = 0
+           AND so.asset_id IS NULL AND ro.asset_id IS NULL",
+    )
+    .bind(STAGE_OCR)
+    .fetch_all(&mut **tx)
+    .await?;
+    for row in &rows {
+        let asset = read_asset(row, managed_root)?;
+        if !is_ocr_eligible_format(asset.format) {
+            continue;
+        }
+        write_ocr_refresh(tx, asset.id, file_fingerprint(&asset.path)).await?;
+    }
+    Ok(())
+}
+
 /// Stat the asset's *current* path from inside the reconciliation write transaction so a
 /// concurrent relink cannot make the recheck compare against a path the row no longer uses.
 async fn reloaded_file_fingerprint(
@@ -760,7 +796,15 @@ impl Catalog {
             return Ok(existing_ocr.trim().to_owned());
         };
         let now_ms = Utc::now().timestamp_millis();
+        let managed_root = self.managed_root.clone();
         let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        // Never publish text extracted from an older file version after reconcile cleared it.
+        if reloaded_file_fingerprint(&mut tx, id, managed_root.as_deref()).await? != fingerprint {
+            tx.rollback().await?;
+            return Err(Error::Io(std::io::Error::other(
+                "OCR input changed while reading; retry",
+            )));
+        }
         sqlx::query(
             "INSERT INTO asset_text (asset_id, ocr_text) VALUES (?, ?)
              ON CONFLICT(asset_id) DO UPDATE SET ocr_text = excluded.ocr_text",
@@ -802,37 +846,7 @@ impl Catalog {
     /// eligible until the forced refresh actually reaches them.
     pub async fn mark_ocr_stale(&mut self) -> Result<(), Error> {
         let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
-        // Existing stages keep both their engine provenance and their last successful
-        // fingerprint; only the separate refresh intent is recorded.
-        sqlx::query(
-            "INSERT INTO asset_ocr_refresh (asset_id, file_size, file_mtime_ms)
-             SELECT asset_id, file_size, file_mtime_ms FROM asset_stage_state WHERE stage = ?
-             ON CONFLICT(asset_id) DO NOTHING",
-        )
-        .bind(STAGE_OCR)
-        .execute(&mut *tx)
-        .await?;
-        // Native-text PDFs normally never receive an OCR stage. Persist a refresh intent for
-        // every eligible asset without one so the bounded run's remaining work is visible and a
-        // normal follow-up (without --force) still reaches them.
-        let rows = sqlx::query(
-            "SELECT a.* FROM asset a
-             LEFT JOIN asset_state s ON s.asset_id = a.id
-             LEFT JOIN asset_stage_state so ON so.asset_id = a.id AND so.stage = ?
-             LEFT JOIN asset_ocr_refresh ro ON ro.asset_id = a.id
-             WHERE COALESCE(s.trashed, 0) = 0
-               AND so.asset_id IS NULL AND ro.asset_id IS NULL",
-        )
-        .bind(STAGE_OCR)
-        .fetch_all(&mut *tx)
-        .await?;
-        for row in &rows {
-            let asset = read_asset(row, self.managed_root.as_deref())?;
-            if !is_ocr_eligible_format(asset.format) {
-                continue;
-            }
-            write_ocr_refresh(&mut tx, asset.id, file_fingerprint(&asset.path)).await?;
-        }
+        ensure_ocr_refresh(&mut tx, self.managed_root.as_deref()).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -903,6 +917,7 @@ impl Catalog {
         }
 
         let page_size = limit.clamp(16, 64) as i64;
+        let managed_root = self.managed_root.clone();
         let mut cursor: Option<(i64, Vec<u8>)> = None;
         let mut processed = 0usize;
         let mut first_error: Option<String> = None;
@@ -1034,6 +1049,16 @@ impl Catalog {
                 };
                 let now_ms = Utc::now().timestamp_millis();
                 let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+                if reloaded_file_fingerprint(&mut tx, asset.id, managed_root.as_deref()).await?
+                    != fingerprint
+                {
+                    tx.rollback().await?;
+                    skip_ids.insert(asset.id);
+                    if first_error.is_none() {
+                        first_error = Some("OCR input changed while reading".to_owned());
+                    }
+                    continue;
+                }
                 sqlx::query(
                     "INSERT INTO asset_text (asset_id, ocr_text) VALUES (?, ?)
                      ON CONFLICT(asset_id) DO UPDATE SET ocr_text = excluded.ocr_text",
@@ -1084,11 +1109,11 @@ impl Catalog {
     /// Clear extracted OCR text and OCR stage markers so OCR can run fresh on all assets
     /// (also invalidates semantic text stages/embeddings while keeping visual and audio intact).
     pub async fn reset_ocr(&mut self) -> Result<(), Error> {
-        // Record refresh intent for every eligible asset (and preserve requests already created
-        // by bounded CLI/MCP runs) before dropping stages; otherwise native-text PDFs would
-        // disappear from the pending set while the reset itself reports success.
-        self.mark_ocr_stale().await?;
         let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        // Record refresh intent for every eligible asset (and preserve requests already created
+        // by bounded CLI/MCP runs) in the same transaction that clears output, so no other
+        // handle can consume a marker in between.
+        ensure_ocr_refresh(&mut tx, self.managed_root.as_deref()).await?;
         sqlx::query("DELETE FROM asset_stage_state WHERE stage = ?")
             .bind(STAGE_OCR)
             .execute(&mut *tx)
