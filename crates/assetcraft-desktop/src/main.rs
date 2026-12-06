@@ -3,6 +3,7 @@
 
 mod desktop_audio;
 mod desktop_background_jobs;
+mod desktop_clipboard;
 mod desktop_command;
 mod desktop_comments;
 mod desktop_dialogs;
@@ -34,6 +35,7 @@ mod desktop_trash;
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 mod desktop_trash_windows;
+mod desktop_undo;
 mod desktop_video;
 mod desktop_viewer;
 
@@ -170,6 +172,43 @@ enum Operation {
     InspectFile(PathBuf, usize),
     EditDisk(PathBuf, FileEdit),
     BatchDiskEdit(PathBuf, PathBuf, Vec<FileEdit>, &'static str),
+    CopyLibraryAssetsToClipboard {
+        catalog: PathBuf,
+        library_kind: LibraryKind,
+        assets: Vec<desktop_clipboard::CopiedLibraryAsset>,
+        cut_from_category: Option<Uuid>,
+    },
+    ExportLibraryAssetsToFolder {
+        catalog: PathBuf,
+        assets: Vec<desktop_clipboard::CopiedLibraryAsset>,
+        destination: PathBuf,
+        current_dir: PathBuf,
+    },
+    SaveClipboardImageToFolder {
+        folder: PathBuf,
+        current_dir: PathBuf,
+        png_bytes: Vec<u8>,
+    },
+    ImportClipboardImage {
+        catalog: PathBuf,
+        library_kind: LibraryKind,
+        png_bytes: Vec<u8>,
+        browse: Browse,
+    },
+    ApplyLibrarySteps {
+        catalog: PathBuf,
+        steps: Vec<desktop_undo::LibraryCatalogStep>,
+        browse: Browse,
+        semantic_ctx: Option<SemanticSearchCtx>,
+        label: String,
+        history_entry: Option<desktop_undo::LibraryUndoEntry>,
+        is_undo: Option<bool>,
+    },
+    RunFileHistory {
+        entry: desktop_undo::FileUndoEntry,
+        is_undo: bool,
+        current_dir: PathBuf,
+    },
     Open(PathBuf),
     Upgrade(PathBuf, bool),
     Create(LibraryDraft),
@@ -1231,15 +1270,55 @@ enum Update {
     ManagedResourcesRead(ManagedResources),
     FileInspected(PathBuf, usize, Option<Format>),
     ManagedPreviewReady(Uuid, tempfile::TempDir, PathBuf, bool),
-    DiskEdited(bool, std::io::Result<Directory>, Option<String>),
+    DiskEdited(
+        bool,
+        std::io::Result<Directory>,
+        Option<String>,
+        Option<desktop_undo::FileUndoEntry>,
+    ),
     DiskBatchEdited {
         summary: &'static str,
         succeeded: u64,
         moved: bool,
         directory: std::io::Result<Directory>,
         failures: Vec<String>,
+        undo_entry: Option<desktop_undo::FileUndoEntry>,
     },
-    FilesMoved(u64, std::io::Result<Directory>, Vec<String>),
+    FilesMoved(
+        u64,
+        std::io::Result<Directory>,
+        Vec<String>,
+        Option<desktop_undo::FileUndoEntry>,
+    ),
+    LibraryAssetsCopiedToClipboard {
+        catalog: PathBuf,
+        library_kind: LibraryKind,
+        assets: Vec<desktop_clipboard::CopiedLibraryAsset>,
+        cut_from_category: Option<Uuid>,
+        os_paths: Vec<PathBuf>,
+        staged_managed: Option<tempfile::TempDir>,
+    },
+    LibraryAssetsExportedToFolder {
+        copied: u64,
+        directory: std::io::Result<Directory>,
+        failures: Vec<String>,
+    },
+    ClipboardImageSavedToFolder {
+        path: PathBuf,
+        directory: std::io::Result<Directory>,
+    },
+    LibraryStepsApplied {
+        label: String,
+        history_entry: Option<desktop_undo::LibraryUndoEntry>,
+        is_undo: Option<bool>,
+        result: Result<(Vec<Row>, Organization, assetcraft::SearchMode), Error>,
+    },
+    FileHistoryApplied {
+        entry: desktop_undo::FileUndoEntry,
+        is_undo: bool,
+        result: std::io::Result<()>,
+        directory: std::io::Result<Directory>,
+    },
     Opened(
         OpenLibrary,
         Vec<Row>,
@@ -2137,6 +2216,9 @@ struct Desktop {
     inspector_hidden: bool,
     sidebar_focus: Option<Sidebar>,
     sidebar_selection: SidebarSelection,
+    clipboard: desktop_clipboard::DesktopClipboard,
+    library_undo: desktop_undo::LibraryUndoStack,
+    file_undo: desktop_undo::FileUndoStack,
 }
 
 impl Desktop {
@@ -2319,6 +2401,9 @@ impl Desktop {
             inspector_hidden: false,
             sidebar_focus: None,
             sidebar_selection: SidebarSelection::default(),
+            clipboard: desktop_clipboard::DesktopClipboard::new(),
+            library_undo: desktop_undo::LibraryUndoStack::default(),
+            file_undo: desktop_undo::FileUndoStack::default(),
         }
     }
 
@@ -2909,6 +2994,11 @@ impl Desktop {
         self.suggested_tags = None;
         self.pending_background_refresh = false;
         self.displayed_search_mode = self.semantic_search_mode;
+        self.library_undo.clear();
+    }
+
+    fn workspace_shortcuts_enabled(&self, ctx: &Context) -> bool {
+        !self.any_modal_open() && !ctx.egui_wants_keyboard_input()
     }
 
     fn any_modal_open(&self) -> bool {
@@ -3264,7 +3354,7 @@ impl Desktop {
             && self.file_transfer.is_some()
             && match &finished.result {
                 Err(_) => true,
-                Ok(Update::FilesMoved(_, _, failures)) => !failures.is_empty(),
+                Ok(Update::FilesMoved(_, _, failures, _)) => !failures.is_empty(),
                 Ok(Update::DiskBatchEdited { failures, .. }) => !failures.is_empty(),
                 _ => false,
             };
@@ -3498,7 +3588,10 @@ impl Desktop {
                     ),
                 }
             }
-            Ok(Update::FilesMoved(moved, directory, mut details)) => {
+            Ok(Update::FilesMoved(moved, directory, mut details, undo_entry)) => {
+                if let Some(entry) = undo_entry {
+                    self.file_undo.push(entry);
+                }
                 self.files.file_selection = Selection::default();
                 match directory {
                     Ok(directory) => self.files.replace_directory(directory),
@@ -3517,9 +3610,13 @@ impl Desktop {
                 moved,
                 directory,
                 mut failures,
+                undo_entry,
             }) => {
                 if moved {
-                    self.files.file_clipboard = None;
+                    self.clipboard.clear_cut_state();
+                }
+                if let Some(entry) = undo_entry {
+                    self.file_undo.push(entry);
                 }
                 self.files.file_selection = Selection::default();
                 match directory {
@@ -3542,9 +3639,12 @@ impl Desktop {
                     self.set_status(Tone::Warn, message, failures);
                 }
             }
-            Ok(Update::DiskEdited(moved, directory, warning)) => {
+            Ok(Update::DiskEdited(moved, directory, warning, undo_entry)) => {
                 if moved {
-                    self.files.file_clipboard = None;
+                    self.clipboard.clear_cut_state();
+                }
+                if let Some(entry) = undo_entry {
+                    self.file_undo.push(entry);
                 }
                 self.files.file_selection = Selection::default();
                 match directory {
@@ -3574,6 +3674,163 @@ impl Desktop {
                         "Change saved, but the folder could not be refreshed".to_owned(),
                         warning.into_iter().chain(Some(error.to_string())).collect(),
                     ),
+                }
+            }
+            Ok(Update::LibraryAssetsCopiedToClipboard {
+                catalog,
+                library_kind,
+                assets,
+                cut_from_category,
+                os_paths,
+                staged_managed,
+            }) => {
+                let count = assets.len();
+                let verb = if cut_from_category.is_some() {
+                    "Cut"
+                } else {
+                    "Copied"
+                };
+                self.clipboard.set_library(
+                    desktop_clipboard::LibraryClipboardPayload {
+                        catalog,
+                        library_kind,
+                        assets,
+                        cut_from_category,
+                        os_paths,
+                        staged_managed,
+                    },
+                    &desktop_clipboard::SystemOsClipboard,
+                );
+                self.announcement = Some(if count == 1 {
+                    format!("{verb} 1 asset")
+                } else {
+                    format!("{verb} {count} assets")
+                });
+            }
+            Ok(Update::LibraryAssetsExportedToFolder {
+                copied,
+                directory,
+                mut failures,
+            }) => {
+                match directory {
+                    Ok(directory) => {
+                        if self
+                            .files
+                            .directory
+                            .as_ref()
+                            .is_none_or(|current| current.path == directory.path)
+                        {
+                            self.files.replace_directory(directory);
+                        }
+                    }
+                    Err(error) => failures.push(format!("Could not refresh folder: {error}")),
+                }
+                let summary = if copied == 1 {
+                    "Pasted 1 asset".to_owned()
+                } else {
+                    format!("Pasted {copied} assets")
+                };
+                if failures.is_empty() {
+                    self.announcement = Some(summary);
+                } else {
+                    self.set_status(Tone::Warn, summary, failures);
+                }
+            }
+            Ok(Update::ClipboardImageSavedToFolder { path, directory }) => {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("clipboard.png")
+                    .to_owned();
+                match directory {
+                    Ok(directory) => {
+                        if self
+                            .files
+                            .directory
+                            .as_ref()
+                            .is_none_or(|current| current.path == directory.path)
+                        {
+                            self.files.replace_directory(directory);
+                        }
+                        self.announcement = Some(format!("Saved clipboard image as {name}"));
+                    }
+                    Err(error) => self.set_status(
+                        Tone::Warn,
+                        format!("Saved clipboard image as {name}, but folder refresh failed"),
+                        vec![error.to_string()],
+                    ),
+                }
+            }
+            Ok(Update::LibraryStepsApplied {
+                label,
+                history_entry,
+                is_undo,
+                result,
+            }) => {
+                if let Some(entry) = history_entry {
+                    match is_undo {
+                        Some(true) => self.library_undo.push_redo(entry),
+                        Some(false) => self.library_undo.push_undo_without_clearing_redo(entry),
+                        None => self.library_undo.push(entry),
+                    }
+                }
+                match result {
+                    Ok((rows, organization, mode)) => {
+                        self.organization = organization;
+                        self.displayed_search_mode = mode;
+                        self.notes_draft = None;
+                        self.source_url_draft = None;
+                        self.replace_rows(rows);
+                        self.announcement = Some(label);
+                    }
+                    Err(error) => self.set_status(
+                        Tone::Warn,
+                        format!("{label}, but the library view could not be refreshed"),
+                        vec![error.to_string()],
+                    ),
+                }
+            }
+            Ok(Update::FileHistoryApplied {
+                entry,
+                is_undo,
+                result,
+                directory,
+            }) => {
+                if let Ok(directory) = directory
+                    && self
+                        .files
+                        .directory
+                        .as_ref()
+                        .is_none_or(|current| current.path == directory.path)
+                {
+                    self.files.replace_directory(directory);
+                }
+                match result {
+                    Ok(()) => {
+                        let label = entry.label.clone();
+                        if is_undo {
+                            self.file_undo.push_redo(entry);
+                            self.announcement = Some(format!("Undid {label}"));
+                        } else {
+                            self.file_undo.push_undo_without_clearing_redo(entry);
+                            self.announcement = Some(format!("Redid {label}"));
+                        }
+                    }
+                    Err(error) => {
+                        let verb = if is_undo { "undo" } else { "redo" };
+                        let label = entry.label.clone();
+                        // Keep entry on its original stack so the user can retry after resolving conflict.
+                        if is_undo {
+                            self.file_undo.push_undo_without_clearing_redo(entry);
+                        } else {
+                            self.file_undo.push_redo(entry);
+                        }
+                        self.set_status(
+                            Tone::Warn,
+                            format!("Could not {verb} {label}"),
+                            vec![error.to_string()],
+                        );
+                    }
                 }
             }
             Ok(Update::ManagedPreviewReady(id, folder, path, reveal)) => {
@@ -3874,7 +4131,22 @@ impl Desktop {
                             .as_ref()
                             .is_some_and(|library| library.path == key.0)
                         {
-                            self.organization.assets.entry(id).or_default().notes = text;
+                            let entry = self.organization.assets.entry(id).or_default();
+                            if entry.notes != text {
+                                let previous = entry.notes.clone();
+                                entry.notes = text.clone();
+                                self.library_undo.push(desktop_undo::LibraryUndoEntry {
+                                    label: "Edit notes".to_owned(),
+                                    undo: vec![desktop_undo::LibraryCatalogStep::EditMetadata {
+                                        assets: vec![id],
+                                        edit: MetadataEdit::Notes(previous),
+                                    }],
+                                    redo: vec![desktop_undo::LibraryCatalogStep::EditMetadata {
+                                        assets: vec![id],
+                                        edit: MetadataEdit::Notes(text),
+                                    }],
+                                });
+                            }
                         }
                     }
                     Err(error) => {
@@ -4766,11 +5038,151 @@ impl Desktop {
         }
     }
 
+    fn build_metadata_undo_entry(
+        &self,
+        assets: &[Uuid],
+        edit: &MetadataEdit,
+    ) -> Option<desktop_undo::LibraryUndoEntry> {
+        use desktop_undo::{LibraryCatalogStep, LibraryUndoEntry};
+        let mut undo_steps = Vec::new();
+        let label = match edit {
+            MetadataEdit::Tags { add, remove } => {
+                for &id in assets {
+                    let existing = self
+                        .organization
+                        .assets
+                        .get(&id)
+                        .map(|details| &details.tags);
+                    let undo_remove: Vec<String> = add
+                        .iter()
+                        .filter(|tag| existing.is_none_or(|tags| !tags.contains(*tag)))
+                        .cloned()
+                        .collect();
+                    let undo_add: Vec<String> = remove
+                        .iter()
+                        .filter(|tag| existing.is_some_and(|tags| tags.contains(*tag)))
+                        .cloned()
+                        .collect();
+                    if !undo_add.is_empty() || !undo_remove.is_empty() {
+                        undo_steps.push(LibraryCatalogStep::EditMetadata {
+                            assets: vec![id],
+                            edit: MetadataEdit::Tags {
+                                add: undo_add,
+                                remove: undo_remove,
+                            },
+                        });
+                    }
+                }
+                if !add.is_empty() && remove.is_empty() {
+                    "Add tags".to_owned()
+                } else if add.is_empty() && !remove.is_empty() {
+                    "Remove tags".to_owned()
+                } else {
+                    "Update tags".to_owned()
+                }
+            }
+            MetadataEdit::Category { id: cat_id, linked } => {
+                let changed: Vec<Uuid> = assets
+                    .iter()
+                    .copied()
+                    .filter(|asset_id| {
+                        let had = self
+                            .organization
+                            .assets
+                            .get(asset_id)
+                            .is_some_and(|details| details.categories.contains(cat_id));
+                        had != *linked
+                    })
+                    .collect();
+                if !changed.is_empty() {
+                    undo_steps.push(LibraryCatalogStep::EditMetadata {
+                        assets: changed,
+                        edit: MetadataEdit::Category {
+                            id: *cat_id,
+                            linked: !linked,
+                        },
+                    });
+                }
+                if *linked {
+                    "Assign category".to_owned()
+                } else {
+                    "Remove from category".to_owned()
+                }
+            }
+            MetadataEdit::Rating(new_rating) => {
+                let mut by_prev: HashMap<u8, Vec<Uuid>> = HashMap::new();
+                for &id in assets {
+                    let prev = self
+                        .organization
+                        .assets
+                        .get(&id)
+                        .map_or(0, |details| details.rating);
+                    if prev != *new_rating {
+                        by_prev.entry(prev).or_default().push(id);
+                    }
+                }
+                for (prev, ids) in by_prev {
+                    undo_steps.push(LibraryCatalogStep::EditMetadata {
+                        assets: ids,
+                        edit: MetadataEdit::Rating(prev),
+                    });
+                }
+                "Change rating".to_owned()
+            }
+            MetadataEdit::Notes(new_notes) => {
+                for &id in assets {
+                    let prev = self
+                        .organization
+                        .assets
+                        .get(&id)
+                        .map_or_else(String::new, |details| details.notes.clone());
+                    if prev != *new_notes {
+                        undo_steps.push(LibraryCatalogStep::EditMetadata {
+                            assets: vec![id],
+                            edit: MetadataEdit::Notes(prev),
+                        });
+                    }
+                }
+                "Edit notes".to_owned()
+            }
+            MetadataEdit::SourceUrl(new_url) => {
+                for &id in assets {
+                    let prev = self
+                        .organization
+                        .assets
+                        .get(&id)
+                        .map_or_else(String::new, |details| details.source_url.clone());
+                    if prev != *new_url {
+                        undo_steps.push(LibraryCatalogStep::EditMetadata {
+                            assets: vec![id],
+                            edit: MetadataEdit::SourceUrl(prev),
+                        });
+                    }
+                }
+                "Edit source URL".to_owned()
+            }
+        };
+        if undo_steps.is_empty() {
+            return None;
+        }
+        Some(LibraryUndoEntry {
+            label,
+            undo: undo_steps,
+            redo: vec![LibraryCatalogStep::EditMetadata {
+                assets: assets.to_vec(),
+                edit: edit.clone(),
+            }],
+        })
+    }
+
     fn edit_metadata(&mut self, assets: Vec<Uuid>, edit: MetadataEdit) {
         if self.idle()
             && !assets.is_empty()
             && let Some(library) = &self.library
         {
+            if let Some(undo_entry) = self.build_metadata_undo_entry(&assets, &edit) {
+                self.library_undo.push(undo_entry);
+            }
             let ctx = self.semantic_search_ctx();
             self.submit(
                 Operation::Metadata(library.path.clone(), assets, edit, self.browse.clone(), ctx),
@@ -5093,12 +5505,28 @@ impl Desktop {
             .clicked()
             && let Some(library) = &self.library
         {
+            let new_trashed = !state.trashed;
+            self.library_undo.push(desktop_undo::LibraryUndoEntry {
+                label: if new_trashed {
+                    "Move to trash".to_owned()
+                } else {
+                    "Restore from trash".to_owned()
+                },
+                undo: vec![desktop_undo::LibraryCatalogStep::SetTrashed {
+                    id: selected,
+                    value: state.trashed,
+                }],
+                redo: vec![desktop_undo::LibraryCatalogStep::SetTrashed {
+                    id: selected,
+                    value: new_trashed,
+                }],
+            });
             let ctx = self.semantic_search_ctx();
             self.submit(
                 Operation::Edit(
                     library.path.clone(),
                     selected,
-                    AssetEdit::Trash(!state.trashed),
+                    AssetEdit::Trash(new_trashed),
                     self.browse.clone(),
                     ctx,
                 ),
@@ -5784,6 +6212,21 @@ impl Desktop {
         if favorite != state.favorite
             && let Some(library) = &self.library
         {
+            self.library_undo.push(desktop_undo::LibraryUndoEntry {
+                label: if favorite {
+                    "Add to favorites".to_owned()
+                } else {
+                    "Remove from favorites".to_owned()
+                },
+                undo: vec![desktop_undo::LibraryCatalogStep::SetFavorite {
+                    id,
+                    value: state.favorite,
+                }],
+                redo: vec![desktop_undo::LibraryCatalogStep::SetFavorite {
+                    id,
+                    value: favorite,
+                }],
+            });
             let ctx = self.semantic_search_ctx();
             self.submit(
                 Operation::Edit(
@@ -8370,7 +8813,384 @@ impl Desktop {
             })
     }
 
+    fn select_all_library_assets(&mut self) {
+        let items: Vec<GridEntry> = if self.display == DisplayMode::List {
+            self.asset_grid
+                .direct_entries()
+                .iter()
+                .copied()
+                .filter(|entry| entry.asset().is_some())
+                .collect()
+        } else {
+            self.asset_grid
+                .entries
+                .iter()
+                .copied()
+                .filter(|entry| entry.asset().is_some())
+                .collect()
+        };
+        let count = unique_assets(&items).len();
+        let lead = items.last().copied();
+        let anchor = items.first().copied();
+        self.selection = Selection::new(items, lead, anchor);
+        self.announcement = Some(if count == 1 {
+            "Selected 1 asset".to_owned()
+        } else {
+            format!("Selected {count} assets")
+        });
+    }
+
+    fn selected_library_asset_ids(&self, target: Option<Uuid>) -> Vec<Uuid> {
+        let selected = unique_assets(&self.selection.items);
+        if let Some(target_id) = target {
+            if selected.contains(&target_id) {
+                selected
+            } else {
+                vec![target_id]
+            }
+        } else {
+            selected
+        }
+    }
+
+    fn copy_library_assets(&mut self, ids: Vec<Uuid>, cut_from_category: Option<Uuid>) {
+        if ids.is_empty() || !self.idle() {
+            return;
+        }
+        let Some(library) = &self.library else { return };
+        let assets: Vec<desktop_clipboard::CopiedLibraryAsset> = ids
+            .into_iter()
+            .filter_map(|id| self.positions.get(&id).copied())
+            .map(|at| {
+                let row = &self.rows[at];
+                desktop_clipboard::CopiedLibraryAsset {
+                    id: row.asset.id,
+                    display_name: row.asset.display_name.clone(),
+                    path: row.asset.path.clone(),
+                }
+            })
+            .collect();
+        if assets.is_empty() {
+            return;
+        }
+        self.submit(
+            Operation::CopyLibraryAssetsToClipboard {
+                catalog: library.path.clone(),
+                library_kind: library.library.kind,
+                assets,
+                cut_from_category,
+            },
+            Word::plain("Copying assets…"),
+        );
+    }
+
+    fn paste_into_library(&mut self) {
+        if !self.idle() {
+            return;
+        }
+        let Some(library) = &self.library else { return };
+        let catalog_path = library.path.clone();
+        let library_kind = library.library.kind;
+        let Some(resolved) = self
+            .clipboard
+            .resolve_paste(&desktop_clipboard::SystemOsClipboard)
+        else {
+            self.announcement = Some("Clipboard is empty".to_owned());
+            return;
+        };
+        match resolved {
+            desktop_clipboard::ResolvedPaste::Library {
+                catalog,
+                assets,
+                cut_from_category,
+                ..
+            } => {
+                if catalog == catalog_path {
+                    let Some(dest_cat) = self.browse.category() else {
+                        self.announcement =
+                            Some("Open a category to paste library assets".to_owned());
+                        return;
+                    };
+                    let ids: Vec<Uuid> = assets.into_iter().map(|a| a.id).collect();
+                    if ids.is_empty() {
+                        return;
+                    }
+                    let mut steps = Vec::new();
+                    let mut undo_steps = Vec::new();
+                    let to_link: Vec<Uuid> = ids
+                        .iter()
+                        .copied()
+                        .filter(|id| {
+                            !self
+                                .organization
+                                .assets
+                                .get(id)
+                                .is_some_and(|d| d.categories.contains(&dest_cat))
+                        })
+                        .collect();
+                    if !to_link.is_empty() {
+                        steps.push(desktop_undo::LibraryCatalogStep::EditMetadata {
+                            assets: to_link.clone(),
+                            edit: MetadataEdit::Category {
+                                id: dest_cat,
+                                linked: true,
+                            },
+                        });
+                        undo_steps.push(desktop_undo::LibraryCatalogStep::EditMetadata {
+                            assets: to_link,
+                            edit: MetadataEdit::Category {
+                                id: dest_cat,
+                                linked: false,
+                            },
+                        });
+                    }
+                    let moved_from = cut_from_category.filter(|&src| src != dest_cat);
+                    if let Some(src_cat) = moved_from {
+                        let to_unlink: Vec<Uuid> = ids
+                            .iter()
+                            .copied()
+                            .filter(|id| {
+                                self.organization
+                                    .assets
+                                    .get(id)
+                                    .is_some_and(|d| d.categories.contains(&src_cat))
+                            })
+                            .collect();
+                        if !to_unlink.is_empty() {
+                            steps.push(desktop_undo::LibraryCatalogStep::EditMetadata {
+                                assets: to_unlink.clone(),
+                                edit: MetadataEdit::Category {
+                                    id: src_cat,
+                                    linked: false,
+                                },
+                            });
+                            undo_steps.push(desktop_undo::LibraryCatalogStep::EditMetadata {
+                                assets: to_unlink,
+                                edit: MetadataEdit::Category {
+                                    id: src_cat,
+                                    linked: true,
+                                },
+                            });
+                        }
+                    }
+                    if steps.is_empty() {
+                        self.announcement = Some("Assets are already in this category".to_owned());
+                        return;
+                    }
+                    if moved_from.is_some() {
+                        self.clipboard.clear_cut_state();
+                    }
+                    let label = if moved_from.is_some() {
+                        "Move to category".to_owned()
+                    } else {
+                        "Assign category".to_owned()
+                    };
+                    let entry = desktop_undo::LibraryUndoEntry {
+                        label: label.clone(),
+                        undo: undo_steps,
+                        redo: steps.clone(),
+                    };
+                    let ctx = self.semantic_search_ctx();
+                    self.submit(
+                        Operation::ApplyLibrarySteps {
+                            catalog: catalog_path,
+                            steps,
+                            browse: self.browse.clone(),
+                            semantic_ctx: ctx,
+                            label,
+                            history_entry: Some(entry),
+                            is_undo: None,
+                        },
+                        Word::plain("Updating category…"),
+                    );
+                } else if self.can_import() {
+                    let paths: Vec<PathBuf> = assets
+                        .into_iter()
+                        .map(|a| a.path)
+                        .filter(|p| p.exists())
+                        .collect();
+                    if !paths.is_empty() {
+                        let draft = ImportDraft {
+                            catalog: catalog_path,
+                            paths,
+                            browse: self.browse.clone(),
+                        };
+                        self.submit(Operation::Add(draft, false), Word::plain("Adding files…"));
+                    }
+                }
+            }
+            desktop_clipboard::ResolvedPaste::FileManager { paths, .. }
+            | desktop_clipboard::ResolvedPaste::ExternalFiles { paths, .. } => {
+                if !self.can_import() {
+                    return;
+                }
+                let files: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_file()).collect();
+                if files.is_empty() {
+                    self.announcement = Some("No importable files on clipboard".to_owned());
+                    return;
+                }
+                let draft = ImportDraft {
+                    catalog: catalog_path,
+                    paths: files,
+                    browse: self.browse.clone(),
+                };
+                self.submit(Operation::Add(draft, false), Word::plain("Adding files…"));
+            }
+            desktop_clipboard::ResolvedPaste::ExternalPng(png_bytes) => {
+                if !self.can_import() {
+                    return;
+                }
+                self.submit(
+                    Operation::ImportClipboardImage {
+                        catalog: catalog_path,
+                        library_kind,
+                        png_bytes,
+                        browse: self.browse.clone(),
+                    },
+                    Word::plain("Importing clipboard image…"),
+                );
+            }
+        }
+    }
+
+    fn undo_library(&mut self) {
+        if !self.idle() {
+            return;
+        }
+        let Some(library) = &self.library else { return };
+        let Some(entry) = self.library_undo.pop_undo() else {
+            return;
+        };
+        let steps = entry.undo.clone();
+        let label = format!("Undid {}", entry.label);
+        let ctx = self.semantic_search_ctx();
+        self.submit(
+            Operation::ApplyLibrarySteps {
+                catalog: library.path.clone(),
+                steps,
+                browse: self.browse.clone(),
+                semantic_ctx: ctx,
+                label,
+                history_entry: Some(entry),
+                is_undo: Some(true),
+            },
+            Word::plain("Undoing…"),
+        );
+    }
+
+    fn redo_library(&mut self) {
+        if !self.idle() {
+            return;
+        }
+        let Some(library) = &self.library else { return };
+        let Some(entry) = self.library_undo.pop_redo() else {
+            return;
+        };
+        let steps = entry.redo.clone();
+        let label = format!("Redid {}", entry.label);
+        let ctx = self.semantic_search_ctx();
+        self.submit(
+            Operation::ApplyLibrarySteps {
+                catalog: library.path.clone(),
+                steps,
+                browse: self.browse.clone(),
+                semantic_ctx: ctx,
+                label,
+                history_entry: Some(entry),
+                is_undo: Some(false),
+            },
+            Word::plain("Redoing…"),
+        );
+    }
+
+    fn trash_selected_library_assets(&mut self) {
+        if !self.idle() || self.browse.view == AssetView::Trash {
+            return;
+        }
+        let Some(library) = &self.library else { return };
+        let ids: Vec<Uuid> = unique_assets(&self.selection.items)
+            .into_iter()
+            .filter(|id| {
+                self.positions
+                    .get(id)
+                    .is_some_and(|&at| !self.rows[at].state.trashed)
+            })
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let steps: Vec<_> = ids
+            .iter()
+            .map(|&id| desktop_undo::LibraryCatalogStep::SetTrashed { id, value: true })
+            .collect();
+        let undo_steps: Vec<_> = ids
+            .iter()
+            .map(|&id| desktop_undo::LibraryCatalogStep::SetTrashed { id, value: false })
+            .collect();
+        let label = if ids.len() == 1 {
+            "Move to trash".to_owned()
+        } else {
+            format!("Move {} assets to trash", ids.len())
+        };
+        let entry = desktop_undo::LibraryUndoEntry {
+            label: label.clone(),
+            undo: undo_steps,
+            redo: steps.clone(),
+        };
+        let ctx = self.semantic_search_ctx();
+        self.submit(
+            Operation::ApplyLibrarySteps {
+                catalog: library.path.clone(),
+                steps,
+                browse: self.browse.clone(),
+                semantic_ctx: ctx,
+                label,
+                history_entry: Some(entry),
+                is_undo: None,
+            },
+            Word::plain("Moving to trash…"),
+        );
+    }
+
+    fn handle_library_shortcuts(&mut self, ui: &mut Ui) {
+        use craft::egui::{Key, Modifiers};
+        if !self.idle() || !self.workspace_shortcuts_enabled(ui.ctx()) {
+            return;
+        }
+        if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::A)) {
+            self.select_all_library_assets();
+        } else if ui.input_mut(|input| {
+            input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
+                || input.consume_key(Modifiers::COMMAND, Key::Y)
+        }) {
+            if self.library_undo.can_redo() {
+                self.redo_library();
+            }
+        } else if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Z)) {
+            if self.library_undo.can_undo() {
+                self.undo_library();
+            }
+        } else if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::C)) {
+            let ids = self.selected_library_asset_ids(None);
+            if !ids.is_empty() {
+                self.copy_library_assets(ids, None);
+            }
+        } else if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::X)) {
+            if let Some(cat_id) = self.browse.category() {
+                let ids = self.selected_library_asset_ids(None);
+                if !ids.is_empty() {
+                    self.copy_library_assets(ids, Some(cat_id));
+                }
+            }
+        } else if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::V)) {
+            self.paste_into_library();
+        } else if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Delete)) {
+            self.trash_selected_library_assets();
+        }
+    }
+
     fn body(&mut self, ui: &mut Ui) {
+        self.handle_library_shortcuts(ui);
         if self.browse.view == AssetView::Trash
             && Button::new(Word::plain("Empty Trash…"))
                 .icon(IconSpec::svg(IconId::new("trash")))
@@ -8386,7 +9206,55 @@ impl Desktop {
         }
         let empty = self.empty_message();
         if self.asset_grid.entries.is_empty() && self.asset_grid.groups.is_empty() {
+            let response = (!craft::ui::runtime::measure::active(ui.ctx())).then(|| {
+                ui.interact(
+                    ui.available_rect_before_wrap(),
+                    ui.scope_id().with("empty-library-actions"),
+                    craft::egui::Sense::click(),
+                )
+            });
             empty_state(ui, "folder_open", empty, "Add files or drop them here");
+            if let Some(response) = response {
+                let mut do_paste = false;
+                let mut do_undo = false;
+                let mut do_redo = false;
+                let idle = self.idle();
+                let can_paste = idle && (self.can_import() || self.browse.category().is_some());
+                let undo_label = self.library_undo.peek_undo().map_or_else(
+                    || "Undo".to_owned(),
+                    |entry| format!("Undo {}", entry.label),
+                );
+                let redo_label = self.library_undo.peek_redo().map_or_else(
+                    || "Redo".to_owned(),
+                    |entry| format!("Redo {}", entry.label),
+                );
+                let _ =
+                    Menu::context(Word::plain("Library actions"), &response).show(ui, |ui, _| {
+                        do_paste = MenuItem::new(Word::plain("Paste"))
+                            .shortcut(desktop_clipboard::shortcut_hint("V"))
+                            .enabled(can_paste)
+                            .show(ui)
+                            .ran;
+                        Divider::horizontal().show(ui);
+                        do_undo = MenuItem::new(undo_label.clone())
+                            .shortcut(desktop_clipboard::shortcut_hint("Z"))
+                            .enabled(idle && self.library_undo.can_undo())
+                            .show(ui)
+                            .ran;
+                        do_redo = MenuItem::new(redo_label.clone())
+                            .shortcut(desktop_clipboard::shortcut_shift_hint("Z"))
+                            .enabled(idle && self.library_undo.can_redo())
+                            .show(ui)
+                            .ran;
+                    });
+                if do_paste {
+                    self.paste_into_library();
+                } else if do_undo {
+                    self.undo_library();
+                } else if do_redo {
+                    self.redo_library();
+                }
+            }
             return;
         }
         let source = Assets {
@@ -8586,9 +9454,40 @@ impl Desktop {
         else {
             return false;
         };
+        let target_id = self.rows[at].asset.id;
+        let ids = self.selected_library_asset_ids(Some(target_id));
+        let count = ids.len();
+        let copy_label = if count <= 1 {
+            "Copy".to_owned()
+        } else {
+            format!("Copy {count} assets")
+        };
+        let cut_cat = self.browse.category();
+        let cut_label = if count <= 1 {
+            "Cut from category".to_owned()
+        } else {
+            format!("Cut {count} assets from category")
+        };
+        let undo_label = self.library_undo.peek_undo().map_or_else(
+            || "Undo".to_owned(),
+            |entry| format!("Undo {}", entry.label),
+        );
+        let redo_label = self.library_undo.peek_redo().map_or_else(
+            || "Redo".to_owned(),
+            |entry| format!("Redo {}", entry.label),
+        );
+
         let mut reveal = false;
         let mut find_similar = false;
+        let mut do_copy = false;
+        let mut do_cut = false;
+        let mut do_paste = false;
+        let mut do_select_all = false;
+        let mut do_undo = false;
+        let mut do_redo = false;
         let trashed = self.rows[at].state.trashed;
+        let idle = self.idle();
+        let can_paste = idle && (self.can_import() || cut_cat.is_some());
         let shown = Menu::context(Word::plain("Asset actions"), response).show(ui, |ui, _| {
             reveal = MenuItem::new(SHOW_IN_FILE_MANAGER)
                 .icon(IconSpec::svg(IconId::new("folder_open")))
@@ -8598,23 +9497,75 @@ impl Desktop {
             if !trashed {
                 find_similar = MenuItem::new(Word::plain("Find visually similar"))
                     .icon(IconSpec::svg(IconId::new("search")))
-                    .enabled(self.idle())
+                    .enabled(idle)
                     .show(ui)
                     .ran;
             }
+            Divider::horizontal().show(ui);
+            do_copy = MenuItem::new(copy_label.clone())
+                .shortcut(desktop_clipboard::shortcut_hint("C"))
+                .enabled(idle)
+                .show(ui)
+                .ran;
+            if cut_cat.is_some() {
+                do_cut = MenuItem::new(cut_label.clone())
+                    .shortcut(desktop_clipboard::shortcut_hint("X"))
+                    .enabled(idle)
+                    .show(ui)
+                    .ran;
+            }
+            do_paste = MenuItem::new(Word::plain("Paste"))
+                .shortcut(desktop_clipboard::shortcut_hint("V"))
+                .enabled(can_paste)
+                .show(ui)
+                .ran;
+            do_select_all = MenuItem::new(Word::plain("Select all"))
+                .shortcut(desktop_clipboard::shortcut_hint("A"))
+                .enabled(idle)
+                .show(ui)
+                .ran;
+            Divider::horizontal().show(ui);
+            do_undo = MenuItem::new(undo_label.clone())
+                .shortcut(desktop_clipboard::shortcut_hint("Z"))
+                .enabled(idle && self.library_undo.can_undo())
+                .show(ui)
+                .ran;
+            do_redo = MenuItem::new(redo_label.clone())
+                .shortcut(desktop_clipboard::shortcut_shift_hint("Z"))
+                .enabled(idle && self.library_undo.can_redo())
+                .show(ui)
+                .ran;
         });
-        if reveal || find_similar || shown.output.closed.is_some() {
+        let acted = reveal
+            || find_similar
+            || do_copy
+            || do_cut
+            || do_paste
+            || do_select_all
+            || do_undo
+            || do_redo;
+        if acted || shown.output.closed.is_some() {
             self.asset_menu_target = None;
         }
         if reveal {
             self.reveal_library_asset(at);
-        }
-        if find_similar {
-            let asset_id = self.rows[at].asset.id;
+        } else if find_similar {
             let label = self.rows[at].asset.display_name.clone();
-            self.request_find_similar_asset(asset_id, label);
+            self.request_find_similar_asset(target_id, label);
+        } else if do_copy {
+            self.copy_library_assets(ids, None);
+        } else if do_cut {
+            self.copy_library_assets(ids, cut_cat);
+        } else if do_paste {
+            self.paste_into_library();
+        } else if do_select_all {
+            self.select_all_library_assets();
+        } else if do_undo {
+            self.undo_library();
+        } else if do_redo {
+            self.redo_library();
         }
-        reveal || find_similar
+        acted
     }
 }
 
@@ -9462,4 +10413,555 @@ fn browse_format_filter_reaches_shared_hybrid_rules() {
     let rules = desktop_operations::hybrid_rules(&browse, browse.filters.to_rules());
     assert_eq!(rules.formats, expected);
     assert_eq!(rules.query, "sunset");
+}
+
+#[cfg(test)]
+mod clipboard_shortcuts_undo_tests {
+    use super::*;
+    use crate::desktop_operations::create_library_folder;
+    use craft::egui::{Context, Event, Key, Modifiers, RawInput, Rect, vec2};
+    use std::path::Path;
+
+    const TEST_PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x00, 0x00, 0x00, 0x00, 0x3a,
+        0x7e, 0x9b, 0x55, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x70,
+        0x03, 0x00, 0x00, 0x48, 0x00, 0x47, 0xe6, 0xdf, 0xdc, 0x2f, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    fn create_test_library(root: &Path, kind: LibraryKind) -> PathBuf {
+        let draft = LibraryDraft {
+            name: match kind {
+                LibraryKind::Linked => "LinkedTest".to_owned(),
+                LibraryKind::Managed => "ManagedTest".to_owned(),
+            },
+            kind,
+            location: Some(root.to_path_buf()),
+            focus_name: false,
+            appearance: Appearance::default(),
+        };
+        let (path, catalog) = block_on(create_library_folder(&draft)).unwrap();
+        block_on(catalog.close()).unwrap();
+        path.canonicalize().unwrap_or(path)
+    }
+
+    #[test]
+    fn shortcuts_suppressed_when_modal_or_text_input_focused() {
+        let ctx = Context::default();
+        let mut desktop = Desktop::new(&ctx);
+
+        // Baseline: no modal, no text focus -> shortcuts enabled.
+        assert!(desktop.workspace_shortcuts_enabled(&ctx));
+
+        // Modal open -> shortcuts suppressed.
+        desktop.empty_trash_open = true;
+        assert!(desktop.any_modal_open());
+        assert!(!desktop.workspace_shortcuts_enabled(&ctx));
+        desktop.empty_trash_open = false;
+        assert!(desktop.workspace_shortcuts_enabled(&ctx));
+
+        // Text input focused -> shortcuts suppressed.
+        let mut text = String::from("hello");
+        let mut suppressed_while_editing = false;
+        let mut out1 = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Default::default(), vec2(400.0, 200.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let resp = ui.text_edit_singleline(&mut text);
+                resp.request_focus();
+            },
+        );
+        out1.textures_delta.clear();
+        let mut out2 = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Default::default(), vec2(400.0, 200.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = ui.text_edit_singleline(&mut text);
+                suppressed_while_editing = !desktop.workspace_shortcuts_enabled(ui.ctx());
+            },
+        );
+        out2.textures_delta.clear();
+        assert!(suppressed_while_editing);
+    }
+
+    #[test]
+    fn select_all_works_in_file_manager_and_library_all_display_modes() {
+        let fixture = tempfile::tempdir().unwrap();
+        let f1 = fixture.path().join("one.png");
+        let f2 = fixture.path().join("two.png");
+        std::fs::write(&f1, TEST_PNG).unwrap();
+        std::fs::write(&f2, TEST_PNG).unwrap();
+
+        let ctx = Context::default();
+        let mut desktop = Desktop::new(&ctx);
+
+        // File Manager Ctrl/Cmd+A
+        desktop
+            .files
+            .replace_directory(Directory::read(fixture.path().to_path_buf()).unwrap());
+        desktop.browsing_files = true;
+        let key_a = Event::Key {
+            key: Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        };
+        let mut out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Default::default(), vec2(900.0, 600.0))),
+                events: vec![key_a],
+                ..Default::default()
+            },
+            |ui| {
+                desktop.file_browser_contents(ui);
+            },
+        );
+        out.textures_delta.clear();
+        assert_eq!(desktop.files.file_selection.items.len(), 2);
+
+        // Library Ctrl/Cmd+A across Grid, Justified, and List
+        let lib_dir = tempfile::tempdir().unwrap();
+        let catalog_path = create_test_library(lib_dir.path(), LibraryKind::Linked);
+        let opened = block_on(Operation::Open(catalog_path.clone()).run(None));
+        desktop.apply_work(opened, None, None);
+        let added = block_on(
+            Operation::Add(
+                ImportDraft {
+                    catalog: catalog_path,
+                    paths: vec![f1, f2],
+                    browse: desktop.browse.clone(),
+                },
+                false,
+            )
+            .run(None),
+        );
+        desktop.apply_work(added, None, None);
+        assert_eq!(desktop.rows.len(), 2);
+
+        for mode in [DisplayMode::Grid, DisplayMode::Justified, DisplayMode::List] {
+            desktop.display = mode;
+            desktop.selection = Selection::default();
+            desktop.select_all_library_assets();
+            assert_eq!(
+                unique_assets(&desktop.selection.items).len(),
+                2,
+                "select_all failed in {mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn clipboard_cross_workspace_flows_work_for_linked_and_managed() {
+        for kind in [LibraryKind::Linked, LibraryKind::Managed] {
+            let root = tempfile::tempdir().unwrap();
+            let src_dir = root.path().join("src");
+            let dst_dir = root.path().join("dst");
+            let lib_root = root.path().join("libs");
+            std::fs::create_dir_all(&src_dir).unwrap();
+            std::fs::create_dir_all(&dst_dir).unwrap();
+            std::fs::create_dir_all(&lib_root).unwrap();
+
+            let sample = src_dir.join("sample.png");
+            std::fs::write(&sample, TEST_PNG).unwrap();
+
+            let catalog_path = create_test_library(&lib_root, kind);
+            let ctx = Context::default();
+            let mut desktop = Desktop::new(&ctx);
+            let opened = block_on(Operation::Open(catalog_path.clone()).run(None));
+            desktop.apply_work(opened, None, None);
+
+            // Create a category and navigate into it so paste imports into active category.
+            let cat = Category {
+                id: Uuid::new_v4(),
+                name: "Inbox".to_owned(),
+                parent: None,
+                appearance: Appearance::default(),
+            };
+            let created = block_on(Operation::CreateCategory(catalog_path.clone(), cat).run(None));
+            desktop.apply_work(created, None, None);
+            let created_cat_id = desktop.browse.category().expect("active category");
+            assert_eq!(desktop.categories.len(), 1);
+            assert_eq!(desktop.categories[0].id, created_cat_id);
+
+            // 1. File Manager -> Library (into active category)
+            let imported = block_on(
+                Operation::Add(
+                    ImportDraft {
+                        catalog: catalog_path.clone(),
+                        paths: vec![sample.clone()],
+                        browse: desktop.browse.clone(),
+                    },
+                    false,
+                )
+                .run(None),
+            );
+            desktop.apply_work(imported, None, None);
+            assert_eq!(desktop.rows.len(), 1, "{kind:?}: file import into category");
+            let imported_id = desktop.rows[0].asset.id;
+
+            // 2. External PNG -> Library
+            let png_imported = block_on(
+                Operation::ImportClipboardImage {
+                    catalog: catalog_path.clone(),
+                    library_kind: kind,
+                    png_bytes: TEST_PNG.to_vec(),
+                    browse: desktop.browse.clone(),
+                }
+                .run(None),
+            );
+            desktop.apply_work(png_imported, None, None);
+            assert_eq!(desktop.rows.len(), 2, "{kind:?}: PNG paste into library");
+            if kind == LibraryKind::Linked {
+                let clip_dir = desktop_clipboard::linked_clipboard_dir(&catalog_path);
+                assert!(clip_dir.is_dir(), "Linked library should create Clipboard/");
+            }
+
+            // 3. Library -> OS clipboard materialization
+            let copied_assets = vec![desktop_clipboard::CopiedLibraryAsset {
+                id: imported_id,
+                display_name: desktop.rows[0].asset.display_name.clone(),
+                path: desktop.rows[0].asset.path.clone(),
+            }];
+            let copied_update = block_on(
+                Operation::CopyLibraryAssetsToClipboard {
+                    catalog: catalog_path.clone(),
+                    library_kind: kind,
+                    assets: copied_assets.clone(),
+                    cut_from_category: None,
+                }
+                .run(None),
+            )
+            .unwrap();
+            match copied_update {
+                Update::LibraryAssetsCopiedToClipboard {
+                    os_paths,
+                    staged_managed,
+                    ..
+                } => {
+                    assert_eq!(os_paths.len(), 1);
+                    assert!(os_paths[0].is_file());
+                    assert_eq!(staged_managed.is_some(), kind == LibraryKind::Managed);
+                }
+                _ => panic!("unexpected update"),
+            }
+
+            // 4. Library -> File Manager export
+            let exported = block_on(
+                Operation::ExportLibraryAssetsToFolder {
+                    catalog: catalog_path.clone(),
+                    assets: copied_assets,
+                    destination: dst_dir.clone(),
+                    current_dir: dst_dir.clone(),
+                }
+                .run(None),
+            );
+            desktop.apply_work(exported, None, None);
+            let exported_files: Vec<_> = std::fs::read_dir(&dst_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .collect();
+            assert_eq!(
+                exported_files.len(),
+                1,
+                "{kind:?}: exported to File Manager"
+            );
+            assert_eq!(std::fs::read(exported_files[0].path()).unwrap(), TEST_PNG);
+
+            // 5. External PNG -> File Manager
+            let saved_png = block_on(
+                Operation::SaveClipboardImageToFolder {
+                    folder: dst_dir.clone(),
+                    current_dir: dst_dir.clone(),
+                    png_bytes: TEST_PNG.to_vec(),
+                }
+                .run(None),
+            );
+            desktop.apply_work(saved_png, None, None);
+            let after_png_files: Vec<_> = std::fs::read_dir(&dst_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .collect();
+            assert_eq!(after_png_files.len(), 2);
+        }
+    }
+
+    #[test]
+    fn library_undo_redo_works_for_linked_and_managed_and_clears_on_reset() {
+        for kind in [LibraryKind::Linked, LibraryKind::Managed] {
+            let root = tempfile::tempdir().unwrap();
+            let sample = root.path().join("asset.png");
+            std::fs::write(&sample, TEST_PNG).unwrap();
+            let lib_root = root.path().join("lib");
+            std::fs::create_dir_all(&lib_root).unwrap();
+            let catalog_path = create_test_library(&lib_root, kind);
+
+            let ctx = Context::default();
+            let mut desktop = Desktop::new(&ctx);
+            let opened = block_on(Operation::Open(catalog_path.clone()).run(None));
+            desktop.apply_work(opened, None, None);
+            let added = block_on(
+                Operation::Add(
+                    ImportDraft {
+                        catalog: catalog_path.clone(),
+                        paths: vec![sample],
+                        browse: desktop.browse.clone(),
+                    },
+                    false,
+                )
+                .run(None),
+            );
+            desktop.apply_work(added, None, None);
+            let asset_id = desktop.rows[0].asset.id;
+
+            // Create a category for category assign/undo test.
+            let cat = Category {
+                id: Uuid::new_v4(),
+                name: "Favs".to_owned(),
+                parent: None,
+                appearance: Appearance::default(),
+            };
+            let created = block_on(Operation::CreateCategory(catalog_path.clone(), cat).run(None));
+            desktop.apply_work(created, None, None);
+            let cat_id = desktop.browse.category().expect("created category id");
+            desktop.browse.view = AssetView::All;
+            let found = block_on(
+                Operation::Find(catalog_path.clone(), desktop.browse.clone(), None, false)
+                    .run(None),
+            );
+            desktop.apply_work(found, None, None);
+
+            // Rating change -> Undo -> Redo
+            let rating_edit = MetadataEdit::Rating(4);
+            let entry = desktop
+                .build_metadata_undo_entry(&[asset_id], &rating_edit)
+                .unwrap();
+            let applied = block_on(
+                Operation::Metadata(
+                    catalog_path.clone(),
+                    vec![asset_id],
+                    rating_edit,
+                    desktop.browse.clone(),
+                    None,
+                )
+                .run(None),
+            );
+            desktop.apply_work(applied, None, None);
+            desktop.library_undo.push(entry);
+            assert_eq!(desktop.organization.assets[&asset_id].rating, 4);
+
+            // Undo rating
+            let popped = desktop.library_undo.pop_undo().unwrap();
+            let undone = block_on(
+                Operation::ApplyLibrarySteps {
+                    catalog: catalog_path.clone(),
+                    steps: popped.undo.clone(),
+                    browse: desktop.browse.clone(),
+                    semantic_ctx: None,
+                    label: "Undid Change rating".to_owned(),
+                    history_entry: Some(popped),
+                    is_undo: Some(true),
+                }
+                .run(None),
+            );
+            desktop.apply_work(undone, None, None);
+            assert_eq!(desktop.organization.assets[&asset_id].rating, 0);
+            assert!(desktop.library_undo.can_redo());
+
+            // Redo rating
+            let popped = desktop.library_undo.pop_redo().unwrap();
+            let redone = block_on(
+                Operation::ApplyLibrarySteps {
+                    catalog: catalog_path.clone(),
+                    steps: popped.redo.clone(),
+                    browse: desktop.browse.clone(),
+                    semantic_ctx: None,
+                    label: "Redid Change rating".to_owned(),
+                    history_entry: Some(popped),
+                    is_undo: Some(false),
+                }
+                .run(None),
+            );
+            desktop.apply_work(redone, None, None);
+            assert_eq!(desktop.organization.assets[&asset_id].rating, 4);
+
+            // Create a tag first (catalog requires library_tag to exist before assigning).
+            let tag_created = block_on(
+                Operation::CreateTag(catalog_path.clone(), "hero".to_owned(), None, None, vec![])
+                    .run(None),
+            );
+            desktop.apply_work(tag_created, None, None);
+
+            // Tags + Category + Favorite + Trash + Notes via LibraryCatalogStep
+            let steps = vec![
+                desktop_undo::LibraryCatalogStep::EditMetadata {
+                    assets: vec![asset_id],
+                    edit: MetadataEdit::Tags {
+                        add: vec!["hero".to_owned()],
+                        remove: vec![],
+                    },
+                },
+                desktop_undo::LibraryCatalogStep::EditMetadata {
+                    assets: vec![asset_id],
+                    edit: MetadataEdit::Category {
+                        id: cat_id,
+                        linked: true,
+                    },
+                },
+                desktop_undo::LibraryCatalogStep::SetFavorite {
+                    id: asset_id,
+                    value: true,
+                },
+                desktop_undo::LibraryCatalogStep::EditMetadata {
+                    assets: vec![asset_id],
+                    edit: MetadataEdit::Notes("draft note".to_owned()),
+                },
+            ];
+            let res = block_on(
+                Operation::ApplyLibrarySteps {
+                    catalog: catalog_path.clone(),
+                    steps,
+                    browse: desktop.browse.clone(),
+                    semantic_ctx: None,
+                    label: "Batch".to_owned(),
+                    history_entry: None,
+                    is_undo: None,
+                }
+                .run(None),
+            );
+            desktop.apply_work(res, None, None);
+            let details = &desktop.organization.assets[&asset_id];
+            assert!(details.tags.contains(&"hero".to_owned()));
+            assert!(details.categories.contains(&cat_id));
+            assert_eq!(details.notes, "draft note");
+            assert!(desktop.rows[0].state.favorite);
+
+            // Trash & restore
+            let trash_res = block_on(
+                Operation::ApplyLibrarySteps {
+                    catalog: catalog_path.clone(),
+                    steps: vec![desktop_undo::LibraryCatalogStep::SetTrashed {
+                        id: asset_id,
+                        value: true,
+                    }],
+                    browse: desktop.browse.clone(),
+                    semantic_ctx: None,
+                    label: "Trash".to_owned(),
+                    history_entry: None,
+                    is_undo: None,
+                }
+                .run(None),
+            );
+            desktop.apply_work(trash_res, None, None);
+            assert!(desktop.rows.is_empty());
+
+            let restore_res = block_on(
+                Operation::ApplyLibrarySteps {
+                    catalog: catalog_path.clone(),
+                    steps: vec![desktop_undo::LibraryCatalogStep::SetTrashed {
+                        id: asset_id,
+                        value: false,
+                    }],
+                    browse: desktop.browse.clone(),
+                    semantic_ctx: None,
+                    label: "Restore".to_owned(),
+                    history_entry: None,
+                    is_undo: None,
+                }
+                .run(None),
+            );
+            desktop.apply_work(restore_res, None, None);
+            assert_eq!(desktop.rows.len(), 1);
+
+            // Reset library state clears library_undo stack
+            assert!(desktop.library_undo.can_undo());
+            desktop.reset_library_state();
+            assert!(!desktop.library_undo.can_undo());
+            assert!(!desktop.library_undo.can_redo());
+        }
+    }
+
+    #[test]
+    fn file_manager_disk_edit_records_and_applies_undo_redo() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("alpha.txt");
+        let sub = dir.path().join("sub");
+        std::fs::write(&file, b"payload").unwrap();
+        std::fs::create_dir(&sub).unwrap();
+
+        let ctx = Context::default();
+        let mut desktop = Desktop::new(&ctx);
+        desktop
+            .files
+            .replace_directory(Directory::read(dir.path().to_path_buf()).unwrap());
+
+        // Rename alpha.txt -> beta.txt
+        let renamed = block_on(
+            Operation::EditDisk(
+                dir.path().to_path_buf(),
+                FileEdit::Rename(file.clone(), "beta.txt".to_owned()),
+            )
+            .run(None),
+        );
+        desktop.apply_work(renamed, None, None);
+        let beta = dir.path().join("beta.txt");
+        assert!(beta.is_file());
+        assert!(!file.exists());
+        assert!(desktop.file_undo.can_undo());
+
+        // Move beta.txt -> sub/beta.txt
+        let moved =
+            block_on(Operation::EditDisk(sub.clone(), FileEdit::Move(beta.clone())).run(None));
+        desktop.apply_work(moved, None, None);
+        let moved_path = sub.join("beta.txt");
+        assert!(moved_path.is_file());
+        assert!(!beta.exists());
+
+        // Undo move
+        let entry = desktop.file_undo.pop_undo().unwrap();
+        let undo_move = block_on(
+            Operation::RunFileHistory {
+                entry,
+                is_undo: true,
+                current_dir: dir.path().to_path_buf(),
+            }
+            .run(None),
+        );
+        desktop.apply_work(undo_move, None, None);
+        assert!(beta.is_file());
+        assert!(!moved_path.exists());
+
+        // Undo rename
+        let entry = desktop.file_undo.pop_undo().unwrap();
+        let undo_rename = block_on(
+            Operation::RunFileHistory {
+                entry,
+                is_undo: true,
+                current_dir: dir.path().to_path_buf(),
+            }
+            .run(None),
+        );
+        desktop.apply_work(undo_rename, None, None);
+        assert!(file.is_file());
+        assert!(!beta.exists());
+
+        // Redo rename
+        let entry = desktop.file_undo.pop_redo().unwrap();
+        let redo_rename = block_on(
+            Operation::RunFileHistory {
+                entry,
+                is_undo: false,
+                current_dir: dir.path().to_path_buf(),
+            }
+            .run(None),
+        );
+        desktop.apply_work(redo_rename, None, None);
+        assert!(beta.is_file());
+        assert!(!file.exists());
+    }
 }

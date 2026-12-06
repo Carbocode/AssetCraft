@@ -351,7 +351,7 @@ pub struct Organization {
     pub licenses: BTreeMap<String, u64>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MetadataEdit {
     Tags {
         add: Vec<String>,

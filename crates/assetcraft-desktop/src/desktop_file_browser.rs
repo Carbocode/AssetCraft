@@ -48,8 +48,11 @@ enum FileMenuAction {
     Extract(PathBuf),
     OpenExternal(PathBuf),
     Rename(PathBuf, String),
+    SelectAll,
     Clipboard(Vec<PathBuf>, bool),
-    Paste(Vec<PathBuf>, bool, PathBuf),
+    PasteInto(PathBuf),
+    Undo,
+    Redo,
     Trash(Vec<PathBuf>),
     ToggleHidden,
     AddToLibrary(Vec<PathBuf>),
@@ -94,7 +97,6 @@ pub(super) struct FileBrowser {
     visible_order: RefCell<Option<VisibleOrder>>,
     file_columns: ColumnLayout,
     pub(super) open_file: Option<usize>,
-    pub(super) file_clipboard: Option<(Vec<PathBuf>, bool)>,
     file_name_draft: Option<(Option<PathBuf>, String)>,
     context_menu: Option<FileMenuTarget>,
 }
@@ -126,7 +128,6 @@ impl FileBrowser {
             visible_order: RefCell::new(None),
             file_columns: ColumnLayout::default(),
             open_file: None,
-            file_clipboard: None,
             file_name_draft: None,
             context_menu: None,
         }
@@ -1053,6 +1054,156 @@ impl Desktop {
         }
     }
 
+    pub(super) fn copy_file_manager_paths(&mut self, paths: Vec<PathBuf>, cut: bool) {
+        if paths.is_empty() {
+            return;
+        }
+        let count = paths.len();
+        self.clipboard
+            .set_file_manager(paths, cut, &crate::desktop_clipboard::SystemOsClipboard);
+        let verb = if cut { "Cut" } else { "Copied" };
+        self.announcement = Some(if count == 1 {
+            verb.to_owned()
+        } else {
+            format!("{verb} {count} items")
+        });
+    }
+
+    pub(super) fn paste_into_file_manager(&mut self, folder: PathBuf) {
+        if !self.file_manager_idle() {
+            return;
+        }
+        let Some(resolved) = self
+            .clipboard
+            .resolve_paste(&crate::desktop_clipboard::SystemOsClipboard)
+        else {
+            self.announcement = Some("Clipboard is empty".to_owned());
+            return;
+        };
+        let current_dir = self
+            .files
+            .directory
+            .as_ref()
+            .map_or_else(|| folder.clone(), |dir| dir.path.clone());
+        match resolved {
+            crate::desktop_clipboard::ResolvedPaste::FileManager { paths, cut }
+            | crate::desktop_clipboard::ResolvedPaste::ExternalFiles { paths, cut } => {
+                let paths: Vec<PathBuf> = paths
+                    .into_iter()
+                    .filter(|path| path.parent() != Some(folder.as_path()))
+                    .collect();
+                if paths.is_empty() {
+                    self.announcement = Some("Items are already in this folder".to_owned());
+                    return;
+                }
+                if paths.len() == 1 {
+                    let path = paths.into_iter().next().unwrap();
+                    self.edit_folder(
+                        folder,
+                        if cut {
+                            FileEdit::Move(path)
+                        } else {
+                            FileEdit::Copy(path)
+                        },
+                    );
+                } else {
+                    let edits = paths
+                        .into_iter()
+                        .map(|path| {
+                            if cut {
+                                FileEdit::Move(path)
+                            } else {
+                                FileEdit::Copy(path)
+                            }
+                        })
+                        .collect();
+                    self.edit_folder_batch(
+                        folder,
+                        edits,
+                        if cut {
+                            Word::plain("Moving files…")
+                        } else {
+                            Word::plain("Copying files…")
+                        },
+                        if cut { "Files moved" } else { "Files copied" },
+                    );
+                }
+            }
+            crate::desktop_clipboard::ResolvedPaste::ExternalPng(png_bytes) => {
+                self.submit(
+                    Operation::SaveClipboardImageToFolder {
+                        folder,
+                        current_dir,
+                        png_bytes,
+                    },
+                    Word::plain("Saving clipboard image…"),
+                );
+            }
+            crate::desktop_clipboard::ResolvedPaste::Library {
+                catalog, assets, ..
+            } => {
+                if assets.is_empty() {
+                    return;
+                }
+                self.submit(
+                    Operation::ExportLibraryAssetsToFolder {
+                        catalog,
+                        assets,
+                        destination: folder,
+                        current_dir,
+                    },
+                    Word::plain("Copying library assets…"),
+                );
+            }
+        }
+    }
+
+    pub(super) fn undo_file_manager(&mut self) {
+        if !self.file_manager_idle() {
+            return;
+        }
+        let Some(entry) = self.file_undo.pop_undo() else {
+            return;
+        };
+        let current_dir = self
+            .files
+            .directory
+            .as_ref()
+            .map(|dir| dir.path.clone())
+            .unwrap_or_else(desktop_files::home);
+        self.submit(
+            Operation::RunFileHistory {
+                entry,
+                is_undo: true,
+                current_dir,
+            },
+            Word::plain("Undoing file action…"),
+        );
+    }
+
+    pub(super) fn redo_file_manager(&mut self) {
+        if !self.file_manager_idle() {
+            return;
+        }
+        let Some(entry) = self.file_undo.pop_redo() else {
+            return;
+        };
+        let current_dir = self
+            .files
+            .directory
+            .as_ref()
+            .map(|dir| dir.path.clone())
+            .unwrap_or_else(desktop_files::home);
+        self.submit(
+            Operation::RunFileHistory {
+                entry,
+                is_undo: false,
+                current_dir,
+            },
+            Word::plain("Redoing file action…"),
+        );
+    }
+
     fn file_sort_controls(&mut self, ui: &mut Ui) {
         let sort = self.files.file_sort.clone();
         let (icon, label) = match &sort {
@@ -1271,8 +1422,13 @@ impl Desktop {
                 } else {
                     format!("Cut {count} items")
                 };
-                for (label, cut) in [(copy_label, false), (cut_label, true)] {
-                    if MenuItem::new(label).enabled(idle).show(ui).ran {
+                for (label, cut, key) in [(copy_label, false, "C"), (cut_label, true, "X")] {
+                    if MenuItem::new(label)
+                        .shortcut(crate::desktop_clipboard::shortcut_hint(key))
+                        .enabled(idle)
+                        .show(ui)
+                        .ran
+                    {
                         let paths = selected.iter().map(|(_, e)| e.path.clone()).collect();
                         action = Some(FileMenuAction::Clipboard(paths, cut));
                     }
@@ -1286,24 +1442,61 @@ impl Desktop {
                 None
             }
             .or_else(|| directory.map(|directory| directory.path.clone()));
-            if let (Some((paths, cut)), Some(folder)) = (&self.files.file_clipboard, paste_folder)
-                && !paths.is_empty()
-            {
-                let label = if paths.len() == 1 {
-                    "Paste".to_owned()
-                } else {
-                    format!("Paste {} items", paths.len())
+            if let Some(folder) = paste_folder {
+                let label = match self.clipboard.source() {
+                    Some(crate::desktop_clipboard::ClipboardSource::FileManager {
+                        paths, ..
+                    }) if paths.len() > 1 => format!("Paste {} items", paths.len()),
+                    Some(crate::desktop_clipboard::ClipboardSource::Library { assets, .. })
+                        if assets.len() > 1 =>
+                    {
+                        format!("Paste {} assets", assets.len())
+                    }
+                    _ => "Paste".to_owned(),
                 };
-                let any_different_parent = paths
-                    .iter()
-                    .any(|path| path.parent() != Some(folder.as_path()));
                 if MenuItem::new(label)
-                    .enabled(idle && any_different_parent)
+                    .shortcut(crate::desktop_clipboard::shortcut_hint("V"))
+                    .enabled(idle)
                     .show(ui)
                     .ran
                 {
-                    action = Some(FileMenuAction::Paste(paths.clone(), *cut, folder));
+                    action = Some(FileMenuAction::PasteInto(folder));
                 }
+            }
+        }
+        if !context || background {
+            if MenuItem::new(Word::plain("Select all"))
+                .shortcut(crate::desktop_clipboard::shortcut_hint("A"))
+                .enabled(idle && directory.is_some_and(|dir| !dir.entries.is_empty()))
+                .show(ui)
+                .ran
+            {
+                action = Some(FileMenuAction::SelectAll);
+            }
+            Divider::horizontal().show(ui);
+            let undo_label = self.file_undo.peek_undo().map_or_else(
+                || "Undo".to_owned(),
+                |entry| format!("Undo {}", entry.label),
+            );
+            if MenuItem::new(undo_label)
+                .shortcut(crate::desktop_clipboard::shortcut_hint("Z"))
+                .enabled(idle && self.file_undo.can_undo())
+                .show(ui)
+                .ran
+            {
+                action = Some(FileMenuAction::Undo);
+            }
+            let redo_label = self.file_undo.peek_redo().map_or_else(
+                || "Redo".to_owned(),
+                |entry| format!("Redo {}", entry.label),
+            );
+            if MenuItem::new(redo_label)
+                .shortcut(crate::desktop_clipboard::shortcut_shift_hint("Z"))
+                .enabled(idle && self.file_undo.can_redo())
+                .show(ui)
+                .ran
+            {
+                action = Some(FileMenuAction::Redo);
             }
         }
         if !selected.is_empty() {
@@ -1373,54 +1566,27 @@ impl Desktop {
             FileMenuAction::Rename(path, name) => {
                 self.files.file_name_draft = Some((Some(path), name));
             }
-            FileMenuAction::Clipboard(paths, cut) => {
-                let count = paths.len();
-                self.files.file_clipboard = Some((paths, cut));
-                let verb = if cut { "Cut" } else { "Copied" };
+            FileMenuAction::SelectAll => {
+                let visible_order = self.visible_indices(false);
+                let items: Vec<usize> = visible_order.iter().copied().collect();
+                let count = items.len();
+                let lead = items.last().copied();
+                let anchor = items.first().copied();
+                self.files.file_selection = Selection::new(items, lead, anchor);
                 self.announcement = Some(if count == 1 {
-                    verb.to_owned()
+                    "Selected 1 item".to_owned()
                 } else {
-                    format!("{verb} {count} items")
+                    format!("Selected {count} items")
                 });
             }
-            FileMenuAction::Paste(paths, cut, folder) => {
-                let paths: Vec<PathBuf> = paths
-                    .into_iter()
-                    .filter(|path| path.parent() != Some(folder.as_path()))
-                    .collect();
-                if paths.len() == 1 {
-                    let path = paths.into_iter().next().unwrap();
-                    self.edit_folder(
-                        folder,
-                        if cut {
-                            FileEdit::Move(path)
-                        } else {
-                            FileEdit::Copy(path)
-                        },
-                    );
-                } else if !paths.is_empty() {
-                    let edits = paths
-                        .into_iter()
-                        .map(|path| {
-                            if cut {
-                                FileEdit::Move(path)
-                            } else {
-                                FileEdit::Copy(path)
-                            }
-                        })
-                        .collect();
-                    self.edit_folder_batch(
-                        folder,
-                        edits,
-                        if cut {
-                            Word::plain("Moving files…")
-                        } else {
-                            Word::plain("Copying files…")
-                        },
-                        if cut { "Files moved" } else { "Files copied" },
-                    );
-                }
+            FileMenuAction::Clipboard(paths, cut) => {
+                self.copy_file_manager_paths(paths, cut);
             }
+            FileMenuAction::PasteInto(folder) => {
+                self.paste_into_file_manager(folder);
+            }
+            FileMenuAction::Undo => self.undo_file_manager(),
+            FileMenuAction::Redo => self.redo_file_manager(),
             FileMenuAction::Trash(paths) => self.trash_paths(paths),
             FileMenuAction::Extract(path) => self.edit_disk(FileEdit::Extract(path)),
             FileMenuAction::ToggleHidden => {
@@ -1801,15 +1967,22 @@ impl Desktop {
         let visible_order = self.visible_indices(false);
         let mut shortcut_action = None;
         if idle
-            && !self.any_modal_open()
+            && self.workspace_shortcuts_enabled(ui.ctx())
             && !self.files.editing_directory_address
-            && !ui.ctx().egui_wants_keyboard_input()
         {
             if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::A)) {
-                let items: Vec<usize> = visible_order.iter().copied().collect();
-                let lead = items.last().copied();
-                let anchor = items.first().copied();
-                self.files.file_selection = Selection::new(items, lead, anchor);
+                shortcut_action = Some(FileMenuAction::SelectAll);
+            } else if ui.input_mut(|input| {
+                input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
+                    || input.consume_key(Modifiers::COMMAND, Key::Y)
+            }) {
+                if self.file_undo.can_redo() {
+                    shortcut_action = Some(FileMenuAction::Redo);
+                }
+            } else if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Z)) {
+                if self.file_undo.can_undo() {
+                    shortcut_action = Some(FileMenuAction::Undo);
+                }
             } else if desktop_files::FILE_TRANSFER
                 && ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::C))
             {
@@ -1834,14 +2007,9 @@ impl Desktop {
                 }
             } else if desktop_files::FILE_TRANSFER
                 && ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::V))
-                && let (Some((paths, cut)), Some(directory)) =
-                    (&self.files.file_clipboard, &self.files.directory)
+                && let Some(directory) = &self.files.directory
             {
-                shortcut_action = Some(FileMenuAction::Paste(
-                    paths.clone(),
-                    *cut,
-                    directory.path.clone(),
-                ));
+                shortcut_action = Some(FileMenuAction::PasteInto(directory.path.clone()));
             } else if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Delete)) {
                 let paths: Vec<PathBuf> = self
                     .selected_entries(None, false)
