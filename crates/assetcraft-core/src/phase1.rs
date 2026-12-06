@@ -632,6 +632,30 @@ impl Catalog {
                     .execute(&mut *tx)
                     .await?;
                 }
+                // Text vectors may already encode the OCR text being cleared, and their stage
+                // fingerprint can match the new file. Invalidate them together so search cannot
+                // keep serving a vector derived from obsolete OCR.
+                let has_semantic_text: i64 = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM asset_stage_state WHERE asset_id = ? AND stage = ?)",
+                )
+                .bind(id.as_bytes().as_slice())
+                .bind(STAGE_SEMANTIC_TEXT)
+                .fetch_one(&mut *tx)
+                .await?;
+                if has_semantic_text != 0 {
+                    sqlx::query(
+                        "DELETE FROM asset_embedding WHERE asset_id = ? AND modality = 'text'",
+                    )
+                    .bind(id.as_bytes().as_slice())
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query("DELETE FROM asset_stage_state WHERE asset_id = ? AND stage = ?")
+                        .bind(id.as_bytes().as_slice())
+                        .bind(STAGE_SEMANTIC_TEXT)
+                        .execute(&mut *tx)
+                        .await?;
+                    stale_sem_unique.insert(id);
+                }
                 invalidated_ocr += 1;
                 fts_refresh_ids.insert(id);
             }

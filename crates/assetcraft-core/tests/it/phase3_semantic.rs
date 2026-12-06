@@ -453,10 +453,22 @@ fn phase3_semantic_indexing_hybrid_rrf_similar_and_tags_work_on_linked_and_manag
                 .find(|a| a.id == blue_id)
                 .unwrap()
                 .path;
+            // Leave a pending OCR refresh so reconcile also invalidates text vectors that may
+            // already encode the stored OCR text.
+            catalog.mark_ocr_stale().await.unwrap();
             // Change file size so (file_size, file_mtime_ms) fingerprint definitely changes.
             fs::write(&stored_path, make_solid_png(24, 24, [240, 20, 20, 255])).unwrap();
             let rec = catalog.reconcile_library().await.unwrap();
             assert_eq!(rec.stale_semantic, 1);
+            assert_eq!(
+                catalog
+                    .semantic_stats(engine.model_id())
+                    .await
+                    .unwrap()
+                    .text_count,
+                3,
+                "OCR invalidation must also drop text vectors derived from the cleared OCR"
+            );
             assert_eq!(
                 catalog
                     .semantic_pending_count(engine.model_id())
