@@ -639,50 +639,48 @@ impl CatalogFilePin {
         &self.path
     }
 
-    /// On Unix, require that the SQLite connection actually holds an open handle to the pinned
+    /// On Linux, require that the SQLite connection actually holds an open handle to the pinned
     /// file. The pathname can be swapped between the header check and `connect_with`, so a
     /// second path lookup cannot prove which file SQLite opened. The connection keeps its main
-    /// database descriptor open, so scanning this process's descriptors closes that race.
-    /// Returns `Ok(())` unchanged on platforms without descriptor enumeration.
+    /// database descriptor open, so scanning `/proc/self/fd` closes that race. Other platforms
+    /// return `Ok(())` and rely on the pathname check plus the pin's lifetime handle.
     fn verify_open_handle(&self, header: &fs::File) -> Result<(), Error> {
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
             use std::os::unix::fs::MetadataExt;
             // Exclude the header probe and the pin's own lifetime handle; either remaining
             // match must belong to the SQLite connection opened for this call.
             let excluded = [header.as_raw_fd(), self._handle.as_raw_fd()];
-            let mut enumerated = false;
-            for dir in ["/proc/self/fd", "/dev/fd"] {
-                let Ok(entries) = fs::read_dir(dir) else {
+            let Ok(entries) = fs::read_dir("/proc/self/fd") else {
+                return Ok(());
+            };
+            for entry in entries.flatten() {
+                let Ok(fd) = entry.file_name().to_string_lossy().parse::<i32>() else {
                     continue;
                 };
-                enumerated = true;
-                for entry in entries.flatten() {
-                    let Ok(fd) = entry.file_name().to_string_lossy().parse::<i32>() else {
-                        continue;
-                    };
-                    if excluded.contains(&fd) {
-                        continue;
-                    }
-                    let Ok(meta) = fs::metadata(entry.path()) else {
-                        continue;
-                    };
-                    if (meta.dev(), meta.ino()) == self.dev_ino {
-                        return Ok(());
-                    }
+                if excluded.contains(&fd) {
+                    continue;
+                }
+                let Ok(meta) = fs::metadata(entry.path()) else {
+                    continue;
+                };
+                if (meta.dev(), meta.ino()) == self.dev_ino {
+                    return Ok(());
                 }
             }
-            if enumerated {
-                return Err(Error::Io(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "Access denied: opened catalog is not the pinned --catalog file",
-                )));
-            }
+            Err(Error::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Access denied: opened catalog is not the pinned --catalog file",
+            )))
         }
-        #[cfg(not(unix))]
-        let _ = header;
-        Ok(())
+        #[cfg(not(target_os = "linux"))]
+        {
+            // macOS/Windows rely on the pathname check and the pin's lifetime handle; their
+            // descriptor tables are not enumerable with the standard library.
+            let _ = header;
+            Ok(())
+        }
     }
 
     fn verify_file(&self, file: &fs::File) -> Result<(), Error> {
