@@ -403,8 +403,99 @@ pub fn extract_svg_palette(svg_text: &str, max_colors: usize) -> Vec<PaletteColo
         .collect()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaletteExportFormat {
+    Gpl,
+    Css,
+    Tailwind,
+    Json,
+}
+
+impl PaletteExportFormat {
+    pub const ALL: [Self; 4] = [Self::Css, Self::Tailwind, Self::Gpl, Self::Json];
+
+    pub fn from_cli_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "gpl" | "gimp" => Some(Self::Gpl),
+            "css" => Some(Self::Css),
+            "tailwind" | "tw" => Some(Self::Tailwind),
+            "json" | "craft" | "swatches" => Some(Self::Json),
+            _ => None,
+        }
+    }
+
+    pub fn cli_name(self) -> &'static str {
+        match self {
+            Self::Gpl => "gpl",
+            Self::Css => "css",
+            Self::Tailwind => "tailwind",
+            Self::Json => "json",
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Gpl => "gpl",
+            Self::Css | Self::Tailwind => "css",
+            Self::Json => "json",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Gpl => "GIMP Palette (.gpl)",
+            Self::Css => "CSS variables (.css)",
+            Self::Tailwind => "Tailwind @theme (.css)",
+            Self::Json => "Craft Swatches (.json)",
+        }
+    }
+
+    pub fn filter_name(self) -> &'static str {
+        match self {
+            Self::Gpl => "GIMP Palette",
+            Self::Css | Self::Tailwind => "CSS Stylesheet",
+            Self::Json => "Craft Swatches JSON",
+        }
+    }
+}
+
+pub fn palette_slug(name: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in name.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !slug.is_empty() && !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        return "palette".to_owned();
+    }
+    if slug.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        format!("c-{slug}")
+    } else {
+        slug
+    }
+}
+
 pub fn palette_to_gpl(name: &str, colors: &[PaletteColor]) -> String {
-    let mut out = format!("GIMP Palette\nName: {}\n#\n", name.trim());
+    let clean_name: String = name
+        .trim()
+        .chars()
+        .map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch })
+        .collect();
+    let label = if clean_name.is_empty() {
+        "AssetCraft Palette"
+    } else {
+        clean_name.as_str()
+    };
+    let mut out = format!("GIMP Palette\nName: {label}\n#\n");
     for color in colors {
         out.push_str(&format!(
             "{:3} {:3} {:3}\t{}\n",
@@ -421,4 +512,61 @@ pub fn palette_to_css(colors: &[PaletteColor]) -> String {
     }
     out.push('}');
     out
+}
+
+pub fn palette_to_tailwind(name: &str, colors: &[PaletteColor]) -> String {
+    let slug = palette_slug(name);
+    let mut out = String::from("@theme {\n");
+    for (idx, color) in colors.iter().enumerate() {
+        out.push_str(&format!("  --color-{slug}-{}: {};\n", idx + 1, color.hex));
+    }
+    out.push('}');
+    out
+}
+
+#[derive(serde::Serialize)]
+struct CraftSwatchesDocument<'a> {
+    version: u32,
+    name: &'a str,
+    colors: Vec<CraftSwatchEntry<'a>>,
+}
+
+#[derive(serde::Serialize)]
+struct CraftSwatchEntry<'a> {
+    hex: &'a str,
+    rgb: [u8; 3],
+    oklab: [f32; 3],
+    weight: f32,
+}
+
+pub fn palette_to_json(name: &str, colors: &[PaletteColor]) -> String {
+    let label = name.trim();
+    let label = if label.is_empty() {
+        "AssetCraft Palette"
+    } else {
+        label
+    };
+    let doc = CraftSwatchesDocument {
+        version: 1,
+        name: label,
+        colors: colors
+            .iter()
+            .map(|c| CraftSwatchEntry {
+                hex: c.hex.as_str(),
+                rgb: c.rgb,
+                oklab: c.oklab,
+                weight: c.weight,
+            })
+            .collect(),
+    };
+    serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_owned())
+}
+
+pub fn format_palette(format: PaletteExportFormat, name: &str, colors: &[PaletteColor]) -> String {
+    match format {
+        PaletteExportFormat::Gpl => palette_to_gpl(name, colors),
+        PaletteExportFormat::Css => palette_to_css(colors),
+        PaletteExportFormat::Tailwind => palette_to_tailwind(name, colors),
+        PaletteExportFormat::Json => palette_to_json(name, colors),
+    }
 }

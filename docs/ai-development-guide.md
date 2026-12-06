@@ -19,6 +19,10 @@ This guide documents the architectural invariants, module boundaries, cross-plat
    - Never leave unreferenced blobs, temp directories (`TempDir::keep()` without a cleanup owner), or `.conversion-sha256` markers behind on error or normal usage.
    - Never let cleanup/rollback errors mask the primary error (`let _ = transaction.rollback().await;`).
 
+4. **MCP coverage parity (`assetcraft-cli mcp`).**
+   - Whenever a new non-destructive catalog or workflow capability can be exposed via MCP, expose it in `crates/assetcraft-cli/src/mcp/` within the same change.
+   - Keep read-only tools under `Effect::ReadOnly`, opt-in mutations behind `--allow-write` (`Effect::Edits`), never expose permanent destructive deletes or unconsented network downloads via MCP, and enforce `--catalog` / `--automation-read-root` / `--automation-write-root` canonicalized path containment on every file or catalog argument.
+
 ---
 
 ## 2. Repository Architecture Map (Cargo Workspace)

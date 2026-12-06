@@ -42,6 +42,9 @@ burn = { workspace = true, features = ["vulkan"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 burn = { workspace = true, features = ["metal"] }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+craft = { workspace = true, features = ["ipc"] }
+
 [dev-dependencies]
 proptest.workspace = true
 

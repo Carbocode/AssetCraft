@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
 
+mod mcp;
+
 use assetcraft::{
     Added, Catalog, ComputeDevicePreference, DEFAULT_BACKGROUND_PDF_MAX_PAGES,
-    DEFAULT_EG2_SOFT_TOKENS, EmbeddingModality, LocalSemanticEngine, OcrsEngine, SearchMode,
-    SemanticEngine, SemanticModelProfile, SmartFolderRules, decode_external_image_rgb8,
-    download_ocrs_models, download_semantic_models, import_semantic_models_from_dir,
-    ocrs_model_status, semantic_model_status,
+    DEFAULT_EG2_SOFT_TOKENS, EmbeddingModality, LocalSemanticEngine, OcrsEngine,
+    PaletteExportFormat, SearchMode, SemanticEngine, SemanticModelProfile, SmartFolderRules,
+    decode_external_image_rgb8, download_ocrs_models, download_semantic_models, format_palette,
+    import_semantic_models_from_dir, ocrs_model_status, semantic_model_status,
 };
 use futures_executor::block_on;
 use std::error::Error;
@@ -24,7 +26,8 @@ const USAGE: &str = "assetcraft-cli create <catalog> <name>\n\
                      assetcraft-cli embed <catalog> [--model standard|max] [--device auto|gpu|cpu] [--download-models] [--import-models <dir>] [--reset] [--asset <id>] [--limit <n>] [--max-tokens <70|140|280>]\n\
                      assetcraft-cli similar <catalog> <asset-id | image-path> [--model standard|max] [--device auto|gpu|cpu] [--limit <n>]\n\
                      assetcraft-cli suggest-tags <catalog> <asset-id> [--model standard|max] [--device auto|gpu|cpu] [--library-only] [--limit <n>]\n\
-                     assetcraft-cli colors <catalog> <asset-id>\n\
+                     assetcraft-cli colors <catalog> <asset-id> [--format table|gpl|css|tailwind|json] [--output <file>]\n\
+                     assetcraft-cli mcp [--catalog <path>] [--allow-write] [--automation-read-root <dir>]... [--automation-write-root <dir>]...\n\
                      assetcraft-cli duplicates <catalog> [max-hamming]\n\
                      assetcraft-cli smart-folders <catalog>\n\
                      assetcraft-cli rebuild-fts <catalog>\n\
@@ -535,15 +538,75 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
                 println!("{}\t{:.4}\t{source}", s.tag, s.score);
             }
         }
-        [command, path, asset] if command == "colors" => {
-            let asset = Uuid::parse_str(text_arg(asset)?)?;
+        [command, path, asset, rest @ ..] if command == "colors" => {
+            let asset_id = Uuid::parse_str(text_arg(asset)?)?;
+            let mut export_format: Option<PaletteExportFormat> = None;
+            let mut output_path: Option<PathBuf> = None;
+            let mut idx = 0usize;
+            while idx < rest.len() {
+                match text_arg(&rest[idx])? {
+                    "--format" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --format"))?;
+                        let val = text_arg(raw)?;
+                        if val.eq_ignore_ascii_case("table") {
+                            export_format = None;
+                        } else {
+                            export_format =
+                                Some(PaletteExportFormat::from_cli_name(val).ok_or_else(|| {
+                                    io::Error::other(
+                                        "expected --format table|gpl|css|tailwind|json",
+                                    )
+                                })?);
+                        }
+                    }
+                    "--output" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --output"))?;
+                        output_path = Some(PathBuf::from(raw));
+                    }
+                    other => {
+                        return Err(
+                            io::Error::other(format!("unknown colors flag: {other}")).into()
+                        );
+                    }
+                }
+                idx += 1;
+            }
             let mut catalog = Catalog::open(Path::new(path)).await?;
-            let colors = catalog.asset_colors(asset).await;
+            let asset_name = catalog
+                .asset(asset_id)
+                .await
+                .map_err(|e| e.to_string())
+                .ok()
+                .flatten()
+                .map(|(a, _)| a.display_name)
+                .unwrap_or_else(|| "palette".to_owned());
+            let colors = catalog.asset_colors(asset_id).await;
             let closed = catalog.close().await;
             let colors = colors?;
             closed?;
-            for color in colors {
-                println!("{}\t{:.4}", color.hex, color.weight);
+            let rendered = match export_format {
+                Some(fmt) => format_palette(fmt, &asset_name, &colors),
+                None => {
+                    let mut lines = String::new();
+                    for color in colors {
+                        lines.push_str(&format!("{}\t{:.4}\n", color.hex, color.weight));
+                    }
+                    lines
+                }
+            };
+            if let Some(dest) = output_path {
+                craft::atomic::atomic_write(&dest, rendered.as_bytes())?;
+                println!("exported\t{}", dest.display());
+            } else if export_format.is_some() {
+                println!("{rendered}");
+            } else {
+                print!("{rendered}");
             }
         }
         [command, path] | [command, path, _] if command == "duplicates" => {
@@ -650,6 +713,17 @@ fn main() -> ExitCode {
     }
     craft::dwg::use_own_worker();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some((first, rest)) = args.split_first()
+        && first == "mcp"
+    {
+        return match mcp::parse_mcp_args(rest).and_then(mcp::serve_stdio) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("assetcraft: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     match block_on(run(&args)) {
         Ok(status) => status,
         Err(error) => {

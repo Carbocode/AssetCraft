@@ -379,33 +379,55 @@ pub fn primary_semantic_model_dir(profile: SemanticModelProfile) -> Option<PathB
         .map(|dir| dir.join("models").join("semantic").join(profile.dir_name()))
 }
 
-/// Check whether the requested semantic model profile is installed locally.
+/// Check whether the requested semantic model profile is installed locally
+/// (checking AssetCraft's primary cache directory first, then read-only Craft Launcher shared folders).
 pub fn semantic_model_status(profile: SemanticModelProfile) -> SemanticModelStatus {
-    let install_dir = primary_semantic_model_dir(profile);
+    let primary_dir = primary_semantic_model_dir(profile);
     let specs = profile.file_specs();
     let total_download_bytes: u64 = specs.iter().map(|s| s.bytes).sum();
-    let mut installed = false;
-    let mut installed_bytes = 0u64;
 
-    if let Some(ref dir) = install_dir {
+    let inspect_dir = |dir: &Path| -> (bool, u64) {
         let mut all_present = true;
+        let mut bytes = 0u64;
         for spec in specs {
             let path = dir.join(spec.filename);
             if let Ok(meta) = fs::metadata(&path)
                 && meta.is_file()
             {
-                installed_bytes = installed_bytes.saturating_add(meta.len());
+                bytes = bytes.saturating_add(meta.len());
             } else {
                 all_present = false;
             }
         }
-        installed = all_present;
+        (all_present, bytes)
+    };
+
+    let mut installed = false;
+    let mut installed_bytes = 0u64;
+    let mut resolved_dir = primary_dir.clone();
+
+    if let Some(ref dir) = primary_dir {
+        let (ok, bytes) = inspect_dir(dir);
+        installed = ok;
+        installed_bytes = bytes;
+    }
+
+    if !installed {
+        for shared_dir in crate::model_folders::semantic_read_dirs(profile.dir_name()) {
+            let (ok, bytes) = inspect_dir(&shared_dir);
+            if ok {
+                installed = true;
+                installed_bytes = bytes;
+                resolved_dir = Some(shared_dir);
+                break;
+            }
+        }
     }
 
     SemanticModelStatus {
         profile,
         installed,
-        install_dir,
+        install_dir: resolved_dir,
         total_download_bytes,
         installed_bytes,
     }

@@ -115,15 +115,36 @@ This document records the approved 4-phase plan for AssetCraft's local-first lib
 
 ---
 
-## Phase 4 — Advanced VLM-OCR, Captioning & Craft Suite Integration (Optional / On-Demand)
+## Phase 4 — Craft Suite Integration & Developer/Design Ergonomics (`COMPLETED`)
 
-**Goal:** Deep structured document parsing (tables, formulas, Markdown), rich image descriptions, and suite-wide AI interoperability.
+**Status:** Implemented and verified (`153/153` workspace tests passing, `fmt` and `clippy --locked --workspace --all-targets -- -D warnings` clean).
 
-### Chosen Stack
-- Full integration with **`storytold/craft-ai-integrations`** (`craft-ai-client`, `craft-ai-features`, `craft-ai-egui`).
-- **Optional Advanced VLM-OCR** (via local `llama.cpp` / Ollama managed by `craft-ai-integrations`):
-  - **GLM-OCR** (0.9B, MIT, ~600–900 MB GGUF)
-  - **PaddleOCR-VL** (0.9B, Apache-2.0, ~600 MB–1 GB)
-  - **DeepSeek-OCR-2** (3B MoE, Apache-2.0, for GPU / Apple Silicon)
-- **Optional On-Demand Captioning:** **SmolVLM-256M/500M** or **Florence-2-base INT8** (CPU) / **Moondream2** or user-configured Ollama/BYO providers (GPU).
-- **Suite Synergies:** Shared model directory with Craft Launcher, palette export (`.gpl` / CSS / Tailwind / Craft swatches), and hybrid search exposed via `assetcraft-cli` and MCP.
+**Goal:** Deliver immediate, zero-setup value for all AssetCraft users and the wider ArtCraft ecosystem — 100% local, zero external runtimes, strictly equal across **Linked** and **Managed** libraries.
+
+### Approved Decisions
+1. **Palette Export (Core + CLI + Desktop Inspector):**
+   - Extend `crates/assetcraft-core/src/palette.rs` with `PaletteExportFormat` (`Gpl`, `Css`, `Tailwind`, `Json`), adding Tailwind v4 `@theme` and structured Craft Swatches JSON v1 alongside existing `.gpl` and CSS custom properties.
+   - Extend CLI `assetcraft-cli colors <catalog> <asset-id> [--format table|gpl|css|tailwind|json] [--output <file>]` (backward-compatible `table` default, atomic file writes).
+   - Add a compact native `Menu` action at the end of the Inspector palette swatch row for `Copy palette as ▸` (CSS, Tailwind, GPL, Craft Swatches JSON) and `Export palette file… ▸` (native `FileService` save dialog with atomic write).
+2. **Complete Craft-Native MCP Server (`assetcraft-cli mcp`) & Mandatory MCP Rule:**
+   - Built on `craft::mcp_server` (`storytold/craft-libs`, `#![forbid(unsafe_code)]`, JSON-RPC 2.0 over stdio — directly compatible with `craft-ai-mcp`, Claude Code, Cursor, and LM Studio) in modular `crates/assetcraft-cli/src/mcp/`.
+   - **10 Read-only tools (default, `Effect::ReadOnly`):** `library_info` (includes `shared_model_folders`), `list_categories`, `list_tags`, `list_smart_folders`, `search_assets` (hybrid/keyword/semantic + category/tag/color/smart-folder/property filters + `moniker`), `find_similar`, `get_asset` (includes `moniker`), `export_palette`, `find_duplicates`, `suggest_tags`.
+   - **16 Opt-in non-destructive write tools (`--allow-write`, `Effect::Edits`):** bulk `set_asset_tags`, bulk `set_asset_metadata`, bulk `set_asset_categories`, bulk reversible `set_asset_trashed`, `create_category`, `create_smart_folder`, `update_smart_folder`, `delete_smart_folder`, `update_tag`, `add_point_comment`, `edit_point_comment`, `move_point_comment`, `delete_point_comment`, sandboxed `import_assets`, `index_library`, offline `run_ocr` (no destructive delete/purge tools, no unconsented network downloads).
+   - **Strict path containment:** `--catalog <path>` pins to a single library; `--automation-read-root` / `--automation-write-root` guard all catalog, external image, and import paths against traversal and symlink escapes.
+   - **Permanent project rule (`AGENTS.md` + `docs/ai-development-guide.md`):** every future compatible non-destructive feature must ship with MCP coverage and Linked + Managed tests.
+3. **Read-Only Shared Model Folders (`crates/assetcraft-core/src/model_folders.rs`):**
+   - Read-only discovery of Craft Launcher's `ArtCraft/ai/connections.json` (`CRAFT_AI_DIR` override) `model_folders` map and sibling `ArtCraft/models` folder, rejecting relative roots and `..` traversal.
+   - Wired into `ocr.rs` and `semantic.rs` (CPU `rten` + GPU `burn/wgpu`) without ever mutating user folders; downloads stay scoped to AssetCraft's own cache directory.
+4. **Craft Link IPC Asset Provider (`crates/assetcraft-core/src/ipc.rs` + Desktop integration):**
+   - Built on `craft::ipc` (`storytold/craft-libs`, zero `unsafe`, target-gated native-only) exposing stable `craft://assetcraft/<library-uuid>/<kind>/<asset-uuid>` monikers and `asset.describe`, `link.resolve`, `link.refresh`, and `assetcraft.library` over authenticated local sockets (`0600` in `0700` dir on Unix, named pipes on Windows).
+   - Wired into `assetcraft-desktop` lifecycle (publishes active Linked or Managed library on open, clears on close, cleans up sockets/records on shutdown) and verified end-to-end against `craft::ipc::client::Client`.
+
+---
+
+## Planned for Future (Post-Phase 4)
+
+Deferred explicitly after evaluating user impact and runtime trade-offs (no external VLM server required for Phase 4):
+
+- **Advanced VLM-OCR (Structured Markdown / Tables / Formulas) & On-Demand Image Captioning:**
+  - Open-weight permissive candidates benchmarked for future adoption: **GLM-OCR** (0.9B, MIT) and **PaddleOCR-VL** (0.9B, Apache-2.0, 109 languages) for document parsing; **Qwen3.5-0.8B / 2B** (Apache-2.0) for multilingual Italian/English captioning (or **Gemma 4 E2B**, Apache-2.0, if audio/video captioning is desired).
+  - Planned behind a `VisionLanguageEngine` trait with Schema v23 (`ocr_markdown`, `ai_caption`, model provenance) and `craft-ai-core` / `craft-ai-native` shared connection/keychain/consent integration once `craft-ai-openai` adds vision support or a dedicated local vision adapter is approved.

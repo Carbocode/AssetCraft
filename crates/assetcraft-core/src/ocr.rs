@@ -146,6 +146,11 @@ fn candidate_read_dirs() -> Vec<PathBuf> {
         dirs.push(pdfcraft.join("ocrs"));
         dirs.push(pdfcraft.join("models"));
     }
+    for shared in crate::model_folders::ocr_read_dirs() {
+        if !dirs.contains(&shared) {
+            dirs.push(shared);
+        }
+    }
     dirs
 }
 

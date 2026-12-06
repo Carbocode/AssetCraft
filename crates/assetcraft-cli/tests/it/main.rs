@@ -1,5 +1,7 @@
 #![allow(unused_imports)]
 
+mod phase4;
+
 use assetcraft::{AssetView, Catalog, Format};
 use craft::image_codecs::{self, ChannelLayout, EncodeOptions, Image};
 use futures_executor::block_on;

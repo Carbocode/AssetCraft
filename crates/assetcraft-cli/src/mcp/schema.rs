@@ -1,0 +1,505 @@
+use craft::mcp_server::{Effect, object, string, tool};
+use serde_json::{Value, json};
+
+fn catalog_prop() -> Value {
+    string(
+        "Absolute path to an AssetCraft library (.assetcraft.sqlite or managed .assetcraft folder). Optional when the server was started with --catalog.",
+    )
+}
+
+fn asset_ids_prop() -> Value {
+    json!({
+        "type": "array",
+        "items": { "type": "string" },
+        "description": "Bulk list of asset UUIDs (up to 500). Can be used instead of or alongside asset_id."
+    })
+}
+
+pub(super) fn read_only_tools() -> Vec<Value> {
+    let cat = catalog_prop();
+    vec![
+        tool(
+            "library_info",
+            "Library Info",
+            "Return summary counts, library kind (linked/managed), and installed local AI model status.",
+            object(json!({ "catalog": cat.clone() }), &[]),
+            Effect::ReadOnly,
+        ),
+        tool(
+            "list_categories",
+            "List Library Categories",
+            "List all categories (folders) in the library with their UUIDs, parent hierarchy, appearance, and direct asset counts.",
+            object(json!({ "catalog": cat.clone() }), &[]),
+            Effect::ReadOnly,
+        ),
+        tool(
+            "list_tags",
+            "List Library Tags",
+            "List all tags in the library with counts, colors, parent hierarchy, and aliases.",
+            object(json!({ "catalog": cat.clone() }), &[]),
+            Effect::ReadOnly,
+        ),
+        tool(
+            "list_smart_folders",
+            "List Smart Folders",
+            "List all saved Smart Folders and their structured filter rules.",
+            object(json!({ "catalog": cat.clone() }), &[]),
+            Effect::ReadOnly,
+        ),
+        tool(
+            "search_assets",
+            "Search Assets",
+            "Search assets using keyword (FTS5), hybrid (FTS5 + semantic), or semantic mode with optional tag, category, color, smart folder, and property filters.",
+            object(
+                json!({
+                    "catalog": cat.clone(),
+                    "query": string("Plain-text or natural-language search query."),
+                    "mode": {
+                        "type": "string",
+                        "enum": ["keyword", "hybrid", "semantic"],
+                        "description": "Search mode (default: keyword)."
+                    },
+                    "model": {
+                        "type": "string",
+                        "enum": ["standard", "max"],
+                        "description": "Semantic model profile for hybrid/semantic search (default: standard)."
+                    },
+                    "device": {
+                        "type": "string",
+                        "enum": ["auto", "gpu", "cpu"],
+                        "description": "Compute device preference for semantic search (default: auto)."
+                    },
+                    "tag": string("Filter by tag name (expands aliases and sub-tags)."),
+                    "category_id": string("Filter by category UUID (from list_categories)."),
+                    "smart_folder": string("Apply a Smart Folder's rules by name or UUID."),
+                    "color_hex": string("Filter by perceptual OkLab color match (e.g. #3b82f6)."),
+                    "color_tolerance": {
+                        "type": "number",
+                        "description": "OkLab color distance tolerance (default: 0.16)."
+                    },
+                    "orientation": {
+                        "type": "string",
+                        "enum": ["landscape", "portrait", "square"],
+                        "description": "Filter by image/media orientation."
+                    },
+                    "min_rating": {
+                        "type": "integer",
+                        "description": "Minimum star rating (1 to 5)."
+                    },
+                    "favorite_only": { "type": "boolean", "description": "Only return favorited assets." },
+                    "untagged_only": { "type": "boolean", "description": "Only return untagged assets." },
+                    "has_alpha": { "type": "boolean", "description": "Filter by real alpha transparency." },
+                    "is_animated": { "type": "boolean", "description": "Filter by animated images/media." },
+                    "is_hdr": { "type": "boolean", "description": "Filter by HDR assets." },
+                    "has_text": { "type": "boolean", "description": "Filter by assets with extracted native or OCR text." },
+                    "formats": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Restrict to specific format identifiers (e.g. [\"png\", \"svg\"])."
+                    },
+                    "limit": { "type": "integer", "description": "Maximum results to return (default: 50, max: 200)." },
+                    "offset": { "type": "integer", "description": "Pagination offset (default: 0)." }
+                }),
+                &[],
+            ),
+            Effect::ReadOnly,
+        ),
+        tool(
+            "find_similar",
+            "Find Visually Similar Assets",
+            "Find assets visually similar to an existing asset_id or an external image_path (within --automation-read-root).",
+            object(
+                json!({
+                    "catalog": cat.clone(),
+                    "asset_id": string("Reference asset UUID already indexed in the catalog."),
+                    "image_path": string("Path to an external image file inside --automation-read-root."),
+                    "model": {
+                        "type": "string",
+                        "enum": ["standard", "max"],
+                        "description": "Semantic model profile (default: standard)."
+                    },
+                    "device": {
+                        "type": "string",
+                        "enum": ["auto", "gpu", "cpu"],
+                        "description": "Compute device preference (default: auto)."
+                    },
+                    "limit": { "type": "integer", "description": "Maximum matches to return (default: 20, max: 100)." }
+                }),
+                &[],
+            ),
+            Effect::ReadOnly,
+        ),
+        tool(
+            "get_asset",
+            "Get Asset Details",
+            "Return full metadata, EXIF, dominant palette, tags, categories, notes, source URL, native/OCR text, and point comments for one asset.",
+            object(
+                json!({
+                    "catalog": cat.clone(),
+                    "asset_id": string("Asset UUID.")
+                }),
+                &["asset_id"],
+            ),
+            Effect::ReadOnly,
+        ),
+        tool(
+            "export_palette",
+            "Export Asset Palette",
+            "Format an asset's extracted dominant color palette as GIMP Palette (.gpl), CSS variables, Tailwind @theme, or Craft Swatches JSON.",
+            object(
+                json!({
+                    "catalog": cat.clone(),
+                    "asset_id": string("Asset UUID."),
+                    "format": {
+                        "type": "string",
+                        "enum": ["gpl", "css", "tailwind", "json"],
+                        "description": "Target export format."
+                    }
+                }),
+                &["asset_id", "format"],
+            ),
+            Effect::ReadOnly,
+        ),
+        tool(
+            "find_duplicates",
+            "Find Duplicates",
+            "Find exact SHA-256 and perceptual visual duplicate groups in the library.",
+            object(
+                json!({
+                    "catalog": cat.clone(),
+                    "max_hamming": {
+                        "type": "integer",
+                        "description": "Maximum 64-bit dHash Hamming distance for visual duplicates (default: 6)."
+                    }
+                }),
+                &[],
+            ),
+            Effect::ReadOnly,
+        ),
+        tool(
+            "suggest_tags",
+            "Suggest Semantic Tags",
+            "Suggest zero-shot tags for an asset using installed local semantic models (requires semantic models installed).",
+            object(
+                json!({
+                    "catalog": cat,
+                    "asset_id": string("Asset UUID."),
+                    "model": {
+                        "type": "string",
+                        "enum": ["standard", "max"],
+                        "description": "Semantic model profile (default: standard)."
+                    },
+                    "device": {
+                        "type": "string",
+                        "enum": ["auto", "gpu", "cpu"],
+                        "description": "Compute device preference (default: auto)."
+                    },
+                    "library_only": {
+                        "type": "boolean",
+                        "description": "Restrict suggestions to existing library tags only (default: false)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum tag suggestions to return (default: 8, max: 32)."
+                    }
+                }),
+                &["asset_id"],
+            ),
+            Effect::ReadOnly,
+        ),
+    ]
+}
+
+pub(super) fn write_tools() -> Vec<Value> {
+    let cat = catalog_prop();
+    vec![
+        tool(
+            "set_asset_tags",
+            "Update Asset Tags",
+            "Add and/or remove tags on one or multiple assets (auto-creates missing library tags, updates FTS5, and invalidates semantic text stage).",
+            object(
+                json!({
+                    "catalog": cat.clone(),
+                    "asset_id": string("Single asset UUID."),
+                    "asset_ids": asset_ids_prop(),
+                    "add_tags": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Tags to add."
+                    },
+                    "remove_tags": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Tags to remove."
+                    }
+                }),
+                &[],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "set_asset_metadata",
+            "Update Asset Metadata",
+            "Update notes, rating (0-5), favorite state, or source URL on one or multiple assets (non-destructive).",
+            object(
+                json!({
+                    "catalog": cat.clone(),
+                    "asset_id": string("Single asset UUID."),
+                    "asset_ids": asset_ids_prop(),
+                    "notes": string("Replacement notes text."),
+                    "rating": { "type": "integer", "description": "Star rating from 0 to 5." },
+                    "favorite": { "type": "boolean", "description": "Favorite flag." },
+                    "source_url": string("Source URL.")
+                }),
+                &[],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "set_asset_categories",
+            "Assign or Remove Asset Category",
+            "Attach or detach one or multiple assets to/from a category UUID.",
+            object(
+                json!({
+                    "catalog": cat.clone(),
+                    "asset_id": string("Single asset UUID."),
+                    "asset_ids": asset_ids_prop(),
+                    "category_id": string("Target category UUID (from list_categories)."),
+                    "linked": {
+                        "type": "boolean",
+                        "description": "true to add assets to the category, false to remove them (default: true)."
+                    }
+                }),
+                &["category_id"],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "set_asset_trashed",
+            "Trash or Restore Assets",
+            "Move one or multiple assets to the library Trash or restore them (reversible; never deletes files on disk).",
+            object(
+                json!({
+                    "catalog": cat.clone(),
+                    "asset_id": string("Single asset UUID."),
+                    "asset_ids": asset_ids_prop(),
+                    "trashed": {
+                        "type": "boolean",
+                        "description": "true to move to Trash, false to restore."
+                    }
+                }),
+                &["trashed"],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "create_category",
+            "Create Category",
+            "Create a new category (folder) in the library, optionally nested under parent_id.",
+            object(
+                json!({
+                    "catalog": cat.clone(),
+                    "name": string("Category name."),
+                    "parent_id": string("Optional parent category UUID."),
+                    "icon": string("Optional icon identifier (e.g. 'folder', 'palette', 'image')."),
+                    "color": string("Optional accent color hex or token.")
+                }),
+                &["name"],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "create_smart_folder",
+            "Create Smart Folder",
+            "Create a new saved Smart Folder with structured filter rules.",
+            object(
+                json!({
+                    "catalog": cat.clone(),
+                    "name": string("Unique Smart Folder name."),
+                    "rules": {
+                        "type": "object",
+                        "description": "SmartFolderRules object (query, include_tags, exclude_tags, formats, colors, min_rating, favorite_only, untagged_only, has_alpha, is_animated, is_hdr, has_text, orientation, min_width, min_height, source_url_contains)."
+                    },
+                    "icon": string("Optional icon identifier (default: 'sparkles')."),
+                    "color": string("Optional accent color.")
+                }),
+                &["name", "rules"],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "update_smart_folder",
+            "Update Smart Folder",
+            "Update an existing Smart Folder's name, rules, or appearance.",
+            object(
+                json!({
+                    "catalog": cat.clone(),
+                    "smart_folder_id": string("Smart Folder UUID."),
+                    "name": string("Smart Folder name."),
+                    "rules": {
+                        "type": "object",
+                        "description": "SmartFolderRules object."
+                    },
+                    "icon": string("Optional icon identifier."),
+                    "color": string("Optional accent color.")
+                }),
+                &["smart_folder_id", "name", "rules"],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "delete_smart_folder",
+            "Delete Smart Folder",
+            "Delete a saved Smart Folder definition (assets are untouched).",
+            object(
+                json!({
+                    "catalog": cat.clone(),
+                    "smart_folder_id": string("Smart Folder UUID.")
+                }),
+                &["smart_folder_id"],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "update_tag",
+            "Update Tag Metadata",
+            "Rename a tag and/or update its color, parent tag, and aliases.",
+            object(
+                json!({
+                    "catalog": cat.clone(),
+                    "name": string("Existing tag name."),
+                    "new_name": string("Optional new tag name (defaults to existing name)."),
+                    "color": string("Optional hex color (e.g. '#3b82f6'); omit or empty to clear."),
+                    "parent": string("Optional parent tag name; omit or empty to clear."),
+                    "aliases": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Complete list of aliases for this tag."
+                    }
+                }),
+                &["name"],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "add_point_comment",
+            "Add Point Comment",
+            "Add a pinned point comment at normalized coordinates [x, y] (0.0 to 1.0) on an asset.",
+            object(
+                json!({
+                    "catalog": cat.clone(),
+                    "asset_id": string("Asset UUID."),
+                    "x": { "type": "number", "description": "Horizontal coordinate in [0.0, 1.0]." },
+                    "y": { "type": "number", "description": "Vertical coordinate in [0.0, 1.0]." },
+                    "body": string("Comment text.")
+                }),
+                &["asset_id", "x", "y", "body"],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "edit_point_comment",
+            "Edit Point Comment",
+            "Update the text of an existing point comment on an asset.",
+            object(
+                json!({
+                    "catalog": cat.clone(),
+                    "asset_id": string("Asset UUID."),
+                    "comment_id": { "type": "integer", "description": "Point comment ID." },
+                    "body": string("Updated comment text.")
+                }),
+                &["asset_id", "comment_id", "body"],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "move_point_comment",
+            "Move Point Comment",
+            "Move an existing point comment to new normalized coordinates [x, y] (0.0 to 1.0).",
+            object(
+                json!({
+                    "catalog": cat.clone(),
+                    "asset_id": string("Asset UUID."),
+                    "comment_id": { "type": "integer", "description": "Point comment ID." },
+                    "x": { "type": "number", "description": "New horizontal coordinate in [0.0, 1.0]." },
+                    "y": { "type": "number", "description": "New vertical coordinate in [0.0, 1.0]." }
+                }),
+                &["asset_id", "comment_id", "x", "y"],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "delete_point_comment",
+            "Delete Point Comment",
+            "Delete a point comment from an asset.",
+            object(
+                json!({
+                    "catalog": cat.clone(),
+                    "asset_id": string("Asset UUID."),
+                    "comment_id": { "type": "integer", "description": "Point comment ID." }
+                }),
+                &["asset_id", "comment_id"],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "import_assets",
+            "Import Local Files",
+            "Import local files (must reside inside --automation-read-root) into a Linked or Managed library, optionally assigning them to a category.",
+            object(
+                json!({
+                    "catalog": cat.clone(),
+                    "paths": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "File paths inside --automation-read-root to import (up to 200)."
+                    },
+                    "category_id": string("Optional category UUID to assign imported assets to.")
+                }),
+                &["paths"],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "index_library",
+            "Reconcile & Index Library Metadata",
+            "Reconcile file changes and extract EXIF, dimensions, dominant color palettes, pHash, and native SVG/PDF text (100% local, zero network).",
+            object(
+                json!({
+                    "catalog": cat.clone(),
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum unindexed assets to process (default: all)."
+                    }
+                }),
+                &[],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "run_ocr",
+            "Run Local OCR",
+            "Run local CPU OCR on one asset_id or pending assets (only when OCR models are already installed; never downloads models over the network).",
+            object(
+                json!({
+                    "catalog": cat,
+                    "asset_id": string("Optional single asset UUID to OCR."),
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum pending assets to process when asset_id is omitted (default: 20)."
+                    },
+                    "max_pages": {
+                        "type": "integer",
+                        "description": "Maximum PDF pages per asset (default: 20)."
+                    },
+                    "force": {
+                        "type": "boolean",
+                        "description": "Force OCR on PDFs even if native text exists (default: false)."
+                    }
+                }),
+                &[],
+            ),
+            Effect::Edits,
+        ),
+    ]
+}

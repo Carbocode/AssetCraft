@@ -3,10 +3,13 @@
 mod formats;
 pub mod indexer;
 #[doc(hidden)]
+#[cfg(not(target_arch = "wasm32"))]
+pub mod ipc;
 pub mod local_file;
 mod managed;
 mod managed_content;
 mod managed_resources;
+pub mod model_folders;
 pub mod ocr;
 pub mod palette;
 mod phase1;
@@ -18,14 +21,20 @@ pub mod semantic;
 pub mod semantic_gpu;
 pub use formats::Format;
 pub use indexer::{AssetMeta, AssetText, ExtractedIndex};
+#[cfg(not(target_arch = "wasm32"))]
+pub use ipc::{ActiveIpcCatalog, AssetCraftIpcServer, CatalogAssetProvider, asset_moniker};
 pub use managed::VerifiedOriginals;
 pub use managed_content::{CompactedManaged, ManagedAssetFile, ManagedDependent};
+pub use model_folders::{SharedModelFolder, discover_shared_model_folders};
 pub use ocr::{
     DEFAULT_BACKGROUND_PDF_MAX_PAGES, OCRS_ENGINE_ID, OcrDownloadProgress, OcrEngine, OcrError,
     OcrModelPaths, OcrModelStatus, OcrsEngine, PDF_NATIVE_TEXT_MIN_CHARS, STAGE_METADATA,
     STAGE_OCR, download_ocrs_models, is_ocr_eligible_format, ocrs_model_status,
 };
-pub use palette::{PaletteColor, PaletteSummary};
+pub use palette::{
+    PaletteColor, PaletteExportFormat, PaletteSummary, format_palette, palette_slug,
+    palette_to_css, palette_to_gpl, palette_to_json, palette_to_tailwind,
+};
 pub use phase1::ReconcileReport;
 pub use phase3::{
     PrecomputedTagVector, SemanticEmbedReport, SemanticStats, SimilarAssetMatch, TagSuggestion,
@@ -1182,6 +1191,29 @@ impl Catalog {
 
         transaction.commit().await?;
         Ok(outcome)
+    }
+
+    pub async fn asset(&mut self, id: Uuid) -> Result<Option<(Asset, AssetState)>, Error> {
+        let row = sqlx::query(
+            "SELECT asset.*,
+                    COALESCE(asset_state.favorite, 0) AS favorite,
+                    COALESCE(asset_state.trashed, 0) AS trashed
+             FROM asset
+             LEFT JOIN asset_state ON asset_state.asset_id = asset.id
+             WHERE asset.id = ?1",
+        )
+        .bind(id.as_bytes().as_slice())
+        .fetch_optional(&mut self.db)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let asset = read_asset(&row, self.managed_root.as_deref())?;
+        let state = AssetState {
+            favorite: row.try_get("favorite")?,
+            trashed: row.try_get("trashed")?,
+        };
+        Ok(Some((asset, state)))
     }
 
     pub async fn find(&mut self, needle: &str) -> Result<Vec<Asset>, Error> {

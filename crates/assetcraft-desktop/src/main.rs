@@ -133,6 +133,10 @@ enum Pick {
     RelinkFolder(PathBuf),
     SearchByImage,
     ImportSemanticModels,
+    ExportPalette {
+        content: String,
+        format_label: &'static str,
+    },
 }
 
 #[derive(Clone)]
@@ -1722,6 +1726,7 @@ struct Desktop {
     catalog_job: Option<CatalogJob>,
     queued_catalog_jobs: VecDeque<(CatalogJob, Operation)>,
     background_jobs: BackgroundJobManager,
+    ipc: Option<assetcraft::AssetCraftIpcServer>,
     auto_ocr: bool,
     ocr_download_dialog: Option<OcrModelDownloadDialog>,
     on_demand_ocr: Option<OnDemandOcrJob>,
@@ -1868,6 +1873,10 @@ impl Desktop {
             catalog_job: None,
             queued_catalog_jobs: VecDeque::new(),
             background_jobs,
+            #[cfg(not(test))]
+            ipc: assetcraft::AssetCraftIpcServer::start(None).ok(),
+            #[cfg(test)]
+            ipc: None,
             auto_ocr: desktop_recents::auto_ocr_enabled(),
             ocr_download_dialog: (!assetcraft::ocrs_model_status().installed
                 && !desktop_recents::ocr_prompt_seen())
@@ -2700,6 +2709,23 @@ impl Desktop {
                         self.request_search_by_image(image_path);
                     }
                 }
+                Pick::ExportPalette {
+                    content,
+                    format_label,
+                } => {
+                    if let Some(path) = picked.first_path() {
+                        match craft::atomic::atomic_write(&path, content.as_bytes()) {
+                            Ok(()) => self.set_status(
+                                Tone::Good,
+                                format!("Exported {format_label} to {}", path.display()),
+                                Vec::new(),
+                            ),
+                            Err(error) => {
+                                self.failure(format!("Could not export palette: {error}"));
+                            }
+                        }
+                    }
+                }
                 Pick::ImportSemanticModels => {
                     if let Some(dir) = picked.first_path()
                         && let Some(dialog) = self.semantic_download_dialog.as_mut()
@@ -3098,6 +3124,14 @@ impl Desktop {
                 self.library_view_revision += 1;
                 let opened_path = library.path.clone();
                 let opened_name = library.library.name.clone();
+                if let Some(ipc) = &self.ipc {
+                    ipc.set_active_library(
+                        library.library.id,
+                        library.library.name.clone(),
+                        library.library.kind,
+                        library.path.clone(),
+                    );
+                }
                 self.library = Some(library);
                 self.reset_library_state();
                 self.last_reconcile_at = Instant::now();
@@ -3224,6 +3258,9 @@ impl Desktop {
                 }
                 if self.library.as_ref().is_some_and(|open| open.path == path) {
                     self.library = None;
+                    if let Some(ipc) = &self.ipc {
+                        ipc.clear_active_library();
+                    }
                     self.rows.clear();
                     self.positions.clear();
                     self.asset_grid = AssetGrid::default();
@@ -4908,9 +4945,17 @@ impl Desktop {
             return;
         }
         ui.add_space(Env::of(ui).tokens.space.gap.row);
+        let asset_name = self
+            .positions
+            .get(&id)
+            .and_then(|&idx| self.rows.get(idx))
+            .map(|row| row.asset.display_name.clone())
+            .unwrap_or_else(|| "palette".to_owned());
         let active_color = self.browse.filters.color;
         let mut search_color: Option<[u8; 3]> = None;
-        let mut copied_value: Option<String> = None;
+        let mut copied_value: Option<(String, String)> = None;
+        let mut export_format: Option<assetcraft::PaletteExportFormat> = None;
+        let idle = self.idle();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = craft::egui::vec2(6.0, 6.0);
             for (idx, swatch) in colors.iter().enumerate() {
@@ -4965,7 +5010,8 @@ impl Desktop {
                                 (format!("OKLab  ({oklab_str})"), oklab_str.as_str()),
                             ] {
                                 if MenuItem::new(label).show(ui).ran {
-                                    copied_value = Some(value.to_owned());
+                                    copied_value =
+                                        Some((format!("Copied {value}"), value.to_owned()));
                                 }
                             }
                         });
@@ -4987,10 +5033,60 @@ impl Desktop {
                         }
                     });
             }
+            let palette_trigger = chrome_icon("more", "Export palette")
+                .size(ControlSize::Sm)
+                .show(ui);
+            let _ = Menu::new(Word::plain("Palette export"))
+                .id_salt(("inspector-palette-export", id))
+                .opened_by(&palette_trigger, Trigger::Click)
+                .show(ui, |ui, _| {
+                    Menu::submenu_row(ui, Word::plain("Copy palette as"), |ui, _| {
+                        for fmt in assetcraft::PaletteExportFormat::ALL {
+                            if MenuItem::new(Word::plain(fmt.label())).show(ui).ran {
+                                let formatted =
+                                    assetcraft::format_palette(fmt, &asset_name, &colors);
+                                copied_value =
+                                    Some((format!("Copied palette ({})", fmt.label()), formatted));
+                            }
+                        }
+                    });
+                    Menu::submenu_row(ui, Word::plain("Export palette file…"), |ui, _| {
+                        for fmt in assetcraft::PaletteExportFormat::ALL {
+                            if MenuItem::new(Word::plain(fmt.label()))
+                                .enabled(idle)
+                                .show(ui)
+                                .ran
+                            {
+                                export_format = Some(fmt);
+                            }
+                        }
+                    });
+                });
         });
-        if let Some(value) = copied_value {
-            ui.ctx().copy_text(value.clone());
-            self.set_status(Tone::Good, format!("Copied {value}"), Vec::new());
+        if let Some((notice, value)) = copied_value {
+            ui.ctx().copy_text(value);
+            self.set_status(Tone::Good, notice, Vec::new());
+        }
+        if let Some(fmt) = export_format
+            && self.idle()
+        {
+            let content = assetcraft::format_palette(fmt, &asset_name, &colors);
+            let file_name = format!(
+                "{}.{}",
+                assetcraft::palette_slug(&asset_name),
+                fmt.extension()
+            );
+            self.pick(
+                Pick::ExportPalette {
+                    content,
+                    format_label: fmt.label(),
+                },
+                PickRequest::save("export-palette")
+                    .title("Export palette")
+                    .file_name(file_name)
+                    .suggested_extension(fmt.extension())
+                    .filter(fmt.filter_name(), &[fmt.extension()]),
+            );
         }
         if let Some(rgb) = search_color
             && self.idle()
