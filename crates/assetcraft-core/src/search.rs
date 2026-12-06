@@ -123,6 +123,12 @@ pub struct SmartFolderRules {
     pub min_height: Option<u32>,
     #[serde(default)]
     pub source_url_contains: String,
+    #[serde(default)]
+    pub has_c2pa: Option<bool>,
+    #[serde(default)]
+    pub is_ai_generated: Option<bool>,
+    #[serde(default)]
+    pub license: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -170,6 +176,9 @@ pub struct ParsedQuery {
     pub has_text: Option<bool>,
     pub min_rating: Option<u8>,
     pub orientation: Option<OrientationFilter>,
+    pub has_c2pa: Option<bool>,
+    pub is_ai_generated: Option<bool>,
+    pub license: Option<String>,
 }
 
 impl ParsedQuery {
@@ -188,6 +197,9 @@ impl ParsedQuery {
             && self.has_text.is_none()
             && self.min_rating.is_none()
             && self.orientation.is_none()
+            && self.has_c2pa.is_none()
+            && self.is_ai_generated.is_none()
+            && self.license.is_none()
     }
 
     pub fn has_structured_filters(&self) -> bool {
@@ -204,6 +216,9 @@ impl ParsedQuery {
             || self.has_text.is_some()
             || self.min_rating.is_some()
             || self.orientation.is_some()
+            || self.has_c2pa.is_some()
+            || self.is_ai_generated.is_some()
+            || self.license.is_some()
     }
 
     /// Build a safe SQLite FTS5 MATCH expression for positive terms (with prefix matching
@@ -317,6 +332,32 @@ pub fn parse_search_query(input: &str) -> ParsedQuery {
         }
         if lower == "-has:text" || lower == "no:text" {
             parsed.has_text = Some(false);
+            continue;
+        }
+        if lower == "has:c2pa" || lower == "is:c2pa" {
+            parsed.has_c2pa = Some(true);
+            continue;
+        }
+        if lower == "-has:c2pa" || lower == "no:c2pa" {
+            parsed.has_c2pa = Some(false);
+            continue;
+        }
+        if lower == "is:ai" || lower == "is:ai-generated" || lower == "is:ai_generated" {
+            parsed.is_ai_generated = Some(true);
+            continue;
+        }
+        if lower == "-is:ai" || lower == "no:ai" || lower == "-is:ai-generated" {
+            parsed.is_ai_generated = Some(false);
+            continue;
+        }
+        if let Some(rest) = raw
+            .strip_prefix("license:")
+            .or_else(|| raw.strip_prefix("LICENSE:"))
+        {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                parsed.license = Some(trimmed.to_owned());
+            }
             continue;
         }
         if let Some(rest) = lower.strip_prefix("format:") {

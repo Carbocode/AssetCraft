@@ -409,6 +409,7 @@ impl AssetCraftTools {
             // Opt-in non-destructive write tools (`--allow-write`)
             "set_asset_tags" => self.tool_set_asset_tags(args),
             "set_asset_metadata" => self.tool_set_asset_metadata(args),
+            "set_asset_license" => self.tool_set_asset_license(args),
             "set_asset_categories" => self.tool_set_asset_categories(args),
             "set_asset_trashed" => self.tool_set_asset_trashed(args),
             "create_category" => self.tool_create_category(args),
@@ -606,6 +607,14 @@ pub(super) fn asset_summary_json(
         .unwrap_or_default();
     let width = details.and_then(|d| d.meta.as_ref().and_then(|m| m.width));
     let height = details.and_then(|d| d.meta.as_ref().and_then(|m| m.height));
+    let provenance = details
+        .and_then(|d| d.provenance.as_ref())
+        .filter(|p| !p.is_empty())
+        .map(asset_provenance_json);
+    let license = details
+        .map(|d| &d.license)
+        .filter(|l| !l.is_empty())
+        .map(asset_license_json);
     json!({
         "id": asset.id.to_string(),
         "display_name": asset.display_name,
@@ -619,6 +628,40 @@ pub(super) fn asset_summary_json(
         "colors": colors,
         "width": width,
         "height": height,
+        "provenance": provenance,
+        "license": license,
+    })
+}
+
+pub(super) fn asset_provenance_json(prov: &assetcraft::AssetProvenance) -> Value {
+    json!({
+        "has_c2pa": prov.has_c2pa,
+        "c2pa_status": prov.c2pa_status.as_str(),
+        "c2pa_generator": prov.c2pa_generator,
+        "c2pa_signer": prov.c2pa_signer,
+        "c2pa_title": prov.c2pa_title,
+        "c2pa_assertions_json": prov.c2pa_assertions_json,
+        "is_ai_generated": prov.is_ai_generated,
+        "ai_generator": prov.ai_generator,
+        "ai_model": prov.ai_model,
+        "ai_prompt": prov.ai_prompt,
+        "ai_negative_prompt": prov.ai_negative_prompt,
+        "ai_seed": prov.ai_seed,
+        "ai_steps": prov.ai_steps,
+        "ai_cfg_scale": prov.ai_cfg_scale,
+        "ai_sampler": prov.ai_sampler,
+        "extracted_at_unix_ms": prov.extracted_at_unix_ms,
+    })
+}
+
+pub(super) fn asset_license_json(lic: &assetcraft::AssetLicense) -> Value {
+    json!({
+        "license_id": lic.license_id,
+        "license_url": lic.license_url,
+        "author_credit": lic.author_credit,
+        "rights_notes": lic.rights_notes,
+        "commercial_use": lic.commercial_use,
+        "updated_at_unix_ms": lic.updated_at_unix_ms,
     })
 }
 

@@ -7,4 +7,5 @@ mod phase3_semantic;
 mod phase4_palette;
 mod phase4_suite;
 mod property_oracles;
+mod provenance;
 mod relink;

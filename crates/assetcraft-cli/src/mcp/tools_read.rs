@@ -190,6 +190,9 @@ impl AssetCraftTools {
         let is_animated = args.get("is_animated").and_then(Value::as_bool);
         let is_hdr = args.get("is_hdr").and_then(Value::as_bool);
         let has_text = args.get("has_text").and_then(Value::as_bool);
+        let has_c2pa = args.get("has_c2pa").and_then(Value::as_bool);
+        let is_ai_generated = args.get("is_ai_generated").and_then(Value::as_bool);
+        let license = arg_str(args, "license").map(str::to_owned);
         let formats = arg_string_vec(args, "formats")?;
 
         // Load organization & resolve any referenced Smart Folder FIRST so its saved query
@@ -259,6 +262,17 @@ impl AssetCraftTools {
         }
         if let Some(v) = has_text {
             rules.has_text = Some(v);
+        }
+        if let Some(v) = has_c2pa {
+            rules.has_c2pa = Some(v);
+        }
+        if let Some(v) = is_ai_generated {
+            rules.is_ai_generated = Some(v);
+        }
+        if let Some(v) = license
+            && !v.trim().is_empty()
+        {
+            rules.license = v;
         }
         if !formats.is_empty() {
             rules.formats = formats;
@@ -513,6 +527,14 @@ impl AssetCraftTools {
                     .map(|d| d.categories.iter().map(Uuid::to_string).collect::<Vec<_>>())
                     .unwrap_or_default(),
                 "meta": details.and_then(|d| d.meta.as_ref()).map(asset_meta_json),
+                "provenance": details
+                    .and_then(|d| d.provenance.as_ref())
+                    .filter(|p| !p.is_empty())
+                    .map(super::asset_provenance_json),
+                "license": details
+                    .map(|d| &d.license)
+                    .filter(|l| !l.is_empty())
+                    .map(super::asset_license_json),
                 "colors": colors,
                 "native_text": text.native_text,
                 "ocr_text": text.ocr_text,

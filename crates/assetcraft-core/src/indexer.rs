@@ -4,6 +4,7 @@ use crate::palette::{
     DEFAULT_PALETTE_COLORS, PaletteColor, extract_palette_rgba, extract_svg_palette,
 };
 use crate::phash::compute_dhash_rgba;
+use crate::provenance::{AssetProvenance, extract_provenance_from_bytes};
 use craft::image_codecs::{
     DecodeOptions, Format as ImageCodec, Limits, decode_as_with, decode_gif_frames,
     webp_is_animated,
@@ -94,6 +95,7 @@ pub struct ExtractedIndex {
     pub meta: AssetMeta,
     pub colors: Vec<PaletteColor>,
     pub native_text: String,
+    pub provenance: AssetProvenance,
 }
 
 pub fn extract_asset_index(path: &Path, format: Format) -> std::io::Result<ExtractedIndex> {
@@ -101,6 +103,7 @@ pub fn extract_asset_index(path: &Path, format: Format) -> std::io::Result<Extra
     let Some(bytes) = read_bounded(path, MAX_INDEX_FILE_BYTES)? else {
         return Ok(out);
     };
+    out.provenance = extract_provenance_from_bytes(&bytes, format);
 
     if format == Format::Svg {
         if let Ok(svg_text) = std::str::from_utf8(&bytes) {

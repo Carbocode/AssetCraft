@@ -6,6 +6,9 @@ use crate::ocr::{
 };
 use crate::palette::{PaletteColor, format_hex, parse_hex_color};
 use crate::phash::{compute_luma_grid_rgba, hamming_distance, is_low_info_dhash, luma_grids_match};
+use crate::provenance::{
+    AssetLicense, AssetProvenance, C2paStatus, LicenseUpdate, sanitize_license_id,
+};
 use crate::search::{
     ColorFilter, DuplicateGroup, DuplicateKind, OrientationFilter, ParsedQuery, SmartFolder,
     SmartFolderRules, TagInfo, parse_search_query,
@@ -213,6 +216,7 @@ impl Catalog {
         let mut extracted = extract_asset_index(&asset.path, asset.format)?;
         let now_ms = Utc::now().timestamp_millis();
         extracted.meta.indexed_at_unix_ms = now_ms;
+        extracted.provenance.extracted_at_unix_ms = now_ms;
 
         let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
         write_extracted_index(
@@ -221,6 +225,7 @@ impl Catalog {
             &extracted.meta,
             &extracted.colors,
             &extracted.native_text,
+            &extracted.provenance,
         )
         .await?;
         write_stage_state(
@@ -265,8 +270,9 @@ impl Catalog {
                     "SELECT a.* FROM asset a
                      LEFT JOIN asset_state s ON s.asset_id = a.id
                      LEFT JOIN asset_meta m ON m.asset_id = a.id
+                     LEFT JOIN asset_provenance p ON p.asset_id = a.id
                      WHERE COALESCE(s.trashed, 0) = 0
-                       AND m.asset_id IS NULL
+                       AND (m.asset_id IS NULL OR p.asset_id IS NULL)
                        AND (a.imported_at_unix_ms < ? OR (a.imported_at_unix_ms = ? AND a.id < ?))
                      ORDER BY a.imported_at_unix_ms DESC, a.id DESC
                      LIMIT ?",
@@ -282,7 +288,9 @@ impl Catalog {
                     "SELECT a.* FROM asset a
                      LEFT JOIN asset_state s ON s.asset_id = a.id
                      LEFT JOIN asset_meta m ON m.asset_id = a.id
-                     WHERE COALESCE(s.trashed, 0) = 0 AND m.asset_id IS NULL
+                     LEFT JOIN asset_provenance p ON p.asset_id = a.id
+                     WHERE COALESCE(s.trashed, 0) = 0
+                       AND (m.asset_id IS NULL OR p.asset_id IS NULL)
                      ORDER BY a.imported_at_unix_ms DESC, a.id DESC
                      LIMIT ?",
                 )
@@ -317,6 +325,7 @@ impl Catalog {
                 };
                 let now_ms = Utc::now().timestamp_millis();
                 extracted.meta.indexed_at_unix_ms = now_ms;
+                extracted.provenance.extracted_at_unix_ms = now_ms;
                 let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
                 write_extracted_index(
                     &mut tx,
@@ -324,6 +333,7 @@ impl Catalog {
                     &extracted.meta,
                     &extracted.colors,
                     &extracted.native_text,
+                    &extracted.provenance,
                 )
                 .await?;
                 write_stage_state(
@@ -352,21 +362,26 @@ impl Catalog {
             "SELECT COUNT(*) FROM asset a
              LEFT JOIN asset_state s ON s.asset_id = a.id
              LEFT JOIN asset_meta m ON m.asset_id = a.id
-             WHERE COALESCE(s.trashed, 0) = 0 AND m.asset_id IS NULL",
+             LEFT JOIN asset_provenance p ON p.asset_id = a.id
+             WHERE COALESCE(s.trashed, 0) = 0
+               AND (m.asset_id IS NULL OR p.asset_id IS NULL)",
         )
         .fetch_one(&mut self.db)
         .await?;
         Ok(count.max(0) as u64)
     }
 
-    /// Clear extracted Phase 1 metadata and palettes so all assets can be re-indexed
-    /// (preserves user notes, tags, comments, OCR text, and visual/audio semantic stages).
+    /// Clear extracted Phase 1 metadata, palettes, and provenance so all assets can be re-indexed
+    /// (preserves user notes, tags, comments, licenses, OCR text, and visual/audio semantic stages).
     pub async fn reset_index(&mut self) -> Result<(), Error> {
         let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("DELETE FROM asset_color")
             .execute(&mut *tx)
             .await?;
         sqlx::query("DELETE FROM asset_meta")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM asset_provenance")
             .execute(&mut *tx)
             .await?;
         sqlx::query("DELETE FROM asset_stage_state WHERE stage = ?")
@@ -565,6 +580,10 @@ impl Catalog {
                     .execute(&mut *tx)
                     .await?;
                 sqlx::query("DELETE FROM asset_meta WHERE asset_id = ?")
+                    .bind(id.as_bytes().as_slice())
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("DELETE FROM asset_provenance WHERE asset_id = ?")
                     .bind(id.as_bytes().as_slice())
                     .execute(&mut *tx)
                     .await?;
@@ -1250,6 +1269,142 @@ impl Catalog {
             .fetch_optional(&mut self.db)
             .await?;
         row.as_ref().map(read_asset_meta).transpose()
+    }
+
+    pub async fn asset_provenance(&mut self, id: Uuid) -> Result<Option<AssetProvenance>, Error> {
+        let row = sqlx::query("SELECT * FROM asset_provenance WHERE asset_id = ?")
+            .bind(id.as_bytes().as_slice())
+            .fetch_optional(&mut self.db)
+            .await?;
+        row.as_ref().map(read_asset_provenance).transpose()
+    }
+
+    pub async fn asset_license(&mut self, id: Uuid) -> Result<AssetLicense, Error> {
+        let row = sqlx::query("SELECT * FROM asset_license WHERE asset_id = ?")
+            .bind(id.as_bytes().as_slice())
+            .fetch_optional(&mut self.db)
+            .await?;
+        match row {
+            Some(row) => read_asset_license(&row),
+            None => Ok(AssetLicense::default()),
+        }
+    }
+
+    /// Replace an asset's license & rights metadata and update FTS5.
+    pub async fn set_asset_license(
+        &mut self,
+        id: Uuid,
+        license: &AssetLicense,
+    ) -> Result<AssetLicense, Error> {
+        let mut normalized = AssetLicense {
+            license_id: sanitize_license_id(&license.license_id),
+            license_url: license.license_url.trim().to_owned(),
+            author_credit: license.author_credit.trim().to_owned(),
+            rights_notes: license.rights_notes.trim().to_owned(),
+            commercial_use: license.commercial_use,
+            updated_at_unix_ms: Utc::now().timestamp_millis(),
+        };
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM asset WHERE id = ?)")
+            .bind(id.as_bytes().as_slice())
+            .fetch_one(&mut *tx)
+            .await?;
+        if !exists {
+            return Err(Error::InvalidRecord("asset ID"));
+        }
+        if normalized.is_empty() {
+            sqlx::query("DELETE FROM asset_license WHERE asset_id = ?")
+                .bind(id.as_bytes().as_slice())
+                .execute(&mut *tx)
+                .await?;
+            normalized.updated_at_unix_ms = 0;
+        } else {
+            write_asset_license(&mut tx, id, &normalized).await?;
+        }
+        sync_fts_asset(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(normalized)
+    }
+
+    /// Partially update an asset's license & rights metadata and update FTS5.
+    pub async fn update_asset_license(
+        &mut self,
+        id: Uuid,
+        update: &LicenseUpdate,
+    ) -> Result<AssetLicense, Error> {
+        let mut results = self.update_assets_license(&[id], update).await?;
+        results
+            .pop()
+            .map(|(_, lic)| lic)
+            .ok_or(Error::InvalidRecord("asset ID"))
+    }
+
+    /// Bulk-apply a partial license update across one or more assets in a single transaction.
+    pub async fn update_assets_license(
+        &mut self,
+        ids: &[Uuid],
+        update: &LicenseUpdate,
+    ) -> Result<Vec<(Uuid, AssetLicense)>, Error> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        let mut updated = Vec::with_capacity(ids.len());
+        let mut seen = HashSet::with_capacity(ids.len());
+
+        for &id in ids {
+            if !seen.insert(id) {
+                continue;
+            }
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM asset WHERE id = ?)")
+                    .bind(id.as_bytes().as_slice())
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if !exists {
+                return Err(Error::InvalidRecord("asset ID"));
+            }
+            let existing = sqlx::query("SELECT * FROM asset_license WHERE asset_id = ?")
+                .bind(id.as_bytes().as_slice())
+                .fetch_optional(&mut *tx)
+                .await?
+                .as_ref()
+                .map(read_asset_license)
+                .transpose()?
+                .unwrap_or_default();
+
+            let mut next = existing;
+            update.apply_to(&mut next);
+            if next.is_empty() {
+                sqlx::query("DELETE FROM asset_license WHERE asset_id = ?")
+                    .bind(id.as_bytes().as_slice())
+                    .execute(&mut *tx)
+                    .await?;
+                next.updated_at_unix_ms = 0;
+            } else {
+                next.updated_at_unix_ms = now_ms;
+                write_asset_license(&mut tx, id, &next).await?;
+            }
+            sync_fts_asset(&mut tx, id).await?;
+            updated.push((id, next));
+        }
+        tx.commit().await?;
+        Ok(updated)
+    }
+
+    /// List distinct non-empty license IDs currently used by non-trashed assets.
+    pub async fn distinct_licenses(&mut self) -> Result<Vec<String>, Error> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT l.license_id
+             FROM asset_license l
+             LEFT JOIN asset_state s ON s.asset_id = l.asset_id
+             WHERE COALESCE(s.trashed, 0) = 0 AND length(trim(l.license_id)) > 0
+             ORDER BY LOWER(l.license_id), l.license_id",
+        )
+        .fetch_all(&mut self.db)
+        .await?;
+        Ok(rows)
     }
 
     pub async fn asset_colors(&mut self, id: Uuid) -> Result<Vec<PaletteColor>, Error> {
@@ -2221,6 +2376,7 @@ pub(crate) async fn write_extracted_index(
     meta: &AssetMeta,
     colors: &[PaletteColor],
     native_text: &str,
+    provenance: &AssetProvenance,
 ) -> Result<(), Error> {
     let id_bytes = id.as_bytes().as_slice();
     sqlx::query(
@@ -2314,7 +2470,120 @@ pub(crate) async fn write_extracted_index(
     .execute(&mut *db)
     .await?;
 
+    sqlx::query(
+        "INSERT INTO asset_provenance (
+             asset_id, has_c2pa, c2pa_status, c2pa_generator, c2pa_signer, c2pa_title,
+             c2pa_assertions_json, is_ai_generated, ai_generator, ai_model, ai_prompt,
+             ai_negative_prompt, ai_seed, ai_steps, ai_cfg_scale, ai_sampler,
+             extracted_at_unix_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(asset_id) DO UPDATE SET
+             has_c2pa = excluded.has_c2pa,
+             c2pa_status = excluded.c2pa_status,
+             c2pa_generator = excluded.c2pa_generator,
+             c2pa_signer = excluded.c2pa_signer,
+             c2pa_title = excluded.c2pa_title,
+             c2pa_assertions_json = excluded.c2pa_assertions_json,
+             is_ai_generated = excluded.is_ai_generated,
+             ai_generator = excluded.ai_generator,
+             ai_model = excluded.ai_model,
+             ai_prompt = excluded.ai_prompt,
+             ai_negative_prompt = excluded.ai_negative_prompt,
+             ai_seed = excluded.ai_seed,
+             ai_steps = excluded.ai_steps,
+             ai_cfg_scale = excluded.ai_cfg_scale,
+             ai_sampler = excluded.ai_sampler,
+             extracted_at_unix_ms = excluded.extracted_at_unix_ms",
+    )
+    .bind(id_bytes)
+    .bind(i64::from(provenance.has_c2pa))
+    .bind(provenance.c2pa_status.as_str())
+    .bind(&provenance.c2pa_generator)
+    .bind(&provenance.c2pa_signer)
+    .bind(&provenance.c2pa_title)
+    .bind(&provenance.c2pa_assertions_json)
+    .bind(i64::from(provenance.is_ai_generated))
+    .bind(&provenance.ai_generator)
+    .bind(&provenance.ai_model)
+    .bind(&provenance.ai_prompt)
+    .bind(&provenance.ai_negative_prompt)
+    .bind(&provenance.ai_seed)
+    .bind(provenance.ai_steps.map(i64::from))
+    .bind(provenance.ai_cfg_scale.map(f64::from))
+    .bind(&provenance.ai_sampler)
+    .bind(provenance.extracted_at_unix_ms)
+    .execute(&mut *db)
+    .await?;
+
     Ok(())
+}
+
+async fn write_asset_license(
+    db: &mut SqliteConnection,
+    id: Uuid,
+    license: &AssetLicense,
+) -> Result<(), Error> {
+    sqlx::query(
+        "INSERT INTO asset_license (
+             asset_id, license_id, license_url, author_credit, rights_notes,
+             commercial_use, updated_at_unix_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(asset_id) DO UPDATE SET
+             license_id = excluded.license_id,
+             license_url = excluded.license_url,
+             author_credit = excluded.author_credit,
+             rights_notes = excluded.rights_notes,
+             commercial_use = excluded.commercial_use,
+             updated_at_unix_ms = excluded.updated_at_unix_ms",
+    )
+    .bind(id.as_bytes().as_slice())
+    .bind(&license.license_id)
+    .bind(&license.license_url)
+    .bind(&license.author_credit)
+    .bind(&license.rights_notes)
+    .bind(license.commercial_use.map(i64::from))
+    .bind(license.updated_at_unix_ms)
+    .execute(&mut *db)
+    .await?;
+    Ok(())
+}
+
+pub(crate) fn read_asset_provenance(
+    row: &sqlx::sqlite::SqliteRow,
+) -> Result<AssetProvenance, Error> {
+    let status_raw: String = row.try_get("c2pa_status")?;
+    let ai_steps: Option<i64> = row.try_get("ai_steps")?;
+    let ai_cfg_scale: Option<f64> = row.try_get("ai_cfg_scale")?;
+    Ok(AssetProvenance {
+        has_c2pa: row.try_get::<i64, _>("has_c2pa")? != 0,
+        c2pa_status: C2paStatus::from_db(&status_raw),
+        c2pa_generator: row.try_get("c2pa_generator")?,
+        c2pa_signer: row.try_get("c2pa_signer")?,
+        c2pa_title: row.try_get("c2pa_title")?,
+        c2pa_assertions_json: row.try_get("c2pa_assertions_json")?,
+        is_ai_generated: row.try_get::<i64, _>("is_ai_generated")? != 0,
+        ai_generator: row.try_get("ai_generator")?,
+        ai_model: row.try_get("ai_model")?,
+        ai_prompt: row.try_get("ai_prompt")?,
+        ai_negative_prompt: row.try_get("ai_negative_prompt")?,
+        ai_seed: row.try_get("ai_seed")?,
+        ai_steps: ai_steps.and_then(|v| u32::try_from(v).ok()),
+        ai_cfg_scale: ai_cfg_scale.map(|v| v as f32),
+        ai_sampler: row.try_get("ai_sampler")?,
+        extracted_at_unix_ms: row.try_get("extracted_at_unix_ms")?,
+    })
+}
+
+pub(crate) fn read_asset_license(row: &sqlx::sqlite::SqliteRow) -> Result<AssetLicense, Error> {
+    let commercial: Option<i64> = row.try_get("commercial_use")?;
+    Ok(AssetLicense {
+        license_id: row.try_get("license_id")?,
+        license_url: row.try_get("license_url")?,
+        author_credit: row.try_get("author_credit")?,
+        rights_notes: row.try_get("rights_notes")?,
+        commercial_use: commercial.map(|v| v != 0),
+        updated_at_unix_ms: row.try_get("updated_at_unix_ms")?,
+    })
 }
 
 pub(crate) async fn sync_fts_asset(db: &mut SqliteConnection, id: Uuid) -> Result<(), Error> {
@@ -2401,14 +2670,38 @@ async fn sync_fts_asset_inner(
             .await?;
     let comments_text = comment_bodies.join(" ");
 
-    let metadata_text = match sqlx::query("SELECT * FROM asset_meta WHERE asset_id = ?")
+    let mut metadata_parts: Vec<String> = Vec::new();
+    if let Some(row) = sqlx::query("SELECT * FROM asset_meta WHERE asset_id = ?")
         .bind(id_bytes)
         .fetch_optional(&mut *db)
         .await?
     {
-        Some(row) => read_asset_meta(&row)?.searchable_metadata_text(),
-        None => String::new(),
-    };
+        let meta_text = read_asset_meta(&row)?.searchable_metadata_text();
+        if !meta_text.is_empty() {
+            metadata_parts.push(meta_text);
+        }
+    }
+    if let Some(row) = sqlx::query("SELECT * FROM asset_provenance WHERE asset_id = ?")
+        .bind(id_bytes)
+        .fetch_optional(&mut *db)
+        .await?
+    {
+        let prov_text = read_asset_provenance(&row)?.searchable_text();
+        if !prov_text.is_empty() {
+            metadata_parts.push(prov_text);
+        }
+    }
+    if let Some(row) = sqlx::query("SELECT * FROM asset_license WHERE asset_id = ?")
+        .bind(id_bytes)
+        .fetch_optional(&mut *db)
+        .await?
+    {
+        let lic_text = read_asset_license(&row)?.searchable_text();
+        if !lic_text.is_empty() {
+            metadata_parts.push(lic_text);
+        }
+    }
+    let metadata_text = metadata_parts.join(" ");
 
     let (native_text, ocr_text): (String, String) =
         match sqlx::query("SELECT native_text, ocr_text FROM asset_text WHERE asset_id = ?")
@@ -2795,6 +3088,16 @@ fn push_smart_folder_rules(query: &mut sqlx::QueryBuilder<sqlx::Sqlite>, r: &Sma
             .push_bind(url_needle.to_owned())
             .push(")) > 0");
     }
+    if let Some(has_c2pa) = r.has_c2pa {
+        push_has_c2pa_filter(query, has_c2pa);
+    }
+    if let Some(is_ai) = r.is_ai_generated {
+        push_is_ai_generated_filter(query, is_ai);
+    }
+    let lic = r.license.trim();
+    if !lic.is_empty() {
+        push_license_filter(query, lic);
+    }
 }
 
 fn push_literal_term_predicate(
@@ -2933,6 +3236,70 @@ fn apply_parsed_query(
     }
     if let Some(orient) = parsed.orientation {
         push_orientation_filter(query, orient);
+    }
+    if let Some(has_c2pa) = parsed.has_c2pa {
+        push_has_c2pa_filter(query, has_c2pa);
+    }
+    if let Some(is_ai) = parsed.is_ai_generated {
+        push_is_ai_generated_filter(query, is_ai);
+    }
+    if let Some(ref lic) = parsed.license {
+        push_license_filter(query, lic);
+    }
+}
+
+fn push_has_c2pa_filter(query: &mut sqlx::QueryBuilder<sqlx::Sqlite>, has_c2pa: bool) {
+    if has_c2pa {
+        query.push(
+            " AND EXISTS (SELECT 1 FROM asset_provenance p
+                          WHERE p.asset_id = asset.id AND p.has_c2pa = 1)",
+        );
+    } else {
+        query.push(
+            " AND NOT EXISTS (SELECT 1 FROM asset_provenance p
+                              WHERE p.asset_id = asset.id AND p.has_c2pa = 1)",
+        );
+    }
+}
+
+fn push_is_ai_generated_filter(query: &mut sqlx::QueryBuilder<sqlx::Sqlite>, is_ai: bool) {
+    if is_ai {
+        query.push(
+            " AND EXISTS (SELECT 1 FROM asset_provenance p
+                          WHERE p.asset_id = asset.id AND p.is_ai_generated = 1)",
+        );
+    } else {
+        query.push(
+            " AND NOT EXISTS (SELECT 1 FROM asset_provenance p
+                              WHERE p.asset_id = asset.id AND p.is_ai_generated = 1)",
+        );
+    }
+}
+
+fn push_license_filter(query: &mut sqlx::QueryBuilder<sqlx::Sqlite>, license: &str) {
+    let trimmed = license.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "any" || lower == "*" {
+        query.push(
+            " AND EXISTS (SELECT 1 FROM asset_license l
+                          WHERE l.asset_id = asset.id AND length(trim(l.license_id)) > 0)",
+        );
+    } else if lower == "none" || lower == "unspecified" {
+        query.push(
+            " AND NOT EXISTS (SELECT 1 FROM asset_license l
+                              WHERE l.asset_id = asset.id AND length(trim(l.license_id)) > 0)",
+        );
+    } else {
+        query
+            .push(
+                " AND EXISTS (SELECT 1 FROM asset_license l
+                              WHERE l.asset_id = asset.id AND LOWER(l.license_id) = LOWER(",
+            )
+            .push_bind(trimmed.to_owned())
+            .push("))");
     }
 }
 

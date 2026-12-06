@@ -198,6 +198,13 @@ enum Operation {
         Browse,
         Option<SemanticSearchCtx>,
     ),
+    UpdateLicense(
+        PathBuf,
+        Vec<Uuid>,
+        assetcraft::LicenseUpdate,
+        Browse,
+        Option<SemanticSearchCtx>,
+    ),
     DeleteCategory(PathBuf, Uuid, Browse),
     CreateSmartFolder(PathBuf, String, Appearance, assetcraft::SmartFolderRules),
     UpdateSmartFolder(
@@ -281,6 +288,9 @@ struct Filters {
     is_animated: bool,
     is_hdr: bool,
     has_text: bool,
+    has_c2pa: bool,
+    is_ai_generated: bool,
+    license: Option<String>,
 }
 
 impl Filters {
@@ -324,6 +334,20 @@ impl Filters {
         }
         if self.has_text {
             rules.has_text = Some(true);
+            any = true;
+        }
+        if self.has_c2pa {
+            rules.has_c2pa = Some(true);
+            any = true;
+        }
+        if self.is_ai_generated {
+            rules.is_ai_generated = Some(true);
+            any = true;
+        }
+        if let Some(ref license) = self.license
+            && !license.trim().is_empty()
+        {
+            rules.license = license.clone();
             any = true;
         }
         any.then_some(rules)
@@ -1245,7 +1269,7 @@ enum Update {
     Relinked(usize, Result<(Vec<Row>, Organization), Error>),
     CategoryDeleted(Vec<Category>, Browse, Vec<Row>, Organization),
     SmartFolderSaved(
-        assetcraft::SmartFolder,
+        Box<assetcraft::SmartFolder>,
         Organization,
         Option<(Browse, Vec<Row>)>,
     ),
@@ -1336,6 +1360,7 @@ fn filter_menu(
     ui: &mut Ui,
     filters: &mut Filters,
     tags: &BTreeMap<String, u64>,
+    licenses: &BTreeMap<String, u64>,
     open_custom_color: &mut bool,
     can_save_smart_folder: bool,
     save_smart_folder: &mut bool,
@@ -1506,6 +1531,66 @@ fn filter_menu(
             filters.has_text = !filters.has_text;
         }
     });
+    Menu::submenu_row(ui, Word::plain("Provenance"), |ui, _| {
+        if MenuItem::new(Word::plain("Has C2PA"))
+            .check(filters.has_c2pa)
+            .show(ui)
+            .ran
+        {
+            filters.has_c2pa = !filters.has_c2pa;
+        }
+        if MenuItem::new(Word::plain("AI-generated"))
+            .check(filters.is_ai_generated)
+            .show(ui)
+            .ran
+        {
+            filters.is_ai_generated = !filters.is_ai_generated;
+        }
+    });
+    Menu::submenu_row(ui, Word::plain("License"), |ui, _| {
+        if MenuItem::new(Word::plain("Any license"))
+            .check(filters.license.is_none())
+            .show(ui)
+            .ran
+        {
+            filters.license = None;
+        }
+        if MenuItem::new(Word::plain("With license"))
+            .check(filters.license.as_deref() == Some("any"))
+            .show(ui)
+            .ran
+        {
+            filters.license = Some("any".to_owned());
+        }
+        if MenuItem::new(Word::plain("Unspecified"))
+            .check(filters.license.as_deref() == Some("none"))
+            .show(ui)
+            .ran
+        {
+            filters.license = Some("none".to_owned());
+        }
+        Divider::horizontal().show(ui);
+        let mut options: BTreeSet<String> = assetcraft::LICENSE_PRESETS
+            .iter()
+            .copied()
+            .filter(|&p| p != "Unspecified" && p != "Custom")
+            .map(str::to_owned)
+            .collect();
+        options.extend(licenses.keys().cloned());
+        for lic in options {
+            let label = match licenses.get(&lic) {
+                Some(&count) if count > 0 => format!("{lic} ({count})"),
+                _ => lic.clone(),
+            };
+            if MenuItem::new(label)
+                .check(filters.license.as_deref() == Some(lic.as_str()))
+                .show(ui)
+                .ran
+            {
+                filters.license = Some(lic);
+            }
+        }
+    });
     Divider::horizontal().show(ui);
     Menu::submenu_row(ui, Word::plain("Search mode"), |ui, _| {
         for (mode, label) in [
@@ -1644,6 +1729,8 @@ struct SmartFolderDraft {
     initial_is_animated: bool,
     initial_is_hdr: bool,
     initial_has_text: bool,
+    initial_has_c2pa: bool,
+    initial_is_ai_generated: bool,
     availability_note: Option<String>,
     name: String,
     appearance: Appearance,
@@ -1662,6 +1749,9 @@ struct SmartFolderDraft {
     is_animated: bool,
     is_hdr: bool,
     has_text: bool,
+    has_c2pa: bool,
+    is_ai_generated: bool,
+    license: String,
     source_url_contains: String,
 }
 
@@ -1675,6 +1765,8 @@ impl SmartFolderDraft {
             initial_is_animated: false,
             initial_is_hdr: false,
             initial_has_text: false,
+            initial_has_c2pa: false,
+            initial_is_ai_generated: false,
             availability_note: None,
             name: String::new(),
             appearance: Appearance {
@@ -1696,6 +1788,9 @@ impl SmartFolderDraft {
             is_animated: false,
             is_hdr: false,
             has_text: false,
+            has_c2pa: false,
+            is_ai_generated: false,
+            license: String::new(),
             source_url_contains: String::new(),
         }
     }
@@ -1720,6 +1815,8 @@ impl SmartFolderDraft {
         let is_animated = folder.rules.is_animated == Some(true);
         let is_hdr = folder.rules.is_hdr == Some(true);
         let has_text = folder.rules.has_text == Some(true);
+        let has_c2pa = folder.rules.has_c2pa == Some(true);
+        let is_ai_generated = folder.rules.is_ai_generated == Some(true);
         Self {
             editing: Some(folder.id),
             base_rules: Some(folder.rules.clone()),
@@ -1728,6 +1825,8 @@ impl SmartFolderDraft {
             initial_is_animated: is_animated,
             initial_is_hdr: is_hdr,
             initial_has_text: has_text,
+            initial_has_c2pa: has_c2pa,
+            initial_is_ai_generated: is_ai_generated,
             availability_note: None,
             name: folder.name.clone(),
             appearance: folder.appearance.clone(),
@@ -1746,6 +1845,9 @@ impl SmartFolderDraft {
             is_animated,
             is_hdr,
             has_text,
+            has_c2pa,
+            is_ai_generated,
+            license: folder.rules.license.clone(),
             source_url_contains: folder.rules.source_url_contains.clone(),
         }
     }
@@ -1784,6 +1886,9 @@ impl SmartFolderDraft {
         draft.is_animated = browse.filters.is_animated;
         draft.is_hdr = browse.filters.is_hdr;
         draft.has_text = browse.filters.has_text;
+        draft.has_c2pa = browse.filters.has_c2pa;
+        draft.is_ai_generated = browse.filters.is_ai_generated;
+        draft.license = browse.filters.license.clone().unwrap_or_default();
         draft
     }
 
@@ -1827,6 +1932,13 @@ impl SmartFolderDraft {
         if self.base_rules.is_none() || self.has_text != self.initial_has_text {
             rules.has_text = self.has_text.then_some(true);
         }
+        if self.base_rules.is_none() || self.has_c2pa != self.initial_has_c2pa {
+            rules.has_c2pa = self.has_c2pa.then_some(true);
+        }
+        if self.base_rules.is_none() || self.is_ai_generated != self.initial_is_ai_generated {
+            rules.is_ai_generated = self.is_ai_generated.then_some(true);
+        }
+        rules.license = self.license.trim().to_owned();
         rules.orientation = self.orientation;
         rules.source_url_contains = self.source_url_contains.trim().to_owned();
         rules
@@ -1835,6 +1947,63 @@ impl SmartFolderDraft {
 
 const NOTE_DELAY: Duration = Duration::from_millis(400);
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(300);
+
+#[derive(Clone, Default, PartialEq, Eq)]
+struct LicenseDraft {
+    preset: String,
+    custom_license: String,
+    author_credit: String,
+    license_url: String,
+    commercial_use: Option<bool>,
+    rights_notes: String,
+}
+
+impl LicenseDraft {
+    fn from_license(lic: &assetcraft::AssetLicense) -> Self {
+        let id = lic.license_id.trim();
+        let (preset, custom_license) = if id.is_empty() {
+            ("Unspecified".to_owned(), String::new())
+        } else if assetcraft::LICENSE_PRESETS
+            .iter()
+            .any(|&p| p != "Unspecified" && p != "Custom" && p.eq_ignore_ascii_case(id))
+        {
+            let matched = assetcraft::LICENSE_PRESETS
+                .iter()
+                .find(|&&p| p.eq_ignore_ascii_case(id))
+                .copied()
+                .unwrap_or(id);
+            (matched.to_owned(), String::new())
+        } else {
+            ("Custom".to_owned(), id.to_owned())
+        };
+        Self {
+            preset,
+            custom_license,
+            author_credit: lic.author_credit.clone(),
+            license_url: lic.license_url.clone(),
+            commercial_use: lic.commercial_use,
+            rights_notes: lic.rights_notes.clone(),
+        }
+    }
+
+    fn effective_license_id(&self) -> String {
+        if self.preset == "Unspecified" {
+            String::new()
+        } else if self.preset == "Custom" {
+            self.custom_license.trim().to_owned()
+        } else {
+            self.preset.clone()
+        }
+    }
+
+    fn is_dirty(&self, stored: &assetcraft::AssetLicense) -> bool {
+        self.effective_license_id() != stored.license_id.trim()
+            || self.author_credit.trim() != stored.author_credit.trim()
+            || self.license_url.trim() != stored.license_url.trim()
+            || self.commercial_use != stored.commercial_use
+            || self.rights_notes.trim() != stored.rights_notes.trim()
+    }
+}
 
 struct Desktop {
     app_icon: Option<craft::egui::TextureHandle>,
@@ -1896,6 +2065,7 @@ struct Desktop {
     organization: Organization,
     notes_draft: Option<(Uuid, String)>,
     source_url_draft: Option<(Uuid, String)>,
+    license_draft: Option<(Uuid, LicenseDraft)>,
     pending_notes: HashMap<(PathBuf, Uuid), PendingNote>,
     closing: bool,
     close_note_dialog: bool,
@@ -2077,6 +2247,7 @@ impl Desktop {
             organization: Organization::default(),
             notes_draft: None,
             source_url_draft: None,
+            license_draft: None,
             pending_notes: HashMap::new(),
             closing: false,
             close_note_dialog: false,
@@ -2684,6 +2855,7 @@ impl Desktop {
         self.color_filter_open = false;
         self.notes_draft = None;
         self.source_url_draft = None;
+        self.license_draft = None;
         self.tag_editor_draft = None;
         self.add_tags_draft = None;
         self.delete_category = None;
@@ -3949,6 +4121,13 @@ impl Desktop {
         {
             self.source_url_draft = None;
         }
+        if self
+            .license_draft
+            .as_ref()
+            .is_some_and(|(id, _)| unique_assets(&self.selection.items).as_slice() != [*id])
+        {
+            self.license_draft = None;
+        }
         self.asset_grid = asset_grid;
     }
 
@@ -4737,6 +4916,7 @@ impl Desktop {
         let format = row.asset.format;
         self.asset_metadata(ui, &assets);
         self.inspector_text(ui, selected, format);
+        self.inspector_provenance_and_license(ui, selected);
         self.file_properties(ui, &self.rows[at]);
         ui.add_space(gap.section);
         let idle = self.idle();
@@ -5594,6 +5774,299 @@ impl Desktop {
         }
         if save && editable {
             self.edit_metadata(vec![id], MetadataEdit::SourceUrl(trimmed));
+        }
+    }
+
+    fn inspector_provenance_and_license(&mut self, ui: &mut Ui, asset_id: Uuid) {
+        if self.library.is_none() {
+            return;
+        }
+        let editable = self.idle() && self.browse.view != AssetView::Trash;
+        let details = self.organization.assets.get(&asset_id);
+        let provenance = details.and_then(|d| d.provenance.clone());
+        let stored_license = details.map(|d| d.license.clone()).unwrap_or_default();
+
+        ui.add_space(Env::of(ui).tokens.space.gap.section);
+        Text::new(Word::plain("Provenance & License"))
+            .role(TypeRole::SectionCaption)
+            .shade(Shade::Muted)
+            .show(ui);
+
+        // Compact status badges row when C2PA, AI-generated, or License is present.
+        let has_c2pa = provenance.as_ref().is_some_and(|p| p.has_c2pa);
+        let is_ai = provenance.as_ref().is_some_and(|p| p.is_ai_generated);
+        let has_license = !stored_license.license_id.trim().is_empty();
+        if has_c2pa || is_ai || has_license {
+            ui.horizontal_wrapped(|ui| {
+                if let Some(ref prov) = provenance
+                    && prov.has_c2pa
+                {
+                    let (label, tone) = match prov.c2pa_status {
+                        assetcraft::C2paStatus::AiGenerated => ("C2PA · AI", Tone::Warn),
+                        assetcraft::C2paStatus::Invalid => ("C2PA · Invalid", Tone::Bad),
+                        assetcraft::C2paStatus::Present => ("C2PA", Tone::Accent),
+                        assetcraft::C2paStatus::None => ("C2PA", Tone::Neutral),
+                    };
+                    Text::new(Word::plain(label))
+                        .role(TypeRole::Caption)
+                        .tone(tone)
+                        .show(ui);
+                }
+                if let Some(ref prov) = provenance
+                    && prov.is_ai_generated
+                {
+                    let label = if prov.ai_generator.is_empty() {
+                        "AI-generated".to_owned()
+                    } else {
+                        format!("AI · {}", prov.ai_generator)
+                    };
+                    Text::new(label)
+                        .role(TypeRole::Caption)
+                        .tone(Tone::Warn)
+                        .show(ui);
+                }
+                if has_license {
+                    Text::new(stored_license.license_id.clone())
+                        .role(TypeRole::Caption)
+                        .tone(Tone::Accent)
+                        .show(ui);
+                }
+            });
+        }
+
+        // Read-only provenance summary (C2PA + AI generation details).
+        if let Some(ref prov) = provenance
+            && !prov.is_empty()
+        {
+            let mut rows: Vec<(&str, String)> = Vec::new();
+            if prov.has_c2pa {
+                let status_label = match prov.c2pa_status {
+                    assetcraft::C2paStatus::Present => "Present",
+                    assetcraft::C2paStatus::AiGenerated => "AI-generated",
+                    assetcraft::C2paStatus::Invalid => "Invalid / truncated",
+                    assetcraft::C2paStatus::None => "None",
+                };
+                rows.push(("C2PA status", status_label.to_owned()));
+            }
+            if !prov.c2pa_generator.is_empty() {
+                rows.push(("Claim generator", prov.c2pa_generator.clone()));
+            }
+            if !prov.c2pa_signer.is_empty() {
+                rows.push(("Signer", prov.c2pa_signer.clone()));
+            }
+            if !prov.c2pa_title.is_empty() {
+                rows.push(("Credential title", prov.c2pa_title.clone()));
+            }
+            if !prov.ai_generator.is_empty() {
+                rows.push(("AI generator", prov.ai_generator.clone()));
+            }
+            if !prov.ai_model.is_empty() {
+                rows.push(("AI model", prov.ai_model.clone()));
+            }
+            if !prov.ai_seed.is_empty() {
+                rows.push(("Seed", prov.ai_seed.clone()));
+            }
+            if let Some(steps) = prov.ai_steps {
+                rows.push(("Steps", steps.to_string()));
+            }
+            if let Some(cfg) = prov.ai_cfg_scale {
+                rows.push(("CFG scale", format!("{cfg:.1}")));
+            }
+            if !prov.ai_sampler.is_empty() {
+                rows.push(("Sampler", prov.ai_sampler.clone()));
+            }
+            if !rows.is_empty() {
+                property_table(ui, "Provenance", &rows);
+            }
+            if !prov.ai_prompt.is_empty() {
+                ui.add_space(Env::of(ui).tokens.space.gap.tight);
+                ui.horizontal(|ui| {
+                    Text::new(Word::plain("Prompt"))
+                        .role(TypeRole::Caption)
+                        .shade(Shade::Muted)
+                        .show(ui);
+                    if Button::new(Word::plain("Copy prompt"))
+                        .size(ControlSize::Sm)
+                        .show(ui)
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(prov.ai_prompt.clone());
+                        self.set_status(
+                            Tone::Good,
+                            "Prompt copied to clipboard".to_owned(),
+                            Vec::new(),
+                        );
+                    }
+                });
+                SelectableText::new(Word::plain("Prompt"), &prov.ai_prompt).show(ui);
+            }
+            if !prov.ai_negative_prompt.is_empty() {
+                Text::new(Word::plain("Negative prompt"))
+                    .role(TypeRole::Caption)
+                    .shade(Shade::Muted)
+                    .show(ui);
+                SelectableText::new(Word::plain("Negative prompt"), &prov.ai_negative_prompt)
+                    .show(ui);
+            }
+        }
+
+        // Editable per-asset license & rights form.
+        if self
+            .license_draft
+            .as_ref()
+            .is_none_or(|(current, _)| *current != asset_id)
+        {
+            self.license_draft = Some((asset_id, LicenseDraft::from_license(&stored_license)));
+        }
+        let Some((_, draft)) = &mut self.license_draft else {
+            return;
+        };
+
+        ui.add_space(Env::of(ui).tokens.space.gap.tight);
+        let preset_label = format!("License: {}", draft.preset);
+        let preset_opener = Button::new(preset_label)
+            .size(ControlSize::Sm)
+            .popup(PopupKind::Menu)
+            .enabled(editable)
+            .show(ui);
+        let _ = Menu::new(Word::plain("License preset"))
+            .opened_by(&preset_opener, Trigger::Click)
+            .show(ui, |ui, _| {
+                for &preset in assetcraft::LICENSE_PRESETS {
+                    if MenuItem::new(Word::plain(preset))
+                        .check(draft.preset == preset)
+                        .show(ui)
+                        .ran
+                    {
+                        draft.preset = preset.to_owned();
+                    }
+                }
+            });
+
+        if draft.preset == "Custom" {
+            TextField::new(
+                Word::plain("Custom license"),
+                Bind::bound(&mut draft.custom_license),
+            )
+            .id_salt(("license-custom", asset_id))
+            .placeholder(Word::plain("SPDX or custom license ID"))
+            .sizing(Sizing::FillWidth)
+            .enabled(editable)
+            .show(ui);
+        }
+
+        TextField::new(
+            Word::plain("Author / Credit"),
+            Bind::bound(&mut draft.author_credit),
+        )
+        .id_salt(("license-author", asset_id))
+        .placeholder(Word::plain("Author or studio credit"))
+        .sizing(Sizing::FillWidth)
+        .enabled(editable)
+        .show(ui);
+
+        TextField::new(
+            Word::plain("License URL"),
+            Bind::bound(&mut draft.license_url),
+        )
+        .id_salt(("license-url", asset_id))
+        .placeholder(Word::plain("https://…"))
+        .sizing(Sizing::FillWidth)
+        .enabled(editable)
+        .show(ui);
+
+        ui.horizontal_wrapped(|ui| {
+            Text::new(Word::plain("Commercial use:"))
+                .role(TypeRole::Caption)
+                .shade(Shade::Muted)
+                .show(ui);
+            let comm_label = match draft.commercial_use {
+                None => "Unspecified",
+                Some(true) => "Allowed",
+                Some(false) => "Restricted",
+            };
+            let comm_opener = Button::new(Word::plain(comm_label))
+                .size(ControlSize::Sm)
+                .popup(PopupKind::Menu)
+                .enabled(editable)
+                .show(ui);
+            let _ = Menu::new(Word::plain("Commercial use"))
+                .opened_by(&comm_opener, Trigger::Click)
+                .show(ui, |ui, _| {
+                    for (val, label) in [
+                        (None, "Unspecified"),
+                        (Some(true), "Allowed"),
+                        (Some(false), "Restricted"),
+                    ] {
+                        if MenuItem::new(Word::plain(label))
+                            .check(draft.commercial_use == val)
+                            .show(ui)
+                            .ran
+                        {
+                            draft.commercial_use = val;
+                        }
+                    }
+                });
+        });
+
+        TextField::new(
+            Word::plain("Rights notes"),
+            Bind::bound(&mut draft.rights_notes),
+        )
+        .id_salt(("license-notes", asset_id))
+        .placeholder(Word::plain("Usage restrictions or attribution notes"))
+        .sizing(Sizing::FillWidth)
+        .enabled(editable)
+        .show(ui);
+
+        let dirty = draft.is_dirty(&stored_license);
+        let trimmed_url = draft.license_url.trim().to_owned();
+        let valid_url = trimmed_url.starts_with("http://") || trimmed_url.starts_with("https://");
+        let mut save_update: Option<assetcraft::LicenseUpdate> = None;
+        if dirty || valid_url {
+            ui.horizontal(|ui| {
+                if dirty
+                    && Button::new(Word::plain("Save license"))
+                        .size(ControlSize::Sm)
+                        .variant(Variant::PRIMARY)
+                        .enabled(editable)
+                        .show(ui)
+                        .clicked()
+                {
+                    save_update = Some(assetcraft::LicenseUpdate {
+                        license_id: Some(draft.effective_license_id()),
+                        license_url: Some(draft.license_url.trim().to_owned()),
+                        author_credit: Some(draft.author_credit.trim().to_owned()),
+                        rights_notes: Some(draft.rights_notes.trim().to_owned()),
+                        commercial_use: Some(draft.commercial_use),
+                    });
+                }
+                if valid_url
+                    && Button::new(Word::plain("Open license"))
+                        .size(ControlSize::Sm)
+                        .show(ui)
+                        .clicked()
+                {
+                    ui.ctx()
+                        .open_url(craft::egui::OpenUrl::new_tab(trimmed_url.clone()));
+                }
+            });
+        }
+        if let Some(update) = save_update
+            && editable
+            && let Some(library) = &self.library
+        {
+            let ctx = self.semantic_search_ctx();
+            self.submit(
+                Operation::UpdateLicense(
+                    library.path.clone(),
+                    vec![asset_id],
+                    update,
+                    self.browse.clone(),
+                    ctx,
+                ),
+                Word::plain("Saving license…"),
+            );
         }
     }
 
@@ -6650,6 +7123,7 @@ impl Desktop {
                     ui,
                     &mut next.filters,
                     &self.organization.tags,
+                    &self.organization.licenses,
                     &mut open_custom_color,
                     can_save_smart_folder,
                     &mut save_smart_folder,
@@ -7307,6 +7781,39 @@ impl Desktop {
                                         .clicked()
                                 {
                                     next.filters.has_text = false;
+                                }
+                                if next.filters.has_c2pa
+                                    && Button::new(Word::plain("× Has C2PA"))
+                                        .size(ControlSize::Sm)
+                                        .enabled(idle)
+                                        .show(ui)
+                                        .clicked()
+                                {
+                                    next.filters.has_c2pa = false;
+                                }
+                                if next.filters.is_ai_generated
+                                    && Button::new(Word::plain("× AI-generated"))
+                                        .size(ControlSize::Sm)
+                                        .enabled(idle)
+                                        .show(ui)
+                                        .clicked()
+                                {
+                                    next.filters.is_ai_generated = false;
+                                }
+                                if let Some(ref lic) = next.filters.license.clone() {
+                                    let label = match lic.as_str() {
+                                        "any" => "× With license".to_owned(),
+                                        "none" => "× Unspecified license".to_owned(),
+                                        other => format!("× License: {other}"),
+                                    };
+                                    if Button::new(label)
+                                        .size(ControlSize::Sm)
+                                        .enabled(idle)
+                                        .show(ui)
+                                        .clicked()
+                                    {
+                                        next.filters.license = None;
+                                    }
                                 }
                             });
                         }

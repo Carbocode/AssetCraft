@@ -677,6 +677,13 @@ impl Operation {
                 catalog.close().await?;
                 Ok(Update::Edited("Asset details saved", result))
             }
+            Self::UpdateLicense(path, assets, update, browse, semantic_ctx) => {
+                let mut catalog = Catalog::open(&path).await?;
+                catalog.update_assets_license(&assets, &update).await?;
+                let result = refresh_with_mode(&mut catalog, &browse, semantic_ctx).await;
+                catalog.close().await?;
+                Ok(Update::Edited("Asset license saved", result))
+            }
             Self::DeleteCategory(path, id, mut browse) => {
                 let mut catalog = Catalog::open(&path).await?;
                 catalog.delete_category(id).await?;
@@ -703,7 +710,11 @@ impl Operation {
                     .await?;
                 let organization = catalog.organization().await?;
                 catalog.close().await?;
-                Ok(Update::SmartFolderSaved(folder, organization, None))
+                Ok(Update::SmartFolderSaved(
+                    Box::new(folder),
+                    organization,
+                    None,
+                ))
             }
             Self::UpdateSmartFolder(path, id, name, appearance, rules, browse) => {
                 let mut catalog = Catalog::open(&path).await?;
@@ -722,12 +733,12 @@ impl Operation {
                 };
                 catalog.close().await?;
                 Ok(Update::SmartFolderSaved(
-                    assetcraft::SmartFolder {
+                    Box::new(assetcraft::SmartFolder {
                         id,
                         name,
                         appearance,
                         rules,
-                    },
+                    }),
                     organization,
                     view_update,
                 ))

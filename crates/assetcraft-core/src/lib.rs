@@ -15,6 +15,7 @@ pub mod palette;
 mod phase1;
 mod phase3;
 pub mod phash;
+pub mod provenance;
 mod relink;
 pub mod search;
 pub mod semantic;
@@ -38,6 +39,10 @@ pub use palette::{
 pub use phase1::ReconcileReport;
 pub use phase3::{
     PrecomputedTagVector, SemanticEmbedReport, SemanticStats, SimilarAssetMatch, TagSuggestion,
+};
+pub use provenance::{
+    AssetLicense, AssetProvenance, C2PA_ISOBMFF_UUID, C2paStatus, LICENSE_PRESETS, LicenseUpdate,
+    extract_provenance_from_bytes, sanitize_license_id,
 };
 pub use relink::{RelinkIssue, RelinkPlan};
 pub use search::{
@@ -102,9 +107,11 @@ const FTS_ROWID_VERSION: u32 = 23;
 const CURSOR_INDEX_VERSION: u32 = 24;
 const FORCED_OCR_VERSION: u32 = 25;
 const STAGE_REVISION_VERSION: u32 = 26;
-const SCHEMA_VERSION: u32 = STAGE_REVISION_VERSION;
+const PROVENANCE_LICENSE_VERSION: u32 = 27;
+const SCHEMA_VERSION: u32 = PROVENANCE_LICENSE_VERSION;
 const LIBRARY_FORMAT_VERSION: u32 = 1;
 const CONTENT_LIBRARY_FORMAT: u32 = 2;
+const PROVENANCE_LICENSE_SCHEMA: &str = include_str!("../migrations/schema_27.sql");
 const STAGE_REVISION_SCHEMA: &str = include_str!("../migrations/schema_26.sql");
 const FORCED_OCR_SCHEMA: &str = include_str!("../migrations/schema_25.sql");
 const CURSOR_INDEX_SCHEMA: &str = include_str!("../migrations/schema_24.sql");
@@ -318,6 +325,8 @@ pub struct AssetDetails {
     pub colors: Vec<PaletteColor>,
     pub meta: Option<AssetMeta>,
     pub text: AssetText,
+    pub provenance: Option<AssetProvenance>,
+    pub license: AssetLicense,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -335,6 +344,7 @@ pub struct Organization {
     pub tags: BTreeMap<String, u64>,
     pub tag_infos: BTreeMap<String, TagInfo>,
     pub smart_folders: Vec<SmartFolder>,
+    pub licenses: BTreeMap<String, u64>,
 }
 
 #[derive(Debug)]
@@ -1831,6 +1841,38 @@ impl Catalog {
             let meta = phase1::read_asset_meta(&row)?;
             result.assets.entry(id).or_default().meta = Some(meta);
         }
+        let prov_rows = sqlx::query(
+            "SELECT asset_id AS id, has_c2pa, c2pa_status, c2pa_generator, c2pa_signer,
+                    c2pa_title, c2pa_assertions_json, is_ai_generated, ai_generator, ai_model,
+                    ai_prompt, ai_negative_prompt, ai_seed, ai_steps, ai_cfg_scale, ai_sampler,
+                    extracted_at_unix_ms
+             FROM asset_provenance",
+        )
+        .fetch_all(&mut *db)
+        .await?;
+        for row in prov_rows {
+            let id = read_id(&row)?;
+            let prov = phase1::read_asset_provenance(&row)?;
+            result.assets.entry(id).or_default().provenance = Some(prov);
+        }
+        let lic_rows = sqlx::query(
+            "SELECT l.asset_id AS id, l.license_id, l.license_url, l.author_credit,
+                    l.rights_notes, l.commercial_use, l.updated_at_unix_ms,
+                    COALESCE(s.trashed, 0) AS trashed
+             FROM asset_license l
+             LEFT JOIN asset_state s ON s.asset_id = l.asset_id",
+        )
+        .fetch_all(&mut *db)
+        .await?;
+        for row in lic_rows {
+            let id = read_id(&row)?;
+            let lic = phase1::read_asset_license(&row)?;
+            let trashed = row.try_get::<bool, _>("trashed")?;
+            if !trashed && !lic.license_id.trim().is_empty() {
+                *result.licenses.entry(lic.license_id.clone()).or_default() += 1;
+            }
+            result.assets.entry(id).or_default().license = lic;
+        }
         // Extracted text is intentionally loaded on demand via `Catalog::asset_text`
         // instead of bulk-loading every document's text on every browse refresh.
         let tag_meta_rows = sqlx::query(
@@ -2139,6 +2181,7 @@ async fn apply_migrations(db: &mut SqliteConnection, from_version: u32) -> Resul
         (CURSOR_INDEX_VERSION, CURSOR_INDEX_SCHEMA, false),
         (FORCED_OCR_VERSION, FORCED_OCR_SCHEMA, false),
         (STAGE_REVISION_VERSION, STAGE_REVISION_SCHEMA, false),
+        (PROVENANCE_LICENSE_VERSION, PROVENANCE_LICENSE_SCHEMA, false),
     ];
     for &(target_version, sql, check_foreign_keys) in MIGRATIONS {
         if from_version < target_version {

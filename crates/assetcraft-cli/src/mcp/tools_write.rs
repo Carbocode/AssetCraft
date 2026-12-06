@@ -196,6 +196,70 @@ impl AssetCraftTools {
         })
     }
 
+    pub(super) fn tool_set_asset_license(&self, args: &Value) -> Result<Value, String> {
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), true)?;
+        let asset_ids = parse_target_asset_ids(args)?;
+        let mut update = assetcraft::LicenseUpdate::default();
+        if let Some(v) = arg_str(args, "license_id") {
+            update.license_id = Some(v.to_owned());
+        }
+        if let Some(v) = arg_str(args, "license_url") {
+            update.license_url = Some(v.to_owned());
+        }
+        if let Some(v) = arg_str(args, "author_credit") {
+            update.author_credit = Some(v.to_owned());
+        }
+        if let Some(v) = arg_str(args, "rights_notes") {
+            update.rights_notes = Some(v.to_owned());
+        }
+        if let Some(val) = args.get("commercial_use") {
+            if val.is_null() {
+                update.commercial_use = Some(None);
+            } else if let Some(b) = val.as_bool() {
+                update.commercial_use = Some(Some(b));
+            } else {
+                return Err("commercial_use must be a boolean or null".to_owned());
+            }
+        }
+        if update.is_empty() {
+            return Err(
+                "Provide at least one of 'license_id', 'license_url', 'author_credit', 'rights_notes', or 'commercial_use'."
+                    .to_owned(),
+            );
+        }
+        block_on(catalog_ref.ensure_assets_exist(&asset_ids))?;
+
+        block_on(async move {
+            let mut catalog = catalog_ref.open().await?;
+            let saved = catalog
+                .update_assets_license(&asset_ids, &update)
+                .await
+                .map_err(|e| e.to_string());
+            let closed = catalog.close().await.map_err(|e| e.to_string());
+            let saved = saved?;
+            closed?;
+
+            if saved.len() == 1 {
+                let (id, lic) = &saved[0];
+                Ok(json!({
+                    "asset_id": id.to_string(),
+                    "license": super::asset_license_json(lic),
+                }))
+            } else {
+                let updated: Vec<Value> = saved
+                    .iter()
+                    .map(|(id, lic)| {
+                        json!({
+                            "asset_id": id.to_string(),
+                            "license": super::asset_license_json(lic),
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "updated": updated }))
+            }
+        })
+    }
+
     pub(super) fn tool_set_asset_categories(&self, args: &Value) -> Result<Value, String> {
         let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), true)?;
         let asset_ids = parse_target_asset_ids(args)?;

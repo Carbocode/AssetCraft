@@ -463,7 +463,26 @@ impl Desktop {
                         .label(Word::plain("Has text"))
                         .enabled(idle)
                         .show(ui);
+                    Checkbox::new(Bind::bound(&mut draft.has_c2pa))
+                        .label(Word::plain("Has C2PA"))
+                        .enabled(idle)
+                        .show(ui);
+                    Checkbox::new(Bind::bound(&mut draft.is_ai_generated))
+                        .label(Word::plain("AI-generated"))
+                        .enabled(idle)
+                        .show(ui);
                 });
+                ui.add_space(6.0);
+                Text::new(Word::plain("License"))
+                    .role(TypeRole::SectionCaption)
+                    .shade(Shade::Muted)
+                    .show(ui);
+                TextField::new(Word::plain("License"), Bind::bound(&mut draft.license))
+                    .id_salt("smart-folder-license")
+                    .placeholder(Word::plain("e.g. CC0-1.0, MIT, any, or none"))
+                    .sizing(Sizing::FillWidth)
+                    .enabled(idle)
+                    .show(ui);
                 if let Some(note) = &draft.availability_note {
                     ui.add_space(6.0);
                     Text::new(note.clone())
