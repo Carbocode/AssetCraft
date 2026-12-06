@@ -76,6 +76,15 @@ pub(crate) async fn write_stage_state(
     .bind(updated_at_unix_ms)
     .execute(&mut *tx)
     .await?;
+    sqlx::query(
+        "INSERT INTO asset_stage_revision (asset_id, stage, revision) VALUES (?, ?, 1)
+         ON CONFLICT(asset_id, stage) DO UPDATE SET
+           revision = asset_stage_revision.revision + 1",
+    )
+    .bind(asset_id.as_bytes().as_slice())
+    .bind(stage)
+    .execute(&mut *tx)
+    .await?;
     Ok(())
 }
 
@@ -136,21 +145,18 @@ async fn ensure_ocr_refresh(
     Ok(())
 }
 
-/// True when an OCR stage was committed at or after `started_at_ms`, meaning a concurrent run
-/// produced a newer result that this extraction must not overwrite.
-async fn ocr_stage_updated_since(
+/// Read the monotonic revision of an OCR stage inside the write transaction. A change from the
+/// revision observed before extraction means another run committed a result meanwhile.
+async fn ocr_stage_revision(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     id: Uuid,
-    started_at_ms: i64,
-) -> Result<bool, Error> {
-    let updated_at: Option<i64> = sqlx::query_scalar(
-        "SELECT updated_at_unix_ms FROM asset_stage_state WHERE asset_id = ? AND stage = ?",
-    )
-    .bind(id.as_bytes().as_slice())
-    .bind(STAGE_OCR)
-    .fetch_optional(&mut **tx)
-    .await?;
-    Ok(updated_at.is_some_and(|updated| updated >= started_at_ms))
+) -> Result<Option<i64>, Error> {
+    sqlx::query_scalar("SELECT revision FROM asset_stage_revision WHERE asset_id = ? AND stage = ?")
+        .bind(id.as_bytes().as_slice())
+        .bind(STAGE_OCR)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(Error::from)
 }
 
 /// Stat the asset's *current* path from inside the reconciliation write transaction so a
@@ -797,7 +803,13 @@ impl Catalog {
             return Err(Error::InvalidRecord("PDF OCR page limit"));
         }
 
-        let started_at_ms = Utc::now().timestamp_millis();
+        let observed_revision: Option<i64> = sqlx::query_scalar(
+            "SELECT revision FROM asset_stage_revision WHERE asset_id = ? AND stage = ?",
+        )
+        .bind(id.as_bytes().as_slice())
+        .bind(STAGE_OCR)
+        .fetch_optional(&mut self.db)
+        .await?;
         let extracted = extract_text_from_asset(
             engine,
             &asset.path,
@@ -823,8 +835,8 @@ impl Catalog {
                 "OCR input changed while reading; retry",
             )));
         }
-        if ocr_stage_updated_since(&mut tx, id, started_at_ms).await? {
-            // A concurrent run already committed a newer result; keep it.
+        if ocr_stage_revision(&mut tx, id).await? != observed_revision {
+            // A concurrent run committed during extraction; keep its result.
             tx.rollback().await?;
             return Ok(self.asset_text(id).await?.ocr_text.trim().to_owned());
         }
@@ -951,12 +963,15 @@ impl Catalog {
                         SUBSTR(COALESCE(t.native_text, ''), 1, 256) AS native_text_prefix,
                         (ro.asset_id IS NOT NULL) AS forced_refresh,
                         ro.file_size AS refresh_size,
-                        ro.file_mtime_ms AS refresh_mtime
+                        ro.file_mtime_ms AS refresh_mtime,
+                        sr.revision AS ocr_revision
                  FROM asset a
                  LEFT JOIN asset_state s ON s.asset_id = a.id
                  LEFT JOIN asset_text t ON t.asset_id = a.id
                  LEFT JOIN asset_stage_state so ON so.asset_id = a.id AND so.stage = ",
             );
+            qb.push_bind(STAGE_OCR);
+            qb.push(" LEFT JOIN asset_stage_revision sr ON sr.asset_id = a.id AND sr.stage = ");
             qb.push_bind(STAGE_OCR);
             qb.push(
                 " LEFT JOIN asset_ocr_refresh ro ON ro.asset_id = a.id
@@ -996,13 +1011,22 @@ impl Catalog {
                 let refresh_fp: Option<(i64, i64)> = row
                     .try_get::<Option<i64>, _>("refresh_size")?
                     .zip(row.try_get::<Option<i64>, _>("refresh_mtime")?);
-                page_candidates.push((asset, native_prefix, forced_refresh, refresh_fp));
+                let observed_revision: Option<i64> = row.try_get("ocr_revision")?;
+                page_candidates.push((
+                    asset,
+                    native_prefix,
+                    forced_refresh,
+                    refresh_fp,
+                    observed_revision,
+                ));
             }
-            if let Some((last, _, _, _)) = page_candidates.last() {
+            if let Some((last, _, _, _, _)) = page_candidates.last() {
                 cursor = Some((last.imported_at_unix_ms, last.id.as_bytes().to_vec()));
             }
 
-            for (asset, native_prefix, forced_refresh, refresh_fp) in page_candidates {
+            for (asset, native_prefix, forced_refresh, refresh_fp, observed_revision) in
+                page_candidates
+            {
                 if processed >= limit {
                     break;
                 }
@@ -1051,7 +1075,6 @@ impl Catalog {
                 }
 
                 let fingerprint = file_fingerprint(&asset.path);
-                let started_at_ms = Utc::now().timestamp_millis();
                 let extracted = match extract_text_from_asset(
                     engine,
                     &asset.path,
@@ -1083,8 +1106,8 @@ impl Catalog {
                     }
                     continue;
                 }
-                if ocr_stage_updated_since(&mut tx, asset.id, started_at_ms).await? {
-                    // A concurrent run already committed a newer result; keep it.
+                if ocr_stage_revision(&mut tx, asset.id).await? != observed_revision {
+                    // A concurrent run committed during extraction; keep its result.
                     tx.rollback().await?;
                     skip_ids.insert(asset.id);
                     continue;

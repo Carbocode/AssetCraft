@@ -101,9 +101,11 @@ const PHASE3_SEMANTIC_VERSION: u32 = 22;
 const FTS_ROWID_VERSION: u32 = 23;
 const CURSOR_INDEX_VERSION: u32 = 24;
 const FORCED_OCR_VERSION: u32 = 25;
-const SCHEMA_VERSION: u32 = FORCED_OCR_VERSION;
+const STAGE_REVISION_VERSION: u32 = 26;
+const SCHEMA_VERSION: u32 = STAGE_REVISION_VERSION;
 const LIBRARY_FORMAT_VERSION: u32 = 1;
 const CONTENT_LIBRARY_FORMAT: u32 = 2;
+const STAGE_REVISION_SCHEMA: &str = include_str!("../migrations/schema_26.sql");
 const FORCED_OCR_SCHEMA: &str = include_str!("../migrations/schema_25.sql");
 const CURSOR_INDEX_SCHEMA: &str = include_str!("../migrations/schema_24.sql");
 const FTS_ROWID_SCHEMA: &str = include_str!("../migrations/schema_23.sql");
@@ -1999,6 +2001,7 @@ async fn apply_migrations(db: &mut SqliteConnection, from_version: u32) -> Resul
         (FTS_ROWID_VERSION, FTS_ROWID_SCHEMA, false),
         (CURSOR_INDEX_VERSION, CURSOR_INDEX_SCHEMA, false),
         (FORCED_OCR_VERSION, FORCED_OCR_SCHEMA, false),
+        (STAGE_REVISION_VERSION, STAGE_REVISION_SCHEMA, false),
     ];
     for &(target_version, sql, check_foreign_keys) in MIGRATIONS {
         if from_version < target_version {

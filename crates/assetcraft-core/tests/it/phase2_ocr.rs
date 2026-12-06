@@ -95,17 +95,80 @@ fn make_native_text_pdf(text: &str) -> Vec<u8> {
 
 struct MockOcrEngine {
     calls: AtomicUsize,
+    /// Optional catalog/asset/text used to commit a competing OCR result while extraction runs.
+    intervene: Option<(std::path::PathBuf, uuid::Uuid, String)>,
 }
 
 impl MockOcrEngine {
     fn new() -> Self {
         Self {
             calls: AtomicUsize::new(0),
+            intervene: None,
+        }
+    }
+
+    fn with_intervention(catalog: std::path::PathBuf, asset: uuid::Uuid, text: &str) -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            intervene: Some((catalog, asset, text.to_owned())),
         }
     }
 
     fn call_count(&self) -> usize {
         self.calls.load(Ordering::Relaxed)
+    }
+
+    fn commit_intervention(&self) {
+        let Some((catalog, asset, text)) = &self.intervene else {
+            return;
+        };
+        // The extraction engine runs synchronously inside the caller's executor, so commit the
+        // competing result on a scoped thread with its own executor.
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    block_on(async {
+                        let mut db = sqlx::SqliteConnection::connect_with(
+                            &sqlx::sqlite::SqliteConnectOptions::new().filename(catalog),
+                        )
+                        .await
+                        .unwrap();
+                        sqlx::query(
+                            "INSERT INTO asset_text (asset_id, ocr_text) VALUES (?, ?)
+                             ON CONFLICT(asset_id) DO UPDATE SET ocr_text = excluded.ocr_text",
+                        )
+                        .bind(asset.as_bytes().as_slice())
+                        .bind(text)
+                        .execute(&mut db)
+                        .await
+                        .unwrap();
+                        sqlx::query(
+                            "INSERT INTO asset_stage_state
+                             (asset_id, stage, file_size, file_mtime_ms, engine, updated_at_unix_ms)
+                             VALUES (?, 'ocr', 0, 0, 'intervening', 0)
+                             ON CONFLICT(asset_id, stage) DO UPDATE SET
+                               engine = excluded.engine",
+                        )
+                        .bind(asset.as_bytes().as_slice())
+                        .execute(&mut db)
+                        .await
+                        .unwrap();
+                        sqlx::query(
+                            "INSERT INTO asset_stage_revision (asset_id, stage, revision)
+                             VALUES (?, 'ocr', 1)
+                             ON CONFLICT(asset_id, stage) DO UPDATE SET
+                               revision = asset_stage_revision.revision + 1",
+                        )
+                        .bind(asset.as_bytes().as_slice())
+                        .execute(&mut db)
+                        .await
+                        .unwrap();
+                        db.close().await.unwrap();
+                    });
+                })
+                .join()
+                .unwrap();
+        });
     }
 }
 
@@ -116,6 +179,7 @@ impl OcrEngine for MockOcrEngine {
 
     fn recognize_rgb8(&self, rgb: &[u8], width: u32, height: u32) -> Result<String, OcrError> {
         self.calls.fetch_add(1, Ordering::Relaxed);
+        self.commit_intervention();
         // Deterministic output based on first pixel red channel so we can test updates.
         if rgb.first().copied().unwrap_or(0) > 200 {
             Ok(format!("Invoice Alpha {width}x{height}"))
@@ -594,33 +658,12 @@ fn ocr_does_not_overwrite_a_newer_committed_result() {
             .ocr_unindexed(&engine, 1, DEFAULT_BACKGROUND_PDF_MAX_PAGES)
             .await
             .unwrap();
-        catalog.close().await.unwrap();
 
-        // Simulate a concurrent run that committed a newer result after this call started.
-        let mut db = sqlx::SqliteConnection::connect_with(
-            &sqlx::sqlite::SqliteConnectOptions::new().filename(&path),
-        )
-        .await
-        .unwrap();
-        sqlx::query("UPDATE asset_text SET ocr_text = 'newer result' WHERE asset_id = ?")
-            .bind(id.as_bytes().as_slice())
-            .execute(&mut db)
-            .await
-            .unwrap();
-        sqlx::query(
-            "UPDATE asset_stage_state SET updated_at_unix_ms = ?
-             WHERE asset_id = ? AND stage = 'ocr'",
-        )
-        .bind(i64::MAX)
-        .bind(id.as_bytes().as_slice())
-        .execute(&mut db)
-        .await
-        .unwrap();
-        db.close().await.unwrap();
-
-        let mut catalog = Catalog::open(&path).await.unwrap();
+        // Extraction commits a competing result through another connection while our call is
+        // still running; the late write must lose.
+        let intervening = MockOcrEngine::with_intervention(path.clone(), id, "newer result");
         let returned = catalog
-            .ocr_asset(id, &engine, DEFAULT_BACKGROUND_PDF_MAX_PAGES, false)
+            .ocr_asset(id, &intervening, DEFAULT_BACKGROUND_PDF_MAX_PAGES, false)
             .await
             .unwrap();
         assert_eq!(returned, "newer result");
@@ -628,6 +671,42 @@ fn ocr_does_not_overwrite_a_newer_committed_result() {
             catalog.asset_text(id).await.unwrap().ocr_text,
             "newer result"
         );
+
+        // Control: no intervening commit (only our own older stage exists) must publish.
+        let returned = catalog
+            .ocr_asset(id, &engine, DEFAULT_BACKGROUND_PDF_MAX_PAGES, false)
+            .await
+            .unwrap();
+        assert_eq!(returned, "Invoice Alpha 16x16");
+        assert_eq!(
+            catalog.asset_text(id).await.unwrap().ocr_text,
+            "Invoice Alpha 16x16"
+        );
+
+        // Same conflict through the batch path, with a refresh marker making it selectable.
+        catalog.mark_ocr_stale().await.unwrap();
+        let intervening_batch = MockOcrEngine::with_intervention(path.clone(), id, "batch newer");
+        assert_eq!(
+            catalog
+                .ocr_unindexed(&intervening_batch, 1, DEFAULT_BACKGROUND_PDF_MAX_PAGES)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            catalog.asset_text(id).await.unwrap().ocr_text,
+            "batch newer"
+        );
+        assert_eq!(catalog.ocr_pending_count().await.unwrap(), 1);
+        // Control: the same pending refresh without interference completes normally.
+        assert_eq!(
+            catalog
+                .ocr_unindexed(&engine, 1, DEFAULT_BACKGROUND_PDF_MAX_PAGES)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(catalog.ocr_pending_count().await.unwrap(), 0);
         catalog.close().await.unwrap();
     });
 }
