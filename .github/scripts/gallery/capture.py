@@ -88,6 +88,21 @@ class Capture:
         run("xdotool", "mousemove", str(x + width // 2), str(y + height // 2),
             "click", "--repeat", str(count), "1", "mousemove", "1390", "920")
 
+    def dismiss_ocr_prompt(self):
+        if any(node.name == "Download local OCR models" for node in nodes(self.application)):
+            if self.find("Cancel", pyatspi.ROLE_PUSH_BUTTON) is not None:
+                self.click("Cancel", pyatspi.ROLE_PUSH_BUTTON)
+                wait_for(
+                    "OCR prompt dismissal",
+                    lambda: not any(
+                        node.name == "Download local OCR models"
+                        for node in nodes(self.application)
+                    ),
+                    self.process,
+                )
+                return True
+        return False
+
     def ready(self):
         labels = [node.name for node in nodes(self.application)
                   if node.getRole() in {pyatspi.ROLE_LABEL, pyatspi.ROLE_STATUS_BAR, pyatspi.ROLE_ALERT}]
@@ -131,7 +146,12 @@ def with_app(executable, path, output, render):
 
 
 def library(capture):
-    wait_for("library grid", lambda: capture.find("Orbit.png", pyatspi.ROLE_LIST_ITEM), capture.process)
+    def library_item():
+        if capture.dismiss_ocr_prompt():
+            return None
+        return capture.find("Orbit.png", pyatspi.ROLE_LIST_ITEM)
+
+    wait_for("library grid", library_item, capture.process)
     grid = capture.find("Grid", pyatspi.ROLE_RADIO_BUTTON)
     if grid is not None:
         capture.click("Grid", pyatspi.ROLE_RADIO_BUTTON)
@@ -140,6 +160,12 @@ def library(capture):
 
 
 def viewers(capture):
+    def hide_inspector_button():
+        if capture.dismiss_ocr_prompt():
+            return None
+        return capture.find("Hide inspector", pyatspi.ROLE_PUSH_BUTTON)
+
+    wait_for("Hide inspector", hide_inspector_button, capture.process)
     capture.click("Hide inspector", pyatspi.ROLE_PUSH_BUTTON)
     for key, name in SAMPLES.items():
         capture.click(name, pyatspi.ROLE_LIST_ITEM, count=2)
