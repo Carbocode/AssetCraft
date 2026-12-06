@@ -4,10 +4,11 @@ mod mcp;
 
 use assetcraft::{
     Added, Catalog, ComputeDevicePreference, DEFAULT_BACKGROUND_PDF_MAX_PAGES,
-    DEFAULT_EG2_SOFT_TOKENS, EmbeddingModality, LicenseUpdate, LocalSemanticEngine, OcrsEngine,
-    PaletteExportFormat, SearchMode, SemanticEngine, SemanticModelProfile, SmartFolderRules,
-    decode_external_image_rgb8, download_ocrs_models, download_semantic_models, format_palette,
-    import_semantic_models_from_dir, ocrs_model_status, semantic_model_status,
+    DEFAULT_EG2_SOFT_TOKENS, EagleImportOptions, EmbeddingModality, LicenseUpdate,
+    LocalSemanticEngine, OcrsEngine, PaletteExportFormat, SearchMode, SemanticEngine,
+    SemanticModelProfile, SmartFolderRules, decode_external_image_rgb8, download_ocrs_models,
+    download_semantic_models, format_palette, import_semantic_models_from_dir, ocrs_model_status,
+    semantic_model_status,
 };
 use futures_executor::block_on;
 use std::error::Error;
@@ -19,6 +20,7 @@ use uuid::Uuid;
 
 const USAGE: &str = "assetcraft-cli create <catalog> <name>\n\
                      assetcraft-cli add <catalog> <file>...\n\
+                     assetcraft-cli import-eagle <catalog> <source> [--extract-dir <dir>] [--skip-trashed] [--no-smart-folders]\n\
                      assetcraft-cli find <catalog> <query> [--mode hybrid|keyword|semantic] [--model standard|max] [--device auto|gpu|cpu]\n\
                      assetcraft-cli reconcile <catalog>\n\
                      assetcraft-cli index <catalog> [limit]\n\
@@ -98,6 +100,59 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
             if rejected {
                 return Ok(ExitCode::FAILURE);
             }
+        }
+        [command, path, source, rest @ ..] if command == "import-eagle" => {
+            let mut options = EagleImportOptions::default();
+            let mut idx = 0usize;
+            while idx < rest.len() {
+                match text_arg(&rest[idx])? {
+                    "--extract-dir" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --extract-dir"))?;
+                        options.extract_dir = Some(PathBuf::from(raw));
+                    }
+                    "--skip-trashed" => {
+                        options.skip_trashed = true;
+                    }
+                    "--no-smart-folders" => {
+                        options.skip_smart_folders = true;
+                    }
+                    other => {
+                        return Err(io::Error::other(format!(
+                            "unknown import-eagle flag: {other}"
+                        ))
+                        .into());
+                    }
+                }
+                idx += 1;
+            }
+            let mut catalog = Catalog::open(Path::new(path)).await?;
+            let imported = catalog.import_eagle(Path::new(source), &options).await;
+            let closed = catalog.close().await;
+            let report = imported?;
+            closed?;
+            for warning in &report.warnings {
+                eprintln!("assetcraft: warning: {warning}");
+            }
+            for rejected in &report.rejected {
+                eprintln!(
+                    "assetcraft: rejected {:?}: {}",
+                    rejected.path, rejected.reason
+                );
+            }
+            println!(
+                "imported_eagle\timported\t{}\tskipped_existing\t{}\ttrashed\t{}\tcategories\t{}\tsmart_folders\t{}\tcomments\t{}\twarnings\t{}\trejected\t{}",
+                report.imported,
+                report.skipped_existing,
+                report.trashed,
+                report.categories_created,
+                report.smart_folders_created,
+                report.comments_imported,
+                report.warnings.len(),
+                report.rejected.len(),
+            );
         }
         [command, path] if command == "compact-managed" => {
             let mut catalog = Catalog::open(Path::new(path)).await?;

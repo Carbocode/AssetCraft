@@ -1,5 +1,6 @@
 #![allow(unused_imports)]
 
+mod eagle_import;
 mod phase4;
 mod provenance;
 

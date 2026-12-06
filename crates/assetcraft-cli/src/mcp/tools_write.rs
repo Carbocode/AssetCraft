@@ -5,8 +5,8 @@ use super::{
 };
 use assetcraft::{
     Added, Appearance, CategoryAppearance, DEFAULT_BACKGROUND_PDF_MAX_PAGES,
-    DEFAULT_EG2_SOFT_TOKENS, MetadataEdit, SemanticEngine, SmartFolderRules, ocrs_model_status,
-    semantic_model_status,
+    DEFAULT_EG2_SOFT_TOKENS, EagleImportOptions, MetadataEdit, SemanticEngine, SmartFolderRules,
+    ocrs_model_status, semantic_model_status,
 };
 use futures_executor::block_on;
 use serde_json::{Value, json};
@@ -731,6 +731,67 @@ impl AssetCraftTools {
                 "existing": existing,
                 "rejected": rejected,
                 "warnings": warnings,
+            }))
+        })
+    }
+
+    pub(super) fn tool_import_eagle(&self, args: &Value) -> Result<Value, String> {
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), true)?;
+        let raw_source = arg_str(args, "source").ok_or_else(|| "missing `source`".to_owned())?;
+        let source = self.resolve_read_path(raw_source, "source")?;
+        let extract_dir = match arg_str(args, "extract_dir")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw_dir) => Some(self.resolve_write_dir_path(raw_dir, "extract_dir")?),
+            None => None,
+        };
+        let skip_trashed = args
+            .get("skip_trashed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let skip_smart_folders = args
+            .get("no_smart_folders")
+            .or_else(|| args.get("skip_smart_folders"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let options = EagleImportOptions {
+            extract_dir,
+            skip_trashed,
+            skip_smart_folders,
+        };
+
+        block_on(async move {
+            let mut catalog = catalog_ref.open().await?;
+            let imported = catalog
+                .import_eagle(&source, &options)
+                .await
+                .map_err(|e| e.to_string());
+            let closed = catalog.close().await.map_err(|e| e.to_string());
+            let report = imported?;
+            closed?;
+
+            let rejected: Vec<Value> = report
+                .rejected
+                .iter()
+                .map(|r| {
+                    json!({
+                        "path": r.path.display().to_string(),
+                        "reason": r.reason,
+                    })
+                })
+                .collect();
+
+            Ok(json!({
+                "source_version": report.source_version,
+                "imported": report.imported,
+                "skipped_existing": report.skipped_existing,
+                "trashed": report.trashed,
+                "categories_created": report.categories_created,
+                "smart_folders_created": report.smart_folders_created,
+                "comments_imported": report.comments_imported,
+                "warnings": report.warnings,
+                "rejected": rejected,
             }))
         })
     }

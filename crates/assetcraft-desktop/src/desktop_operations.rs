@@ -31,7 +31,8 @@ impl Operation {
     pub(super) fn background_catalog(&self) -> Option<&PathBuf> {
         match self {
             Self::Add(import, _) => Some(&import.catalog),
-            Self::ConvertLibrary(path, ..)
+            Self::ImportEagle(path, ..)
+            | Self::ConvertLibrary(path, ..)
             | Self::ApplyRelink(path, ..)
             | Self::OpenManagedAsset(path, ..)
             | Self::EmptyTrash(path, ..) => Some(path),
@@ -46,6 +47,12 @@ impl Operation {
         }
         match self {
             Self::Add(import, _) => paths.extend(import.paths.iter().cloned()),
+            Self::ImportEagle(_, source, options, _) => {
+                paths.push(source.clone());
+                if let Some(dir) = &options.extract_dir {
+                    paths.push(dir.clone());
+                }
+            }
             Self::ConvertLibrary(_, location, _) => paths.push(location.clone()),
             Self::ApplyRelink(_, plan, _) => paths.push(plan.destination().to_path_buf()),
             _ => {}
@@ -99,6 +106,7 @@ impl Operation {
             Self::Create(..) => Some("Could not create library"),
             Self::ConvertLibrary(..) => Some("Could not convert library"),
             Self::EmptyTrash(..) => Some("Could not empty trash"),
+            Self::ImportEagle(..) => Some("Could not import from Eagle"),
             Self::CheckRelink(..) | Self::ApplyRelink(..) => Some("Could not relink folder"),
             _ => None,
         }
@@ -360,6 +368,14 @@ impl Operation {
                 let rows = refresh(&mut catalog, &import.browse).await;
                 catalog.close().await?;
                 Ok(Update::Added(outcomes, rows, warnings))
+            }
+            Self::ImportEagle(catalog_path, source, options, browse) => {
+                let mut catalog = Catalog::open(&catalog_path).await?;
+                let report = catalog.import_eagle(&source, &options).await?;
+                let categories = catalog.categories().await;
+                let rows = refresh(&mut catalog, &browse).await;
+                catalog.close().await?;
+                Ok(Update::EagleImported(report, categories, rows))
             }
             Self::CheckRelink(path, source, destination) => {
                 let mut catalog = Catalog::open(&path).await?;

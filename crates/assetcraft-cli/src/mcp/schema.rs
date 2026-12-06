@@ -486,6 +486,28 @@ pub(super) fn write_tools() -> Vec<Value> {
             Effect::Edits,
         ),
         tool(
+            "import_eagle",
+            "Import Eagle Library or Pack",
+            "Non-destructively import an Eagle .library directory or .eaglepack archive (Eagle 1.x–4.x) from inside --automation-read-root into the catalog, preserving nested folders, tags, tag groups, ratings, notes, source URLs, point comments, Trash state, and compatible Smart Folders. Works on both Linked and Managed libraries.",
+            object(
+                json!({
+                    "catalog": cat.clone(),
+                    "source": string("Path to an Eagle .library directory or .eaglepack file inside --automation-read-root."),
+                    "extract_dir": string("Optional directory inside --automation-write-root where .eaglepack originals are extracted before linking (required when importing .eaglepack into a Linked library)."),
+                    "skip_trashed": {
+                        "type": "boolean",
+                        "description": "Skip Eagle items marked as deleted/trashed instead of importing them into Trash (default: false)."
+                    },
+                    "no_smart_folders": {
+                        "type": "boolean",
+                        "description": "Skip importing Eagle smart folders (default: false)."
+                    }
+                }),
+                &["source"],
+            ),
+            Effect::Edits,
+        ),
+        tool(
             "index_library",
             "Reconcile & Index Library Metadata",
             "Reconcile file changes and extract EXIF, dimensions, dominant color palettes, pHash, and native SVG/PDF text (100% local, zero network).",

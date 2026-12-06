@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod eagle_import;
 mod formats;
 pub mod indexer;
 #[doc(hidden)]
@@ -20,6 +21,7 @@ mod relink;
 pub mod search;
 pub mod semantic;
 pub mod semantic_gpu;
+pub use eagle_import::{EagleImportOptions, EagleImportReport, EagleRejectedItem};
 pub use formats::Format;
 pub use indexer::{AssetMeta, AssetText, ExtractedIndex};
 #[cfg(not(target_arch = "wasm32"))]
@@ -158,6 +160,7 @@ pub enum Error {
     UnsupportedImage,
     FileChanged,
     Relink(String),
+    EagleImport(String),
 }
 
 impl Error {
@@ -205,6 +208,7 @@ impl fmt::Display for Error {
             Self::UnsupportedImage => out.write_str("Expected a recognized creative asset"),
             Self::FileChanged => out.write_str("The original changed while it was being read"),
             Self::Relink(message) => out.write_str(message),
+            Self::EagleImport(message) => out.write_str(message),
         }
     }
 }

@@ -133,6 +133,9 @@ enum Pick {
     CreateLocation,
     ConversionLocation,
     Add,
+    ImportEagleLibrary,
+    ImportEaglePack,
+    ImportEaglePackExtractDir(PathBuf),
     RelinkFolder(PathBuf),
     SearchByImage,
     ImportSemanticModels,
@@ -171,6 +174,7 @@ enum Operation {
     Upgrade(PathBuf, bool),
     Create(LibraryDraft),
     Add(ImportDraft, bool),
+    ImportEagle(PathBuf, PathBuf, assetcraft::EagleImportOptions, Browse),
     CheckRelink(PathBuf, PathBuf, PathBuf),
     ApplyRelink(PathBuf, RelinkPlan, Browse),
     Find(PathBuf, Browse, Option<SemanticSearchCtx>, bool),
@@ -613,6 +617,22 @@ fn library_dropdown(
                 return;
             };
             if catalog_idle {
+                Menu::submenu_row(ui, Word::plain("Import from Eagle…"), |ui, _| {
+                    if MenuItem::new(Word::plain("Eagle library (.library)…"))
+                        .icon(IconSpec::svg(IconId::new("folder_open")))
+                        .show(ui)
+                        .ran
+                    {
+                        action = Some(LibraryMenuAction::ImportEagleLibrary);
+                    }
+                    if MenuItem::new(Word::plain("Eagle pack (.eaglepack)…"))
+                        .icon(IconSpec::svg(IconId::new("plus")))
+                        .show(ui)
+                        .ran
+                    {
+                        action = Some(LibraryMenuAction::ImportEaglePack);
+                    }
+                });
                 if MenuItem::new(Word::plain("Re-index library"))
                     .icon(IconSpec::svg(IconId::new("refresh")))
                     .show(ui)
@@ -1167,6 +1187,8 @@ enum LibraryMenuAction {
     Reveal(PathBuf),
     RevealDefault(PathBuf),
     SetAppearance(Appearance),
+    ImportEagleLibrary,
+    ImportEaglePack,
     Reindex,
     RunOcr,
     ToggleAutoOcr,
@@ -1263,6 +1285,11 @@ enum Update {
         Vec<Added>,
         Result<(Vec<Row>, Organization), Error>,
         Vec<String>,
+    ),
+    EagleImported(
+        assetcraft::EagleImportReport,
+        Result<Vec<Category>, Error>,
+        Result<(Vec<Row>, Organization), Error>,
     ),
     TrashEmptied(EmptyTrash, Result<(Vec<Row>, Organization), Error>),
     RelinkReview(RelinkReview),
@@ -3131,6 +3158,59 @@ impl Desktop {
                     }
                 }
                 Pick::Add => self.import_files(picked.paths()),
+                Pick::ImportEagleLibrary => {
+                    if let (Some(source), Some(library)) = (picked.first_path(), &self.library) {
+                        let catalog_path = library.path.clone();
+                        let browse = self.browse.clone();
+                        self.submit(
+                            Operation::ImportEagle(
+                                catalog_path,
+                                source,
+                                assetcraft::EagleImportOptions::default(),
+                                browse,
+                            ),
+                            Word::plain("Importing from Eagle…"),
+                        );
+                    }
+                }
+                Pick::ImportEaglePack => {
+                    if let (Some(pack_path), Some(library)) = (picked.first_path(), &self.library) {
+                        if library.library.kind == LibraryKind::Linked {
+                            self.pick(
+                                Pick::ImportEaglePackExtractDir(pack_path),
+                                PickRequest::folder("import-eagle-extract")
+                                    .title("Choose folder to extract .eaglepack originals"),
+                            );
+                        } else {
+                            let catalog_path = library.path.clone();
+                            let browse = self.browse.clone();
+                            self.submit(
+                                Operation::ImportEagle(
+                                    catalog_path,
+                                    pack_path,
+                                    assetcraft::EagleImportOptions::default(),
+                                    browse,
+                                ),
+                                Word::plain("Importing from Eagle…"),
+                            );
+                        }
+                    }
+                }
+                Pick::ImportEaglePackExtractDir(pack_path) => {
+                    if let (Some(extract_dir), Some(library)) = (picked.first_path(), &self.library)
+                    {
+                        let catalog_path = library.path.clone();
+                        let browse = self.browse.clone();
+                        let options = assetcraft::EagleImportOptions {
+                            extract_dir: Some(extract_dir),
+                            ..assetcraft::EagleImportOptions::default()
+                        };
+                        self.submit(
+                            Operation::ImportEagle(catalog_path, pack_path, options, browse),
+                            Word::plain("Importing from Eagle…"),
+                        );
+                    }
+                }
                 Pick::RelinkFolder(source) => {
                     if let (Some(destination), Some(library)) = (picked.first_path(), &self.library)
                     {
@@ -3949,6 +4029,9 @@ impl Desktop {
             Ok(Update::Added(outcomes, rows, warnings)) => {
                 self.report_import(outcomes, rows, warnings)
             }
+            Ok(Update::EagleImported(report, categories, rows)) => {
+                self.report_eagle_import(report, categories, rows)
+            }
             Ok(Update::RelinkReview(review)) => {
                 self.announcement = Some("Some originals could not be verified".to_owned());
                 self.relink_review = Some(review);
@@ -4064,6 +4147,65 @@ impl Desktop {
             format!("Added {imported} · Already present {existing} · Rejected {rejected}"),
             details,
         );
+    }
+
+    fn report_eagle_import(
+        &mut self,
+        report: assetcraft::EagleImportReport,
+        categories: Result<Vec<Category>, Error>,
+        rows: Result<(Vec<Row>, Organization), Error>,
+    ) {
+        let mut details = Vec::new();
+        for rejected in &report.rejected {
+            details.push(format!("{}: {}", rejected.path.display(), rejected.reason));
+        }
+        details.extend(report.warnings.iter().cloned());
+        match categories {
+            Ok(categories) => self.categories = categories,
+            Err(error) => details.push(format!("Could not refresh categories: {error}")),
+        }
+        match rows {
+            Ok((rows, organization)) => {
+                self.organization = organization;
+                self.replace_rows(rows);
+            }
+            Err(error) => details.push(format!("Could not refresh the list: {error}")),
+        }
+        if report.imported > 0
+            && let Some(library) = &self.library
+        {
+            self.background_jobs.enqueue_library_defaults(
+                library.path.clone(),
+                library.library.name.clone(),
+                self.auto_ocr,
+            );
+        }
+        let tone = if details.is_empty() {
+            Tone::Good
+        } else {
+            Tone::Warn
+        };
+        let mut parts = vec![
+            format!("Eagle import: {} imported", report.imported),
+            format!("{} skipped", report.skipped_existing),
+        ];
+        if report.trashed > 0 {
+            parts.push(format!("{} trashed", report.trashed));
+        }
+        if report.categories_created > 0 {
+            parts.push(format!("{} categories", report.categories_created));
+        }
+        if report.smart_folders_created > 0 {
+            parts.push(format!("{} smart folders", report.smart_folders_created));
+        }
+        if !report.warnings.is_empty() || !report.rejected.is_empty() {
+            parts.push(format!(
+                "{} warnings · {} rejected",
+                report.warnings.len(),
+                report.rejected.len()
+            ));
+        }
+        self.set_status(tone, parts.join(" · "), details);
     }
 
     fn replace_rows(&mut self, rows: Vec<Row>) {
@@ -6642,6 +6784,15 @@ impl Desktop {
                     );
                 }
             }
+            LibraryMenuAction::ImportEagleLibrary => self.pick(
+                Pick::ImportEagleLibrary,
+                PickRequest::folder("import-eagle-library")
+                    .title("Import Eagle library (.library)"),
+            ),
+            LibraryMenuAction::ImportEaglePack => self.pick(
+                Pick::ImportEaglePack,
+                PickRequest::open("import-eagle-pack").title("Import Eagle pack (.eaglepack)"),
+            ),
             LibraryMenuAction::Reindex => {
                 if let Some(library) = self.active_sidebar_library() {
                     let path = library.path.clone();

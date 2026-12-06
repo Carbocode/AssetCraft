@@ -342,6 +342,14 @@ impl AssetCraftTools {
     }
 
     pub(super) fn resolve_read_file_path(&self, raw: &str, field: &str) -> Result<PathBuf, String> {
+        let target = self.resolve_read_path(raw, field)?;
+        if !target.is_file() {
+            return Err(format!("{field} must point to a regular file"));
+        }
+        Ok(target)
+    }
+
+    pub(super) fn resolve_read_path(&self, raw: &str, field: &str) -> Result<PathBuf, String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err(format!("{field} must not be empty"));
@@ -353,10 +361,74 @@ impl AssetCraftTools {
                 "Access denied: {field} is outside the authorized --automation-read-root boundaries."
             ));
         }
-        if !target.is_file() {
-            return Err(format!("{field} must point to a regular file"));
+        if !target.is_file() && !target.is_dir() {
+            return Err(format!("{field} must point to a file or directory"));
         }
         Ok(target)
+    }
+
+    pub(super) fn resolve_write_dir_path(&self, raw: &str, field: &str) -> Result<PathBuf, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(format!("{field} must not be empty"));
+        }
+        if self.config.write_roots.is_empty() {
+            return Err(format!(
+                "Write denied: {field} is outside the authorized --automation-write-root boundaries."
+            ));
+        }
+        let input = Path::new(trimmed);
+        for comp in input.components() {
+            if matches!(comp, std::path::Component::ParentDir) {
+                return Err(format!(
+                    "{field} must not contain parent directory segments"
+                ));
+            }
+        }
+        let resolved = if input.exists() {
+            let sym = std::fs::symlink_metadata(input)
+                .map_err(|err| format!("{field} is not accessible: {err}"))?;
+            if sym.file_type().is_symlink() {
+                return Err(format!("{field} must not be a symlink"));
+            }
+            if !sym.is_dir() {
+                return Err(format!("{field} must point to a directory"));
+            }
+            std::fs::canonicalize(input)
+                .map_err(|err| format!("{field} is not accessible: {err}"))?
+        } else {
+            let mut missing_tail = Vec::new();
+            let mut cur = input;
+            while !cur.exists() {
+                let name = cur
+                    .file_name()
+                    .ok_or_else(|| format!("{field} has no existing parent directory"))?;
+                missing_tail.push(name.to_os_string());
+                cur = cur
+                    .parent()
+                    .ok_or_else(|| format!("{field} has no existing parent directory"))?;
+            }
+            let sym = std::fs::symlink_metadata(cur)
+                .map_err(|err| format!("{field} parent is not accessible: {err}"))?;
+            if sym.file_type().is_symlink() {
+                return Err(format!("{field} parent must not be a symlink"));
+            }
+            if !sym.is_dir() {
+                return Err(format!("{field} parent must be a directory"));
+            }
+            let mut base = std::fs::canonicalize(cur)
+                .map_err(|err| format!("{field} parent is not accessible: {err}"))?;
+            for seg in missing_tail.into_iter().rev() {
+                base.push(seg);
+            }
+            base
+        };
+        if Self::best_matching_root(&resolved, &self.config.write_roots).is_none() {
+            return Err(format!(
+                "Write denied: {field} is outside the authorized --automation-write-root boundaries."
+            ));
+        }
+        Ok(resolved)
     }
 
     pub(super) fn semantic_engine(
@@ -422,6 +494,7 @@ impl AssetCraftTools {
             "move_point_comment" => self.tool_move_point_comment(args),
             "delete_point_comment" => self.tool_delete_point_comment(args),
             "import_assets" => self.tool_import_assets(args),
+            "import_eagle" => self.tool_import_eagle(args),
             "index_library" => self.tool_index_library(args),
             "run_ocr" => self.tool_run_ocr(args),
             "merge_duplicates" => self.tool_merge_duplicates(args),
