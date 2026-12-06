@@ -127,14 +127,18 @@ impl CatalogAssetProvider {
         })
     }
 
-    fn parse_asset_id(&self, moniker: &Moniker) -> Result<(ActiveIpcCatalog, Uuid), LinkError> {
+    /// Validate a moniker against one already-snapshotted active catalog, so callers can bind
+    /// validation and lookup to the same library even if Desktop switches meanwhile.
+    fn asset_id_for_moniker(
+        moniker: &Moniker,
+        active: &ActiveIpcCatalog,
+    ) -> Result<Uuid, LinkError> {
         if moniker.app() != APP_ID {
             return Err(LinkError::Unknown(format!(
                 "moniker app `{}` is not `{APP_ID}`",
                 moniker.app()
             )));
         }
-        let active = self.current()?;
         let doc_id = Uuid::parse_str(moniker.doc()).map_err(|_| {
             LinkError::Unknown("moniker doc is not a valid library UUID".to_owned())
         })?;
@@ -143,8 +147,13 @@ impl CatalogAssetProvider {
                 "library `{doc_id}` is not the active library"
             )));
         }
-        let asset_id = Uuid::parse_str(moniker.id())
-            .map_err(|_| LinkError::Unknown("moniker id is not a valid asset UUID".to_owned()))?;
+        Uuid::parse_str(moniker.id())
+            .map_err(|_| LinkError::Unknown("moniker id is not a valid asset UUID".to_owned()))
+    }
+
+    fn parse_asset_id(&self, moniker: &Moniker) -> Result<(ActiveIpcCatalog, Uuid), LinkError> {
+        let active = self.current()?;
+        let asset_id = Self::asset_id_for_moniker(moniker, &active)?;
         Ok((active, asset_id))
     }
 
@@ -317,8 +326,7 @@ impl Assets for CatalogAssetProvider {
         let asset_id = if let Ok(id) = Uuid::parse_str(link_id) {
             id
         } else if let Ok(moniker) = Moniker::parse(link_id) {
-            let (_, id) = self.parse_asset_id(&moniker)?;
-            id
+            Self::asset_id_for_moniker(&moniker, &active)?
         } else {
             return Err(LinkError::Unknown(format!(
                 "link_id `{link_id}` is neither a UUID nor a moniker"
