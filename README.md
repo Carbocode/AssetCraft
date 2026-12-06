@@ -20,7 +20,7 @@
   <a href="#features">Features</a> ·
   <a href="#screenshots">Screenshots</a> ·
   <a href="#get-started">Get started</a> ·
-  <a href="#cli">CLI</a> ·
+  <a href="#cli--mcp">CLI &amp; MCP</a> ·
   <a href="#under-the-hood">Under the hood</a> ·
   <a href="#contributing">Contributing</a>
 </p>
@@ -33,10 +33,16 @@
 
 ### Library and browsing
 
-- **Keep originals in place.** Add files or drop them into a local SQLite library. The catalog stores references to the source files and keeps entries searchable if an original is offline.
-- **Organize references.** Assign an asset to multiple nested categories, add multiple tags in one action, and record ratings, favorites, and notes. Move catalog entries to Trash and restore them when needed.
+- **Linked, Managed, and File Browser workflows.** Browse files directly on disk without importing them, create a **Linked** library to keep originals in place, or create a **Managed** library to store deduplicated, SHA-256 verified copies inside a portable `.assetcraft` package. Both library kinds are strictly equal first-class citizens.
+- **Organize references.** Assign an asset to multiple nested categories, manage hierarchical, colored, and aliased tags, create dynamic **Smart Folders** from saved rules, and record ratings, favorites, source URLs, point comments, and notes. Move catalog entries to Trash and restore them when needed.
 - **Browse category trees in one view.** Open a parent category to see its files and its descendants in ordered sections. Click a section to collapse or expand its branch, or hide all subcategories from the toolbar. Select a category in the sidebar to leave the asset viewer and open that category.
-- **Find and compare assets.** Search by filename or tag, use file type and availability filters, and switch between grid and justified layouts. Zoom the thumbnails and toggle their captions. The inspector shows file properties and catalog metadata.
+- **Find, compare, and deduplicate assets.** Search with SQLite FTS5, filter by file type, availability, orientation, rating, visual OkLab color swatch or custom color picker, and properties (Transparent, Animated, HDR, Has text). Switch between Justified, Grid, and List layouts, detect exact (SHA-256) and visual (64-bit dHash) duplicates with metadata merge, and export extracted palettes as GIMP (`.gpl`), CSS variables, Tailwind v4 `@theme`, or Craft Swatches JSON.
+
+### Local OCR, Semantic Search & Craft Suite integration
+
+- **100% local OCR.** Extract searchable, copyable text from raster images, screenshots, and scanned PDFs on CPU with pure-Rust `ocrs` + `rten`. Per-stage file-change reconciliation automatically refreshes stale entries when source files change.
+- **Multimodal semantic search (CPU + Vulkan/Metal GPU).** Index images, video keyframes, long document text chunks, and optional audio with Apache-2.0 **SigLIP 2 Base INT8** (Standard) or **EmbeddingGemma 2 FP16** (Max), accelerated in pure Rust via `burn` + `wgpu` (Vulkan on Linux/Windows, Metal on macOS) with automatic CPU fallback. Supports 4-signal RRF hybrid search, **Find visually similar**, **Search by image…**, and non-invasive zero-shot tag suggestions. All AI models are optional, consent-gated, SHA-256 verified, and can reuse read-only shared ArtCraft/Craft Launcher model folders.
+- **Craft Link IPC & MCP Server.** Exposes active Linked and Managed libraries to other Craft apps over authenticated local sockets (`craft://assetcraft/<library-uuid>/<kind>/<asset-uuid>`) via `craft::ipc`, and ships a Craft-native MCP server (`assetcraft-cli mcp`) with **26 tools** (10 read-only by default + 16 opt-in non-destructive `--allow-write` tools with strict path/symlink containment).
 
 ### Asset previews
 
@@ -88,22 +94,28 @@ Use **File actions**, or right-click a file, folder or empty space, to create a 
 
 The sidebar keeps places and the filesystem at the top. Below them, the library dropdown imports or creates libraries, and registered libraries stay visible as a list; an imported library adds its views and categories under the filesystem. In a library, use the top bar to switch between **Justified**, **Grid** and **List**; the list shows name, format, size and modified date. Create a **Linked** library to reference files in place or a **Managed** library to store verified copies inside its `.assetcraft` folder. Use **Add files** or drop files into the workspace. Select a category first to add imported assets to that category. Double-click an asset to open its preview or use the inspector’s preview button. Use the sidebar to switch categories while a preview is open.
 
-## CLI
+## CLI & MCP
 
-The desktop and CLI share the same catalog.
+The desktop and CLI share the same SQLite catalog and pure-Rust indexing, OCR, and semantic engines.
 
 ```sh
 cargo build --locked
 target/debug/assetcraft-cli create ./catalog.sqlite "My library"
 target/debug/assetcraft-cli add ./catalog.sqlite /path/to/logo.png /path/to/photo.jpg
-target/debug/assetcraft-cli find ./catalog.sqlite logo
+target/debug/assetcraft-cli index ./catalog.sqlite
+target/debug/assetcraft-cli find ./catalog.sqlite "logo" --mode hybrid
+target/debug/assetcraft-cli ocr ./catalog.sqlite --download-models
+target/debug/assetcraft-cli embed ./catalog.sqlite --model standard --device auto --download-models
+target/debug/assetcraft-cli similar ./catalog.sqlite /path/to/reference.png
+target/debug/assetcraft-cli colors ./catalog.sqlite <asset-id> --format tailwind --output palette.css
+target/debug/assetcraft-cli mcp --catalog ./catalog.sqlite
 ```
 
-Create a catalog at an unused destination. The CLI uses the same format identification as the desktop. A batch reports rejected files individually and retains successful entries. Search matches a literal, case-sensitive substring in an asset's filename or tags. An empty query includes entries whose originals are unavailable.
+Create a catalog at an unused destination. The CLI uses the same format identification as the desktop. A batch reports rejected files individually and retains successful entries. `find` supports `--mode hybrid|keyword|semantic`, and `assetcraft-cli mcp` starts a read-only JSON-RPC 2.0 stdio MCP server by default (pass `--allow-write` and `--automation-read-root` / `--automation-write-root` to enable sandboxed non-destructive writes). Run `assetcraft-cli --help` for the full list of subcommands (`reconcile`, `suggest-tags`, `duplicates`, `smart-folders`, `rebuild-fts`, `compact-managed`, and point comments).
 
 ## Under the hood
 
-The Rust CLI and desktop share the SQLx catalog in `crates/assetcraft-core`. The current SQLite schema is version 19, with migrations from versions 6 through 18. The CLI commands `find` and `comments` open the catalog read-only and migrate a temporary in-memory snapshot for older schemas. Before upgrading an old schema or Managed layout, the desktop offers **Upgrade a copy**, **Upgrade original**, and **Cancel**. The copy is a separate package next to the original and keeps Linked references to external files. Opening the original with an older release remains possible when you upgrade a copy. Conversion from Linked to Managed reads a snapshot and upgrades the destination. Catalogs from before version 14 open as Linked. The Library Format version describes the layout on disk independently of the SQLite schema.
+The Rust CLI and desktop share the SQLx catalog in `crates/assetcraft-core`. Both `assetcraft-core` and `assetcraft-cli` enforce `#![forbid(unsafe_code)]`; across the entire workspace, `unsafe` is restricted to Windows Shell COM calls in `crates/assetcraft-desktop/src/desktop_trash_windows.rs`. The current SQLite schema is **version 26**, with automatic migrations from versions 6 through 25. Indexed metadata, OkLab palettes, FTS5 text, OCR text, and quantized semantic embeddings all live inside the portable SQLite catalog. The CLI commands `find` and `comments` open the catalog read-only and migrate a temporary in-memory snapshot for older schemas. Before upgrading an old schema or Managed layout, the desktop offers **Upgrade a copy**, **Upgrade original**, and **Cancel**. The copy is a separate package next to the original and keeps Linked references to external files. Opening the original with an older release remains possible when you upgrade a copy. Conversion from Linked to Managed reads a snapshot and upgrades the destination. Catalogs from before version 14 open as Linked. The Library Format version describes the layout on disk independently of the SQLite schema.
 
 Linked libraries use Library Format 1 and reference files in place. New Managed libraries use Format 2 and store each verified file once in `content/sha256`. AssetCraft reconstructs dependency folders in temporary storage for previews, exports and external opening. After you choose an upgrade, the desktop migrates the verified files in the selected library. The CLI equivalent is `assetcraft-cli compact-managed <catalog>`. Modified or unverified copies are kept and reported.
 
@@ -125,9 +137,9 @@ cargo test --locked --workspace
 
 ### Releases
 
-Run **Release** from GitHub Actions to build archives for all three platforms without publishing. Pushing a version tag that matches `Cargo.toml`, such as `v0.3.0`, runs the same builds and publishes a stable GitHub release after all builds pass. Each release includes the three archives, a PNG icon, a 1280 × 640 social preview stamped with the release tag, four promotional images, an archive of the individual preview captures, and `SHA256SUMS`.
+Run **Release** from GitHub Actions to build archives for all three platforms without publishing. Pushing a version tag that matches `Cargo.toml`, such as `v0.4.0`, runs the same builds and publishes a stable GitHub release after all builds pass. Each release includes the three archives, a PNG icon, a 1280 × 640 social preview stamped with the release tag, four promotional images, an archive of the individual preview captures, and `SHA256SUMS`.
 
-To render the images locally with ImageMagick, Fontconfig, and Open Sans, run `bash .github/scripts/render-branding.sh v0.3.0 target/branding`. To display the social preview on repository links, upload the generated PNG under **Settings → Social preview** on GitHub.
+To render the images locally with ImageMagick, Fontconfig, and Open Sans, run `bash .github/scripts/render-branding.sh v0.4.0 target/branding`. To display the social preview on repository links, upload the generated PNG under **Settings → Social preview** on GitHub.
 
 ## License
 
