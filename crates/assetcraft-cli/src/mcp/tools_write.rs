@@ -22,6 +22,7 @@ impl AssetCraftTools {
         if add.is_empty() && remove.is_empty() {
             return Err("Provide at least one tag in 'add_tags' or 'remove_tags'.".to_owned());
         }
+        block_on(catalog_ref.ensure_assets_exist(&asset_ids))?;
 
         block_on(async move {
             let mut catalog = catalog_ref.open().await?;
@@ -103,6 +104,7 @@ impl AssetCraftTools {
                     .to_owned(),
             );
         }
+        block_on(catalog_ref.ensure_assets_exist(&asset_ids))?;
 
         block_on(async move {
             let mut catalog = catalog_ref.open().await?;
@@ -199,6 +201,7 @@ impl AssetCraftTools {
         let asset_ids = parse_target_asset_ids(args)?;
         let category_id = parse_required_uuid(args, "category_id")?;
         let linked = args.get("linked").and_then(Value::as_bool).unwrap_or(true);
+        block_on(catalog_ref.ensure_assets_exist(&asset_ids))?;
 
         block_on(async move {
             let mut catalog = catalog_ref.open().await?;
@@ -242,6 +245,7 @@ impl AssetCraftTools {
             .get("trashed")
             .and_then(Value::as_bool)
             .ok_or_else(|| "missing boolean `trashed`".to_owned())?;
+        block_on(catalog_ref.ensure_assets_exist(&asset_ids))?;
 
         block_on(async move {
             let mut catalog = catalog_ref.open().await?;

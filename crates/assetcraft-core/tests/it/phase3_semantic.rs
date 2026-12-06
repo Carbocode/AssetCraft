@@ -1250,6 +1250,77 @@ fn gpu_batched_indexing_and_within_batch_dedup_equal_on_linked_and_managed() {
 }
 
 #[test]
+fn reconcile_drops_text_vectors_whose_fingerprint_matches_cleared_ocr() {
+    for kind in [LibraryKind::Linked, LibraryKind::Managed] {
+        let fixture = Fixture::new();
+        let image = fixture.0.join("document.png");
+        fs::write(&image, make_solid_png(16, 16, [240, 20, 20, 255])).unwrap();
+        let engine = MockSemanticEngine::new("mock-reconcile-ocr");
+        block_on(async {
+            let path = match kind {
+                LibraryKind::Linked => fixture.0.join(CATALOG),
+                LibraryKind::Managed => {
+                    let pkg = fixture.0.join("ReconcileOcr.assetcraft");
+                    fs::create_dir(&pkg).unwrap();
+                    pkg.join(CATALOG)
+                }
+            };
+            let mut catalog =
+                Catalog::create_with_kind(&path, "Reconcile OCR", &Appearance::default(), kind)
+                    .await
+                    .unwrap();
+            let added = catalog.add(std::slice::from_ref(&image)).await.unwrap();
+            let id = match &added[0] {
+                Added::Imported(a) => a.id,
+                other => panic!("unexpected {other:?}"),
+            };
+            catalog.index_unindexed(10).await.unwrap();
+            catalog
+                .set_asset_ocr_text(id, "Fattura 2026 documento fiscale")
+                .await
+                .unwrap();
+            catalog.mark_ocr_stale().await.unwrap();
+            catalog.embed_unindexed(&engine, 10).await.unwrap();
+            assert_eq!(
+                catalog
+                    .semantic_stats(engine.model_id())
+                    .await
+                    .unwrap()
+                    .text_count,
+                1
+            );
+
+            // Change the file and rebuild semantic stages so their fingerprint matches the new
+            // file while their text vectors still encode the old OCR text.
+            let stored_path = catalog.asset(id).await.unwrap().unwrap().0.path;
+            fs::write(&stored_path, make_solid_png(24, 24, [240, 20, 20, 255])).unwrap();
+            catalog
+                .reset_semantic(Some(engine.model_id()))
+                .await
+                .unwrap();
+            catalog.embed_unindexed(&engine, 10).await.unwrap();
+
+            let report = catalog.reconcile_library().await.unwrap();
+            assert_eq!(report.stale_ocr, 1);
+            assert_eq!(
+                report.stale_semantic, 1,
+                "invalidation must report the dropped text vector even with a matching fingerprint"
+            );
+            assert_eq!(
+                catalog
+                    .semantic_stats(engine.model_id())
+                    .await
+                    .unwrap()
+                    .text_count,
+                0,
+                "text vectors derived from cleared OCR must not remain searchable"
+            );
+            catalog.close().await.unwrap();
+        });
+    }
+}
+
+#[test]
 fn format_rules_scope_the_relative_cutoff_before_ranking() {
     let fixture = Fixture::new();
     let bmp = fixture.0.join("strong.bmp");

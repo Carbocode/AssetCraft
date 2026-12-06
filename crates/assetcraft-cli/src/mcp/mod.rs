@@ -33,26 +33,37 @@ pub(crate) struct McpConfig {
 }
 
 #[derive(Clone)]
-pub(super) enum ResolvedCatalog {
-    Pinned(Arc<CatalogFilePin>),
-    Path(PathBuf),
-}
+pub(super) struct ResolvedCatalog(Arc<CatalogFilePin>);
 
 impl ResolvedCatalog {
     pub(super) async fn open(&self) -> Result<Catalog, String> {
-        match self {
-            Self::Pinned(pin) => Catalog::open_pinned(pin).await,
-            Self::Path(path) => Catalog::open(path).await,
-        }
-        .map_err(|e| e.to_string())
+        Catalog::open_pinned(&self.0)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     pub(super) async fn open_read_only(&self) -> Result<Catalog, String> {
-        match self {
-            Self::Pinned(pin) => Catalog::open_read_only_pinned(pin).await,
-            Self::Path(path) => Catalog::open_read_only(path).await,
+        Catalog::open_read_only_pinned(&self.0)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Validate targets through a read-only pinned open so a write tool that will refuse an
+    /// edit cannot first commit a schema migration as a side effect.
+    pub(super) async fn ensure_assets_exist(&self, ids: &[Uuid]) -> Result<(), String> {
+        let mut catalog = self.open_read_only().await?;
+        for &id in ids {
+            if catalog
+                .asset(id)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_none()
+            {
+                let _ = catalog.close().await;
+                return Err(format!("Asset `{id}` not found"));
+            }
         }
-        .map_err(|e| e.to_string())
+        catalog.close().await.map_err(|e| e.to_string())
     }
 }
 
@@ -275,10 +286,13 @@ impl AssetCraftTools {
         }
 
         if use_pin && let Some(pin) = self.config.default_catalog.as_ref() {
-            Ok(ResolvedCatalog::Pinned(Arc::clone(pin)))
-        } else {
-            Ok(ResolvedCatalog::Path(target))
+            return Ok(ResolvedCatalog(Arc::clone(pin)));
         }
+        // Root-authorized catalogs get the same file-identity pin so replacing the pathname
+        // after this check cannot redirect the open outside the authorized root.
+        let pin = CatalogFilePin::capture(&target)
+            .map_err(|err| format!("Catalog path is not accessible: {err}"))?;
+        Ok(ResolvedCatalog(Arc::new(pin)))
     }
 
     pub(super) fn resolve_read_file_path(&self, raw: &str, field: &str) -> Result<PathBuf, String> {
