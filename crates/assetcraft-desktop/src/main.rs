@@ -98,7 +98,7 @@ use desktop_background_jobs::{BackgroundJobManager, IncrementalTask};
 use desktop_comments::{CommentChange, CommentEdit};
 use desktop_file_browser::FileBrowser;
 use desktop_files::{Directory, Edit as FileEdit};
-use desktop_ocr::{OcrModelDownloadDialog, OnDemandOcrJob, PendingOcrAction};
+use desktop_ocr::{AssetTextLoadJob, OcrModelDownloadDialog, OnDemandOcrJob, PendingOcrAction};
 #[cfg(test)]
 use desktop_operations::{convert_library, publish_converted_library};
 use desktop_operations::{default_library_location, library_package_folder};
@@ -173,7 +173,7 @@ enum Operation {
     Add(ImportDraft, bool),
     CheckRelink(PathBuf, PathBuf, PathBuf),
     ApplyRelink(PathBuf, RelinkPlan, Browse),
-    Find(PathBuf, Browse, Option<SemanticSearchCtx>),
+    Find(PathBuf, Browse, Option<SemanticSearchCtx>, bool),
     FindSimilarAsset(PathBuf, Uuid, String, SemanticSearchCtx, Browse),
     FindSimilarImage(PathBuf, PathBuf, SemanticSearchCtx, Browse),
     ApplySuggestedTags(PathBuf, Vec<Uuid>, Vec<String>, Browse),
@@ -245,6 +245,15 @@ impl FileFilter {
             Self::Cad => format.is_cad(),
             Self::Exact(expected) => expected == format,
         }
+    }
+
+    fn expand_formats(self) -> Vec<String> {
+        Format::ALL
+            .iter()
+            .copied()
+            .filter(|&fmt| self.matches(fmt))
+            .map(|fmt| fmt.as_str().to_owned())
+            .collect()
     }
 }
 
@@ -1176,7 +1185,14 @@ enum Update {
         bool,
         Result<Vec<RecentLibrary>, craft::settings::SettingsError>,
     ),
-    Found(Browse, Vec<Row>, Vec<Category>, Organization),
+    Found {
+        browse: Browse,
+        rows: Vec<Row>,
+        categories: Vec<Category>,
+        organization: Organization,
+        search_mode: assetcraft::SearchMode,
+        preserve_workspace: bool,
+    },
     SimilarFound {
         label: String,
         thumb: Option<(Vec<u8>, u32, u32)>,
@@ -1218,7 +1234,12 @@ enum Update {
         assetcraft::DuplicateKind,
         Vec<assetcraft::DuplicateGroup>,
     ),
-    DuplicatesMerged(usize, bool, Result<(Vec<Row>, Organization), Error>),
+    DuplicatesMerged(
+        PathBuf,
+        usize,
+        bool,
+        Result<(Vec<Row>, Organization), Error>,
+    ),
     TagCreated(String, Organization),
     TagsUpdated(Organization, &'static str),
     NoteSaved(PathBuf, Uuid, String, Result<(), Error>),
@@ -1596,6 +1617,13 @@ impl DuplicatesState {
 
 struct SmartFolderDraft {
     editing: Option<Uuid>,
+    base_rules: Option<assetcraft::SmartFolderRules>,
+    initial_color: Option<[u8; 3]>,
+    initial_has_alpha: bool,
+    initial_is_animated: bool,
+    initial_is_hdr: bool,
+    initial_has_text: bool,
+    availability_note: Option<String>,
     name: String,
     appearance: Appearance,
     query: String,
@@ -1620,6 +1648,13 @@ impl SmartFolderDraft {
     fn new_blank() -> Self {
         Self {
             editing: None,
+            base_rules: None,
+            initial_color: None,
+            initial_has_alpha: false,
+            initial_is_animated: false,
+            initial_is_hdr: false,
+            initial_has_text: false,
+            availability_note: None,
             name: String::new(),
             appearance: Appearance {
                 icon: "search".to_owned(),
@@ -1660,8 +1695,19 @@ impl SmartFolderDraft {
                 ))
             },
         );
+        let has_alpha = folder.rules.has_alpha == Some(true);
+        let is_animated = folder.rules.is_animated == Some(true);
+        let is_hdr = folder.rules.is_hdr == Some(true);
+        let has_text = folder.rules.has_text == Some(true);
         Self {
             editing: Some(folder.id),
+            base_rules: Some(folder.rules.clone()),
+            initial_color: color,
+            initial_has_alpha: has_alpha,
+            initial_is_animated: is_animated,
+            initial_is_hdr: is_hdr,
+            initial_has_text: has_text,
+            availability_note: None,
             name: folder.name.clone(),
             appearance: folder.appearance.clone(),
             query: folder.rules.query.clone(),
@@ -1675,10 +1721,10 @@ impl SmartFolderDraft {
             orientation: folder.rules.orientation,
             favorite_only: folder.rules.favorite_only,
             untagged_only: folder.rules.untagged_only,
-            has_alpha: folder.rules.has_alpha == Some(true),
-            is_animated: folder.rules.is_animated == Some(true),
-            is_hdr: folder.rules.is_hdr == Some(true),
-            has_text: folder.rules.has_text == Some(true),
+            has_alpha,
+            is_animated,
+            is_hdr,
+            has_text,
             source_url_contains: folder.rules.source_url_contains.clone(),
         }
     }
@@ -1689,8 +1735,17 @@ impl SmartFolderDraft {
         if let Some(tag) = &browse.filters.tag {
             draft.include_tags.insert(tag.clone());
         }
-        if let Some(FileFilter::Exact(fmt)) = browse.filters.format {
-            draft.formats.insert(fmt.as_str().to_owned());
+        if let Some(filter) = browse.filters.format {
+            draft.formats.extend(filter.expand_formats());
+        }
+        if let Some(avail) = browse.filters.available {
+            draft.availability_note = Some(if avail {
+                "Note: the live \"Available only\" filter is not stored in Smart Folder rules."
+                    .to_owned()
+            } else {
+                "Note: the live \"Missing only\" filter is not stored in Smart Folder rules."
+                    .to_owned()
+            });
         }
         draft.color = browse.filters.color;
         if let Some([r, g, b]) = draft.color {
@@ -1712,37 +1767,53 @@ impl SmartFolderDraft {
     }
 
     fn to_rules(&self) -> assetcraft::SmartFolderRules {
-        let mut colors = Vec::new();
-        if let Some([r, g, b]) = self.color
-            && let Some(cf) = assetcraft::ColorFilter::from_hex(
-                &format!("#{r:02x}{g:02x}{b:02x}"),
-                assetcraft::search::DEFAULT_COLOR_TOLERANCE,
-            )
-        {
-            colors.push(cf);
+        let mut rules = self.base_rules.clone().unwrap_or_default();
+        rules.query = self.query.trim().to_owned();
+        rules.include_tags = self.include_tags.iter().cloned().collect();
+        rules.exclude_tags = self.exclude_tags.iter().cloned().collect();
+        rules.formats = self.formats.iter().cloned().collect();
+        if self.base_rules.is_none() || self.color != self.initial_color {
+            match self.color {
+                Some([r, g, b]) => {
+                    if let Some(cf) = assetcraft::ColorFilter::from_hex(
+                        &format!("#{r:02x}{g:02x}{b:02x}"),
+                        assetcraft::search::DEFAULT_COLOR_TOLERANCE,
+                    ) {
+                        if rules.colors.is_empty() {
+                            rules.colors.push(cf);
+                        } else {
+                            rules.colors[0] = cf;
+                        }
+                    }
+                }
+                None => {
+                    rules.colors.clear();
+                }
+            }
         }
-        assetcraft::SmartFolderRules {
-            query: self.query.trim().to_owned(),
-            include_tags: self.include_tags.iter().cloned().collect(),
-            exclude_tags: self.exclude_tags.iter().cloned().collect(),
-            formats: self.formats.iter().cloned().collect(),
-            colors,
-            min_rating: self.min_rating,
-            favorite_only: self.favorite_only,
-            untagged_only: self.untagged_only,
-            has_alpha: self.has_alpha.then_some(true),
-            is_animated: self.is_animated.then_some(true),
-            is_hdr: self.is_hdr.then_some(true),
-            has_text: self.has_text.then_some(true),
-            orientation: self.orientation,
-            min_width: None,
-            min_height: None,
-            source_url_contains: self.source_url_contains.trim().to_owned(),
+        rules.min_rating = self.min_rating;
+        rules.favorite_only = self.favorite_only;
+        rules.untagged_only = self.untagged_only;
+        if self.base_rules.is_none() || self.has_alpha != self.initial_has_alpha {
+            rules.has_alpha = self.has_alpha.then_some(true);
         }
+        if self.base_rules.is_none() || self.is_animated != self.initial_is_animated {
+            rules.is_animated = self.is_animated.then_some(true);
+        }
+        if self.base_rules.is_none() || self.is_hdr != self.initial_is_hdr {
+            rules.is_hdr = self.is_hdr.then_some(true);
+        }
+        if self.base_rules.is_none() || self.has_text != self.initial_has_text {
+            rules.has_text = self.has_text.then_some(true);
+        }
+        rules.orientation = self.orientation;
+        rules.source_url_contains = self.source_url_contains.trim().to_owned();
+        rules
     }
 }
 
 const NOTE_DELAY: Duration = Duration::from_millis(400);
+const RECONCILE_INTERVAL: Duration = Duration::from_secs(300);
 
 struct Desktop {
     app_icon: Option<craft::egui::TextureHandle>,
@@ -1759,10 +1830,13 @@ struct Desktop {
     auto_ocr: bool,
     ocr_download_dialog: Option<OcrModelDownloadDialog>,
     on_demand_ocr: Option<OnDemandOcrJob>,
+    asset_text_cache: Option<(PathBuf, Uuid, assetcraft::AssetText)>,
+    asset_text_job: Option<AssetTextLoadJob>,
     semantic_profile: assetcraft::SemanticModelProfile,
     semantic_perf: SemanticPerfProfile,
     semantic_compute: assetcraft::ComputeDevicePreference,
     semantic_search_mode: assetcraft::SearchMode,
+    displayed_search_mode: assetcraft::SearchMode,
     semantic_download_dialog: Option<SemanticModelDialog>,
     similar_label: Option<String>,
     similar_scores: HashMap<Uuid, f32>,
@@ -1771,6 +1845,7 @@ struct Desktop {
     tag_suggest_job: Option<OnDemandTagSuggestJob>,
     suggested_tags: Option<(Vec<Uuid>, Vec<assetcraft::TagSuggestion>)>,
     last_reconcile_at: Instant,
+    pending_background_refresh: bool,
     job_reports: Vec<(String, Status)>,
     job_history_open: bool,
     managed_resources: Option<ManagedResources>,
@@ -1932,10 +2007,13 @@ impl Desktop {
                 && !desktop_recents::ocr_prompt_seen())
             .then(|| OcrModelDownloadDialog::new(None)),
             on_demand_ocr: None,
+            asset_text_cache: None,
+            asset_text_job: None,
             semantic_profile,
             semantic_perf,
             semantic_compute,
             semantic_search_mode,
+            displayed_search_mode: semantic_search_mode,
             semantic_download_dialog: None,
             similar_label: None,
             similar_scores: HashMap::new(),
@@ -1944,6 +2022,7 @@ impl Desktop {
             tag_suggest_job: None,
             suggested_tags: None,
             last_reconcile_at: Instant::now(),
+            pending_background_refresh: false,
             job_reports: Vec::new(),
             job_history_open: false,
             managed_resources: None,
@@ -2092,24 +2171,48 @@ impl Desktop {
             && let Some(done) = job.poll(ctx)
         {
             self.on_demand_ocr = None;
+            let matches_open = self
+                .library
+                .as_ref()
+                .is_some_and(|open| open.path == done.catalog_path);
             match done.text {
                 Ok(text) => {
-                    self.organization
-                        .assets
-                        .entry(done.asset_id)
-                        .or_default()
-                        .text
-                        .ocr_text = text.clone();
-                    let summary = if text.is_empty() {
-                        "OCR complete (no text detected)".to_owned()
-                    } else {
-                        "OCR text extracted".to_owned()
-                    };
-                    self.set_status(Tone::Good, summary, Vec::new());
+                    if matches_open {
+                        if let Some((path, id, cached)) = self.asset_text_cache.as_mut()
+                            && *path == done.catalog_path
+                            && *id == done.asset_id
+                        {
+                            cached.ocr_text = text.clone();
+                        } else {
+                            self.asset_text_cache = None;
+                        }
+                        let summary = if text.is_empty() {
+                            "OCR complete (no text detected)".to_owned()
+                        } else {
+                            "OCR text extracted".to_owned()
+                        };
+                        self.set_status(Tone::Good, summary, Vec::new());
+                    }
                 }
                 Err(err) => {
-                    self.set_status(Tone::Bad, "OCR failed".to_owned(), vec![err]);
+                    if matches_open {
+                        self.set_status(Tone::Bad, "OCR failed".to_owned(), vec![err]);
+                    }
                 }
+            }
+        }
+
+        if let Some(job) = self.asset_text_job.as_ref()
+            && let Some(done) = job.poll(ctx)
+        {
+            self.asset_text_job = None;
+            if self
+                .library
+                .as_ref()
+                .is_some_and(|open| open.path == done.catalog_path)
+                && let Ok(text) = done.text
+            {
+                self.asset_text_cache = Some((done.catalog_path, done.asset_id, text));
             }
         }
 
@@ -2155,7 +2258,31 @@ impl Desktop {
                         );
                     }
                 }
+            } else if dialog.is_offline_import() {
+                let imported_profile = dialog.active_profile();
+                match outcome {
+                    Ok(()) => {
+                        self.background_jobs.shared_semantic_engine().unload();
+                        self.set_semantic_profile(imported_profile);
+                        if let Some(d) = self.semantic_download_dialog.as_mut() {
+                            let _ = d.finish_offline_import();
+                            d.refresh_library_stats();
+                        }
+                        self.set_status(
+                            Tone::Good,
+                            "Semantic models imported from offline folder".to_owned(),
+                            Vec::new(),
+                        );
+                    }
+                    Err(err) => {
+                        if let Some(d) = self.semantic_download_dialog.as_mut() {
+                            let _ = d.finish_offline_import();
+                        }
+                        self.failure(err);
+                    }
+                }
             } else {
+                let downloaded_profile = dialog.active_profile();
                 let pending = self
                     .semantic_download_dialog
                     .take()
@@ -2163,6 +2290,7 @@ impl Desktop {
                 match outcome {
                     Ok(()) => {
                         self.background_jobs.shared_semantic_engine().unload();
+                        self.set_semantic_profile(downloaded_profile);
                         self.set_status(
                             Tone::Good,
                             format!(
@@ -2188,25 +2316,30 @@ impl Desktop {
             && let Some(done) = job.poll(ctx)
         {
             self.tag_suggest_job = None;
-            match done.suggestions {
-                Ok(tags) => {
-                    if tags.is_empty() {
-                        self.set_status(
-                            Tone::Warn,
-                            "No matching tag suggestions found".to_owned(),
-                            Vec::new(),
-                        );
+            if self
+                .library
+                .as_ref()
+                .is_some_and(|open| open.path == done.catalog_path)
+            {
+                match done.suggestions {
+                    Ok(tags) => {
+                        if tags.is_empty() {
+                            self.set_status(
+                                Tone::Warn,
+                                "No matching tag suggestions found".to_owned(),
+                                Vec::new(),
+                            );
+                        }
+                        self.suggested_tags = Some((done.asset_ids, tags));
                     }
-                    self.suggested_tags = Some((done.asset_ids, tags));
-                }
-                Err(err) => {
-                    self.set_status(Tone::Bad, "Tag suggestion failed".to_owned(), vec![err]);
+                    Err(err) => {
+                        self.set_status(Tone::Bad, "Tag suggestion failed".to_owned(), vec![err]);
+                    }
                 }
             }
         }
 
         // Periodic lightweight stat()-only reconcile every 5 minutes when idle.
-        const RECONCILE_INTERVAL: Duration = Duration::from_secs(300);
         if self.idle()
             && self.last_reconcile_at.elapsed() >= RECONCILE_INTERVAL
             && let Some(library) = &self.library
@@ -2221,10 +2354,10 @@ impl Desktop {
         }
 
         let busy_catalog = self.catalog_job.as_ref().map(|job| job.catalog.as_path());
-        let mut should_refresh = false;
         for done in self.background_jobs.poll(ctx, busy_catalog, self.auto_ocr) {
             if matches!(done.tone, Tone::Good) {
-                should_refresh = true;
+                self.pending_background_refresh = true;
+                self.asset_text_cache = None;
             }
             self.record_job(
                 done.title,
@@ -2235,15 +2368,16 @@ impl Desktop {
                 },
             );
         }
-        if should_refresh
+        if self.pending_background_refresh
             && self.idle()
             && !self.browsing_files
             && self.similar_label.is_none()
             && let Some(library) = &self.library
         {
+            self.pending_background_refresh = false;
             let ctx = self.semantic_search_ctx();
             self.submit(
-                Operation::Find(library.path.clone(), self.browse.clone(), ctx),
+                Operation::Find(library.path.clone(), self.browse.clone(), ctx, true),
                 Word::plain("Refreshing library…"),
             );
         }
@@ -2548,8 +2682,13 @@ impl Desktop {
         self.similar_scores.clear();
         self.similar_thumb_raw = None;
         self.similar_thumb = None;
+        self.on_demand_ocr = None;
+        self.asset_text_cache = None;
+        self.asset_text_job = None;
         self.tag_suggest_job = None;
         self.suggested_tags = None;
+        self.pending_background_refresh = false;
+        self.displayed_search_mode = self.semantic_search_mode;
     }
 
     fn any_modal_open(&self) -> bool {
@@ -2834,17 +2973,7 @@ impl Desktop {
                     if let Some(dir) = picked.first_path()
                         && let Some(dialog) = self.semantic_download_dialog.as_mut()
                     {
-                        match dialog.import_offline_dir(&dir) {
-                            Ok(()) => {
-                                self.background_jobs.shared_semantic_engine().unload();
-                                self.set_status(
-                                    Tone::Good,
-                                    "Semantic models imported from offline folder".to_owned(),
-                                    Vec::new(),
-                                );
-                            }
-                            Err(err) => self.failure(err),
-                        }
+                        dialog.start_offline_import(dir);
                     }
                 }
             },
@@ -3288,19 +3417,29 @@ impl Desktop {
                     );
                 }
             }
-            Ok(Update::Found(browse, rows, categories, organization)) => {
+            Ok(Update::Found {
+                browse,
+                rows,
+                categories,
+                organization,
+                search_mode,
+                preserve_workspace,
+            }) => {
                 self.similar_label = None;
                 self.similar_scores.clear();
                 self.similar_thumb_raw = None;
                 self.similar_thumb = None;
-                if self.browsing_files || self.browse.view != browse.view {
-                    self.library_view_revision += 1;
+                self.displayed_search_mode = search_mode;
+                if !preserve_workspace {
+                    if self.browsing_files || self.browse.view != browse.view {
+                        self.library_view_revision += 1;
+                    }
+                    self.browsing_files = false;
+                    self.sidebar_selection = SidebarSelection::View(browse.view.clone());
                 }
-                self.browsing_files = false;
-                self.sidebar_selection = SidebarSelection::View(browse.view.clone());
                 self.categories = categories;
                 self.organization = organization;
-                if self.browse.view != browse.view {
+                if !preserve_workspace && self.browse.view != browse.view {
                     self.query.clone_from(&browse.query);
                     if let Some(id) = browse.category() {
                         self.open_category_ancestors(id);
@@ -3312,7 +3451,9 @@ impl Desktop {
                 }
                 self.browse = browse;
                 self.replace_rows(rows);
-                self.announcement = Some(format!("{} results", self.rows.len()));
+                if !preserve_workspace {
+                    self.announcement = Some(format!("{} results", self.rows.len()));
+                }
             }
             Ok(Update::SimilarFound {
                 label,
@@ -3529,27 +3670,41 @@ impl Desktop {
                     state.loading = false;
                 }
             }
-            Ok(Update::DuplicatesMerged(merged_count, trashed, rows)) => {
-                match rows {
-                    Ok((rows, organization)) => {
-                        self.organization = organization;
-                        self.replace_rows(rows);
-                        let summary = if trashed {
-                            format!(
-                                "Merged metadata from {merged_count} duplicate(s) and moved them to trash"
-                            )
-                        } else {
-                            format!("Merged metadata from {merged_count} duplicate(s)")
-                        };
-                        self.set_status(Tone::Good, summary, Vec::new());
+            Ok(Update::DuplicatesMerged(catalog_path, merged_count, trashed, rows)) => {
+                let matches_open = self
+                    .library
+                    .as_ref()
+                    .is_some_and(|open| open.path == catalog_path);
+                let summary = if trashed {
+                    format!(
+                        "Merged metadata from {merged_count} duplicate(s) and moved them to trash"
+                    )
+                } else {
+                    format!("Merged metadata from {merged_count} duplicate(s)")
+                };
+                if matches_open {
+                    match rows {
+                        Ok((rows, organization)) => {
+                            self.similar_label = None;
+                            self.similar_scores.clear();
+                            self.similar_thumb_raw = None;
+                            self.similar_thumb = None;
+                            self.organization = organization;
+                            self.replace_rows(rows);
+                            self.set_status(Tone::Good, summary, Vec::new());
+                        }
+                        Err(error) => self.set_status(
+                            Tone::Warn,
+                            "Merged metadata, could not refresh view".to_owned(),
+                            vec![error.to_string()],
+                        ),
                     }
-                    Err(error) => self.set_status(
-                        Tone::Warn,
-                        "Merged metadata, could not refresh view".to_owned(),
-                        vec![error.to_string()],
-                    ),
+                } else {
+                    self.set_status(Tone::Good, summary, Vec::new());
                 }
-                if let Some(state) = &mut self.duplicates {
+                if let Some(state) = &mut self.duplicates
+                    && state.catalog == catalog_path
+                {
                     state.loading = true;
                     let catalog = state.catalog.clone();
                     let kind = state.kind;
@@ -3561,6 +3716,10 @@ impl Desktop {
             }
             Ok(Update::Edited(message, rows)) => match rows {
                 Ok((rows, organization)) => {
+                    self.similar_label = None;
+                    self.similar_scores.clear();
+                    self.similar_thumb_raw = None;
+                    self.similar_thumb = None;
                     self.organization = organization;
                     self.replace_rows(rows);
                     self.announcement = Some(message.to_owned());
@@ -3986,7 +4145,7 @@ impl Desktop {
         if !self.catalog_idle() {
             return;
         }
-        if self.browse.view == view && !self.browsing_files {
+        if self.browse.view == view && !self.browsing_files && !self.viewing_tags_page() {
             self.viewer_action(ViewerAction::Back, ctx);
         } else if let Some(library) = &self.library {
             let path = library.path.clone();
@@ -4015,6 +4174,7 @@ impl Desktop {
                         ..self.browse.clone()
                     },
                     ctx,
+                    false,
                 ),
                 Word::plain("Opening view…"),
             );
@@ -4713,12 +4873,28 @@ impl Desktop {
 
     fn inspector_text(&mut self, ui: &mut Ui, asset_id: Uuid, format: Format) {
         let ocr_eligible = assetcraft::is_ocr_eligible_format(format);
-        let text = self
-            .organization
-            .assets
-            .get(&asset_id)
-            .map(|details| details.text.clone())
-            .unwrap_or_default();
+        let text = if let Some(library) = &self.library {
+            let cached = self
+                .asset_text_cache
+                .as_ref()
+                .filter(|(path, id, _)| *path == library.path && *id == asset_id)
+                .map(|(_, _, text)| text.clone());
+            match cached {
+                Some(text) => text,
+                None => {
+                    let already_loading = self.asset_text_job.as_ref().is_some_and(|job| {
+                        job.catalog_path == library.path && job.asset_id == asset_id
+                    });
+                    if !already_loading {
+                        self.asset_text_job =
+                            Some(AssetTextLoadJob::start(library.path.clone(), asset_id));
+                    }
+                    assetcraft::AssetText::default()
+                }
+            }
+        } else {
+            assetcraft::AssetText::default()
+        };
         let combined = match (
             text.ocr_text.trim().is_empty(),
             text.native_text.trim().is_empty(),
@@ -5235,7 +5411,7 @@ impl Desktop {
             ));
             let ctx = self.semantic_search_ctx();
             self.submit(
-                Operation::Find(library.path.clone(), next, ctx),
+                Operation::Find(library.path.clone(), next, ctx, false),
                 Word::plain("Filtering by color…"),
             );
         }
@@ -6531,7 +6707,7 @@ impl Desktop {
         {
             let ctx = self.semantic_search_ctx();
             self.submit(
-                Operation::Find(library.path.clone(), next, ctx),
+                Operation::Find(library.path.clone(), next, ctx, false),
                 Word::plain("Searching…"),
             );
         }
@@ -6843,13 +7019,9 @@ impl Desktop {
                                 });
                         });
                     if clear_similar && let Some(library) = &self.library {
-                        self.similar_label = None;
-                        self.similar_scores.clear();
-                        self.similar_thumb_raw = None;
-                        self.similar_thumb = None;
                         let ctx = self.semantic_search_ctx();
                         self.submit(
-                            Operation::Find(library.path.clone(), self.browse.clone(), ctx),
+                            Operation::Find(library.path.clone(), self.browse.clone(), ctx, false),
                             Word::plain("Restoring view…"),
                         );
                     }
@@ -6944,14 +7116,10 @@ impl Desktop {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             if has_query {
-                                let mode_title = if !ai_ready {
-                                    "Keyword search"
-                                } else {
-                                    match self.semantic_search_mode {
-                                        assetcraft::SearchMode::Hybrid => "Hybrid search",
-                                        assetcraft::SearchMode::Keyword => "Keyword search",
-                                        assetcraft::SearchMode::Semantic => "Semantic search",
-                                    }
+                                let mode_title = match self.displayed_search_mode {
+                                    assetcraft::SearchMode::Hybrid => "Hybrid search",
+                                    assetcraft::SearchMode::Keyword => "Keyword search",
+                                    assetcraft::SearchMode::Semantic => "Semantic search",
                                 };
                                 Text::new(format!("{mode_title} for \"{query}\""))
                                     .role(TypeRole::BodyStrong)
@@ -7132,7 +7300,7 @@ impl Desktop {
         {
             let ctx = self.semantic_search_ctx();
             self.submit(
-                Operation::Find(library.path.clone(), next, ctx),
+                Operation::Find(library.path.clone(), next, ctx, false),
                 Word::plain("Searching…"),
             );
         }
@@ -7256,7 +7424,7 @@ impl Desktop {
             {
                 let ctx = self.semantic_search_ctx();
                 self.submit(
-                    Operation::Find(library.path.clone(), self.browse.clone(), ctx),
+                    Operation::Find(library.path.clone(), self.browse.clone(), ctx, false),
                     Word::plain("Searching…"),
                 );
             }
@@ -8043,21 +8211,36 @@ impl ShellApp for Desktop {
     }
 
     fn tick(&mut self, now: Instant) -> Option<Instant> {
+        let reconcile_due = self
+            .library
+            .as_ref()
+            .map(|_| self.last_reconcile_at + RECONCILE_INTERVAL);
         if !self.catalog_idle() || self.close_note_dialog {
-            return None;
+            return reconcile_due;
         }
-        let (key, note) = self
+        let next_note = self
             .pending_notes
             .iter()
             .filter(|(_, note)| self.closing || note.retries < MAX_NOTE_RETRIES)
-            .min_by_key(|(_, note)| note.due)?;
-        let due = if self.closing { now } else { note.due };
-        if due <= now {
-            let operation = Operation::SaveNote(key.0.clone(), key.1, note.text.clone());
-            self.submit(operation, Word::plain("Saving notes…"));
-            None
-        } else {
-            Some(due)
+            .min_by_key(|(_, note)| note.due)
+            .map(|(key, note)| {
+                let due = if self.closing { now } else { note.due };
+                (key.0.clone(), key.1, note.text.clone(), due)
+            });
+        let note_due = next_note.and_then(|(path, id, text, due)| {
+            if due <= now {
+                let operation = Operation::SaveNote(path, id, text);
+                self.submit(operation, Word::plain("Saving notes…"));
+                None
+            } else {
+                Some(due)
+            }
+        });
+        match (note_due, reconcile_due) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
         }
     }
 

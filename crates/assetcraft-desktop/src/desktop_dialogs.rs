@@ -464,6 +464,13 @@ impl Desktop {
                         .enabled(idle)
                         .show(ui);
                 });
+                if let Some(note) = &draft.availability_note {
+                    ui.add_space(6.0);
+                    Text::new(note.clone())
+                        .role(TypeRole::Caption)
+                        .tone(Tone::Warn)
+                        .show(ui);
+                }
             });
         if shown.output.closed.is_some() {
             if shown.output.picked == Some(0)
@@ -1940,7 +1947,9 @@ impl Desktop {
         let mut new_perf = self.semantic_perf;
         let mut new_compute = self.semantic_compute;
 
-        let buttons = if downloading {
+        let buttons = if downloading && dialog.is_offline_import() {
+            vec![FooterButton::new(Word::plain("Importing…"), DialogRole::Cancel).enabled(false)]
+        } else if downloading {
             vec![FooterButton::new(Word::plain("Cancel"), DialogRole::Cancel)]
         } else if status.installed {
             vec![
@@ -2295,18 +2304,29 @@ impl Desktop {
 
                 if downloading {
                     ui.add_space(gap_section);
-                    let pct = if snap.total_bytes > 0 {
-                        (snap.downloaded_bytes as f32 / snap.total_bytes as f32).clamp(0.0, 1.0)
+                    if dialog.is_offline_import() {
+                        let label = if snap.file_name.is_empty() {
+                            "Importing offline models…".to_owned()
+                        } else {
+                            snap.file_name.clone()
+                        };
+                        Text::new(label).role(TypeRole::Caption).show(ui);
+                        ui.add(craft::egui::ProgressBar::new(0.5).animate(true));
                     } else {
-                        0.0
-                    };
-                    let label = if snap.file_name.is_empty() {
-                        format!("Downloading… {:.0}%", pct * 100.0)
-                    } else {
-                        format!("Downloading {} ({:.0}%)", snap.file_name, pct * 100.0)
-                    };
-                    Text::new(label).role(TypeRole::Caption).show(ui);
-                    ui.add(craft::egui::ProgressBar::new(pct).animate(true));
+                        let pct = if snap.total_bytes > 0 {
+                            (snap.downloaded_bytes as f32 / snap.total_bytes as f32)
+                                .clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let label = if snap.file_name.is_empty() {
+                            format!("Downloading… {:.0}%", pct * 100.0)
+                        } else {
+                            format!("Downloading {} ({:.0}%)", snap.file_name, pct * 100.0)
+                        };
+                        Text::new(label).role(TypeRole::Caption).show(ui);
+                        ui.add(craft::egui::ProgressBar::new(pct).animate(true));
+                    }
                 }
             });
 
@@ -2365,18 +2385,24 @@ impl Desktop {
 
         if shown.output.closed.is_some() || !open {
             if downloading {
-                if let Some(d) = self.semantic_download_dialog.as_ref() {
-                    d.cancel();
+                if !self
+                    .semantic_download_dialog
+                    .as_ref()
+                    .is_some_and(|d| d.is_offline_import())
+                {
+                    if let Some(d) = self.semantic_download_dialog.as_ref() {
+                        d.cancel();
+                    }
+                    self.semantic_download_dialog = None;
                 }
-                self.semantic_download_dialog = None;
             } else if shown.output.picked == Some(0) {
                 let chosen_profile = self
                     .semantic_download_dialog
                     .as_ref()
                     .map(|d| d.selected_profile)
                     .unwrap_or(self.semantic_profile);
-                self.set_semantic_profile(chosen_profile);
                 if assetcraft::semantic_model_status(chosen_profile).installed {
+                    self.set_semantic_profile(chosen_profile);
                     let pending = self
                         .semantic_download_dialog
                         .take()

@@ -99,83 +99,88 @@ fn micro_probe_igpu_fast(device_id: DeviceId) -> bool {
     matches!(res, Ok(Some(true)))
 }
 
+/// Execute a probe closure on an isolated OS thread so nested `futures_executor::block_on`
+/// calls inside `wgpu` enumeration never panic when the caller is already inside `block_on`.
+#[doc(hidden)]
+pub fn run_probe_isolated<T, F>(f: F) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    std::thread::Builder::new()
+        .name("assetcraft-gpu-probe".to_owned())
+        .spawn(move || catch_unwind(AssertUnwindSafe(f)).ok())
+        .ok()
+        .and_then(|handle| handle.join().ok())
+        .flatten()
+}
+
 fn probe_gpu_candidates() -> &'static [ProbedGpuCandidate] {
     PROBED_GPUS.get_or_init(|| {
-        // Run adapter enumeration on a clean OS thread so `futures_executor::block_on` never
-        // nests inside a caller's active `LocalPool` executor (e.g. CLI or desktop async tasks).
-        let probed = std::thread::Builder::new()
-            .name("assetcraft-gpu-probe".to_owned())
-            .spawn(|| {
-                catch_unwind(AssertUnwindSafe(|| {
-                    let instance =
-                        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-                    let backends =
-                        wgpu::Backends::VULKAN | wgpu::Backends::METAL | wgpu::Backends::DX12;
-                    let adapters =
-                        futures_executor::block_on(instance.enumerate_adapters(backends));
+        run_probe_isolated(|| {
+            let instance =
+                wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+            let backends = wgpu::Backends::VULKAN | wgpu::Backends::METAL | wgpu::Backends::DX12;
+            let adapters = futures_executor::block_on(instance.enumerate_adapters(backends));
 
-                    let mut discrete_idx = 0u16;
-                    let mut integrated_idx = 0u16;
-                    let mut raw_candidates: Vec<(ProbedGpuCandidate, bool)> = Vec::new();
-                    let mut has_discrete = false;
+            let mut discrete_idx = 0u16;
+            let mut integrated_idx = 0u16;
+            let mut raw_candidates: Vec<(ProbedGpuCandidate, bool)> = Vec::new();
+            let mut has_discrete = false;
 
-                    for adapter in adapters {
-                        let info = adapter.get_info();
-                        if is_software_adapter(&info.name, info.device_type) {
-                            continue;
-                        }
-                        let (type_id, idx, is_discrete) = match info.device_type {
-                            wgpu::DeviceType::DiscreteGpu => {
-                                let i = discrete_idx;
-                                discrete_idx = discrete_idx.saturating_add(1);
-                                has_discrete = true;
-                                (0u16, i, true)
-                            }
-                            wgpu::DeviceType::IntegratedGpu => {
-                                let i = integrated_idx;
-                                integrated_idx = integrated_idx.saturating_add(1);
-                                (1u16, i, false)
-                            }
-                            _ => continue,
-                        };
-                        let supports_f16 = adapter.features().contains(wgpu::Features::SHADER_F16);
-                        let backend_str = wgpu_backend_label(info.backend).to_owned();
-                        let label = format!("{} ({})", info.name.trim(), backend_str);
-                        let device_id = DeviceId::new(type_id, idx);
-                        let needs_igpu_probe = !is_discrete && !cfg!(target_os = "macos");
-                        raw_candidates.push((
-                            ProbedGpuCandidate {
-                                info: ComputeDeviceInfo {
-                                    is_gpu: true,
-                                    label,
-                                    backend: backend_str,
-                                    is_discrete,
-                                    supports_f16,
-                                    auto_recommended: is_discrete || cfg!(target_os = "macos"),
-                                },
-                                device_id,
-                            },
-                            needs_igpu_probe,
-                        ));
+            for adapter in adapters {
+                let info = adapter.get_info();
+                if is_software_adapter(&info.name, info.device_type) {
+                    continue;
+                }
+                let (type_id, idx, is_discrete) = match info.device_type {
+                    wgpu::DeviceType::DiscreteGpu => {
+                        let i = discrete_idx;
+                        discrete_idx = discrete_idx.saturating_add(1);
+                        has_discrete = true;
+                        (0u16, i, true)
                     }
-
-                    let mut out = Vec::with_capacity(raw_candidates.len());
-                    for (mut cand, needs_igpu_probe) in raw_candidates {
-                        // Only spend ~15 ms micro-probing an iGPU when no discrete GPU is present.
-                        if needs_igpu_probe && !has_discrete {
-                            cand.info.auto_recommended = micro_probe_igpu_fast(cand.device_id);
-                        }
-                        out.push(cand);
+                    wgpu::DeviceType::IntegratedGpu => {
+                        let i = integrated_idx;
+                        integrated_idx = integrated_idx.saturating_add(1);
+                        (1u16, i, false)
                     }
-                    // Discrete GPUs first, then auto-recommended iGPUs, then remaining iGPUs.
-                    out.sort_by_key(|c| (!c.info.is_discrete, !c.info.auto_recommended));
-                    out
-                }))
-                .unwrap_or_default()
-            })
-            .ok()
-            .and_then(|handle| handle.join().ok());
-        probed.unwrap_or_default()
+                    _ => continue,
+                };
+                let supports_f16 = adapter.features().contains(wgpu::Features::SHADER_F16);
+                let backend_str = wgpu_backend_label(info.backend).to_owned();
+                let label = format!("{} ({})", info.name.trim(), backend_str);
+                let device_id = DeviceId::new(type_id, idx);
+                let needs_igpu_probe = !is_discrete && !cfg!(target_os = "macos");
+                raw_candidates.push((
+                    ProbedGpuCandidate {
+                        info: ComputeDeviceInfo {
+                            is_gpu: true,
+                            label,
+                            backend: backend_str,
+                            is_discrete,
+                            supports_f16,
+                            auto_recommended: is_discrete || cfg!(target_os = "macos"),
+                        },
+                        device_id,
+                    },
+                    needs_igpu_probe,
+                ));
+            }
+
+            let mut out = Vec::with_capacity(raw_candidates.len());
+            for (mut cand, needs_igpu_probe) in raw_candidates {
+                // Only spend ~15 ms micro-probing an iGPU when no discrete GPU is present.
+                if needs_igpu_probe && !has_discrete {
+                    cand.info.auto_recommended = micro_probe_igpu_fast(cand.device_id);
+                }
+                out.push(cand);
+            }
+            // Discrete GPUs first, then auto-recommended iGPUs, then remaining iGPUs.
+            out.sort_by_key(|c| (!c.info.is_discrete, !c.info.auto_recommended));
+            out
+        })
+        .unwrap_or_default()
     })
 }
 
@@ -198,6 +203,9 @@ pub fn select_compute_device(preference: ComputeDevicePreference) -> ComputeDevi
 }
 
 fn select_gpu_candidate(preference: ComputeDevicePreference) -> Option<ProbedGpuCandidate> {
+    if preference == ComputeDevicePreference::CpuOnly {
+        return None;
+    }
     let candidates = probe_gpu_candidates();
     match preference {
         ComputeDevicePreference::CpuOnly => None,
@@ -406,6 +414,47 @@ impl SiglipOnnxStore {
     }
 }
 
+fn open_contained_external_data(dir: &Path, loc: &str) -> Result<File, SemanticError> {
+    if loc.is_empty() || loc.contains('\0') || loc.starts_with('/') || loc.starts_with('\\') {
+        return Err(SemanticError::Engine(format!(
+            "rejected invalid ONNX external_data location: {loc}"
+        )));
+    }
+    let rel = Path::new(loc);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err(SemanticError::Engine(format!(
+            "rejected non-contained ONNX external_data location: {loc}"
+        )));
+    }
+    for seg in loc.split(['/', '\\']) {
+        let bytes = seg.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return Err(SemanticError::Engine(format!(
+                "rejected drive-prefixed ONNX external_data location: {loc}"
+            )));
+        }
+    }
+    let canonical_dir = std::fs::canonicalize(dir)?;
+    let candidate = dir.join(rel);
+    let canonical_file = std::fs::canonicalize(&candidate)?;
+    if !canonical_file.starts_with(&canonical_dir) {
+        return Err(SemanticError::Engine(format!(
+            "rejected ONNX external_data path escaping model bundle: {loc}"
+        )));
+    }
+    let file = File::open(&canonical_file)?;
+    if !file.metadata()?.is_file() {
+        return Err(SemanticError::Engine(format!(
+            "ONNX external_data target is not a regular file: {loc}"
+        )));
+    }
+    Ok(file)
+}
+
 struct ExternalOnnxStore {
     dir: PathBuf,
     inits: HashMap<String, onnx::TensorProto>,
@@ -435,7 +484,7 @@ impl ExternalOnnxStore {
                         && !ext_files.contains_key(loc)
                     {
                         let mut buf = Vec::new();
-                        File::open(dir.join(loc))?.read_to_end(&mut buf)?;
+                        open_contained_external_data(&dir, loc)?.read_to_end(&mut buf)?;
                         ext_files.insert(loc.clone(), buf);
                     }
                 }
@@ -492,7 +541,7 @@ impl ExternalOnnxStore {
                 t.name
             )));
         }
-        let mut f = File::open(self.dir.join(loc))?;
+        let mut f = open_contained_external_data(&self.dir, &loc)?;
         f.seek(SeekFrom::Start(offset as u64))?;
         let mut out = vec![0u8; length];
         f.read_exact(&mut out)?;
@@ -1837,7 +1886,7 @@ impl BurnSemanticEngine {
     }
 
     pub fn active_device(&self) -> ComputeDeviceInfo {
-        if self.gpu_failed.load(Ordering::Relaxed) {
+        if self.gpu_failed.load(Ordering::Acquire) {
             cpu_device_info()
         } else {
             self.device_info.clone()
@@ -1845,21 +1894,23 @@ impl BurnSemanticEngine {
     }
 
     pub fn unload(&self) {
-        if let Ok(mut g) = self.vision.lock() {
-            *g = None;
-        }
-        if let Ok(mut g) = self.text.lock() {
-            *g = None;
-        }
-        if let Ok(mut g) = self.tokenizer.lock() {
-            *g = None;
-        }
+        *self.vision.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.text.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.tokenizer.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.cpu_fallback.unload();
     }
 
     pub fn is_loaded(&self) -> bool {
-        let gv = self.vision.lock().map(|g| g.is_some()).unwrap_or(false);
-        let gt = self.text.lock().map(|g| g.is_some()).unwrap_or(false);
+        let gv = self
+            .vision
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        let gt = self
+            .text
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
         gv || gt || self.cpu_fallback.is_loaded()
     }
 
@@ -1868,17 +1919,13 @@ impl BurnSemanticEngine {
     }
 
     fn mark_gpu_failed(&self) {
-        self.gpu_failed.store(true, Ordering::Relaxed);
-        if let Ok(mut g) = self.vision.lock() {
-            *g = None;
-        }
-        if let Ok(mut g) = self.text.lock() {
-            *g = None;
-        }
+        self.gpu_failed.store(true, Ordering::Release);
+        *self.vision.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.text.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     fn run_gpu_guarded<T>(&self, f: impl FnOnce() -> Result<T, SemanticError>) -> Option<T> {
-        if self.gpu_failed.load(Ordering::Relaxed) {
+        if self.gpu_failed.load(Ordering::Acquire) {
             return None;
         }
         match catch_unwind(AssertUnwindSafe(f)) {
@@ -1914,6 +1961,11 @@ impl BurnSemanticEngine {
         guard: &'a mut Option<LoadedVision>,
     ) -> Result<&'a LoadedVision, SemanticError> {
         if guard.is_none() {
+            if self.gpu_failed.load(Ordering::Acquire) {
+                return Err(SemanticError::Engine(
+                    "GPU engine has failed; vision model not reloaded".to_owned(),
+                ));
+            }
             let loaded = match self.profile {
                 SemanticModelProfile::CompactSiglip2 => {
                     LoadedVision::Siglip2(Box::new(BurnSiglip2Vision::load(
@@ -1942,6 +1994,11 @@ impl BurnSemanticEngine {
         guard: &'a mut Option<LoadedText>,
     ) -> Result<&'a LoadedText, SemanticError> {
         if guard.is_none() {
+            if self.gpu_failed.load(Ordering::Acquire) {
+                return Err(SemanticError::Engine(
+                    "GPU engine has failed; text model not reloaded".to_owned(),
+                ));
+            }
             let loaded = match self.profile {
                 SemanticModelProfile::CompactSiglip2 => {
                     LoadedText::Siglip2(Box::new(BurnSiglip2Text::load(
@@ -1994,7 +2051,7 @@ impl BurnSemanticEngine {
         self.with_tokenizer(|tok| {
             let mut out = Vec::with_capacity(prompts.len());
             for prompt in prompts {
-                let clipped: String = prompt.chars().take(8_000).collect();
+                let clipped: String = prompt.chars().take(16_000).collect();
                 let encoded = tok
                     .encode(clipped.as_str(), false)
                     .map_err(|err| SemanticError::Engine(err.to_string()))?;

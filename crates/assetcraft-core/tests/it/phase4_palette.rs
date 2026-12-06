@@ -57,10 +57,23 @@ fn palette_export_formats_cover_gpl_css_tailwind_and_json() {
     assert_eq!(parsed["colors"].as_array().unwrap().len(), 2);
     assert_eq!(parsed["colors"][0]["hex"], "#ffaa00");
     assert_eq!(parsed["colors"][0]["rgb"], serde_json::json!([255, 170, 0]));
+    let oklab0 = parsed["colors"][0]["oklab"].as_array().unwrap();
+    assert_eq!(oklab0.len(), 3);
+    assert!((oklab0[0].as_f64().unwrap() - 0.79).abs() < 1e-4);
+    assert!((oklab0[1].as_f64().unwrap() - 0.06).abs() < 1e-4);
+    assert!((oklab0[2].as_f64().unwrap() - 0.16).abs() < 1e-4);
+    assert!((parsed["colors"][0]["weight"].as_f64().unwrap() - 0.65).abs() < 1e-4);
+    assert!((parsed["colors"][1]["weight"].as_f64().unwrap() - 0.35).abs() < 1e-4);
 
     for fmt in PaletteExportFormat::ALL {
         let out = format_palette(fmt, "Brand Kit", &colors);
-        assert!(!out.is_empty());
+        let expected = match fmt {
+            PaletteExportFormat::Gpl => palette_to_gpl("Brand Kit", &colors),
+            PaletteExportFormat::Css => palette_to_css(&colors),
+            PaletteExportFormat::Tailwind => palette_to_tailwind("Brand Kit", &colors),
+            PaletteExportFormat::Json => palette_to_json("Brand Kit", &colors),
+        };
+        assert_eq!(out, expected);
         assert_eq!(
             PaletteExportFormat::from_cli_name(fmt.cli_name()),
             Some(fmt)

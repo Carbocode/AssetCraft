@@ -15,7 +15,7 @@ use craft::host::queue::Cancel;
 use futures_executor::block_on;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -183,6 +183,18 @@ struct CachedTagVocab {
     vectors: Vec<PrecomputedTagVector>,
 }
 
+/// RAII guard holding one interactive semantic operation claim so background AI yields
+/// until every active interactive search or tag suggestion exits (including on error/panic).
+pub(super) struct InteractiveGuard {
+    count: Arc<AtomicUsize>,
+}
+
+impl Drop for InteractiveGuard {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Shared, lazily loaded `LocalSemanticEngine` (GPU via Burn/wgpu with automatic CPU fallback)
 /// reused across background indexing, interactive hybrid search, Find Similar, and zero-shot
 /// tag suggestions. Supports automatic RAM/VRAM release after an idle timeout and yields
@@ -191,7 +203,7 @@ struct CachedTagVocab {
 pub(super) struct SharedSemanticEngine {
     slot: Arc<Mutex<Option<LoadedSemanticSlot>>>,
     vocab_cache: Arc<Mutex<Option<CachedTagVocab>>>,
-    interactive_active: Arc<AtomicBool>,
+    interactive_count: Arc<AtomicUsize>,
 }
 
 impl SharedSemanticEngine {
@@ -287,12 +299,15 @@ impl SharedSemanticEngine {
         }
     }
 
-    pub(super) fn set_interactive_active(&self, active: bool) {
-        self.interactive_active.store(active, Ordering::Relaxed);
+    pub(super) fn acquire_interactive(&self) -> InteractiveGuard {
+        self.interactive_count.fetch_add(1, Ordering::AcqRel);
+        InteractiveGuard {
+            count: Arc::clone(&self.interactive_count),
+        }
     }
 
     pub(super) fn is_interactive_active(&self) -> bool {
-        self.interactive_active.load(Ordering::Relaxed)
+        self.interactive_count.load(Ordering::Acquire) > 0
     }
 
     pub(super) async fn get_or_build_vocab(
@@ -361,14 +376,18 @@ type DialogLibraryStats = Option<(SemanticModelProfile, Result<SemanticStats, St
 
 pub(super) struct SemanticModelDialog {
     pub(super) selected_profile: SemanticModelProfile,
+    active_profile: SemanticModelProfile,
     pub(super) pending_action: Option<PendingSemanticAction>,
     pub(super) library: Option<(PathBuf, String)>,
     stats: Arc<Mutex<DialogLibraryStats>>,
     stats_loading: Arc<AtomicBool>,
+    stats_generation: Arc<AtomicU64>,
     cancel: Arc<AtomicBool>,
     state: Arc<Mutex<SemanticDownloadSnapshot>>,
+    import_note: Arc<Mutex<Option<String>>>,
     started: bool,
     audio_addon_download: bool,
+    offline_import: bool,
     pub(super) status_note: Option<String>,
 }
 
@@ -380,14 +399,18 @@ impl SemanticModelDialog {
     ) -> Self {
         let dialog = Self {
             selected_profile,
+            active_profile: selected_profile,
             pending_action,
             library,
             stats: Arc::new(Mutex::new(None)),
             stats_loading: Arc::new(AtomicBool::new(false)),
+            stats_generation: Arc::new(AtomicU64::new(0)),
             cancel: Arc::new(AtomicBool::new(false)),
             state: Arc::new(Mutex::new(SemanticDownloadSnapshot::default())),
+            import_note: Arc::new(Mutex::new(None)),
             started: false,
             audio_addon_download: false,
+            offline_import: false,
             status_note: None,
         };
         dialog.refresh_library_stats();
@@ -401,14 +424,35 @@ impl SemanticModelDialog {
         let profile = self.selected_profile;
         let audio_enabled = profile == SemanticModelProfile::MaxEmbeddingGemma2
             && semantic_audio_addon_status().installed;
-        self.stats_loading.store(true, Ordering::Relaxed);
+        let generation = self.stats_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.stats_loading.store(true, Ordering::Release);
         let stats_slot = Arc::clone(&self.stats);
         let loading = Arc::clone(&self.stats_loading);
-        let _ = std::thread::Builder::new()
+        let gen_counter = Arc::clone(&self.stats_generation);
+        if let Err(err) = std::thread::Builder::new()
             .name("assetcraft-semantic-stats".to_owned())
             .spawn(move || {
+                struct StatsGuard {
+                    loading: Arc<AtomicBool>,
+                    gen_counter: Arc<AtomicU64>,
+                    generation: u64,
+                }
+                impl Drop for StatsGuard {
+                    fn drop(&mut self) {
+                        if self.gen_counter.load(Ordering::Acquire) == self.generation {
+                            self.loading.store(false, Ordering::Release);
+                        }
+                    }
+                }
+                let _guard = StatsGuard {
+                    loading: Arc::clone(&loading),
+                    gen_counter: Arc::clone(&gen_counter),
+                    generation,
+                };
                 let res = block_on(async move {
-                    let mut catalog = Catalog::open(&path).await.map_err(|e| e.to_string())?;
+                    let mut catalog = Catalog::open_read_only(&path)
+                        .await
+                        .map_err(|e| e.to_string())?;
                     let s = catalog
                         .semantic_stats_with_capabilities(profile.model_id(), true, audio_enabled)
                         .await
@@ -416,18 +460,26 @@ impl SemanticModelDialog {
                     let _ = catalog.close().await;
                     s
                 });
-                if let Ok(mut guard) = stats_slot.lock() {
+                if gen_counter.load(Ordering::Acquire) == generation
+                    && let Ok(mut guard) = stats_slot.lock()
+                {
                     *guard = Some((profile, res));
                 }
-                loading.store(false, Ordering::Relaxed);
-            });
+            })
+            && self.stats_generation.load(Ordering::Acquire) == generation
+        {
+            if let Ok(mut guard) = self.stats.lock() {
+                *guard = Some((profile, Err(format!("Could not start stats worker: {err}"))));
+            }
+            self.stats_loading.store(false, Ordering::Release);
+        }
     }
 
     pub(super) fn library_stats_for_selected(
         &self,
         ctx: &Context,
     ) -> Option<Result<SemanticStats, String>> {
-        if self.stats_loading.load(Ordering::Relaxed) {
+        if self.stats_loading.load(Ordering::Acquire) {
             ctx.request_repaint_after(Duration::from_millis(80));
         }
         self.stats
@@ -446,15 +498,38 @@ impl SemanticModelDialog {
         self.audio_addon_download
     }
 
+    pub(super) fn is_offline_import(&self) -> bool {
+        self.offline_import
+    }
+
+    pub(super) fn active_profile(&self) -> SemanticModelProfile {
+        self.active_profile
+    }
+
     pub(super) fn finish_audio_addon_download(&mut self, note: Option<String>) {
         self.started = false;
         self.audio_addon_download = false;
+        self.offline_import = false;
         if let Ok(mut guard) = self.state.lock() {
             *guard = SemanticDownloadSnapshot::default();
         }
         if let Some(msg) = note {
             self.status_note = Some(msg);
         }
+    }
+
+    pub(super) fn finish_offline_import(&mut self) -> Option<String> {
+        self.started = false;
+        self.audio_addon_download = false;
+        self.offline_import = false;
+        if let Ok(mut guard) = self.state.lock() {
+            *guard = SemanticDownloadSnapshot::default();
+        }
+        let note = self.import_note.lock().ok().and_then(|mut g| g.take());
+        if let Some(ref msg) = note {
+            self.status_note = Some(msg.clone());
+        }
+        note
     }
 
     pub(super) fn snapshot(&self) -> SemanticDownloadSnapshot {
@@ -467,6 +542,8 @@ impl SemanticModelDialog {
         }
         self.started = true;
         self.audio_addon_download = false;
+        self.offline_import = false;
+        self.active_profile = self.selected_profile;
         self.status_note = None;
         self.cancel.store(false, Ordering::Relaxed);
         let profile = self.selected_profile;
@@ -479,9 +556,24 @@ impl SemanticModelDialog {
         }
         let cancel = Arc::clone(&self.cancel);
         let state = Arc::clone(&self.state);
-        let _ = std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("assetcraft-semantic-download".to_owned())
             .spawn(move || {
+                struct FinishGuard(Arc<Mutex<SemanticDownloadSnapshot>>);
+                impl Drop for FinishGuard {
+                    fn drop(&mut self) {
+                        if let Ok(mut guard) = self.0.lock()
+                            && !guard.done
+                        {
+                            if guard.error.is_none() && !guard.cancelled {
+                                guard.error =
+                                    Some("Model download terminated unexpectedly".to_owned());
+                            }
+                            guard.done = true;
+                        }
+                    }
+                }
+                let _guard = FinishGuard(Arc::clone(&state));
                 let result =
                     download_semantic_models(profile, |progress: SemanticDownloadProgress| {
                         if let Ok(mut guard) = state.lock() {
@@ -507,7 +599,12 @@ impl SemanticModelDialog {
                         }
                     }
                 }
-            });
+            })
+            && let Ok(mut guard) = self.state.lock()
+        {
+            guard.error = Some(format!("Could not start download worker: {err}"));
+            guard.done = true;
+        }
     }
 
     pub(super) fn start_audio_addon_download(&mut self) {
@@ -516,6 +613,8 @@ impl SemanticModelDialog {
         }
         self.started = true;
         self.audio_addon_download = true;
+        self.offline_import = false;
+        self.active_profile = self.selected_profile;
         self.status_note = None;
         self.cancel.store(false, Ordering::Relaxed);
         let approx = semantic_audio_addon_status().total_download_bytes;
@@ -527,9 +626,25 @@ impl SemanticModelDialog {
         }
         let cancel = Arc::clone(&self.cancel);
         let state = Arc::clone(&self.state);
-        let _ = std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("assetcraft-semantic-audio-download".to_owned())
             .spawn(move || {
+                struct FinishGuard(Arc<Mutex<SemanticDownloadSnapshot>>);
+                impl Drop for FinishGuard {
+                    fn drop(&mut self) {
+                        if let Ok(mut guard) = self.0.lock()
+                            && !guard.done
+                        {
+                            if guard.error.is_none() && !guard.cancelled {
+                                guard.error = Some(
+                                    "Audio add-on download terminated unexpectedly".to_owned(),
+                                );
+                            }
+                            guard.done = true;
+                        }
+                    }
+                }
+                let _guard = FinishGuard(Arc::clone(&state));
                 let result = download_semantic_audio_addon(|progress: SemanticDownloadProgress| {
                     if let Ok(mut guard) = state.lock() {
                         guard.file_name = progress.file_name;
@@ -554,25 +669,92 @@ impl SemanticModelDialog {
                         }
                     }
                 }
-            });
+            })
+            && let Ok(mut guard) = self.state.lock()
+        {
+            guard.error = Some(format!("Could not start audio download worker: {err}"));
+            guard.done = true;
+        }
     }
 
-    pub(super) fn import_offline_dir(&mut self, dir: &std::path::Path) -> Result<(), String> {
-        import_semantic_models_from_dir(self.selected_profile, dir)
-            .map_err(|err| err.to_string())?;
-        let mut note = format!(
-            "Imported {} models from {}",
-            self.selected_profile.display_name(),
-            dir.display()
-        );
-        if self.selected_profile == SemanticModelProfile::MaxEmbeddingGemma2
-            && dir.join("audio_encoder_fp16.onnx").is_file()
-            && import_semantic_audio_addon_from_dir(dir).is_ok()
-        {
-            note.push_str(" (including audio encoder add-on)");
+    pub(super) fn start_offline_import(&mut self, dir: PathBuf) {
+        if self.started {
+            return;
         }
-        self.status_note = Some(note);
-        Ok(())
+        self.started = true;
+        self.audio_addon_download = false;
+        self.offline_import = true;
+        self.active_profile = self.selected_profile;
+        self.status_note = None;
+        self.cancel.store(false, Ordering::Relaxed);
+        if let Ok(mut guard) = self.import_note.lock() {
+            *guard = None;
+        }
+        let profile = self.selected_profile;
+        if let Ok(mut guard) = self.state.lock() {
+            *guard = SemanticDownloadSnapshot {
+                file_name: format!("Importing {} models…", profile.display_name()),
+                ..Default::default()
+            };
+        }
+        let state = Arc::clone(&self.state);
+        let import_note = Arc::clone(&self.import_note);
+        if let Err(err) = std::thread::Builder::new()
+            .name("assetcraft-semantic-import".to_owned())
+            .spawn(move || {
+                struct FinishGuard(Arc<Mutex<SemanticDownloadSnapshot>>);
+                impl Drop for FinishGuard {
+                    fn drop(&mut self) {
+                        if let Ok(mut guard) = self.0.lock()
+                            && !guard.done
+                        {
+                            if guard.error.is_none() && !guard.cancelled {
+                                guard.error =
+                                    Some("Offline model import terminated unexpectedly".to_owned());
+                            }
+                            guard.done = true;
+                        }
+                    }
+                }
+                let _guard = FinishGuard(Arc::clone(&state));
+                let result = import_semantic_models_from_dir(profile, &dir)
+                    .map_err(|err| err.to_string())
+                    .map(|_| {
+                        let mut note = format!(
+                            "Imported {} models from {}",
+                            profile.display_name(),
+                            dir.display()
+                        );
+                        if profile == SemanticModelProfile::MaxEmbeddingGemma2
+                            && dir.join("audio_encoder_fp16.onnx").is_file()
+                            && import_semantic_audio_addon_from_dir(&dir).is_ok()
+                        {
+                            note.push_str(" (including audio encoder add-on)");
+                        }
+                        note
+                    });
+                match result {
+                    Ok(note) => {
+                        if let Ok(mut guard) = import_note.lock() {
+                            *guard = Some(note);
+                        }
+                        if let Ok(mut guard) = state.lock() {
+                            guard.done = true;
+                        }
+                    }
+                    Err(err) => {
+                        if let Ok(mut guard) = state.lock() {
+                            guard.error = Some(err);
+                            guard.done = true;
+                        }
+                    }
+                }
+            })
+            && let Ok(mut guard) = self.state.lock()
+        {
+            guard.error = Some(format!("Could not start offline import worker: {err}"));
+            guard.done = true;
+        }
     }
 
     pub(super) fn delete_selected_cache(
@@ -628,11 +810,13 @@ impl SemanticModelDialog {
 type TagSuggestOutcome = Result<Vec<TagSuggestion>, String>;
 
 pub(super) struct TagSuggestionResult {
+    pub(super) catalog_path: PathBuf,
     pub(super) asset_ids: Vec<Uuid>,
     pub(super) suggestions: TagSuggestOutcome,
 }
 
 pub(super) struct OnDemandTagSuggestJob {
+    pub(super) catalog_path: PathBuf,
     pub(super) asset_ids: Vec<Uuid>,
     done: Arc<AtomicBool>,
     result: Arc<Mutex<Option<TagSuggestOutcome>>>,
@@ -654,11 +838,19 @@ impl OnDemandTagSuggestJob {
         let w_done = Arc::clone(&done);
         let w_result = Arc::clone(&result);
         let targets = asset_ids.clone();
+        let catalog_path = path.clone();
 
-        let _ = std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("assetcraft-suggest-tags".to_owned())
             .spawn(move || {
-                shared_engine.set_interactive_active(true);
+                struct FinishGuard(Arc<AtomicBool>);
+                impl Drop for FinishGuard {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::Release);
+                    }
+                }
+                let _finish_guard = FinishGuard(w_done);
+                let _interactive_guard = shared_engine.acquire_interactive();
                 let engine_for_task = shared_engine.clone();
                 let outcome = match shared_engine.get_or_load(profile, eg2_soft_tokens, compute) {
                     Ok(engine) => block_on(async move {
@@ -763,14 +955,19 @@ impl OnDemandTagSuggestJob {
                     }),
                     Err(err) => Err(err),
                 };
-                shared_engine.set_interactive_active(false);
                 if let Ok(mut guard) = w_result.lock() {
                     *guard = Some(outcome);
                 }
-                w_done.store(true, Ordering::Relaxed);
-            });
+            })
+        {
+            if let Ok(mut guard) = result.lock() {
+                *guard = Some(Err(format!("Could not start tag suggestion worker: {err}")));
+            }
+            done.store(true, Ordering::Release);
+        }
 
         Self {
+            catalog_path,
             asset_ids,
             done,
             result,
@@ -778,7 +975,7 @@ impl OnDemandTagSuggestJob {
     }
 
     pub(super) fn poll(&self, ctx: &Context) -> Option<TagSuggestionResult> {
-        if !self.done.load(Ordering::Relaxed) {
+        if !self.done.load(Ordering::Acquire) {
             ctx.request_repaint_after(Duration::from_millis(100));
             return None;
         }
@@ -789,6 +986,7 @@ impl OnDemandTagSuggestJob {
             .and_then(|mut g| g.take())
             .unwrap_or_else(|| Err("Tag suggestion task terminated unexpectedly".to_owned()));
         Some(TagSuggestionResult {
+            catalog_path: self.catalog_path.clone(),
             asset_ids: self.asset_ids.clone(),
             suggestions,
         })

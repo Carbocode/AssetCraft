@@ -9,6 +9,13 @@ use craft::image_codecs::{
     webp_is_animated,
 };
 use craft::metadata;
+use craft::pdf::interpret::{
+    BlendMode, ClipPath, Context as PdfContext, Device as PdfDevice, GlyphDrawMode,
+    Image as PdfImage, InterpreterCache, InterpreterSettings, Paint as PdfPaint, PathDrawMode,
+    RectExt, SoftMask, TransformExt, font::Glyph as PdfGlyph, hayro_cmap::BfString,
+};
+use craft::xml::{self, Doctype as XmlDoctype, Event as XmlEvent, Options as XmlOptions};
+use kurbo::{Affine, BezPath};
 use skrifa::raw::TableProvider;
 use skrifa::string::StringId;
 use std::io::Read;
@@ -89,10 +96,10 @@ pub struct ExtractedIndex {
     pub native_text: String,
 }
 
-pub fn extract_asset_index(path: &Path, format: Format) -> ExtractedIndex {
+pub fn extract_asset_index(path: &Path, format: Format) -> std::io::Result<ExtractedIndex> {
     let mut out = ExtractedIndex::default();
-    let Ok(bytes) = read_bounded(path, MAX_INDEX_FILE_BYTES) else {
-        return out;
+    let Some(bytes) = read_bounded(path, MAX_INDEX_FILE_BYTES)? else {
+        return Ok(out);
     };
 
     if format == Format::Svg {
@@ -104,12 +111,12 @@ pub fn extract_asset_index(path: &Path, format: Format) -> ExtractedIndex {
             out.colors = extract_svg_palette(svg_text, DEFAULT_PALETTE_COLORS);
             out.native_text = extract_svg_text(svg_text, MAX_NATIVE_TEXT_BYTES);
         }
-        return out;
+        return Ok(out);
     }
 
     if format == Format::Pdf {
         out.native_text = extract_pdf_text(&bytes, MAX_NATIVE_TEXT_BYTES);
-        return out;
+        return Ok(out);
     }
 
     if matches!(format, Format::Ttf | Format::Otf | Format::Ttc) {
@@ -124,7 +131,7 @@ pub fn extract_asset_index(path: &Path, format: Format) -> ExtractedIndex {
                     .or_else(|| read_font_string(&name_table, StringId::SUBFAMILY_NAME))
                     .unwrap_or_default();
         }
-        return out;
+        return Ok(out);
     }
 
     // EXIF / IPTC / XMP metadata via craft-metadata
@@ -162,39 +169,32 @@ pub fn extract_asset_index(path: &Path, format: Format) -> ExtractedIndex {
         }
     }
 
-    out
+    Ok(out)
 }
 
-fn read_bounded(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+/// Read up to `max_bytes` from `path`.
+/// Returns `Ok(None)` when the regular file intentionally exceeds `max_bytes` (so oversized
+/// media files complete indexing with empty inline extraction), and returns `Err(io::Error)`
+/// when the file cannot be opened or read so callers preserve the previous successful index.
+fn read_bounded(path: &Path, max_bytes: u64) -> std::io::Result<Option<Vec<u8>>> {
     let file = local_file::open_read(path)?;
     let meta = file.metadata()?;
-    if !meta.is_file() || meta.len() > max_bytes {
+    if !meta.is_file() {
         return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "file exceeds indexing bound",
+            std::io::ErrorKind::InvalidInput,
+            "indexed path is not a regular file",
         ));
+    }
+    if meta.len() > max_bytes {
+        return Ok(None);
     }
     let mut buf = Vec::with_capacity(meta.len() as usize);
     file.take(max_bytes).read_to_end(&mut buf)?;
-    Ok(buf)
+    Ok(Some(buf))
 }
 
 fn image_codec_for(format: Format) -> Option<ImageCodec> {
-    match format {
-        Format::Png => Some(ImageCodec::Png),
-        Format::Jpeg => Some(ImageCodec::Jpeg),
-        Format::WebP => Some(ImageCodec::WebP),
-        Format::Gif => Some(ImageCodec::Gif),
-        Format::Bmp => Some(ImageCodec::Bmp),
-        Format::Tiff => Some(ImageCodec::Tiff),
-        Format::Tga => Some(ImageCodec::Tga),
-        Format::Qoi => Some(ImageCodec::Qoi),
-        Format::Ico => Some(ImageCodec::Ico),
-        Format::Hdr => Some(ImageCodec::Hdr),
-        Format::OpenExr => Some(ImageCodec::OpenExr),
-        Format::Pnm => Some(ImageCodec::Pnm),
-        _ => None,
-    }
+    format.codec().filter(|c| c.is_enabled() && c.caps().read)
 }
 
 fn has_real_transparency(rgba: &[u8]) -> bool {
@@ -255,8 +255,24 @@ fn read_font_string(table: &skrifa::raw::tables::name::Name<'_>, id: StringId) -
         .filter(|s| !s.is_empty())
 }
 
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    let mut end = s.len().min(max_bytes);
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+fn parse_positive_svg_dim(val: f64) -> Option<u32> {
+    if val.is_finite() && val > 0.0 && val <= 100_000.0 {
+        Some((val.round() as u32).max(1))
+    } else {
+        None
+    }
+}
+
 fn parse_svg_dimensions(svg: &str) -> (Option<u32>, Option<u32>) {
-    let head = &svg[..svg.len().min(4096)];
+    let head = &svg[..floor_char_boundary(svg, 4096)];
     let Some(svg_start) = head.find("<svg") else {
         return (None, None);
     };
@@ -276,10 +292,10 @@ fn parse_svg_dimensions(svg: &str) -> (Option<u32>, Option<u32>) {
             .filter(|s| !s.is_empty())
             .filter_map(|s| s.parse::<f64>().ok())
             .collect();
-        if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 {
+        if nums.len() == 4 {
             return (
-                w.or(Some(nums[2].round() as u32)),
-                h.or(Some(nums[3].round() as u32)),
+                w.or_else(|| parse_positive_svg_dim(nums[2])),
+                h.or_else(|| parse_positive_svg_dim(nums[3])),
             );
         }
     }
@@ -302,138 +318,19 @@ fn extract_xml_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
 fn parse_svg_length(raw: &str) -> Option<u32> {
     let trimmed = raw.trim().trim_end_matches("px").trim();
     let val = trimmed.parse::<f64>().ok()?;
-    if val.is_finite() && val > 0.0 && val <= 100_000.0 {
-        Some(val.round() as u32)
-    } else {
-        None
-    }
+    parse_positive_svg_dim(val)
 }
 
-fn extract_svg_text(svg: &str, max_bytes: usize) -> String {
-    let mut out = String::new();
-    let mut rest = svg;
-    while !rest.is_empty() && out.len() < max_bytes {
-        let next_tag = ["<text", "<tspan", "<title", "<desc"]
-            .into_iter()
-            .filter_map(|t| rest.find(t).map(|idx| (idx, t)))
-            .min_by_key(|(idx, _)| *idx);
-        let Some((idx, tag_name)) = next_tag else {
-            break;
-        };
-        let after_open = &rest[idx + tag_name.len()..];
-        let Some(gt) = after_open.find('>') else {
-            break;
-        };
-        let content_start = &after_open[gt + 1..];
-        let close_tag = format!("</{}", &tag_name[1..]);
-        let Some(close_idx) = content_start.find(&close_tag) else {
-            rest = content_start;
-            continue;
-        };
-        let inner = strip_xml_tags(&content_start[..close_idx]);
-        let trimmed = inner.trim();
-        if !trimmed.is_empty() {
-            if !out.is_empty() {
-                out.push(' ');
-            }
-            let remaining = max_bytes.saturating_sub(out.len());
-            for ch in trimmed.chars() {
-                if out.len() + ch.len_utf8() > max_bytes || remaining == 0 {
-                    break;
-                }
-                out.push(ch);
-            }
-        }
-        rest = &content_start[close_idx + close_tag.len()..];
-    }
-    out
+fn is_svg_text_tag(local_name: &str) -> bool {
+    matches!(
+        local_name.to_ascii_lowercase().as_str(),
+        "text" | "tspan" | "title" | "desc"
+    )
 }
 
-fn strip_xml_tags(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut in_tag = false;
-    for ch in s.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(ch),
-            _ => {}
-        }
-    }
-    out
-}
-
-fn extract_pdf_text(bytes: &[u8], max_bytes: usize) -> String {
-    let Ok(pdf) = craft::pdf::open_slice(bytes, None) else {
-        return String::new();
-    };
-    let mut out = String::new();
-    for page in pdf.pages().iter().take(64) {
-        if out.len() >= max_bytes {
-            break;
-        }
-        let mut ops = page.typed_operations();
-        while let Some(op) = ops.next() {
-            use craft::pdf::syntax::content::ops::TypedInstruction;
-            match op {
-                TypedInstruction::ShowText(st) => {
-                    append_pdf_bytes(&mut out, st.0.as_ref(), max_bytes);
-                }
-                TypedInstruction::ShowTexts(sts) => {
-                    for item in sts.0.iter::<craft::pdf::syntax::object::Object<'_>>() {
-                        if let craft::pdf::syntax::object::Object::String(s) = item {
-                            append_pdf_bytes(&mut out, s.as_ref(), max_bytes);
-                        }
-                    }
-                }
-                TypedInstruction::NextLineAndShowText(st) => {
-                    if !out.is_empty() && !out.ends_with('\n') {
-                        out.push('\n');
-                    }
-                    append_pdf_bytes(&mut out, st.0.as_ref(), max_bytes);
-                }
-                TypedInstruction::ShowTextWithParameters(st) => {
-                    if !out.is_empty() && !out.ends_with('\n') {
-                        out.push('\n');
-                    }
-                    append_pdf_bytes(&mut out, st.2.as_ref(), max_bytes);
-                }
-                _ => {}
-            }
-            if out.len() >= max_bytes {
-                break;
-            }
-        }
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
-        }
-    }
-    out.trim().to_owned()
-}
-
-fn append_pdf_bytes(out: &mut String, raw: &[u8], max_bytes: usize) {
-    if out.len() >= max_bytes {
-        return;
-    }
-    let decoded = if raw.starts_with(&[0xfe, 0xff]) && raw.len() >= 4 {
-        let units: Vec<u16> = raw[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
-            .collect();
-        String::from_utf16_lossy(&units)
-    } else {
-        raw.iter()
-            .map(|&b| {
-                if b.is_ascii_graphic() || b == b' ' {
-                    b as char
-                } else {
-                    ' '
-                }
-            })
-            .collect()
-    };
-    let trimmed = decoded.trim();
-    if trimmed.is_empty() {
+fn push_bounded_text_piece(out: &mut String, piece: &str, max_bytes: usize) {
+    let trimmed = piece.trim();
+    if trimmed.is_empty() || out.len() >= max_bytes {
         return;
     }
     if !out.is_empty() && !out.ends_with([' ', '\n']) {
@@ -445,4 +342,240 @@ fn append_pdf_bytes(out: &mut String, raw: &[u8], max_bytes: usize) {
         }
         out.push(ch);
     }
+}
+
+fn extract_svg_text(svg: &str, max_bytes: usize) -> String {
+    let mut out = String::new();
+    let opts = XmlOptions {
+        doctype: XmlDoctype::Ignore,
+        unknown_entity: xml::UnknownEntity::Literal,
+        ..XmlOptions::default()
+    };
+    let mut events = opts.events(svg.as_bytes());
+    let mut stack: Vec<bool> = Vec::new();
+    let mut text_depth = 0usize;
+    let mut buf = String::new();
+    while let Ok(Some(ev)) = events.next() {
+        match ev {
+            XmlEvent::Start { name, .. } => {
+                let local = name.rsplit_once(':').map_or(name.as_str(), |(_, l)| l);
+                let is_text = is_svg_text_tag(local);
+                if is_text {
+                    text_depth += 1;
+                }
+                stack.push(is_text);
+            }
+            XmlEvent::End { .. } => {
+                if let Some(was_text) = stack.pop()
+                    && was_text
+                {
+                    text_depth = text_depth.saturating_sub(1);
+                    if text_depth == 0 {
+                        push_bounded_text_piece(&mut out, &buf, max_bytes);
+                        buf.clear();
+                    } else if !buf.is_empty() && !buf.ends_with(' ') {
+                        buf.push(' ');
+                    }
+                }
+            }
+            XmlEvent::Text(t) | XmlEvent::CData(t) if text_depth > 0 && buf.len() < max_bytes => {
+                for ch in t.chars() {
+                    if buf.len() + ch.len_utf8() > max_bytes {
+                        break;
+                    }
+                    buf.push(ch);
+                }
+            }
+            _ => {}
+        }
+        if out.len() >= max_bytes {
+            break;
+        }
+    }
+    if !buf.is_empty() {
+        push_bounded_text_piece(&mut out, &buf, max_bytes);
+    }
+    out
+}
+
+struct PdfTextDevice {
+    out: String,
+    max_bytes: usize,
+    last_baseline_y: Option<f64>,
+    last_x_end: Option<f64>,
+    marked_depth: usize,
+    actual_text_depth: Option<usize>,
+}
+
+impl PdfTextDevice {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            out: String::new(),
+            max_bytes,
+            last_baseline_y: None,
+            last_x_end: None,
+            marked_depth: 0,
+            actual_text_depth: None,
+        }
+    }
+
+    fn push_str_bounded(&mut self, text: &str) {
+        for ch in text.chars() {
+            if self.out.len() + ch.len_utf8() > self.max_bytes {
+                break;
+            }
+            self.out.push(ch);
+        }
+    }
+}
+
+impl PdfDevice<'_> for PdfTextDevice {
+    fn set_soft_mask(&mut self, _: Option<SoftMask<'_>>) {}
+    fn set_blend_mode(&mut self, _: BlendMode) {}
+    fn draw_path(&mut self, _: &BezPath, _: Affine, _: &PdfPaint<'_>, _: &PathDrawMode) {}
+    fn push_clip_path(&mut self, _: &ClipPath) {}
+    fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'_>>, _: BlendMode) {}
+    fn draw_image(&mut self, _: PdfImage<'_, '_>, _: Affine) {}
+    fn pop_clip_path(&mut self) {}
+    fn pop_transparency_group(&mut self) {}
+
+    fn begin_marked_content(&mut self, _: &[u8], _: Option<i32>) {
+        self.marked_depth += 1;
+    }
+
+    fn actual_text(&mut self, text: &[u8]) {
+        if self.actual_text_depth.is_none() && self.out.len() < self.max_bytes {
+            let decoded = decode_pdf_actual_text(text);
+            let trimmed = decoded.trim();
+            if !trimmed.is_empty() {
+                if !self.out.is_empty() && !self.out.ends_with([' ', '\n']) {
+                    self.push_str_bounded(" ");
+                }
+                self.push_str_bounded(trimmed);
+            }
+            self.actual_text_depth = Some(self.marked_depth);
+        }
+    }
+
+    fn end_marked_content(&mut self) {
+        if self.actual_text_depth == Some(self.marked_depth) {
+            self.actual_text_depth = None;
+        }
+        self.marked_depth = self.marked_depth.saturating_sub(1);
+    }
+
+    fn draw_glyph(
+        &mut self,
+        glyph: &PdfGlyph<'_>,
+        transform: Affine,
+        glyph_transform: Affine,
+        _: &PdfPaint<'_>,
+        _: &GlyphDrawMode,
+    ) {
+        if self.actual_text_depth.is_some() || self.out.len() >= self.max_bytes {
+            return;
+        }
+        let Some(unicode) = glyph.as_unicode() else {
+            return;
+        };
+
+        let combined = transform * glyph_transform;
+        let origin = combined.translation();
+        let coeffs = combined.as_coeffs();
+        let font_scale = (coeffs[0].hypot(coeffs[1]))
+            .max(coeffs[2].hypot(coeffs[3]))
+            .max(1.0);
+        let y = origin.y;
+        let x = origin.x;
+
+        if let Some(prev_y) = self.last_baseline_y {
+            if (y - prev_y).abs() > (font_scale * 0.45).max(2.0) {
+                if !self.out.is_empty() && !self.out.ends_with('\n') {
+                    self.push_str_bounded("\n");
+                }
+                self.last_x_end = None;
+            } else if let Some(prev_x) = self.last_x_end
+                && (x - prev_x) > (font_scale * 0.22).max(1.5)
+                && !self.out.is_empty()
+                && !self.out.ends_with([' ', '\n'])
+            {
+                self.push_str_bounded(" ");
+            }
+        }
+        self.last_baseline_y = Some(y);
+        let advance = match glyph {
+            PdfGlyph::Outline(g) => g.advance_width().unwrap_or(0.5) as f64 * font_scale,
+            PdfGlyph::Type3(g) => g.advance_width().unwrap_or(0.5) as f64 * font_scale,
+        };
+        self.last_x_end = Some(x + advance.max(0.0));
+
+        match unicode {
+            BfString::Char(ch) => {
+                if !ch.is_control() || ch == '\t' || ch == '\n' {
+                    let mut buf = [0u8; 4];
+                    self.push_str_bounded(ch.encode_utf8(&mut buf));
+                }
+            }
+            BfString::String(s) => {
+                for ch in s.chars() {
+                    if !ch.is_control() || ch == '\t' || ch == '\n' {
+                        let mut buf = [0u8; 4];
+                        self.push_str_bounded(ch.encode_utf8(&mut buf));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn decode_pdf_actual_text(raw: &[u8]) -> String {
+    if raw.starts_with(&[0xfe, 0xff]) && raw.len() >= 4 {
+        let units: Vec<u16> = raw[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else if raw.starts_with(&[0xef, 0xbb, 0xbf]) {
+        String::from_utf8_lossy(&raw[3..]).into_owned()
+    } else {
+        raw.iter().map(|&b| b as char).collect()
+    }
+}
+
+fn extract_pdf_text(bytes: &[u8], max_bytes: usize) -> String {
+    let Ok(pdf) = craft::pdf::open_slice(bytes, None) else {
+        return String::new();
+    };
+    let cache = InterpreterCache::new();
+    let settings = InterpreterSettings::default();
+    let mut out = String::new();
+    for page in pdf.pages().iter().take(64) {
+        let remaining = max_bytes.saturating_sub(out.len());
+        if remaining == 0 {
+            break;
+        }
+        let mut context = PdfContext::new(
+            page.initial_transform(true).to_kurbo(),
+            page.crop_box().to_kurbo(),
+            &cache,
+            page.xref(),
+            settings.clone(),
+        );
+        let mut device = PdfTextDevice::new(remaining);
+        if craft::pdf::interpret_page(page, &mut context, &mut device).is_ok() {
+            let page_text = device.out.trim();
+            if !page_text.is_empty() {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                for ch in page_text.chars() {
+                    if out.len() + ch.len_utf8() > max_bytes {
+                        break;
+                    }
+                    out.push(ch);
+                }
+            }
+        }
+    }
+    out.trim().to_owned()
 }

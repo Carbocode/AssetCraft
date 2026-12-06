@@ -156,7 +156,7 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
             } else {
                 let engine = LocalSemanticEngine::open_default(profile, device)?;
                 let query_vec = engine.embed_text_query(query)?;
-                let mut catalog = Catalog::open(Path::new(path)).await?;
+                let mut catalog = Catalog::open_read_only(Path::new(path)).await?;
                 let rules = SmartFolderRules {
                     query: query.to_owned(),
                     ..SmartFolderRules::default()
@@ -285,10 +285,7 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
                 println!("{text}");
             } else {
                 let _ = catalog.reconcile_library().await?;
-                if force {
-                    catalog.reset_ocr().await?;
-                }
-                let processed = catalog.ocr_unindexed(&engine, limit, max_pages).await;
+                let processed = catalog.ocr_batch(&engine, limit, max_pages, force).await;
                 let remaining = catalog.ocr_pending_count().await;
                 let closed = catalog.close().await;
                 let processed = processed?;
@@ -359,6 +356,13 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
                     }
                 }
                 idx += 1;
+            }
+
+            if reset && asset_id.is_some() {
+                return Err(io::Error::other(
+                    "--reset cannot be combined with --asset; omit --asset to reset the library embeddings for this model",
+                )
+                .into());
             }
 
             if let Some(src_dir) = import_dir {
@@ -579,15 +583,20 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
                 }
                 idx += 1;
             }
-            let mut catalog = Catalog::open(Path::new(path)).await?;
-            let asset_name = catalog
-                .asset(asset_id)
-                .await
-                .map_err(|e| e.to_string())
-                .ok()
-                .flatten()
-                .map(|(a, _)| a.display_name)
-                .unwrap_or_else(|| "palette".to_owned());
+            let mut catalog = Catalog::open_read_only(Path::new(path)).await?;
+            let found = catalog.asset(asset_id).await;
+            let asset = match found {
+                Ok(Some((asset, _))) => asset,
+                Ok(None) => {
+                    let _ = catalog.close().await;
+                    return Err(io::Error::other(format!("asset not found: {asset_id}")).into());
+                }
+                Err(err) => {
+                    let _ = catalog.close().await;
+                    return Err(err.into());
+                }
+            };
+            let asset_name = asset.display_name;
             let colors = catalog.asset_colors(asset_id).await;
             let closed = catalog.close().await;
             let colors = colors?;

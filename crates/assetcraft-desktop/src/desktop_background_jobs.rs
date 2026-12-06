@@ -20,6 +20,12 @@ struct SemanticJobConfig {
     compute: ComputeDevicePreference,
 }
 
+#[derive(Clone, Copy)]
+struct LiveSemanticRuntime {
+    perf: SemanticPerfProfile,
+    compute: ComputeDevicePreference,
+}
+
 /// Unified enum of resumable, incremental per-library background tasks.
 /// Future phases (semantic embeddings, VLM captioning) simply add a variant here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,6 +167,7 @@ pub(super) struct QueuedBackgroundJob {
     pub(super) library_name: String,
     pub(super) task: IncrementalTask,
     pub(super) force_reset: bool,
+    pub(super) semantic_profile: Option<SemanticModelProfile>,
 }
 
 #[derive(Clone)]
@@ -191,6 +198,8 @@ pub(super) struct RunningBackgroundJob {
     pub(super) path: PathBuf,
     pub(super) library_name: String,
     pub(super) task: IncrementalTask,
+    semantic_profile: Option<SemanticModelProfile>,
+    suppressed: bool,
     cancel: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
     total: Arc<AtomicU64>,
@@ -206,8 +215,7 @@ impl RunningBackgroundJob {
         ocr_engine: SharedOcrEngine,
         semantic_engine: SharedSemanticEngine,
         semantic_profile: SemanticModelProfile,
-        semantic_perf: SemanticPerfProfile,
-        semantic_compute: ComputeDevicePreference,
+        live_runtime: Arc<Mutex<LiveSemanticRuntime>>,
     ) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
@@ -227,20 +235,50 @@ impl RunningBackgroundJob {
         let path = job.path.clone();
         let task = job.task;
         let force_reset = job.force_reset;
+        let effective_profile = job.semantic_profile.unwrap_or(semantic_profile);
 
-        let _ = std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("assetcraft-bg-job".to_owned())
             .spawn(move || {
+                struct WorkerDoneGuard {
+                    done: Arc<AtomicBool>,
+                    error: Arc<Mutex<Option<String>>>,
+                    completed: bool,
+                }
+                impl Drop for WorkerDoneGuard {
+                    fn drop(&mut self) {
+                        if !self.completed
+                            && let Ok(mut guard) = self.error.lock()
+                            && guard.is_none()
+                        {
+                            *guard = Some("Background worker terminated unexpectedly".to_owned());
+                        }
+                        self.done.store(true, Ordering::Release);
+                    }
+                }
+                let mut finish_guard = WorkerDoneGuard {
+                    done: w_done,
+                    error: Arc::clone(&w_error),
+                    completed: false,
+                };
+                let read_runtime = || {
+                    live_runtime
+                        .lock()
+                        .map(|g| *g)
+                        .unwrap_or(LiveSemanticRuntime {
+                            perf: SemanticPerfProfile::Balanced,
+                            compute: ComputeDevicePreference::Auto,
+                        })
+                };
                 block_on(async move {
                     if task == IncrementalTask::Ocr && !ocrs_model_status().installed {
-                        w_done.store(true, Ordering::Relaxed);
                         return;
                     }
+                    let initial_runtime = read_runtime();
                     if task == IncrementalTask::SemanticEmbeddings
-                        && (semantic_perf == SemanticPerfProfile::Off
-                            || !semantic_model_status(semantic_profile).installed)
+                        && (initial_runtime.perf == SemanticPerfProfile::Off
+                            || !semantic_model_status(effective_profile).installed)
                     {
-                        w_done.store(true, Ordering::Relaxed);
                         return;
                     }
                     let mut catalog = match Catalog::open(&path).await {
@@ -249,7 +287,6 @@ impl RunningBackgroundJob {
                             if let Ok(mut guard) = w_error.lock() {
                                 *guard = Some(err.to_string());
                             }
-                            w_done.store(true, Ordering::Relaxed);
                             return;
                         }
                     };
@@ -270,28 +307,31 @@ impl RunningBackgroundJob {
                             }
                         }
                         let _ = catalog.close().await;
-                        w_done.store(true, Ordering::Relaxed);
                         return;
                     }
                     if force_reset
-                        && let Err(err) = task.reset(&mut catalog, semantic_profile).await
+                        && let Err(err) = task.reset(&mut catalog, effective_profile).await
                     {
                         if let Ok(mut guard) = w_error.lock() {
                             *guard = Some(err.to_string());
                         }
                         let _ = catalog.close().await;
-                        w_done.store(true, Ordering::Relaxed);
                         return;
                     }
-                    let initial = task
-                        .pending_count(&mut catalog, semantic_profile)
-                        .await
-                        .unwrap_or(0);
+                    let initial = match task.pending_count(&mut catalog, effective_profile).await {
+                        Ok(count) => count,
+                        Err(err) => {
+                            if let Ok(mut guard) = w_error.lock() {
+                                *guard = Some(err.to_string());
+                            }
+                            let _ = catalog.close().await;
+                            return;
+                        }
+                    };
                     w_total.store(initial, Ordering::Relaxed);
                     w_remaining.store(initial, Ordering::Relaxed);
                     if initial > 0 {
                         let batch = task.batch_size();
-                        let pause = task.inter_batch_pause(semantic_perf);
                         while !w_cancel.load(Ordering::Relaxed) {
                             // Yield immediately whenever an interactive user query is running.
                             while task.is_ai_task()
@@ -303,6 +343,13 @@ impl RunningBackgroundJob {
                             if w_cancel.load(Ordering::Relaxed) {
                                 break;
                             }
+                            let runtime = read_runtime();
+                            if task == IncrementalTask::SemanticEmbeddings
+                                && runtime.perf == SemanticPerfProfile::Off
+                            {
+                                break;
+                            }
+                            let pause = task.inter_batch_pause(runtime.perf);
                             match task
                                 .run_batch(
                                     &mut catalog,
@@ -310,9 +357,9 @@ impl RunningBackgroundJob {
                                     &ocr_engine,
                                     &semantic_engine,
                                     SemanticJobConfig {
-                                        profile: semantic_profile,
-                                        perf: semantic_perf,
-                                        compute: semantic_compute,
+                                        profile: effective_profile,
+                                        perf: runtime.perf,
+                                        compute: runtime.compute,
                                     },
                                 )
                                 .await
@@ -326,10 +373,18 @@ impl RunningBackgroundJob {
                                 }
                                 Ok(count) => {
                                     w_processed.fetch_add(count as u64, Ordering::Relaxed);
-                                    let left = task
-                                        .pending_count(&mut catalog, semantic_profile)
+                                    let left = match task
+                                        .pending_count(&mut catalog, effective_profile)
                                         .await
-                                        .unwrap_or(0);
+                                    {
+                                        Ok(left) => left,
+                                        Err(err) => {
+                                            if let Ok(mut guard) = w_error.lock() {
+                                                *guard = Some(err.to_string());
+                                            }
+                                            break;
+                                        }
+                                    };
                                     w_remaining.store(left, Ordering::Relaxed);
                                     if left == 0 {
                                         break;
@@ -342,15 +397,23 @@ impl RunningBackgroundJob {
                         }
                     }
                     let _ = catalog.close().await;
-                    w_done.store(true, Ordering::Relaxed);
                 });
-            });
+                finish_guard.completed = true;
+            })
+        {
+            if let Ok(mut guard) = error.lock() {
+                *guard = Some(format!("Could not start background worker: {err}"));
+            }
+            done.store(true, Ordering::Release);
+        }
 
         Self {
             id: job.id,
             path: job.path,
             library_name: job.library_name,
             task: job.task,
+            semantic_profile: job.semantic_profile,
+            suppressed: false,
             cancel,
             done,
             total,
@@ -370,11 +433,13 @@ impl RunningBackgroundJob {
     }
 
     pub(super) fn is_visible(&self) -> bool {
-        !self.done.load(Ordering::Relaxed) && self.total.load(Ordering::Relaxed) > 0
+        !self.suppressed
+            && !self.done.load(Ordering::Acquire)
+            && self.total.load(Ordering::Relaxed) > 0
     }
 
     pub(super) fn is_done(&self) -> bool {
-        self.done.load(Ordering::Relaxed)
+        self.done.load(Ordering::Acquire)
     }
 
     pub(super) fn title(&self) -> String {
@@ -417,6 +482,7 @@ pub(super) struct BackgroundJobManager {
     semantic_profile: SemanticModelProfile,
     semantic_perf: SemanticPerfProfile,
     semantic_compute: ComputeDevicePreference,
+    live_semantic_runtime: Arc<Mutex<LiveSemanticRuntime>>,
 }
 
 impl Default for BackgroundJobManager {
@@ -431,6 +497,10 @@ impl Default for BackgroundJobManager {
             semantic_profile: SemanticModelProfile::CompactSiglip2,
             semantic_perf: SemanticPerfProfile::Balanced,
             semantic_compute: ComputeDevicePreference::Auto,
+            live_semantic_runtime: Arc::new(Mutex::new(LiveSemanticRuntime {
+                perf: SemanticPerfProfile::Balanced,
+                compute: ComputeDevicePreference::Auto,
+            })),
         }
     }
 }
@@ -456,6 +526,10 @@ impl BackgroundJobManager {
         self.semantic_profile = profile;
         self.semantic_perf = perf;
         self.semantic_compute = compute;
+        if let Ok(mut guard) = self.live_semantic_runtime.lock() {
+            guard.perf = perf;
+            guard.compute = compute;
+        }
         if perf == SemanticPerfProfile::Off {
             for job in &self.active {
                 if job.task == IncrementalTask::SemanticEmbeddings {
@@ -516,20 +590,24 @@ impl BackgroundJobManager {
         task: IncrementalTask,
         force_reset: bool,
     ) {
+        let req_profile =
+            (task == IncrementalTask::SemanticEmbeddings).then_some(self.semantic_profile);
+
         // Remove any stale paused entry for the same (library, task).
         self.paused
             .retain(|job| !(job.path == path && job.task == task));
 
-        // Skip if already active or queued for the same (library, task) unless force_reset.
+        // Skip if already active or queued for the same (library, task, semantic_profile) unless force_reset.
         if !force_reset
-            && (self
-                .active
-                .iter()
-                .any(|job| job.path == path && job.task == task && !job.is_done())
-                || self
-                    .queued
-                    .iter()
-                    .any(|job| job.path == path && job.task == task))
+            && (self.active.iter().any(|job| {
+                job.path == path
+                    && job.task == task
+                    && !job.suppressed
+                    && !job.is_done()
+                    && job.semantic_profile == req_profile
+            }) || self.queued.iter().any(|job| {
+                job.path == path && job.task == task && job.semantic_profile == req_profile
+            }))
         {
             return;
         }
@@ -541,6 +619,23 @@ impl BackgroundJobManager {
             }
             self.queued
                 .retain(|job| !(job.path == path && job.task == task));
+        } else if task == IncrementalTask::SemanticEmbeddings {
+            // A request for a different semantic profile supersedes any in-flight/queued job
+            // for the previous profile on the same library.
+            for job in &mut self.active {
+                if job.path == path
+                    && job.task == IncrementalTask::SemanticEmbeddings
+                    && job.semantic_profile != req_profile
+                {
+                    job.suppressed = true;
+                    job.pause();
+                }
+            }
+            self.queued.retain(|job| {
+                !(job.path == path
+                    && job.task == IncrementalTask::SemanticEmbeddings
+                    && job.semantic_profile != req_profile)
+            });
         }
 
         self.next_id = self.next_id.wrapping_add(1);
@@ -550,19 +645,11 @@ impl BackgroundJobManager {
             library_name,
             task,
             force_reset,
+            semantic_profile: req_profile,
         };
-        if self.can_start(&job, None) {
-            self.active.push(RunningBackgroundJob::start(
-                job,
-                self.ocr_engine.clone(),
-                self.semantic_engine.clone(),
-                self.semantic_profile,
-                self.semantic_perf,
-                self.semantic_compute,
-            ));
-        } else {
-            self.queued.push_back(job);
-        }
+        // Always queue and let `poll()` start eligible jobs through the single
+        // `external_busy_catalog` check.
+        self.queued.push_back(job);
     }
 
     pub(super) fn enqueue_library_defaults(
@@ -658,7 +745,10 @@ impl BackgroundJobManager {
     }
 
     pub(super) fn stop_all(&mut self) {
-        for active in self.active.drain(..) {
+        // Keep stopping workers tracked in `self.active` until they finish and close their
+        // SQLite handles so a newly opened library cannot overlap catalog or AI slots.
+        for active in &mut self.active {
+            active.suppressed = true;
             active.pause();
         }
         self.queued.clear();
@@ -677,6 +767,9 @@ impl BackgroundJobManager {
         let mut still_running = Vec::with_capacity(self.active.len());
         for job in self.active.drain(..) {
             if job.is_done() {
+                if job.suppressed {
+                    continue;
+                }
                 let total = job.total.load(Ordering::Relaxed);
                 let processed = job.processed.load(Ordering::Relaxed);
                 let remaining = job.remaining.load(Ordering::Relaxed);
@@ -755,8 +848,7 @@ impl BackgroundJobManager {
                         self.ocr_engine.clone(),
                         self.semantic_engine.clone(),
                         self.semantic_profile,
-                        self.semantic_perf,
-                        self.semantic_compute,
+                        Arc::clone(&self.live_semantic_runtime),
                     ));
                 }
             } else {

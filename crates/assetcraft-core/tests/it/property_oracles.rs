@@ -113,9 +113,13 @@ proptest! {
             expected.exclude_tags.push(t.clone());
         }
         for (i, f) in formats.iter().enumerate() {
-            let prefix = if i % 2 == 0 { "format:" } else { "EXT:" };
-            tokens.push(format!("{prefix}{f}"));
-            expected.formats.push(f.to_ascii_lowercase());
+            if i % 2 == 0 {
+                tokens.push(format!("format:{f}"));
+                expected.formats.push(f.to_ascii_lowercase());
+            } else {
+                tokens.push(format!("EXT:{f}"));
+                expected.extensions.push(f.to_ascii_lowercase());
+            }
         }
         if let Some(rgb) = color_rgb {
             let hex = format_hex(rgb);
@@ -191,6 +195,7 @@ proptest! {
         prop_assert_eq!(&actual.include_tags, &expected.include_tags);
         prop_assert_eq!(&actual.exclude_tags, &expected.exclude_tags);
         prop_assert_eq!(&actual.formats, &expected.formats);
+        prop_assert_eq!(&actual.extensions, &expected.extensions);
         prop_assert_eq!(&actual.colors, &expected.colors);
         prop_assert_eq!(actual.min_rating, expected.min_rating);
         prop_assert_eq!(actual.orientation, expected.orientation);
@@ -204,6 +209,7 @@ proptest! {
             || !expected.include_tags.is_empty()
             || !expected.exclude_tags.is_empty()
             || !expected.formats.is_empty()
+            || !expected.extensions.is_empty()
             || !expected.colors.is_empty()
             || expected.untagged_only
             || expected.has_alpha.is_some()

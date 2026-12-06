@@ -196,7 +196,23 @@ where
     F: FnMut(OcrDownloadProgress) -> bool,
 {
     if let Some(existing) = ocrs_model_status().resolved {
-        return Ok(existing);
+        let is_onnx_pair = existing
+            .detection
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == DETECTION_MODEL.filename)
+            && existing
+                .recognition
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == RECOGNITION_MODEL.filename);
+        if !is_onnx_pair
+            || (verify_file_sha256(&existing.detection, DETECTION_MODEL.sha256).unwrap_or(false)
+                && verify_file_sha256(&existing.recognition, RECOGNITION_MODEL.sha256)
+                    .unwrap_or(false))
+        {
+            return Ok(existing);
+        }
     }
     let dir = primary_ocrs_model_dir().ok_or(OcrError::NoCacheDir)?;
     fs::create_dir_all(&dir)?;
@@ -244,7 +260,15 @@ fn download_verified_file<F>(
 where
     F: FnMut(OcrDownloadProgress) -> bool,
 {
-    let response = ureq::get(spec.url)
+    let agent = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(std::time::Duration::from_secs(30)))
+            .timeout_recv_response(Some(std::time::Duration::from_secs(30)))
+            .timeout_per_read(Some(std::time::Duration::from_secs(30)))
+            .build(),
+    );
+    let response = agent
+        .get(spec.url)
         .call()
         .map_err(|err| OcrError::Download(err.to_string()))?;
     let mut reader = response.into_body().into_reader();
@@ -391,21 +415,7 @@ pub fn is_ocr_eligible_format(format: Format) -> bool {
 }
 
 fn image_codec_for(format: Format) -> Option<ImageCodec> {
-    match format {
-        Format::Png => Some(ImageCodec::Png),
-        Format::Jpeg => Some(ImageCodec::Jpeg),
-        Format::WebP => Some(ImageCodec::WebP),
-        Format::Gif => Some(ImageCodec::Gif),
-        Format::Bmp => Some(ImageCodec::Bmp),
-        Format::Tiff => Some(ImageCodec::Tiff),
-        Format::Tga => Some(ImageCodec::Tga),
-        Format::Qoi => Some(ImageCodec::Qoi),
-        Format::Ico => Some(ImageCodec::Ico),
-        Format::Hdr => Some(ImageCodec::Hdr),
-        Format::OpenExr => Some(ImageCodec::OpenExr),
-        Format::Pnm => Some(ImageCodec::Pnm),
-        _ => None,
-    }
+    format.codec().filter(|c| c.is_enabled() && c.caps().read)
 }
 
 /// Extract OCR text from a raster image or scanned/text-less PDF (`4A`).
@@ -480,26 +490,25 @@ fn extract_text_from_scanned_pdf(
             continue;
         }
         let max_dim = width.max(height);
-        let scale = (MAX_PDF_PAGE_EDGE as f32 / max_dim).clamp(0.5, 2.0);
+        let scale = (MAX_PDF_PAGE_EDGE as f32 / max_dim).clamp(1e-3, 2.0);
         let render_opts = raster::Options {
             scale: [scale; 2],
             background: [255; 4],
             max_coverage: Some(32 << 20),
             ..Default::default()
         };
-        if let Ok(rendered) = raster::render(page, &cache, &settings, &render_opts) {
-            let (rgb, out_w, out_h) = rgba_to_rgb8_white_bg(
-                rendered.bytes(),
-                rendered.width,
-                rendered.height,
-                MAX_PDF_PAGE_EDGE,
-            );
-            if let Ok(text) = engine.recognize_rgb8(&rgb, out_w, out_h) {
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    page_texts.push(trimmed.to_owned());
-                }
-            }
+        let rendered = raster::render(page, &cache, &settings, &render_opts)
+            .map_err(|err| OcrError::Engine(format!("PDF page render failed: {err:?}")))?;
+        let (rgb, out_w, out_h) = rgba_to_rgb8_white_bg(
+            rendered.bytes(),
+            rendered.width,
+            rendered.height,
+            MAX_PDF_PAGE_EDGE,
+        );
+        let text = engine.recognize_rgb8(&rgb, out_w, out_h)?;
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            page_texts.push(trimmed.to_owned());
         }
     }
     Ok(page_texts.join("\n\n"))

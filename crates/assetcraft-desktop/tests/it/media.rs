@@ -145,6 +145,11 @@ fn extended_assets_keep_previews_after_migrating_a_version_twelve_catalog() {
         pcm_16k.len()
     );
     assert!(pcm_16k.iter().all(|s| s.is_finite()));
+    let peak = pcm_16k.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
+    assert!(
+        peak > 0.1,
+        "resampled 16 kHz PCM should preserve non-silent waveform energy, got peak={peak}"
+    );
     assert!(
         fixture
             .ok(&["find", CATALOG, "existing.png"])
@@ -308,12 +313,26 @@ fn video_preview_seeks_past_large_media_and_catalogues_the_container() {
     let fixture = Fixture::new();
     fixture.create();
     block_on(fixture.execute_sql("ALTER TABLE library DROP COLUMN kind; DROP TABLE managed_bundle_cleanup; DROP TABLE library_format; DROP TABLE managed_asset_file; DROP TABLE managed_content; PRAGMA user_version = 10"));
-    let mut frame = Frame::new(64, 32, ChromaFormat::Yuv422, 10, false).unwrap();
-    frame.y.fill(320);
-    frame.cb.fill(428);
-    frame.cr.fill(820);
-    let packet = Encoder::new(Profile::Standard, 64, 32)
-        .encode(&frame)
+    let mut frame0 = Frame::new(64, 32, ChromaFormat::Yuv422, 10, false).unwrap();
+    frame0.y.fill(320);
+    frame0.cb.fill(428);
+    frame0.cr.fill(820);
+    let packet0 = Encoder::new(Profile::Standard, 64, 32)
+        .encode(&frame0)
+        .unwrap();
+    let mut frame1 = Frame::new(64, 32, ChromaFormat::Yuv422, 10, false).unwrap();
+    frame1.y.fill(520);
+    frame1.cb.fill(300);
+    frame1.cr.fill(350);
+    let packet1 = Encoder::new(Profile::Standard, 64, 32)
+        .encode(&frame1)
+        .unwrap();
+    let mut frame2 = Frame::new(64, 32, ChromaFormat::Yuv422, 10, false).unwrap();
+    frame2.y.fill(400);
+    frame2.cb.fill(780);
+    frame2.cr.fill(400);
+    let packet2 = Encoder::new(Profile::Standard, 64, 32)
+        .encode(&frame2)
         .unwrap();
     let mut writer =
         Mp4Writer::new(Cursor::new(Vec::new()), WriterOptions::new(Brand::Mov)).unwrap();
@@ -323,17 +342,19 @@ fn video_preview_seeks_past_large_media_and_catalogues_the_container() {
             1000,
         ))
         .unwrap();
-    writer
-        .write_sample(
-            track,
-            WriteSample {
-                data: &packet,
-                duration: 1000,
-                composition_offset: 0,
-                is_sync: true,
-            },
-        )
-        .unwrap();
+    for packet in [&packet0, &packet1, &packet2] {
+        writer
+            .write_sample(
+                track,
+                WriteSample {
+                    data: packet,
+                    duration: 1000,
+                    composition_offset: 0,
+                    is_sync: true,
+                },
+            )
+            .unwrap();
+    }
     let small = writer.finish().unwrap().into_inner();
     let movie = isobmff::open(small.as_slice()).unwrap();
     let media_end = movie.moov_offset as usize;
@@ -371,7 +392,7 @@ fn video_preview_seeks_past_large_media_and_catalogues_the_container() {
         preview
             .properties
             .iter()
-            .any(|(key, value)| *key == "Duration" && value == "0:00:01.000")
+            .any(|(key, value)| *key == "Duration" && value == "0:00:03.000")
     );
     let image = preview.image.unwrap();
     assert_eq!(image.dimensions(), (32, 16));
@@ -385,9 +406,13 @@ fn video_preview_seeks_past_large_media_and_catalogues_the_container() {
         3,
         &Cancel::new(),
     );
-    assert!(!keyframes.is_empty());
-    assert_eq!(keyframes[0].1.dimensions(), (32, 16));
-    assert!(!keyframes[0].0.is_empty());
+    assert_eq!(keyframes.len(), 3);
+    assert_eq!(keyframes[0].0, "t=0:00");
+    assert_eq!(keyframes[1].0, "t=0:01");
+    assert_eq!(keyframes[2].0, "t=0:02");
+    for (_, kf) in &keyframes {
+        assert_eq!(kf.dimensions(), (32, 16));
+    }
 }
 
 #[test]

@@ -8,8 +8,8 @@ use assetcraft::search::DEFAULT_COLOR_TOLERANCE;
 use assetcraft::{
     Asset, AssetState, AssetView, Catalog, ColorFilter, DuplicateKind, EmbeddingModality,
     OrientationFilter, PaletteExportFormat, SearchMode, SemanticEngine, SemanticModelProfile,
-    SmartFolderRules, asset_moniker, decode_external_image_rgb8, discover_shared_model_folders,
-    format_palette, ocrs_model_status, semantic_model_status,
+    asset_moniker, decode_external_image_rgb8, discover_shared_model_folders, format_palette,
+    ocrs_model_status, semantic_model_status,
 };
 use futures_executor::block_on;
 use serde_json::{Value, json};
@@ -19,7 +19,7 @@ impl AssetCraftTools {
     pub(super) fn tool_library_info(&self, args: &Value) -> Result<Value, String> {
         let catalog_path = self.resolve_catalog_path(arg_str(args, "catalog"), false)?;
         block_on(async move {
-            let mut catalog = Catalog::open(&catalog_path)
+            let mut catalog = Catalog::open_read_only(&catalog_path)
                 .await
                 .map_err(|e| e.to_string())?;
             let lib = catalog.library().clone();
@@ -71,7 +71,7 @@ impl AssetCraftTools {
     pub(super) fn tool_list_categories(&self, args: &Value) -> Result<Value, String> {
         let catalog_path = self.resolve_catalog_path(arg_str(args, "catalog"), false)?;
         block_on(async move {
-            let mut catalog = Catalog::open(&catalog_path)
+            let mut catalog = Catalog::open_read_only(&catalog_path)
                 .await
                 .map_err(|e| e.to_string())?;
             let categories = catalog.categories().await.map_err(|e| e.to_string());
@@ -106,7 +106,7 @@ impl AssetCraftTools {
     pub(super) fn tool_list_tags(&self, args: &Value) -> Result<Value, String> {
         let catalog_path = self.resolve_catalog_path(arg_str(args, "catalog"), false)?;
         block_on(async move {
-            let mut catalog = Catalog::open(&catalog_path)
+            let mut catalog = Catalog::open_read_only(&catalog_path)
                 .await
                 .map_err(|e| e.to_string())?;
             let tags = catalog.tags_info().await.map_err(|e| e.to_string());
@@ -120,7 +120,7 @@ impl AssetCraftTools {
     pub(super) fn tool_list_smart_folders(&self, args: &Value) -> Result<Value, String> {
         let catalog_path = self.resolve_catalog_path(arg_str(args, "catalog"), false)?;
         block_on(async move {
-            let mut catalog = Catalog::open(&catalog_path)
+            let mut catalog = Catalog::open_read_only(&catalog_path)
                 .await
                 .map_err(|e| e.to_string())?;
             let folders = catalog.smart_folders().await.map_err(|e| e.to_string());
@@ -200,13 +200,89 @@ impl AssetCraftTools {
         let has_text = args.get("has_text").and_then(Value::as_bool);
         let formats = arg_string_vec(args, "formats")?;
 
+        // Load organization & resolve any referenced Smart Folder FIRST so its saved query
+        // participates in mode selection and semantic embedding.
+        let (library_id, org, saved_sf_rules) = block_on(async {
+            let mut catalog = Catalog::open_read_only(&catalog_path)
+                .await
+                .map_err(|e| e.to_string())?;
+            let library_id = catalog.library().id;
+            let org = catalog.organization().await.map_err(|e| e.to_string());
+            let closed = catalog.close().await.map_err(|e| e.to_string());
+            let org = org?;
+            closed?;
+            let saved = if let Some(ref sf_ref) = smart_folder_ref {
+                let sf = org
+                    .smart_folders
+                    .iter()
+                    .find(|sf| {
+                        sf.name.eq_ignore_ascii_case(sf_ref)
+                            || Uuid::parse_str(sf_ref).is_ok_and(|id| sf.id == id)
+                    })
+                    .cloned();
+                match sf {
+                    Some(sf) => Some(sf.rules),
+                    None => return Err(format!("Smart folder `{sf_ref}` not found")),
+                }
+            } else {
+                None
+            };
+            Ok::<_, String>((library_id, org, saved))
+        })?;
+
+        let mut rules = saved_sf_rules.unwrap_or_default();
+        if !query_arg.is_empty() {
+            rules.query = query_arg;
+        }
+        if let Some(tag) = tag_filter
+            && !tag.trim().is_empty()
+            && !rules.include_tags.contains(&tag)
+        {
+            rules.include_tags.push(tag);
+        }
+        if let Some(hex) = color_hex {
+            let Some(filter) = ColorFilter::from_hex(&hex, color_tolerance) else {
+                return Err(format!("Invalid hex color `{hex}`"));
+            };
+            rules.colors.push(filter);
+        }
+        if let Some(o) = orientation {
+            rules.orientation = Some(o);
+        }
+        if let Some(r) = min_rating {
+            rules.min_rating = Some(r);
+        }
+        if favorite_only {
+            rules.favorite_only = true;
+        }
+        if untagged_only {
+            rules.untagged_only = true;
+        }
+        if let Some(v) = has_alpha {
+            rules.has_alpha = Some(v);
+        }
+        if let Some(v) = is_animated {
+            rules.is_animated = Some(v);
+        }
+        if let Some(v) = is_hdr {
+            rules.is_hdr = Some(v);
+        }
+        if let Some(v) = has_text {
+            rules.has_text = Some(v);
+        }
+        if !formats.is_empty() {
+            rules.formats = formats;
+        }
+
+        let effective_query = rules.query.trim().to_owned();
         let mut mode_used = requested_mode;
         let mut semantic_note: Option<String> = None;
-        let semantic_query = if !query_arg.is_empty() && requested_mode != SearchMode::Keyword {
+        let semantic_query = if !effective_query.is_empty() && requested_mode != SearchMode::Keyword
+        {
             if semantic_model_status(profile).installed {
                 let engine = self.semantic_engine(profile, device)?;
                 let vec = engine
-                    .embed_text_query(&query_arg)
+                    .embed_text_query(&effective_query)
                     .map_err(|e| e.to_string())?;
                 Some((
                     vec,
@@ -226,94 +302,26 @@ impl AssetCraftTools {
                 None
             }
         } else {
-            if requested_mode == SearchMode::Semantic && query_arg.is_empty() {
+            if requested_mode == SearchMode::Semantic && effective_query.is_empty() {
                 return Err("mode='semantic' requires a non-empty query".to_owned());
+            }
+            if requested_mode == SearchMode::Hybrid && effective_query.is_empty() {
+                mode_used = SearchMode::Keyword;
             }
             None
         };
 
         block_on(async move {
-            let mut catalog = Catalog::open(&catalog_path)
+            let mut catalog = Catalog::open_read_only(&catalog_path)
                 .await
                 .map_err(|e| e.to_string())?;
-            let library_id = catalog.library().id;
-            let org = catalog.organization().await.map_err(|e| e.to_string());
-            let org = match org {
-                Ok(org) => org,
-                Err(err) => {
-                    let _ = catalog.close().await;
-                    return Err(err);
-                }
-            };
-
-            let mut rules = if let Some(ref sf_ref) = smart_folder_ref {
-                let sf = org
-                    .smart_folders
-                    .iter()
-                    .find(|sf| {
-                        sf.name.eq_ignore_ascii_case(sf_ref)
-                            || Uuid::parse_str(sf_ref).is_ok_and(|id| sf.id == id)
-                    })
-                    .cloned();
-                match sf {
-                    Some(sf) => sf.rules,
-                    None => {
-                        let _ = catalog.close().await;
-                        return Err(format!("Smart folder `{sf_ref}` not found"));
-                    }
-                }
-            } else {
-                SmartFolderRules::default()
-            };
-
-            if !query_arg.is_empty() {
-                rules.query = query_arg;
-            }
-            if let Some(tag) = tag_filter
-                && !tag.trim().is_empty()
-                && !rules.include_tags.contains(&tag)
-            {
-                rules.include_tags.push(tag);
-            }
-            if let Some(hex) = color_hex {
-                let Some(filter) = ColorFilter::from_hex(&hex, color_tolerance) else {
-                    let _ = catalog.close().await;
-                    return Err(format!("Invalid hex color `{hex}`"));
-                };
-                rules.colors.push(filter);
-            }
-            if let Some(o) = orientation {
-                rules.orientation = Some(o);
-            }
-            if let Some(r) = min_rating {
-                rules.min_rating = Some(r);
-            }
-            if favorite_only {
-                rules.favorite_only = true;
-            }
-            if untagged_only {
-                rules.untagged_only = true;
-            }
-            if let Some(v) = has_alpha {
-                rules.has_alpha = Some(v);
-            }
-            if let Some(v) = is_animated {
-                rules.is_animated = Some(v);
-            }
-            if let Some(v) = is_hdr {
-                rules.is_hdr = Some(v);
-            }
-            if let Some(v) = has_text {
-                rules.has_text = Some(v);
-            }
-            if !formats.is_empty() {
-                rules.formats = formats;
-            }
-
+            let view = category_id.map_or(AssetView::All, AssetView::Category);
             let rows: Result<Vec<(Asset, AssetState)>, String> =
                 if let Some((ref qvec, ref model_id, thresholds)) = semantic_query {
                     catalog
-                        .find_hybrid_with_thresholds(
+                        .find_hybrid_in_view_with_thresholds(
+                            view,
+                            true,
                             &rules,
                             mode_used,
                             Some(qvec.as_slice()),
@@ -323,26 +331,14 @@ impl AssetCraftTools {
                         .await
                         .map_err(|e| e.to_string())
                 } else {
-                    let view = category_id.map_or(AssetView::All, AssetView::Category);
-                    let needle = rules.query.clone();
                     catalog
-                        .find_filtered_with_rules(view, &needle, None, true, Some(&rules))
+                        .find_filtered_with_rules(view, "", None, true, Some(&rules))
                         .await
                         .map_err(|e| e.to_string())
                 };
             let closed = catalog.close().await.map_err(|e| e.to_string());
-            let mut rows = rows?;
+            let rows = rows?;
             closed?;
-
-            if let Some(cat_id) = category_id
-                && semantic_query.is_some()
-            {
-                rows.retain(|(asset, _)| {
-                    org.assets
-                        .get(&asset.id)
-                        .is_some_and(|details| details.categories.contains(&cat_id))
-                });
-            }
 
             let total = rows.len();
             let items: Vec<Value> = rows
@@ -400,7 +396,7 @@ impl AssetCraftTools {
         };
 
         block_on(async move {
-            let mut catalog = Catalog::open(&catalog_path)
+            let mut catalog = Catalog::open_read_only(&catalog_path)
                 .await
                 .map_err(|e| e.to_string())?;
             let (model_id, matches) = if let Some(id) = asset_id {
@@ -449,7 +445,7 @@ impl AssetCraftTools {
         let asset_id = parse_required_uuid(args, "asset_id")?;
 
         block_on(async move {
-            let mut catalog = Catalog::open(&catalog_path)
+            let mut catalog = Catalog::open_read_only(&catalog_path)
                 .await
                 .map_err(|e| e.to_string())?;
             let library_id = catalog.library().id;
@@ -550,7 +546,7 @@ impl AssetCraftTools {
             .ok_or_else(|| "format must be one of gpl, css, tailwind, json".to_owned())?;
 
         block_on(async move {
-            let mut catalog = Catalog::open(&catalog_path)
+            let mut catalog = Catalog::open_read_only(&catalog_path)
                 .await
                 .map_err(|e| e.to_string())?;
             let asset = catalog.asset(asset_id).await.map_err(|e| e.to_string());
@@ -592,7 +588,7 @@ impl AssetCraftTools {
             .unwrap_or(6)
             .min(64) as u32;
         block_on(async move {
-            let mut catalog = Catalog::open(&catalog_path)
+            let mut catalog = Catalog::open_read_only(&catalog_path)
                 .await
                 .map_err(|e| e.to_string())?;
             let groups = catalog
@@ -655,11 +651,11 @@ impl AssetCraftTools {
         let model_id = engine.model_id().to_owned();
 
         block_on(async {
-            let mut catalog = Catalog::open(&catalog_path)
+            let mut catalog = Catalog::open_read_only(&catalog_path)
                 .await
                 .map_err(|e| e.to_string())?;
             let suggestions = catalog
-                .suggest_tags_for_asset(asset_id, engine, include_builtin, limit)
+                .suggest_tags_for_asset_read_only(asset_id, engine, include_builtin, limit)
                 .await
                 .map_err(|e| e.to_string());
             let closed = catalog.close().await.map_err(|e| e.to_string());

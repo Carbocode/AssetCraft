@@ -110,9 +110,24 @@ impl OcrModelDownloadDialog {
         }
         let cancel = Arc::clone(&self.cancel);
         let state = Arc::clone(&self.state);
-        let _ = std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("assetcraft-ocr-download".to_owned())
             .spawn(move || {
+                struct DownloadFinishGuard(Arc<Mutex<DownloadSnapshot>>);
+                impl Drop for DownloadFinishGuard {
+                    fn drop(&mut self) {
+                        if let Ok(mut guard) = self.0.lock()
+                            && !guard.done
+                        {
+                            if guard.error.is_none() && !guard.cancelled {
+                                guard.error =
+                                    Some("OCR model download terminated unexpectedly".to_owned());
+                            }
+                            guard.done = true;
+                        }
+                    }
+                }
+                let _guard = DownloadFinishGuard(Arc::clone(&state));
                 let result = download_ocrs_models(|progress: OcrDownloadProgress| {
                     if let Ok(mut guard) = state.lock() {
                         guard.file_name = progress.file_name;
@@ -137,7 +152,12 @@ impl OcrModelDownloadDialog {
                         }
                     }
                 }
-            });
+            })
+            && let Ok(mut guard) = self.state.lock()
+        {
+            guard.error = Some(format!("Could not start OCR download worker: {err}"));
+            guard.done = true;
+        }
     }
 
     pub(super) fn cancel(&self) {
@@ -164,11 +184,13 @@ impl OcrModelDownloadDialog {
 }
 
 pub(super) struct OnDemandOcrResult {
+    pub(super) catalog_path: PathBuf,
     pub(super) asset_id: Uuid,
     pub(super) text: Result<String, String>,
 }
 
 pub(super) struct OnDemandOcrJob {
+    pub(super) catalog_path: PathBuf,
     pub(super) asset_id: Uuid,
     done: Arc<AtomicBool>,
     result: Arc<Mutex<Option<Result<String, String>>>>,
@@ -185,10 +207,18 @@ impl OnDemandOcrJob {
         let result = Arc::new(Mutex::new(None));
         let w_done = Arc::clone(&done);
         let w_result = Arc::clone(&result);
+        let catalog_path = path.clone();
 
-        let _ = std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("assetcraft-ocr-single".to_owned())
             .spawn(move || {
+                struct FinishGuard(Arc<AtomicBool>);
+                impl Drop for FinishGuard {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::Release);
+                    }
+                }
+                let _guard = FinishGuard(w_done);
                 let outcome = match shared_engine.get_or_load() {
                     Ok(engine) => block_on(async move {
                         let mut catalog = Catalog::open(&path).await.map_err(|e| e.to_string())?;
@@ -209,10 +239,16 @@ impl OnDemandOcrJob {
                 if let Ok(mut guard) = w_result.lock() {
                     *guard = Some(outcome);
                 }
-                w_done.store(true, Ordering::Relaxed);
-            });
+            })
+        {
+            if let Ok(mut guard) = result.lock() {
+                *guard = Some(Err(format!("Could not start OCR worker: {err}")));
+            }
+            done.store(true, Ordering::Release);
+        }
 
         Self {
+            catalog_path,
             asset_id,
             done,
             result,
@@ -220,7 +256,7 @@ impl OnDemandOcrJob {
     }
 
     pub(super) fn poll(&self, ctx: &Context) -> Option<OnDemandOcrResult> {
-        if !self.done.load(Ordering::Relaxed) {
+        if !self.done.load(Ordering::Acquire) {
             ctx.request_repaint_after(Duration::from_millis(120));
             return None;
         }
@@ -231,6 +267,81 @@ impl OnDemandOcrJob {
             .and_then(|mut g| g.take())
             .unwrap_or_else(|| Err("OCR task terminated unexpectedly".to_owned()));
         Some(OnDemandOcrResult {
+            catalog_path: self.catalog_path.clone(),
+            asset_id: self.asset_id,
+            text,
+        })
+    }
+}
+
+pub(super) struct AssetTextLoadResult {
+    pub(super) catalog_path: PathBuf,
+    pub(super) asset_id: Uuid,
+    pub(super) text: Result<assetcraft::AssetText, String>,
+}
+
+pub(super) struct AssetTextLoadJob {
+    pub(super) catalog_path: PathBuf,
+    pub(super) asset_id: Uuid,
+    done: Arc<AtomicBool>,
+    result: Arc<Mutex<Option<Result<assetcraft::AssetText, String>>>>,
+}
+
+impl AssetTextLoadJob {
+    pub(super) fn start(path: PathBuf, asset_id: Uuid) -> Self {
+        let done = Arc::new(AtomicBool::new(false));
+        let result = Arc::new(Mutex::new(None));
+        let w_done = Arc::clone(&done);
+        let w_result = Arc::clone(&result);
+        let catalog_path = path.clone();
+
+        if let Err(err) = std::thread::Builder::new()
+            .name("assetcraft-asset-text".to_owned())
+            .spawn(move || {
+                struct FinishGuard(Arc<AtomicBool>);
+                impl Drop for FinishGuard {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::Release);
+                    }
+                }
+                let _guard = FinishGuard(w_done);
+                let outcome = block_on(async move {
+                    Catalog::asset_text_at(&path, asset_id)
+                        .await
+                        .map_err(|e| e.to_string())
+                });
+                if let Ok(mut guard) = w_result.lock() {
+                    *guard = Some(outcome);
+                }
+            })
+        {
+            if let Ok(mut guard) = result.lock() {
+                *guard = Some(Err(format!("Could not start text reader: {err}")));
+            }
+            done.store(true, Ordering::Release);
+        }
+
+        Self {
+            catalog_path,
+            asset_id,
+            done,
+            result,
+        }
+    }
+
+    pub(super) fn poll(&self, ctx: &Context) -> Option<AssetTextLoadResult> {
+        if !self.done.load(Ordering::Acquire) {
+            ctx.request_repaint_after(Duration::from_millis(60));
+            return None;
+        }
+        let text = self
+            .result
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .unwrap_or_else(|| Err("Text loader terminated unexpectedly".to_owned()));
+        Some(AssetTextLoadResult {
+            catalog_path: self.catalog_path.clone(),
             asset_id: self.asset_id,
             text,
         })

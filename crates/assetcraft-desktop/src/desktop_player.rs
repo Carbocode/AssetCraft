@@ -73,8 +73,6 @@ pub struct Player {
     audio_error: Option<String>,
     pixels: Option<ColorImage>,
     texture: Option<TextureHandle>,
-    animated_frames: Option<Vec<ColorImage>>,
-    animated_index: Option<usize>,
 }
 
 impl Player {
@@ -105,38 +103,7 @@ impl Player {
             audio_error: None,
             pixels: None,
             texture: None,
-            animated_frames: None,
-            animated_index: None,
         }
-    }
-
-    pub fn is_active(&self) -> bool {
-        self.source.is_some()
-    }
-
-    pub fn open_animation(
-        &mut self,
-        path: PathBuf,
-        format: Format,
-        frames: Vec<ColorImage>,
-        marks: Vec<i64>,
-        duration_ns: i64,
-    ) {
-        self.close();
-        self.source = Some((path, format));
-        self.started = true;
-        self.clip = Some(Clip {
-            session: None,
-            marks: Arc::from(marks),
-            duration: duration_ns,
-            audio_offset: None,
-            waveform: None,
-        });
-        self.transport.looping = true;
-        self.transport.play(duration_ns);
-        self.pixels = frames.first().cloned();
-        self.animated_frames = Some(frames);
-        self.animated_index = Some(0);
     }
 
     fn next_key(&mut self) -> u64 {
@@ -302,8 +269,6 @@ impl Player {
         self.audio_error = None;
         self.pixels = None;
         self.texture = None;
-        self.animated_frames = None;
-        self.animated_index = None;
     }
 
     fn sound_toggle(&mut self) {
@@ -367,16 +332,6 @@ impl Player {
                 self.sound_toggle();
             }
             return None;
-        }
-        if real && let Some(frames) = &self.animated_frames {
-            let idx = marks
-                .partition_point(|&ns| ns <= self.transport.position)
-                .saturating_sub(1)
-                .min(frames.len().saturating_sub(1));
-            if self.animated_index != Some(idx) {
-                self.animated_index = Some(idx);
-                self.pixels = frames.get(idx).cloned();
-            }
         }
         if real && let Some(pixels) = self.pixels.take() {
             if let Some(texture) = &mut self.texture {
@@ -718,16 +673,6 @@ impl Player {
             }
             if playing != self.transport.playing() || wrapped || seek.is_some() {
                 self.sound_toggle();
-                if let Some(frames) = &self.animated_frames {
-                    let idx = marks
-                        .partition_point(|&ns| ns <= self.transport.position)
-                        .saturating_sub(1)
-                        .min(frames.len().saturating_sub(1));
-                    if self.animated_index != Some(idx) {
-                        self.animated_index = Some(idx);
-                        self.pixels = frames.get(idx).cloned();
-                    }
-                }
                 ui.ctx().request_repaint();
             }
         }

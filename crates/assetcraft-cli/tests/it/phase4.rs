@@ -257,6 +257,16 @@ fn run_cli_palette_and_mcp_suite(kind: LibraryKind) {
     let file_text = fs::read_to_string(&exported_gpl).unwrap();
     assert!(file_text.starts_with("GIMP Palette\n"));
 
+    // Unknown asset UUID must exit with non-zero status instead of exporting an empty palette.
+    let missing_out = Command::new(env!("CARGO_BIN_EXE_assetcraft-cli"))
+        .args(["colors", catalog_str, &Uuid::new_v4().to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        !missing_out.status.success(),
+        "colors with unknown asset UUID must fail"
+    );
+
     // 2. MCP Server — Read-Only Mode (default) + security checks.
     {
         let empty_dir_str = empty_models.to_str().unwrap();
@@ -397,19 +407,28 @@ fn run_cli_palette_and_mcp_suite(kind: LibraryKind) {
         );
         assert!(img_denied.as_str().unwrap().contains("Access denied"));
 
-        // Symlink escape inside root pointing outside root must be rejected!
-        #[cfg(unix)]
-        {
-            let escape_link = root.join("escape_catalog.sqlite");
-            std::os::unix::fs::symlink(&outside_catalog, &escape_link).unwrap();
-            let (err, sym_denied) = mcp.call_tool(
-                "library_info",
-                json!({ "catalog": escape_link.to_str().unwrap() }),
-            );
-            assert!(err, "expected symlink escape denied, got {sym_denied}");
-            assert!(sym_denied.as_str().unwrap().contains("Access denied"));
-            let _ = fs::remove_file(&escape_link);
-        }
+        // Exact `--catalog` pin: a sibling catalog in the same directory MUST be denied!
+        let sibling_catalog = catalog_path.parent().unwrap().join("sibling.sqlite");
+        block_on(async {
+            let sibling = Catalog::create_with_kind(
+                &sibling_catalog,
+                "Sibling Library",
+                &Appearance::default(),
+                LibraryKind::Linked,
+            )
+            .await
+            .unwrap();
+            sibling.close().await.unwrap();
+        });
+        let (err, sib_denied) = mcp.call_tool(
+            "library_info",
+            json!({ "catalog": sibling_catalog.to_str().unwrap() }),
+        );
+        assert!(
+            err,
+            "expected sibling catalog denied when pinned with --catalog, got {sib_denied}"
+        );
+        assert!(sib_denied.as_str().unwrap().contains("Access denied"));
 
         // Write tools rejected in read-only mode.
         let (err, _) = mcp.call_tool(
@@ -417,6 +436,42 @@ fn run_cli_palette_and_mcp_suite(kind: LibraryKind) {
             json!({ "asset_id": id1_str, "add_tags": ["blocked"] }),
         );
         assert!(err);
+    }
+
+    // 2b. Package directory resolution (`--catalog <pkg.assetcraft>`) for Managed libraries
+    //     and symlink escape rejection when `root` IS authorized via `--automation-read-root`.
+    {
+        if kind == LibraryKind::Managed {
+            let pkg_dir = catalog_path.parent().unwrap();
+            let mut mcp_pkg =
+                McpClient::spawn(&root, &["mcp", "--catalog", pkg_dir.to_str().unwrap()]);
+            mcp_pkg.initialize();
+            let (err, info) = mcp_pkg.call_tool("library_info", json!({}));
+            assert!(!err, "package dir --catalog failed: {info}");
+            assert_eq!(info["kind"], "managed");
+        }
+
+        #[cfg(unix)]
+        {
+            let mut mcp_root = McpClient::spawn(
+                &root,
+                &["mcp", "--automation-read-root", root.to_str().unwrap()],
+            );
+            mcp_root.initialize();
+            let escape_link = root.join("escape_catalog.sqlite");
+            let _ = fs::remove_file(&escape_link);
+            std::os::unix::fs::symlink(&outside_catalog, &escape_link).unwrap();
+            let (err, sym_denied) = mcp_root.call_tool(
+                "library_info",
+                json!({ "catalog": escape_link.to_str().unwrap() }),
+            );
+            assert!(
+                err,
+                "expected symlink escape inside authorized root to be denied, got {sym_denied}"
+            );
+            assert!(sym_denied.as_str().unwrap().contains("Access denied"));
+            let _ = fs::remove_file(&escape_link);
+        }
     }
 
     // 3. MCP Server — Opt-in Write Mode (`--allow-write`): full coverage + write-root containment.
@@ -649,6 +704,47 @@ fn run_cli_palette_and_mcp_suite(kind: LibraryKind) {
         assert!(!err, "index_library failed: {idx_res}");
         assert_eq!(idx_res["indexed"], 1);
         assert_eq!(idx_res["remaining"], 0);
+
+        // Write mode also exposes `merge_duplicates` and `embed_library`.
+        let (err, merged) = mcp.call_tool(
+            "merge_duplicates",
+            json!({
+                "catalog": catalog_str,
+                "keep_asset_id": id1_str,
+                "duplicate_asset_ids": [id2_str],
+                "trash_duplicates": false
+            }),
+        );
+        assert!(!err, "merge_duplicates failed: {merged}");
+        assert_eq!(merged["keep_asset_id"], id1_str);
+        assert_eq!(merged["merged_count"], 1);
+        assert_eq!(merged["trashed_duplicates"], false);
+
+        // `embed_library` reports missing semantic models cleanly when none are installed.
+        let empty_dir_str = empty_models.to_str().unwrap();
+        let mut mcp_nomodels = McpClient::spawn_with_env(
+            &root,
+            &[
+                "mcp",
+                "--allow-write",
+                "--automation-read-root",
+                root.to_str().unwrap(),
+                "--automation-write-root",
+                root.to_str().unwrap(),
+            ],
+            &[
+                ("ASSETCRAFT_SEMANTIC_MODEL_DIR", empty_dir_str),
+                ("ASSETCRAFT_OCR_MODEL_DIR", empty_dir_str),
+                ("CRAFT_AI_DIR", empty_dir_str),
+            ],
+        );
+        mcp_nomodels.initialize();
+        let (err, embed_err) = mcp_nomodels.call_tool(
+            "embed_library",
+            json!({ "catalog": catalog_str, "limit": 5 }),
+        );
+        assert!(err, "embed_library without models should report error");
+        assert!(embed_err.as_str().unwrap().contains("not installed"));
 
         // Write containment: reading outside_catalog is allowed, writing to it is DENIED.
         let (err, _) = mcp.call_tool(

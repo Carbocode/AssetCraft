@@ -477,6 +477,12 @@ impl Catalog {
         Self::open_catalog(path, false).await
     }
 
+    /// Open a catalog without persisting schema upgrades or writing to the database file on disk.
+    /// Older catalogs are migrated in a private in-memory copy.
+    pub async fn open_read_only(path: &Path) -> Result<Self, Error> {
+        Self::open_catalog(path, true).await
+    }
+
     /// Inspect the on-disk versions before the desktop requests a writable open.
     pub async fn needs_upgrade(path: &Path) -> Result<bool, Error> {
         let path = database_path(path)?;
@@ -565,6 +571,16 @@ impl Catalog {
         let rows = catalog.find(needle).await?;
         catalog.close().await?;
         Ok(rows)
+    }
+
+    /// Read extracted native and OCR text for one asset without migrating or writing the catalog.
+    pub async fn asset_text_at(path: &Path, asset: Uuid) -> Result<AssetText, Error> {
+        let mut catalog = Self::open_catalog(path, true).await?;
+        let text = catalog.asset_text(asset).await;
+        let closed = catalog.close().await;
+        let text = text?;
+        closed?;
+        Ok(text)
     }
 
     /// Read point comments without migrating the database on disk.
@@ -677,7 +693,8 @@ impl Catalog {
     ) -> Result<PointComment, Error> {
         let body = comment_text(body)?;
         validate_comment_point(point)?;
-        // Drain RETURNING through statement completion so a failed implicit commit is reported.
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        // Drain RETURNING through statement completion before committing with FTS sync.
         let id = sqlx::query_scalar(
             "INSERT INTO asset_comment (asset_id, x, y, body) VALUES (?, ?, ?, ?) RETURNING id",
         )
@@ -685,11 +702,12 @@ impl Catalog {
         .bind(point[0])
         .bind(point[1])
         .bind(body)
-        .fetch_all(&mut self.db)
+        .fetch_all(&mut *tx)
         .await?
         .pop()
         .ok_or(Error::InvalidRecord("new comment"))?;
-        phase1::sync_fts_asset(&mut self.db, asset).await?;
+        phase1::sync_fts_asset(&mut tx, asset).await?;
+        tx.commit().await?;
         Ok(PointComment {
             id,
             point,
@@ -704,17 +722,19 @@ impl Catalog {
         body: &str,
     ) -> Result<PointComment, Error> {
         let body = comment_text(body)?;
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
         let (x, y) = sqlx::query_as(
             "UPDATE asset_comment SET body = ? WHERE asset_id = ? AND id = ? RETURNING x, y",
         )
         .bind(body)
         .bind(asset.as_bytes().as_slice())
         .bind(id)
-        .fetch_all(&mut self.db)
+        .fetch_all(&mut *tx)
         .await?
         .pop()
         .ok_or(Error::CommentMissing)?;
-        phase1::sync_fts_asset(&mut self.db, asset).await?;
+        phase1::sync_fts_asset(&mut tx, asset).await?;
+        tx.commit().await?;
         Ok(PointComment {
             id,
             point: [x, y],
@@ -744,15 +764,17 @@ impl Catalog {
     }
 
     pub async fn delete_point_comment(&mut self, asset: Uuid, id: i64) -> Result<(), Error> {
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
         let deleted = sqlx::query("DELETE FROM asset_comment WHERE asset_id = ? AND id = ?")
             .bind(asset.as_bytes().as_slice())
             .bind(id)
-            .execute(&mut self.db)
+            .execute(&mut *tx)
             .await?;
         if deleted.rows_affected() == 0 {
             return Err(Error::CommentMissing);
         }
-        phase1::sync_fts_asset(&mut self.db, asset).await?;
+        phase1::sync_fts_asset(&mut tx, asset).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1197,28 +1219,32 @@ impl Catalog {
                         outcome.failures.push((asset.path, error));
                         continue;
                     }
-                    outcome.removed += sqlx::query("DELETE FROM asset WHERE id = ?")
-                        .bind(asset.id.as_bytes().as_slice())
-                        .execute(&mut *transaction)
-                        .await?
-                        .rows_affected();
-                    phase1::delete_fts_asset(&mut transaction, asset.id).await?;
+                    let deleted_rowids: Vec<i64> =
+                        sqlx::query_scalar("DELETE FROM asset WHERE id = ? RETURNING rowid")
+                            .bind(asset.id.as_bytes().as_slice())
+                            .fetch_all(&mut *transaction)
+                            .await?;
+                    outcome.removed += deleted_rowids.len() as u64;
+                    for rowid in deleted_rowids {
+                        phase1::delete_fts_asset_rowid(&mut transaction, rowid).await?;
+                    }
                 }
             } else {
-                let trashed_rows =
-                    sqlx::query("SELECT asset_id AS id FROM asset_state WHERE trashed = 1")
-                        .fetch_all(&mut *transaction)
-                        .await?;
+                let trashed_rowids: Vec<i64> = sqlx::query_scalar(
+                    "SELECT a.rowid FROM asset a
+                     JOIN asset_state s ON s.asset_id = a.id
+                     WHERE s.trashed = 1",
+                )
+                .fetch_all(&mut *transaction)
+                .await?;
                 outcome.removed = sqlx::query(
                     "DELETE FROM asset WHERE id IN (SELECT asset_id FROM asset_state WHERE trashed = 1)",
                 )
                 .execute(&mut *transaction)
                 .await?
                 .rows_affected();
-                for row in trashed_rows {
-                    if let Ok(id) = read_id(&row) {
-                        phase1::delete_fts_asset(&mut transaction, id).await?;
-                    }
+                for rowid in trashed_rowids {
+                    phase1::delete_fts_asset_rowid(&mut transaction, rowid).await?;
                 }
             }
 
@@ -1376,7 +1402,7 @@ impl Catalog {
 
     async fn read_organization(
         db: &mut SqliteConnection,
-        managed_root: Option<&Path>,
+        _managed_root: Option<&Path>,
     ) -> Result<Organization, Error> {
         let mut result = Organization::default();
         let cutoff = Utc::now() - chrono::Duration::days(30);
@@ -1499,20 +1525,8 @@ impl Catalog {
             let meta = phase1::read_asset_meta(&row)?;
             result.assets.entry(id).or_default().meta = Some(meta);
         }
-        let text_rows = sqlx::query(
-            "SELECT asset_id AS id, native_text, ocr_text
-             FROM asset_text
-             WHERE length(trim(native_text)) > 0 OR length(trim(ocr_text)) > 0",
-        )
-        .fetch_all(&mut *db)
-        .await?;
-        for row in text_rows {
-            let id = read_id(&row)?;
-            result.assets.entry(id).or_default().text = AssetText {
-                native_text: row.try_get("native_text")?,
-                ocr_text: row.try_get("ocr_text")?,
-            };
-        }
+        // Extracted text is intentionally loaded on demand via `Catalog::asset_text`
+        // instead of bulk-loading every document's text on every browse refresh.
         let tag_meta_rows = sqlx::query(
             "SELECT name, color, parent FROM library_tag ORDER BY name COLLATE NOCASE ASC",
         )
@@ -1563,9 +1577,8 @@ impl Catalog {
             result.smart_folders.push(phase1::read_smart_folder(&row)?);
         }
         for sf in &result.smart_folders {
-            let matched = phase1::query_assets_with_rules(
+            let count = phase1::count_assets_with_rules(
                 &mut *db,
-                managed_root,
                 AssetView::All,
                 "",
                 None,
@@ -1573,9 +1586,7 @@ impl Catalog {
                 Some(&sf.rules),
             )
             .await?;
-            result
-                .counts
-                .insert(AssetView::SmartFolder(sf.id), matched.len() as u64);
+            result.counts.insert(AssetView::SmartFolder(sf.id), count);
         }
         Ok(result)
     }

@@ -51,7 +51,8 @@ pub fn craft_ai_dir() -> Option<PathBuf> {
     craft::settings::paths::data_dir("ArtCraft").map(|dir| dir.join("ai"))
 }
 
-/// Validate a relative POSIX-style subfolder from a `model_folders` map (never absolute, no `..`, no NUL).
+/// Validate a relative POSIX-style subfolder from a `model_folders` map
+/// (never absolute, no `..`, no NUL, no Windows drive prefixes).
 fn valid_subfolder(sub: &str) -> bool {
     if sub.is_empty() {
         return true;
@@ -61,6 +62,17 @@ fn valid_subfolder(sub: &str) -> bool {
     }
     for seg in sub.split('/') {
         if seg.is_empty() || seg == "." || seg == ".." {
+            return false;
+        }
+        // Reject Windows drive prefixes (e.g. `C:outside`, `vision/C:outside`) on every platform.
+        let bytes = seg.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return false;
+        }
+        if Path::new(seg)
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
             return false;
         }
     }

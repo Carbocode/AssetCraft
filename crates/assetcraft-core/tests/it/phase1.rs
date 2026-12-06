@@ -386,6 +386,12 @@ fn perceptual_duplicates_and_metadata_merge_work_on_linked_and_managed() {
                 .await
                 .unwrap();
 
+            // Repeat metadata-only merge first to verify point comments & notes are idempotent.
+            catalog
+                .merge_duplicates(id_a, &[id_b], false)
+                .await
+                .unwrap();
+            assert_eq!(catalog.point_comments(id_a).await.unwrap().len(), 1);
             catalog.merge_duplicates(id_a, &[id_b], true).await.unwrap();
 
             let org = catalog.organization().await.unwrap();
@@ -396,12 +402,253 @@ fn perceptual_duplicates_and_metadata_merge_work_on_linked_and_managed() {
             assert!(kept.notes.contains("From duplicate"));
             assert_eq!(kept.source_url, "https://example.com/grad");
             assert_eq!(catalog.point_comments(id_a).await.unwrap().len(), 1);
+            // Kept asset must inherit favorite state from the merged duplicate.
+            let favorites = catalog.find_in(AssetView::Favorites, "").await.unwrap();
+            assert!(
+                favorites.iter().any(|(asset, _)| asset.id == id_a),
+                "kept asset should be in Favorites after merging a favorited duplicate"
+            );
 
             // Duplicate is trashed and no longer appears in duplicate groups
             let trashed = catalog.find_in(AssetView::Trash, "").await.unwrap();
             assert_eq!(trashed.len(), 1);
             assert_eq!(trashed[0].0.id, id_b);
             assert!(catalog.find_duplicates(4).await.unwrap().is_empty());
+
+            catalog.close().await.unwrap();
+        });
+    }
+}
+
+#[test]
+fn regressions_svg_search_duplicates_and_atomic_tags_linked_and_managed() {
+    for kind in [LibraryKind::Linked, LibraryKind::Managed] {
+        let fixture = Fixture::new();
+        let catalog_path = if kind == LibraryKind::Managed {
+            let package = fixture.0.join("Regressions.assetcraft");
+            fs::create_dir(&package).unwrap();
+            package.join(CATALOG)
+        } else {
+            fixture.0.join(CATALOG)
+        };
+
+        // 1. SVG with XML entities, href="#abcdef" (must NOT count as a paint color),
+        //    fractional viewBox width/height (must NOT round to 0), and a real fill color.
+        let svg_path = fixture.0.join("entities_and_href.svg");
+        fs::write(
+            &svg_path,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 0.4 0.3">
+                <defs><linearGradient id="abcdef"/></defs>
+                <use href="#abcdef"/>
+                <rect width="1" height="1" fill="#22aa55"/>
+                <text>Alpha &amp; Omega &lt;Studio&gt;</text>
+            </svg>"##,
+        )
+        .unwrap();
+
+        // 2. Two flat/ramp images (low-info dHash = 0 on flat vs subtle ramp) must NOT collide.
+        let flat_path = fixture.0.join("flat_gray.png");
+        let ramp_path = fixture.0.join("vertical_ramp.png");
+        fs::write(&flat_path, make_png(32, 32, |_, _| [120, 120, 120, 255])).unwrap();
+        fs::write(
+            &ramp_path,
+            make_png(32, 32, |_, y| {
+                let v = ((y * 255) / 31) as u8;
+                [v, v, v, 255]
+            }),
+        )
+        .unwrap();
+
+        // 3. Exact 2x lossless copy of a checkerboard pattern produces identical dHash (dist == 0).
+        let img_1x = fixture.0.join("pattern_1x.png");
+        let img_2x = fixture.0.join("pattern_2x.png");
+        fs::write(
+            &img_1x,
+            make_png(16, 16, |x, y| {
+                let v = if ((x / 2) + (y / 2)) % 2 == 0 {
+                    220
+                } else {
+                    30
+                };
+                [v, (x * 15) as u8, (y * 15) as u8, 255]
+            }),
+        )
+        .unwrap();
+        fs::write(
+            &img_2x,
+            make_png(32, 32, |x, y| {
+                let sx = x / 2;
+                let sy = y / 2;
+                let v = if ((sx / 2) + (sy / 2)) % 2 == 0 {
+                    220
+                } else {
+                    30
+                };
+                [v, (sx * 15) as u8, (sy * 15) as u8, 255]
+            }),
+        )
+        .unwrap();
+
+        // 4. Portrait vs Landscape PNGs to test SmartFolder + conflicting interactive orientation.
+        let wide_path = fixture.0.join("banner_wide.png");
+        fs::write(&wide_path, make_png(40, 20, |_, _| [200, 50, 50, 255])).unwrap();
+
+        block_on(async {
+            let mut catalog = Catalog::create_with_kind(
+                &catalog_path,
+                "Regressions",
+                &Appearance::default(),
+                kind,
+            )
+            .await
+            .unwrap();
+            let added = catalog
+                .add(&[
+                    svg_path.clone(),
+                    flat_path.clone(),
+                    ramp_path.clone(),
+                    img_1x.clone(),
+                    img_2x.clone(),
+                    wide_path.clone(),
+                ])
+                .await
+                .unwrap();
+            let ids: Vec<_> = added
+                .iter()
+                .map(|a| match a {
+                    Added::Imported(asset) => asset.id,
+                    other => panic!("unexpected {other:?}"),
+                })
+                .collect();
+            let svg_id = ids[0];
+            let flat_id = ids[1];
+            let ramp_id = ids[2];
+            let p1_id = ids[3];
+            let p2_id = ids[4];
+
+            catalog.index_unindexed(20).await.unwrap();
+
+            // SVG checks: fractional dims clamped to >= 1, XML entities decoded, href="#abcdef" ignored.
+            let svg_meta = catalog.asset_meta(svg_id).await.unwrap().unwrap();
+            assert_eq!(svg_meta.width, Some(1));
+            assert_eq!(svg_meta.height, Some(1));
+            let svg_text = catalog.asset_text(svg_id).await.unwrap();
+            assert!(svg_text.native_text.contains("Alpha & Omega <Studio>"));
+            let svg_colors = catalog.asset_colors(svg_id).await.unwrap();
+            assert_eq!(svg_colors.len(), 1);
+            assert_eq!(svg_colors[0].hex, "#22aa55");
+
+            // Visual duplicates: 1x and 2x copies match with distance 0; flat gray vs vertical ramp do NOT!
+            let dupes = catalog.find_duplicates(0).await.unwrap();
+            assert!(
+                dupes.iter().any(|g| {
+                    let g_ids: Vec<_> = g.assets.iter().map(|a| a.id).collect();
+                    g_ids.contains(&p1_id) && g_ids.contains(&p2_id)
+                }),
+                "2x exact lossless copy must match 1x at Hamming distance 0"
+            );
+            assert!(
+                !dupes.iter().any(|g| {
+                    let g_ids: Vec<_> = g.assets.iter().map(|a| a.id).collect();
+                    g_ids.contains(&flat_id) && g_ids.contains(&ramp_id)
+                }),
+                "flat gray and vertical ramp must NOT be grouped as duplicates"
+            );
+
+            // SmartFolder + conflicting interactive orientation must intersect (return 0), never overwrite.
+            let sf = catalog
+                .create_smart_folder(
+                    "Landscape Only",
+                    Appearance::default(),
+                    &SmartFolderRules {
+                        orientation: Some(OrientationFilter::Landscape),
+                        ..SmartFolderRules::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let conflicting = SmartFolderRules {
+                orientation: Some(OrientationFilter::Portrait),
+                ..SmartFolderRules::default()
+            };
+            let (hits, _, _) = catalog
+                .browse_snapshot_with_rules(
+                    AssetView::SmartFolder(sf.id),
+                    "",
+                    None,
+                    true,
+                    Some(&conflicting),
+                )
+                .await
+                .unwrap();
+            assert!(
+                hits.is_empty(),
+                "Landscape smart folder + Portrait filter must intersect to empty"
+            );
+
+            // `ext:` filters by filename extension while `format:` filters by canonical Format.
+            let ext_svg = catalog.find("ext:svg").await.unwrap();
+            assert_eq!(ext_svg.len(), 1);
+            assert_eq!(ext_svg[0].id, svg_id);
+            assert!(catalog.find("ext:jpeg").await.unwrap().is_empty());
+
+            // Atomic `create_tag_with_config`: conflicting alias rolls back tag creation completely.
+            catalog
+                .create_tag_with_config("Primary", Some("#112233"), None, &["SharedAlias".into()])
+                .await
+                .unwrap();
+            let err = catalog
+                .create_tag_with_config("Secondary", Some("#445566"), None, &["sharedalias".into()])
+                .await;
+            assert!(
+                err.is_err(),
+                "case-insensitive duplicate alias must fail atomically"
+            );
+            let tags_after = catalog.tags_info().await.unwrap();
+            assert!(
+                !tags_after.iter().any(|t| t.name == "Secondary"),
+                "failed create_tag_with_config must roll back the new tag"
+            );
+
+            // Linked-only modified-file ExactSha256 regression: editing one of two identical files
+            // must immediately stop reporting them as exact duplicates.
+            if kind == LibraryKind::Linked {
+                let copy_a = fixture.0.join("exact_a.svg");
+                let copy_b = fixture.0.join("exact_b.svg");
+                let same = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#ff0000"/></svg>"##;
+                fs::write(&copy_a, same).unwrap();
+                fs::write(&copy_b, same).unwrap();
+                let added_exact = catalog
+                    .add(&[copy_a.clone(), copy_b.clone()])
+                    .await
+                    .unwrap();
+                let ea = match &added_exact[0] {
+                    Added::Imported(a) => a.id,
+                    other => panic!("{other:?}"),
+                };
+                let eb = match &added_exact[1] {
+                    Added::Imported(a) => a.id,
+                    other => panic!("{other:?}"),
+                };
+                assert!(catalog.find_duplicates(0).await.unwrap().iter().any(|g| {
+                    matches!(g.kind, DuplicateKind::ExactSha256)
+                        && g.assets.iter().any(|a| a.id == ea)
+                        && g.assets.iter().any(|a| a.id == eb)
+                }));
+                fs::write(
+                    &copy_b,
+                    r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#0000ff"/></svg>"##,
+                )
+                .unwrap();
+                assert!(
+                    !catalog.find_duplicates(0).await.unwrap().iter().any(|g| {
+                        matches!(g.kind, DuplicateKind::ExactSha256)
+                            && g.assets.iter().any(|a| a.id == ea)
+                            && g.assets.iter().any(|a| a.id == eb)
+                    }),
+                    "modified on-disk file must not be reported as an ExactSha256 duplicate"
+                );
+            }
 
             catalog.close().await.unwrap();
         });

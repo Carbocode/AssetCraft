@@ -386,13 +386,34 @@ pub fn semantic_model_status(profile: SemanticModelProfile) -> SemanticModelStat
     let specs = profile.file_specs();
     let total_download_bytes: u64 = specs.iter().map(|s| s.bytes).sum();
 
-    let inspect_dir = |dir: &Path| -> (bool, u64) {
+    let inspect_managed_dir = |dir: &Path| -> (bool, u64) {
+        let mut all_valid = true;
+        let mut bytes = 0u64;
+        for spec in specs {
+            let path = dir.join(spec.filename);
+            if let Ok(meta) = fs::metadata(&path)
+                && meta.is_file()
+                && meta.len() > 0
+            {
+                bytes = bytes.saturating_add(meta.len());
+                if meta.len() != spec.bytes {
+                    all_valid = false;
+                }
+            } else {
+                all_valid = false;
+            }
+        }
+        (all_valid, bytes)
+    };
+
+    let inspect_shared_dir = |dir: &Path| -> (bool, u64) {
         let mut all_present = true;
         let mut bytes = 0u64;
         for spec in specs {
             let path = dir.join(spec.filename);
             if let Ok(meta) = fs::metadata(&path)
                 && meta.is_file()
+                && meta.len() > 0
             {
                 bytes = bytes.saturating_add(meta.len());
             } else {
@@ -407,14 +428,14 @@ pub fn semantic_model_status(profile: SemanticModelProfile) -> SemanticModelStat
     let mut resolved_dir = primary_dir.clone();
 
     if let Some(ref dir) = primary_dir {
-        let (ok, bytes) = inspect_dir(dir);
+        let (ok, bytes) = inspect_managed_dir(dir);
         installed = ok;
         installed_bytes = bytes;
     }
 
     if !installed {
         for shared_dir in crate::model_folders::semantic_read_dirs(profile.dir_name()) {
-            let (ok, bytes) = inspect_dir(&shared_dir);
+            let (ok, bytes) = inspect_shared_dir(&shared_dir);
             if ok {
                 installed = true;
                 installed_bytes = bytes;
@@ -525,33 +546,82 @@ pub struct SemanticAudioAddonStatus {
     pub installed_bytes: u64,
 }
 
+fn inspect_audio_addon_dir(dir: &Path, require_exact_size: bool) -> (bool, u64) {
+    let mut all_valid = true;
+    let mut bytes = 0u64;
+    for spec in EG2_AUDIO_FILES {
+        let path = dir.join(spec.filename);
+        if let Ok(meta) = fs::metadata(&path)
+            && meta.is_file()
+            && meta.len() > 0
+        {
+            bytes = bytes.saturating_add(meta.len());
+            if require_exact_size && meta.len() != spec.bytes {
+                all_valid = false;
+            }
+        } else {
+            all_valid = false;
+        }
+    }
+    (all_valid, bytes)
+}
+
+/// Resolve the directory containing the optional EmbeddingGemma 2 audio encoder add-on.
+/// Checks AssetCraft's primary cache first, then `extra_dir` (e.g. a shared model folder the
+/// base model was loaded from), then read-only Craft Launcher shared folders.
+pub(crate) fn resolve_semantic_audio_addon_dir(extra_dir: Option<&Path>) -> Option<(PathBuf, u64)> {
+    let primary = primary_semantic_model_dir(SemanticModelProfile::MaxEmbeddingGemma2);
+    if let Some(ref dir) = primary {
+        let (ok, bytes) = inspect_audio_addon_dir(dir, true);
+        if ok {
+            return Some((dir.clone(), bytes));
+        }
+    }
+    if let Some(dir) = extra_dir
+        && primary.as_deref() != Some(dir)
+    {
+        let (ok, bytes) = inspect_audio_addon_dir(dir, false);
+        if ok {
+            return Some((dir.to_path_buf(), bytes));
+        }
+    }
+    for shared_dir in crate::model_folders::semantic_read_dirs(
+        SemanticModelProfile::MaxEmbeddingGemma2.dir_name(),
+    ) {
+        if extra_dir == Some(shared_dir.as_path())
+            || primary.as_deref() == Some(shared_dir.as_path())
+        {
+            continue;
+        }
+        let (ok, bytes) = inspect_audio_addon_dir(&shared_dir, false);
+        if ok {
+            return Some((shared_dir, bytes));
+        }
+    }
+    None
+}
+
 /// Check whether the optional EmbeddingGemma 2 audio encoder add-on is installed locally.
 pub fn semantic_audio_addon_status() -> SemanticAudioAddonStatus {
-    let install_dir = primary_semantic_model_dir(SemanticModelProfile::MaxEmbeddingGemma2);
+    let primary_dir = primary_semantic_model_dir(SemanticModelProfile::MaxEmbeddingGemma2);
     let total_download_bytes: u64 = EG2_AUDIO_FILES.iter().map(|s| s.bytes).sum();
-    let mut installed = false;
-    let mut installed_bytes = 0u64;
-
-    if let Some(ref dir) = install_dir {
-        let mut all_present = true;
-        for spec in EG2_AUDIO_FILES {
-            let path = dir.join(spec.filename);
-            if let Ok(meta) = fs::metadata(&path)
-                && meta.is_file()
-            {
-                installed_bytes = installed_bytes.saturating_add(meta.len());
-            } else {
-                all_present = false;
-            }
-        }
-        installed = all_present;
+    if let Some((resolved_dir, installed_bytes)) = resolve_semantic_audio_addon_dir(None) {
+        return SemanticAudioAddonStatus {
+            installed: true,
+            install_dir: Some(resolved_dir),
+            total_download_bytes,
+            installed_bytes,
+        };
     }
-
+    let partial_bytes = primary_dir
+        .as_deref()
+        .map(|dir| inspect_audio_addon_dir(dir, false).1)
+        .unwrap_or(0);
     SemanticAudioAddonStatus {
-        installed,
-        install_dir,
+        installed: false,
+        install_dir: primary_dir,
         total_download_bytes,
-        installed_bytes,
+        installed_bytes: partial_bytes,
     }
 }
 
@@ -665,7 +735,15 @@ fn download_verified_file<F>(
 where
     F: FnMut(SemanticDownloadProgress) -> bool,
 {
-    let response = ureq::get(spec.url)
+    let agent = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(std::time::Duration::from_secs(30)))
+            .timeout_recv_response(Some(std::time::Duration::from_secs(30)))
+            .timeout_per_read(Some(std::time::Duration::from_secs(30)))
+            .build(),
+    );
+    let response = agent
+        .get(spec.url)
         .call()
         .map_err(|err| SemanticError::Download(err.to_string()))?;
     let mut reader = response.into_body().into_reader();
@@ -952,29 +1030,33 @@ impl RtenSemanticEngine {
         v || t || a
     }
 
+    fn resolve_audio_addon_dir(&self) -> Option<PathBuf> {
+        if self.profile != SemanticModelProfile::MaxEmbeddingGemma2 {
+            return None;
+        }
+        resolve_semantic_audio_addon_dir(Some(&self.model_dir)).map(|(dir, _)| dir)
+    }
+
     fn has_audio_addon(&self) -> bool {
-        self.profile == SemanticModelProfile::MaxEmbeddingGemma2
-            && EG2_AUDIO_FILES
-                .iter()
-                .all(|spec| self.model_dir.join(spec.filename).is_file())
+        self.resolve_audio_addon_dir().is_some()
     }
 
     fn with_audio_model<R>(
         &self,
         f: impl FnOnce(&Model) -> Result<R, SemanticError>,
     ) -> Result<R, SemanticError> {
-        if !self.has_audio_addon() {
+        let Some(audio_dir) = self.resolve_audio_addon_dir() else {
             return Err(SemanticError::Engine(
                 "EmbeddingGemma 2 audio encoder add-on is not installed".to_owned(),
             ));
-        }
+        };
         let mut guard = self
             .audio
             .lock()
             .map_err(|_| SemanticError::Engine("audio model lock poisoned".to_owned()))?;
         if guard.is_none() {
             let loaded = ModelOptions::with_all_ops()
-                .load_file(self.model_dir.join("audio_encoder_fp16.onnx"))
+                .load_file(audio_dir.join("audio_encoder_fp16.onnx"))
                 .map_err(|err| SemanticError::Engine(err.to_string()))?;
             *guard = Some(loaded);
         }

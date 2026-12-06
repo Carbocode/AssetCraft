@@ -15,8 +15,11 @@ use craft::ipc::server::{
 };
 use futures_executor::block_on;
 use serde_json::{Map, Value, json};
-use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use tempfile::TempDir;
 use uuid::Uuid;
 
 pub const APP_ID: &str = "assetcraft";
@@ -29,37 +32,39 @@ pub fn asset_moniker(library_id: Uuid, asset: &Asset) -> Result<Moniker, LinkErr
 }
 
 fn format_to_moniker_kind(format: Format) -> MonikerKind {
+    if format.is_video() {
+        return MonikerKind::Sequence;
+    }
     match format {
         Format::Svg | Format::Eps | Format::VectorCraft | Format::Dxf | Format::Dwg => {
             MonikerKind::Vector
         }
-        Format::Gif
-        | Format::Mp4
-        | Format::Mov
-        | Format::WebM
-        | Format::Mkv
-        | Format::Avi
-        | Format::Aep
-        | Format::Lottie => MonikerKind::Sequence,
+        Format::Gif | Format::Aep | Format::Aepx | Format::Lottie | Format::DotLottie => {
+            MonikerKind::Sequence
+        }
         _ => MonikerKind::Image,
     }
 }
 
 fn format_to_asset_kind(format: Format) -> AssetKind {
+    if format.is_video() {
+        return AssetKind::Sequence;
+    }
     match format {
         Format::Svg | Format::Eps | Format::VectorCraft | Format::Dxf | Format::Dwg => {
             AssetKind::Vector
         }
-        Format::Gif
-        | Format::Mp4
-        | Format::Mov
-        | Format::WebM
-        | Format::Mkv
-        | Format::Avi
-        | Format::Aep
-        | Format::Lottie => AssetKind::Sequence,
+        Format::Gif | Format::Aep | Format::Aepx | Format::Lottie | Format::DotLottie => {
+            AssetKind::Sequence
+        }
         _ => AssetKind::Still,
     }
+}
+
+fn require_utf8_path(path: &Path) -> Result<String, LinkError> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| LinkError::Io("asset file path is not valid UTF-8".to_owned()))
 }
 
 /// Snapshot of the library currently published over Craft IPC.
@@ -72,14 +77,44 @@ pub struct ActiveIpcCatalog {
     pub epoch: u64,
 }
 
+struct TrackedLinkState {
+    last_hash: String,
+    last_epoch: u64,
+    /// Keeps materialized Managed asset files (primary + companion resources) alive while peers read them.
+    materialized_dir: Option<TempDir>,
+    materialized_path: Option<PathBuf>,
+}
+
 /// Thread-safe `craft::ipc::server::Assets` implementation backed by AssetCraft's SQLite catalog.
 pub struct CatalogAssetProvider {
     active: Arc<RwLock<Option<ActiveIpcCatalog>>>,
+    epoch_counter: Arc<AtomicU64>,
+    tracked: Mutex<HashMap<(Uuid, Uuid), TrackedLinkState>>,
 }
 
 impl CatalogAssetProvider {
     pub fn new(active: Arc<RwLock<Option<ActiveIpcCatalog>>>) -> Self {
-        Self { active }
+        let initial_epoch = active
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|a| a.epoch))
+            .unwrap_or(0);
+        Self::with_epoch_counter(active, Arc::new(AtomicU64::new(initial_epoch)))
+    }
+
+    fn with_epoch_counter(
+        active: Arc<RwLock<Option<ActiveIpcCatalog>>>,
+        epoch_counter: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            active,
+            epoch_counter,
+            tracked: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn next_epoch(&self) -> u64 {
+        self.epoch_counter.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     fn current(&self) -> Result<ActiveIpcCatalog, LinkError> {
@@ -112,31 +147,107 @@ impl CatalogAssetProvider {
             .map_err(|_| LinkError::Unknown("moniker id is not a valid asset UUID".to_owned()))?;
         Ok((active, asset_id))
     }
+
+    /// Resolve the readable on-disk path for an asset, materializing Managed assets with their
+    /// companion resources into a kept-alive temp directory when applicable.
+    async fn resolve_readable_path(
+        &self,
+        catalog: &mut Catalog,
+        active: &ActiveIpcCatalog,
+        record: &Asset,
+        source_hash: &str,
+    ) -> Result<(PathBuf, Option<TempDir>), LinkError> {
+        if active.library_kind != LibraryKind::Managed {
+            return Ok((record.path.clone(), None));
+        }
+        // Reuse an existing materialization if the primary content hash is unchanged and still on disk.
+        {
+            let guard = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = guard.get(&(active.library_id, record.id))
+                && prev.last_hash == source_hash
+                && let Some(ref mat_path) = prev.materialized_path
+                && mat_path.is_file()
+            {
+                return Ok((mat_path.clone(), None));
+            }
+        }
+        let tmp = tempfile::Builder::new()
+            .prefix("assetcraft-ipc-")
+            .tempdir()
+            .map_err(LinkError::io)?;
+        let bundle_dir = tmp.path().join("asset");
+        match catalog
+            .materialize_managed_asset(record.id, &bundle_dir)
+            .await
+            .map_err(LinkError::io)?
+        {
+            Some(primary_path) => Ok((primary_path, Some(tmp))),
+            None => Ok((record.path.clone(), None)),
+        }
+    }
 }
 
 impl Assets for CatalogAssetProvider {
     fn resolve(&self, asset: &Moniker) -> Result<Resolved, LinkError> {
         let (active, asset_id) = self.parse_asset_id(asset)?;
         block_on(async move {
-            let mut catalog = Catalog::open(&active.catalog_path)
+            let mut catalog = Catalog::open_read_only(&active.catalog_path)
                 .await
                 .map_err(LinkError::io)?;
             let found = catalog.asset(asset_id).await.map_err(LinkError::io);
-            let _ = catalog.close().await;
             let Some((record, state)) = found? else {
+                let _ = catalog.close().await;
                 return Err(LinkError::Unknown(format!("asset `{asset_id}` not found")));
             };
             if state.trashed || !record.path.is_file() {
+                let _ = catalog.close().await;
                 return Err(LinkError::Unknown(format!(
                     "asset `{asset_id}` is unavailable"
                 )));
             }
-            let fp = fingerprint(&record.path)?;
-            let path_str = record.path.to_string_lossy().into_owned();
+            let source_fp = fingerprint(&record.path)?;
+            let (resolved_path, new_temp) = self
+                .resolve_readable_path(&mut catalog, &active, &record, &source_fp.hash)
+                .await?;
+            let _ = catalog.close().await;
+            let fp = if resolved_path == record.path {
+                source_fp
+            } else {
+                fingerprint(&resolved_path)?
+            };
+            let path_str = require_utf8_path(&resolved_path)?;
+            let epoch = {
+                let mut guard = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
+                let key = (active.library_id, asset_id);
+                let (epoch, existing_dir, existing_path) = match guard.remove(&key) {
+                    Some(prev) if prev.last_hash == fp.hash => (
+                        prev.last_epoch.max(active.epoch),
+                        prev.materialized_dir,
+                        prev.materialized_path,
+                    ),
+                    Some(_) => (self.next_epoch(), None, None),
+                    None => (active.epoch, None, None),
+                };
+                let (mat_dir, mat_path) = if let Some(dir) = new_temp {
+                    (Some(dir), Some(resolved_path))
+                } else {
+                    (existing_dir, existing_path)
+                };
+                guard.insert(
+                    key,
+                    TrackedLinkState {
+                        last_hash: fp.hash.clone(),
+                        last_epoch: epoch,
+                        materialized_dir: mat_dir,
+                        materialized_path: mat_path,
+                    },
+                );
+                epoch
+            };
             Ok(Resolved::from_fingerprint(
                 asset.clone(),
                 &path_str,
-                active.epoch,
+                epoch,
                 &fp,
             ))
         })
@@ -145,7 +256,7 @@ impl Assets for CatalogAssetProvider {
     fn describe(&self, asset: &Moniker) -> Result<Described, LinkError> {
         let (active, asset_id) = self.parse_asset_id(asset)?;
         block_on(async move {
-            let mut catalog = Catalog::open(&active.catalog_path)
+            let mut catalog = Catalog::open_read_only(&active.catalog_path)
                 .await
                 .map_err(LinkError::io)?;
             let found = catalog.asset(asset_id).await.map_err(LinkError::io);
@@ -164,11 +275,17 @@ impl Assets for CatalogAssetProvider {
             }
             let meta = meta?;
             let fp = fingerprint_if_present(&record.path)?;
+            let epoch = self
+                .tracked
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&(active.library_id, asset_id))
+                .map_or(active.epoch, |t| t.last_epoch.max(active.epoch));
             Ok(Described {
                 asset: asset.clone(),
                 name: record.display_name,
                 kind: format_to_asset_kind(record.format),
-                epoch: active.epoch,
+                epoch,
                 w: meta.as_ref().and_then(|m| m.width).map(u64::from),
                 h: meta.as_ref().and_then(|m| m.height).map(u64::from),
                 hash: fp.as_ref().map(|f| f.hash.clone()),
@@ -192,16 +309,16 @@ impl Assets for CatalogAssetProvider {
         };
 
         block_on(async move {
-            let mut catalog = Catalog::open(&active.catalog_path)
+            let mut catalog = Catalog::open_read_only(&active.catalog_path)
                 .await
                 .map_err(LinkError::io)?;
             let found = catalog.asset(asset_id).await.map_err(LinkError::io);
-            let _ = catalog.close().await;
-
             let Some((record, state)) = found? else {
+                let _ = catalog.close().await;
                 return Err(LinkError::Unknown(format!("asset `{asset_id}` not found")));
             };
             if state.trashed {
+                let _ = catalog.close().await;
                 return Ok(Refreshed::new(
                     link_id,
                     active.epoch,
@@ -210,19 +327,69 @@ impl Assets for CatalogAssetProvider {
                     None,
                 ));
             }
-            let fp = fingerprint_if_present(&record.path)?;
-            let file_state = if fp.is_some() {
-                FileState::Current
-            } else {
-                FileState::Missing
+            let Some(source_fp) = fingerprint_if_present(&record.path)? else {
+                let _ = catalog.close().await;
+                return Ok(Refreshed::new(
+                    link_id,
+                    active.epoch,
+                    FileState::Missing,
+                    "",
+                    None,
+                ));
             };
-            let path_str = record.path.to_string_lossy().into_owned();
+            let (resolved_path, new_temp) = self
+                .resolve_readable_path(&mut catalog, &active, &record, &source_fp.hash)
+                .await?;
+            let _ = catalog.close().await;
+            let Some(fp) = (if resolved_path == record.path {
+                Some(source_fp)
+            } else {
+                fingerprint_if_present(&resolved_path)?
+            }) else {
+                return Ok(Refreshed::new(
+                    link_id,
+                    active.epoch,
+                    FileState::Missing,
+                    "",
+                    None,
+                ));
+            };
+            let path_str = require_utf8_path(&resolved_path)?;
+            let (file_state, epoch) = {
+                let mut guard = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
+                let key = (active.library_id, asset_id);
+                let (state, epoch, existing_dir, existing_path) = match guard.remove(&key) {
+                    Some(prev) if prev.last_hash == fp.hash => (
+                        FileState::Current,
+                        prev.last_epoch.max(active.epoch),
+                        prev.materialized_dir,
+                        prev.materialized_path,
+                    ),
+                    Some(_) => (FileState::Modified, self.next_epoch(), None, None),
+                    None => (FileState::Current, active.epoch, None, None),
+                };
+                let (mat_dir, mat_path) = if let Some(dir) = new_temp {
+                    (Some(dir), Some(resolved_path))
+                } else {
+                    (existing_dir, existing_path)
+                };
+                guard.insert(
+                    key,
+                    TrackedLinkState {
+                        last_hash: fp.hash.clone(),
+                        last_epoch: epoch,
+                        materialized_dir: mat_dir,
+                        materialized_path: mat_path,
+                    },
+                );
+                (state, epoch)
+            };
             Ok(Refreshed::new(
                 link_id,
-                active.epoch,
+                epoch,
                 file_state,
                 &path_str,
-                fp.as_ref(),
+                Some(&fp),
             ))
         })
     }
@@ -299,6 +466,7 @@ impl Frames for HubFrames {
 /// Running Craft Link (`craft::ipc`) asset-hub server owned by AssetCraft Desktop (or tests).
 pub struct AssetCraftIpcServer {
     active: Arc<RwLock<Option<ActiveIpcCatalog>>>,
+    epoch_counter: Arc<AtomicU64>,
     server: Option<Server>,
 }
 
@@ -307,7 +475,11 @@ impl AssetCraftIpcServer {
     /// Pass `Some(runtime)` in isolated tests or `None` to use the standard per-user runtime dir.
     pub fn start(runtime: Option<RuntimeDir>) -> Result<Self, LinkError> {
         let active: Arc<RwLock<Option<ActiveIpcCatalog>>> = Arc::new(RwLock::new(None));
-        let provider = Arc::new(CatalogAssetProvider::new(Arc::clone(&active)));
+        let epoch_counter = Arc::new(AtomicU64::new(0));
+        let provider = Arc::new(CatalogAssetProvider::with_epoch_counter(
+            Arc::clone(&active),
+            Arc::clone(&epoch_counter),
+        ));
         let sink = Arc::new(HubControlSink {
             active: Arc::clone(&active),
         });
@@ -328,6 +500,7 @@ impl AssetCraftIpcServer {
         let server = Server::start_with(config, extensions)?;
         Ok(Self {
             active,
+            epoch_counter,
             server: Some(server),
         })
     }
@@ -345,9 +518,7 @@ impl AssetCraftIpcServer {
         catalog_path: PathBuf,
     ) {
         let next_epoch = if let Ok(mut guard) = self.active.write() {
-            let epoch = guard
-                .as_ref()
-                .map_or(1, |prev| prev.epoch.saturating_add(1));
+            let epoch = self.epoch_counter.fetch_add(1, Ordering::AcqRel) + 1;
             *guard = Some(ActiveIpcCatalog {
                 library_id,
                 library_name: library_name.clone(),

@@ -7,13 +7,39 @@ pub const DEFAULT_COLOR_TOLERANCE: f32 = 0.16;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ColorFilter {
+    #[serde(deserialize_with = "deserialize_color_hex")]
     pub hex: String,
-    #[serde(default = "default_color_tolerance")]
+    #[serde(
+        default = "default_color_tolerance",
+        deserialize_with = "deserialize_color_tolerance"
+    )]
     pub tolerance: f32,
 }
 
 fn default_color_tolerance() -> f32 {
     DEFAULT_COLOR_TOLERANCE
+}
+
+fn deserialize_color_hex<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    let rgb = parse_hex_color(&raw)
+        .ok_or_else(|| serde::de::Error::custom(format!("invalid hex color: {raw}")))?;
+    Ok(format_hex(rgb))
+}
+
+fn deserialize_color_tolerance<'de, D>(deserializer: D) -> Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let tolerance = f32::deserialize(deserializer)?;
+    Ok(if tolerance.is_finite() && tolerance > 0.0 {
+        tolerance.clamp(0.01, 1.0)
+    } else {
+        DEFAULT_COLOR_TOLERANCE
+    })
 }
 
 impl ColorFilter {
@@ -135,6 +161,7 @@ pub struct ParsedQuery {
     pub include_tags: Vec<String>,
     pub exclude_tags: Vec<String>,
     pub formats: Vec<String>,
+    pub extensions: Vec<String>,
     pub colors: Vec<ColorFilter>,
     pub untagged_only: bool,
     pub has_alpha: Option<bool>,
@@ -152,6 +179,7 @@ impl ParsedQuery {
             && self.include_tags.is_empty()
             && self.exclude_tags.is_empty()
             && self.formats.is_empty()
+            && self.extensions.is_empty()
             && self.colors.is_empty()
             && !self.untagged_only
             && self.has_alpha.is_none()
@@ -167,6 +195,7 @@ impl ParsedQuery {
             || !self.include_tags.is_empty()
             || !self.exclude_tags.is_empty()
             || !self.formats.is_empty()
+            || !self.extensions.is_empty()
             || !self.colors.is_empty()
             || self.untagged_only
             || self.has_alpha.is_some()
@@ -193,6 +222,16 @@ impl ParsedQuery {
         }
     }
 
+    /// Positive terms that `fts_match_expr()` intentionally omitted (such as SQL wildcard
+    /// characters `%`, `*`, `?`) and therefore must be matched via literal substring predicates.
+    pub fn literal_include_terms(&self) -> Vec<&str> {
+        self.include_terms
+            .iter()
+            .filter(|t| !t.trim().is_empty() && fts_term(t).is_none())
+            .map(String::as_str)
+            .collect()
+    }
+
     pub fn fts_exclude_expr(&self) -> Option<String> {
         let mut parts = Vec::new();
         for term in &self.exclude_terms {
@@ -205,6 +244,16 @@ impl ParsedQuery {
         } else {
             Some(parts.join(" OR "))
         }
+    }
+
+    /// Negative terms that `fts_exclude_expr()` intentionally omitted and therefore must be
+    /// excluded via literal substring predicates.
+    pub fn literal_exclude_terms(&self) -> Vec<&str> {
+        self.exclude_terms
+            .iter()
+            .filter(|t| !t.trim().is_empty() && fts_term(t).is_none())
+            .map(String::as_str)
+            .collect()
     }
 }
 
@@ -270,12 +319,16 @@ pub fn parse_search_query(input: &str) -> ParsedQuery {
             parsed.has_text = Some(false);
             continue;
         }
-        if let Some(rest) = lower
-            .strip_prefix("format:")
-            .or_else(|| lower.strip_prefix("ext:"))
-        {
+        if let Some(rest) = lower.strip_prefix("format:") {
             if !rest.is_empty() {
                 parsed.formats.push(rest.to_owned());
+            }
+            continue;
+        }
+        if let Some(rest) = lower.strip_prefix("ext:") {
+            let ext = rest.trim_start_matches('.');
+            if !ext.is_empty() {
+                parsed.extensions.push(ext.to_owned());
             }
             continue;
         }

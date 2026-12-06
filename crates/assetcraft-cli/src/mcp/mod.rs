@@ -40,6 +40,33 @@ fn canonicalize_root(raw: &Path, flag: &str) -> Result<PathBuf, io::Error> {
     })
 }
 
+/// Resolve either a direct SQLite catalog file or a Managed `.assetcraft` package directory
+/// to the canonical `catalog.sqlite` database file before authorization checks.
+fn canonicalize_catalog_file(raw: &Path) -> Result<PathBuf, io::Error> {
+    let canon = std::fs::canonicalize(raw)?;
+    let candidate = if canon.is_dir() {
+        let db_file = canon.join("catalog.sqlite");
+        std::fs::canonicalize(&db_file).map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!(
+                    "managed library directory {} does not contain an accessible catalog.sqlite: {err}",
+                    raw.display()
+                ),
+            )
+        })?
+    } else {
+        canon
+    };
+    if !candidate.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("catalog path {} is not a regular file", raw.display()),
+        ));
+    }
+    Ok(candidate)
+}
+
 pub(crate) fn parse_mcp_args(args: &[OsString]) -> Result<McpConfig, io::Error> {
     let mut default_catalog: Option<PathBuf> = None;
     let mut allow_write = false;
@@ -57,7 +84,12 @@ pub(crate) fn parse_mcp_args(args: &[OsString]) -> Result<McpConfig, io::Error> 
                 let raw = args
                     .get(idx)
                     .ok_or_else(|| io::Error::other("missing value for --catalog"))?;
-                let canon = canonicalize_root(Path::new(raw), "--catalog")?;
+                let canon = canonicalize_catalog_file(Path::new(raw)).map_err(|err| {
+                    io::Error::new(
+                        err.kind(),
+                        format!("invalid --catalog path {}: {err}", Path::new(raw).display()),
+                    )
+                })?;
                 default_catalog = Some(canon);
             }
             "--allow-write" => {
@@ -167,7 +199,7 @@ impl AssetCraftTools {
         }
 
         let target = match raw.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(path_str) => std::fs::canonicalize(Path::new(path_str))
+            Some(path_str) => canonicalize_catalog_file(Path::new(path_str))
                 .map_err(|err| format!("Catalog path is not accessible: {err}"))?,
             None => self.config.default_catalog.clone().ok_or_else(|| {
                 "Missing 'catalog' argument (or start assetcraft-cli mcp with --catalog <path>)."
@@ -175,11 +207,11 @@ impl AssetCraftTools {
             })?,
         };
 
-        let mut allowed_read = self.config.read_roots.clone();
-        if let Some(pinned) = &self.config.default_catalog {
-            allowed_read.push(pinned.clone());
-        }
-        if !Self::path_allowed(&target, &allowed_read) {
+        // Single-catalog `--catalog` pin grants access ONLY to that exact canonical database file;
+        // explicit `--automation-read-root` entries grant directory-tree containment.
+        let read_ok = self.config.default_catalog.as_deref() == Some(target.as_path())
+            || Self::path_allowed(&target, &self.config.read_roots);
+        if !read_ok {
             return Err(
                 "Access denied: catalog path is outside the authorized --catalog / --automation-read-root boundaries."
                     .to_owned(),
@@ -187,13 +219,12 @@ impl AssetCraftTools {
         }
 
         if for_write {
-            let mut allowed_write = self.config.write_roots.clone();
-            if allowed_write.is_empty()
-                && let Some(pinned) = &self.config.default_catalog
-            {
-                allowed_write.push(pinned.clone());
-            }
-            if !Self::path_allowed(&target, &allowed_write) {
+            let write_ok = if !self.config.write_roots.is_empty() {
+                Self::path_allowed(&target, &self.config.write_roots)
+            } else {
+                self.config.default_catalog.as_deref() == Some(target.as_path())
+            };
+            if !write_ok {
                 return Err(
                     "Write denied: catalog path is outside the authorized --automation-write-root boundaries."
                         .to_owned(),
@@ -286,6 +317,8 @@ impl AssetCraftTools {
             "import_assets" => self.tool_import_assets(args),
             "index_library" => self.tool_index_library(args),
             "run_ocr" => self.tool_run_ocr(args),
+            "merge_duplicates" => self.tool_merge_duplicates(args),
+            "embed_library" => self.tool_embed_library(args),
             other => Err(format!("unknown tool `{other}`")),
         }
     }
@@ -334,6 +367,45 @@ pub(super) fn arg_usize(args: &Value, key: &str, default: usize) -> usize {
         .and_then(Value::as_u64)
         .and_then(|v| usize::try_from(v).ok())
         .unwrap_or(default)
+}
+
+/// Strictly parse an optional positive integer argument (`>= 1`).
+/// Missing or `null` returns `Ok(default)`; negative, zero, float, or non-integer returns `Err`.
+pub(super) fn parse_optional_positive_usize(
+    args: &Value,
+    key: &str,
+    default: usize,
+) -> Result<usize, String> {
+    let Some(val) = args.get(key) else {
+        return Ok(default);
+    };
+    if val.is_null() {
+        return Ok(default);
+    }
+    let Some(n) = val.as_u64() else {
+        return Err(format!("`{key}` must be a positive integer (>= 1)"));
+    };
+    if n == 0 {
+        return Err(format!("`{key}` must be >= 1"));
+    }
+    usize::try_from(n).map_err(|_| format!("`{key}` is out of range"))
+}
+
+/// Strictly parse an optional UUID argument: absent or `null` returns `Ok(None)`,
+/// while any present string (including empty/whitespace) must be a valid UUID.
+pub(super) fn parse_optional_uuid(args: &Value, key: &str) -> Result<Option<Uuid>, String> {
+    let Some(val) = args.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(raw) = val.as_str() else {
+        return Err(format!("`{key}` must be a valid UUID string"));
+    };
+    Uuid::parse_str(raw)
+        .map(Some)
+        .map_err(|_| format!("`{key}` must be a valid UUID"))
 }
 
 pub(super) fn arg_string_vec(args: &Value, key: &str) -> Result<Vec<String>, String> {

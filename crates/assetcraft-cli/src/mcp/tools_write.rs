@@ -1,10 +1,12 @@
 use super::{
-    AssetCraftTools, MAX_IMPORT_BATCH, arg_str, arg_string_vec, arg_usize, parse_required_uuid,
+    AssetCraftTools, MAX_IMPORT_BATCH, arg_str, arg_string_vec, parse_device_opt,
+    parse_optional_positive_usize, parse_optional_uuid, parse_profile_opt, parse_required_uuid,
     parse_target_asset_ids,
 };
 use assetcraft::{
-    Added, Appearance, Catalog, CategoryAppearance, DEFAULT_BACKGROUND_PDF_MAX_PAGES, MetadataEdit,
-    SmartFolderRules, ocrs_model_status,
+    Added, Appearance, Catalog, CategoryAppearance, DEFAULT_BACKGROUND_PDF_MAX_PAGES,
+    DEFAULT_EG2_SOFT_TOKENS, MetadataEdit, SemanticEngine, SmartFolderRules, ocrs_model_status,
+    semantic_model_status,
 };
 use futures_executor::block_on;
 use serde_json::{Value, json};
@@ -376,24 +378,51 @@ impl AssetCraftTools {
             .ok_or_else(|| "missing `rules`".to_owned())?;
         let rules: SmartFolderRules = serde_json::from_value(rules_val.clone())
             .map_err(|e| format!("invalid smart folder rules: {e}"))?;
-        let appearance = Appearance {
-            icon: arg_str(args, "icon")
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("sparkles")
-                .to_owned(),
-            color: arg_str(args, "color")
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-        };
+        let icon_supplied = args.get("icon");
+        let color_supplied = args.get("color");
 
         block_on(async move {
             let mut catalog = Catalog::open(&catalog_path)
                 .await
                 .map_err(|e| e.to_string())?;
+            let existing = catalog
+                .smart_folders()
+                .await
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .find(|sf| sf.id == id);
+            let Some(existing) = existing else {
+                let _ = catalog.close().await;
+                return Err(format!("Smart folder `{id}` not found"));
+            };
+            let icon = match icon_supplied {
+                Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_owned(),
+                Some(Value::Null) | Some(Value::String(_)) => "sparkles".to_owned(),
+                Some(_) => {
+                    let _ = catalog.close().await;
+                    return Err("`icon` must be a string or null".to_owned());
+                }
+                None => existing.appearance.icon,
+            };
+            let color = match color_supplied {
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_owned())
+                    }
+                }
+                Some(Value::Null) => None,
+                Some(_) => {
+                    let _ = catalog.close().await;
+                    return Err("`color` must be a string or null".to_owned());
+                }
+                None => existing.appearance.color,
+            };
+            let appearance = Appearance { icon, color };
             let updated = catalog
-                .update_smart_folder(id, &name, appearance, &rules)
+                .update_smart_folder(id, &name, appearance.clone(), &rules)
                 .await
                 .map_err(|e| e.to_string());
             let closed = catalog.close().await.map_err(|e| e.to_string());
@@ -402,6 +431,8 @@ impl AssetCraftTools {
             Ok(json!({
                 "id": id.to_string(),
                 "name": name.trim(),
+                "icon": appearance.icon,
+                "color": appearance.color,
                 "rules": rules,
             }))
         })
@@ -666,7 +697,7 @@ impl AssetCraftTools {
 
     pub(super) fn tool_index_library(&self, args: &Value) -> Result<Value, String> {
         let catalog_path = self.resolve_catalog_path(arg_str(args, "catalog"), true)?;
-        let limit = arg_usize(args, "limit", usize::MAX).max(1);
+        let limit = parse_optional_positive_usize(args, "limit", usize::MAX)?;
 
         block_on(async move {
             let mut catalog = Catalog::open(&catalog_path)
@@ -705,15 +736,11 @@ impl AssetCraftTools {
 
     pub(super) fn tool_run_ocr(&mut self, args: &Value) -> Result<Value, String> {
         let catalog_path = self.resolve_catalog_path(arg_str(args, "catalog"), true)?;
-        let asset_id = match arg_str(args, "asset_id") {
-            Some(raw) if !raw.trim().is_empty() => {
-                Some(Uuid::parse_str(raw).map_err(|_| "asset_id must be a valid UUID")?)
-            }
-            _ => None,
-        };
-        let limit = arg_usize(args, "limit", 20).clamp(1, 200);
+        let asset_id = parse_optional_uuid(args, "asset_id")?;
+        let limit = parse_optional_positive_usize(args, "limit", 20)?.min(200);
         let max_pages =
-            arg_usize(args, "max_pages", DEFAULT_BACKGROUND_PDF_MAX_PAGES).clamp(1, 100);
+            parse_optional_positive_usize(args, "max_pages", DEFAULT_BACKGROUND_PDF_MAX_PAGES)?
+                .min(100);
         let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
 
         if !ocrs_model_status().installed {
@@ -746,7 +773,7 @@ impl AssetCraftTools {
                     .await
                     .map_err(|e| e.to_string())?;
                 let processed = catalog
-                    .ocr_unindexed(engine, limit, max_pages)
+                    .ocr_batch(engine, limit, max_pages, force)
                     .await
                     .map_err(|e| e.to_string());
                 let remaining = if processed.is_ok() {
@@ -759,6 +786,120 @@ impl AssetCraftTools {
                 let remaining = remaining?;
                 closed?;
                 Ok(json!({
+                    "processed": processed,
+                    "remaining": remaining,
+                }))
+            }
+        })
+    }
+
+    pub(super) fn tool_merge_duplicates(&self, args: &Value) -> Result<Value, String> {
+        let catalog_path = self.resolve_catalog_path(arg_str(args, "catalog"), true)?;
+        let keep_id = parse_required_uuid(args, "keep_asset_id")?;
+        let raw_dups = arg_string_vec(args, "duplicate_asset_ids")?;
+        if raw_dups.is_empty() {
+            return Err("`duplicate_asset_ids` must contain at least one asset UUID".to_owned());
+        }
+        let mut duplicate_ids = Vec::with_capacity(raw_dups.len());
+        for raw in raw_dups {
+            let parsed = Uuid::parse_str(&raw)
+                .map_err(|_| format!("invalid UUID `{raw}` in `duplicate_asset_ids`"))?;
+            if parsed != keep_id && !duplicate_ids.contains(&parsed) {
+                duplicate_ids.push(parsed);
+            }
+        }
+        if duplicate_ids.is_empty() {
+            return Err(
+                "`duplicate_asset_ids` must contain at least one UUID different from `keep_asset_id`"
+                    .to_owned(),
+            );
+        }
+        let trash_duplicates = args
+            .get("trash_duplicates")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        block_on(async move {
+            let mut catalog = Catalog::open(&catalog_path)
+                .await
+                .map_err(|e| e.to_string())?;
+            let merged = catalog
+                .merge_duplicates(keep_id, &duplicate_ids, trash_duplicates)
+                .await
+                .map_err(|e| e.to_string());
+            let closed = catalog.close().await.map_err(|e| e.to_string());
+            merged?;
+            closed?;
+            Ok(json!({
+                "keep_asset_id": keep_id.to_string(),
+                "merged_count": duplicate_ids.len(),
+                "trashed_duplicates": trash_duplicates,
+            }))
+        })
+    }
+
+    pub(super) fn tool_embed_library(&mut self, args: &Value) -> Result<Value, String> {
+        let catalog_path = self.resolve_catalog_path(arg_str(args, "catalog"), true)?;
+        let asset_id = parse_optional_uuid(args, "asset_id")?;
+        let limit = parse_optional_positive_usize(args, "limit", 20)?.min(200);
+        let profile = parse_profile_opt(arg_str(args, "model"))?;
+        let device = parse_device_opt(arg_str(args, "device"))?;
+        let _max_tokens =
+            parse_optional_positive_usize(args, "max_tokens", DEFAULT_EG2_SOFT_TOKENS)?;
+
+        if !semantic_model_status(profile).installed {
+            return Err(format!(
+                "{} semantic models are not installed. Install them in AssetCraft Desktop or `assetcraft-cli embed --download-models` first.",
+                profile.display_name()
+            ));
+        }
+        let engine = self.semantic_engine(profile, device)?;
+        let model_id = engine.model_id().to_owned();
+
+        block_on(async {
+            let mut catalog = Catalog::open(&catalog_path)
+                .await
+                .map_err(|e| e.to_string())?;
+            if let Some(id) = asset_id {
+                let report = catalog
+                    .embed_asset(id, engine)
+                    .await
+                    .map_err(|e| e.to_string());
+                let closed = catalog.close().await.map_err(|e| e.to_string());
+                let report = report?;
+                closed?;
+                Ok(json!({
+                    "model_id": model_id,
+                    "asset_id": id.to_string(),
+                    "visual_embedded": report.visual_embedded,
+                    "text_embedded": report.text_embedded,
+                    "audio_embedded": report.audio_embedded,
+                    "reused_by_hash": report.reused_by_hash,
+                    "skipped": report.skipped,
+                }))
+            } else {
+                let _ = catalog
+                    .reconcile_library()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let processed = catalog
+                    .embed_unindexed(engine, limit)
+                    .await
+                    .map_err(|e| e.to_string());
+                let remaining = if processed.is_ok() {
+                    catalog
+                        .semantic_pending_count(&model_id)
+                        .await
+                        .map_err(|e| e.to_string())
+                } else {
+                    Ok(0)
+                };
+                let closed = catalog.close().await.map_err(|e| e.to_string());
+                let processed = processed?;
+                let remaining = remaining?;
+                closed?;
+                Ok(json!({
+                    "model_id": model_id,
                     "processed": processed,
                     "remaining": remaining,
                 }))

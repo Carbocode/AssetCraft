@@ -1,10 +1,11 @@
 use crate::indexer::{AssetMeta, AssetText, extract_asset_index};
+use crate::local_file;
 use crate::ocr::{
     OcrEngine, PDF_NATIVE_TEXT_MIN_CHARS, STAGE_METADATA, STAGE_OCR, extract_text_from_asset,
     is_ocr_eligible_format,
 };
 use crate::palette::{PaletteColor, format_hex, parse_hex_color};
-use crate::phash::hamming_distance;
+use crate::phash::{compute_luma_grid_rgba, hamming_distance, is_low_info_dhash, luma_grids_match};
 use crate::search::{
     ColorFilter, DuplicateGroup, DuplicateKind, OrientationFilter, ParsedQuery, SmartFolder,
     SmartFolderRules, TagInfo, parse_search_query,
@@ -14,9 +15,11 @@ use crate::{
     Appearance, Asset, AssetState, AssetView, Catalog, Error, Format, read_asset, read_id,
 };
 use chrono::Utc;
+use sha2::{Digest, Sha256};
 use sqlx::sqlite::SqliteConnection;
 use sqlx::{Connection, Row};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Read;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 use uuid::Uuid;
@@ -87,7 +90,7 @@ impl Catalog {
             .ok_or(Error::InvalidRecord("asset ID"))?;
         let asset = read_asset(&row, self.managed_root.as_deref())?;
         let fingerprint = file_fingerprint(&asset.path);
-        let mut extracted = extract_asset_index(&asset.path, asset.format);
+        let mut extracted = extract_asset_index(&asset.path, asset.format)?;
         let now_ms = Utc::now().timestamp_millis();
         extracted.meta.indexed_at_unix_ms = now_ms;
 
@@ -140,7 +143,10 @@ impl Catalog {
         let mut indexed = 0usize;
         for asset in assets {
             let fingerprint = file_fingerprint(&asset.path);
-            let mut extracted = extract_asset_index(&asset.path, asset.format);
+            let Ok(mut extracted) = extract_asset_index(&asset.path, asset.format) else {
+                // Preserve any previous state and leave temporarily unreadable files retryable.
+                continue;
+            };
             let now_ms = Utc::now().timestamp_millis();
             extracted.meta.indexed_at_unix_ms = now_ms;
             let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
@@ -181,7 +187,7 @@ impl Catalog {
     }
 
     /// Clear extracted Phase 1 metadata and palettes so all assets can be re-indexed
-    /// (preserves user notes, tags, comments, and any OCR text).
+    /// (preserves user notes, tags, comments, OCR text, and visual/audio semantic stages).
     pub async fn reset_index(&mut self) -> Result<(), Error> {
         let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("DELETE FROM asset_color")
@@ -197,6 +203,16 @@ impl Catalog {
         sqlx::query("UPDATE asset_text SET native_text = ''")
             .execute(&mut *tx)
             .await?;
+        // Native text was cleared; invalidate semantic text stage & text embeddings while
+        // keeping visual and audio stages/embeddings intact.
+        sqlx::query("DELETE FROM asset_stage_state WHERE stage = ?")
+            .bind(STAGE_SEMANTIC_TEXT)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM asset_embedding WHERE modality = 'text'")
+            .execute(&mut *tx)
+            .await?;
+        rebuild_fts_in_tx(&mut tx).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -242,11 +258,11 @@ impl Catalog {
         .await?;
 
         let mut report = ReconcileReport::default();
-        let mut stale_metadata_ids: Vec<Uuid> = Vec::new();
-        let mut stale_ocr_ids: Vec<Uuid> = Vec::new();
-        let mut stale_semantic_visual_ids: Vec<Uuid> = Vec::new();
-        let mut stale_semantic_text_ids: Vec<Uuid> = Vec::new();
-        let mut stale_semantic_audio_ids: Vec<Uuid> = Vec::new();
+        let mut stale_metadata_ids: Vec<(Uuid, i64, i64)> = Vec::new();
+        let mut stale_ocr_ids: Vec<(Uuid, i64, i64)> = Vec::new();
+        let mut stale_semantic_visual_ids: Vec<(Uuid, i64, i64)> = Vec::new();
+        let mut stale_semantic_text_ids: Vec<(Uuid, i64, i64)> = Vec::new();
+        let mut stale_semantic_audio_ids: Vec<(Uuid, i64, i64)> = Vec::new();
         let mut backfill_meta: Vec<(Uuid, i64, i64)> = Vec::new();
 
         for row in &rows {
@@ -274,7 +290,7 @@ impl Catalog {
             match (meta_size, meta_mtime) {
                 (Some(rec_size), Some(rec_mtime)) => {
                     if rec_size != cur_size || rec_mtime != cur_mtime {
-                        stale_metadata_ids.push(asset.id);
+                        stale_metadata_ids.push((asset.id, cur_size, cur_mtime));
                     }
                 }
                 _ if has_meta => {
@@ -285,16 +301,16 @@ impl Catalog {
             }
 
             if has_ocr_stage && (ocr_size != Some(cur_size) || ocr_mtime != Some(cur_mtime)) {
-                stale_ocr_ids.push(asset.id);
+                stale_ocr_ids.push((asset.id, cur_size, cur_mtime));
             }
             if has_sv_stage && (sv_size != Some(cur_size) || sv_mtime != Some(cur_mtime)) {
-                stale_semantic_visual_ids.push(asset.id);
+                stale_semantic_visual_ids.push((asset.id, cur_size, cur_mtime));
             }
             if has_st_stage && (st_size != Some(cur_size) || st_mtime != Some(cur_mtime)) {
-                stale_semantic_text_ids.push(asset.id);
+                stale_semantic_text_ids.push((asset.id, cur_size, cur_mtime));
             }
             if has_sa_stage && (sa_size != Some(cur_size) || sa_mtime != Some(cur_mtime)) {
-                stale_semantic_audio_ids.push(asset.id);
+                stale_semantic_audio_ids.push((asset.id, cur_size, cur_mtime));
             }
         }
 
@@ -311,79 +327,168 @@ impl Catalog {
         let now_ms = Utc::now().timestamp_millis();
         let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
         for (id, size, mtime) in backfill_meta {
-            write_stage_state(
-                &mut tx,
-                id,
-                STAGE_METADATA,
-                Some((size, mtime)),
-                METADATA_STAGE_ENGINE,
-                now_ms,
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM asset_stage_state WHERE asset_id = ? AND stage = ?)",
             )
+            .bind(id.as_bytes().as_slice())
+            .bind(STAGE_METADATA)
+            .fetch_one(&mut *tx)
             .await?;
+            if !exists {
+                write_stage_state(
+                    &mut tx,
+                    id,
+                    STAGE_METADATA,
+                    Some((size, mtime)),
+                    METADATA_STAGE_ENGINE,
+                    now_ms,
+                )
+                .await?;
+            }
         }
-        for id in &stale_metadata_ids {
-            sqlx::query("DELETE FROM asset_color WHERE asset_id = ?")
-                .bind(id.as_bytes().as_slice())
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("DELETE FROM asset_meta WHERE asset_id = ?")
-                .bind(id.as_bytes().as_slice())
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("DELETE FROM asset_stage_state WHERE asset_id = ? AND stage = ?")
-                .bind(id.as_bytes().as_slice())
-                .bind(STAGE_METADATA)
-                .execute(&mut *tx)
-                .await?;
+
+        let mut invalidated_metadata = 0usize;
+        let mut invalidated_ocr = 0usize;
+        let mut stale_sem_unique: HashSet<Uuid> = HashSet::new();
+        let mut fts_refresh_ids: HashSet<Uuid> = HashSet::new();
+
+        for (id, cur_size, cur_mtime) in stale_metadata_ids {
+            let stored: Option<(i64, i64)> = sqlx::query_as(
+                "SELECT file_size, file_mtime_ms FROM asset_stage_state WHERE asset_id = ? AND stage = ?",
+            )
+            .bind(id.as_bytes().as_slice())
+            .bind(STAGE_METADATA)
+            .fetch_optional(&mut *tx)
+            .await?;
+            // Re-check under the write lock so a concurrent fresh index is never wiped.
+            if let Some((sz, mt)) = stored
+                && (sz != cur_size || mt != cur_mtime)
+            {
+                sqlx::query("DELETE FROM asset_color WHERE asset_id = ?")
+                    .bind(id.as_bytes().as_slice())
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("DELETE FROM asset_meta WHERE asset_id = ?")
+                    .bind(id.as_bytes().as_slice())
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("UPDATE asset_text SET native_text = '' WHERE asset_id = ?")
+                    .bind(id.as_bytes().as_slice())
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("DELETE FROM asset_stage_state WHERE asset_id = ? AND stage = ?")
+                    .bind(id.as_bytes().as_slice())
+                    .bind(STAGE_METADATA)
+                    .execute(&mut *tx)
+                    .await?;
+                invalidated_metadata += 1;
+                fts_refresh_ids.insert(id);
+            }
         }
-        for id in &stale_ocr_ids {
-            sqlx::query("DELETE FROM asset_stage_state WHERE asset_id = ? AND stage = ?")
-                .bind(id.as_bytes().as_slice())
-                .bind(STAGE_OCR)
-                .execute(&mut *tx)
-                .await?;
+        for (id, cur_size, cur_mtime) in stale_ocr_ids {
+            let stored: Option<(i64, i64)> = sqlx::query_as(
+                "SELECT file_size, file_mtime_ms FROM asset_stage_state WHERE asset_id = ? AND stage = ?",
+            )
+            .bind(id.as_bytes().as_slice())
+            .bind(STAGE_OCR)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((sz, mt)) = stored
+                && (sz != cur_size || mt != cur_mtime)
+            {
+                sqlx::query("UPDATE asset_text SET ocr_text = '' WHERE asset_id = ?")
+                    .bind(id.as_bytes().as_slice())
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("DELETE FROM asset_stage_state WHERE asset_id = ? AND stage = ?")
+                    .bind(id.as_bytes().as_slice())
+                    .bind(STAGE_OCR)
+                    .execute(&mut *tx)
+                    .await?;
+                invalidated_ocr += 1;
+                fts_refresh_ids.insert(id);
+            }
         }
-        for id in &stale_semantic_visual_ids {
-            sqlx::query("DELETE FROM asset_embedding WHERE asset_id = ? AND modality = 'visual'")
+        for (id, cur_size, cur_mtime) in stale_semantic_visual_ids {
+            let stored: Option<(i64, i64)> = sqlx::query_as(
+                "SELECT file_size, file_mtime_ms FROM asset_stage_state WHERE asset_id = ? AND stage = ?",
+            )
+            .bind(id.as_bytes().as_slice())
+            .bind(STAGE_SEMANTIC_VISUAL)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((sz, mt)) = stored
+                && (sz != cur_size || mt != cur_mtime)
+            {
+                sqlx::query(
+                    "DELETE FROM asset_embedding WHERE asset_id = ? AND modality = 'visual'",
+                )
                 .bind(id.as_bytes().as_slice())
                 .execute(&mut *tx)
                 .await?;
-            sqlx::query("DELETE FROM asset_stage_state WHERE asset_id = ? AND stage = ?")
-                .bind(id.as_bytes().as_slice())
-                .bind(STAGE_SEMANTIC_VISUAL)
-                .execute(&mut *tx)
-                .await?;
+                sqlx::query("DELETE FROM asset_stage_state WHERE asset_id = ? AND stage = ?")
+                    .bind(id.as_bytes().as_slice())
+                    .bind(STAGE_SEMANTIC_VISUAL)
+                    .execute(&mut *tx)
+                    .await?;
+                stale_sem_unique.insert(id);
+            }
         }
-        for id in &stale_semantic_text_ids {
-            sqlx::query("DELETE FROM asset_embedding WHERE asset_id = ? AND modality = 'text'")
-                .bind(id.as_bytes().as_slice())
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("DELETE FROM asset_stage_state WHERE asset_id = ? AND stage = ?")
-                .bind(id.as_bytes().as_slice())
-                .bind(STAGE_SEMANTIC_TEXT)
-                .execute(&mut *tx)
-                .await?;
+        for (id, cur_size, cur_mtime) in stale_semantic_text_ids {
+            let stored: Option<(i64, i64)> = sqlx::query_as(
+                "SELECT file_size, file_mtime_ms FROM asset_stage_state WHERE asset_id = ? AND stage = ?",
+            )
+            .bind(id.as_bytes().as_slice())
+            .bind(STAGE_SEMANTIC_TEXT)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((sz, mt)) = stored
+                && (sz != cur_size || mt != cur_mtime)
+            {
+                sqlx::query("DELETE FROM asset_embedding WHERE asset_id = ? AND modality = 'text'")
+                    .bind(id.as_bytes().as_slice())
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("DELETE FROM asset_stage_state WHERE asset_id = ? AND stage = ?")
+                    .bind(id.as_bytes().as_slice())
+                    .bind(STAGE_SEMANTIC_TEXT)
+                    .execute(&mut *tx)
+                    .await?;
+                stale_sem_unique.insert(id);
+            }
         }
-        for id in &stale_semantic_audio_ids {
-            sqlx::query("DELETE FROM asset_embedding WHERE asset_id = ? AND modality = 'audio'")
+        for (id, cur_size, cur_mtime) in stale_semantic_audio_ids {
+            let stored: Option<(i64, i64)> = sqlx::query_as(
+                "SELECT file_size, file_mtime_ms FROM asset_stage_state WHERE asset_id = ? AND stage = ?",
+            )
+            .bind(id.as_bytes().as_slice())
+            .bind(STAGE_SEMANTIC_AUDIO)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((sz, mt)) = stored
+                && (sz != cur_size || mt != cur_mtime)
+            {
+                sqlx::query(
+                    "DELETE FROM asset_embedding WHERE asset_id = ? AND modality = 'audio'",
+                )
                 .bind(id.as_bytes().as_slice())
                 .execute(&mut *tx)
                 .await?;
-            sqlx::query("DELETE FROM asset_stage_state WHERE asset_id = ? AND stage = ?")
-                .bind(id.as_bytes().as_slice())
-                .bind(STAGE_SEMANTIC_AUDIO)
-                .execute(&mut *tx)
-                .await?;
+                sqlx::query("DELETE FROM asset_stage_state WHERE asset_id = ? AND stage = ?")
+                    .bind(id.as_bytes().as_slice())
+                    .bind(STAGE_SEMANTIC_AUDIO)
+                    .execute(&mut *tx)
+                    .await?;
+                stale_sem_unique.insert(id);
+            }
+        }
+        for id in fts_refresh_ids {
+            sync_fts_asset_inner(&mut tx, id, true, true).await?;
         }
         tx.commit().await?;
 
-        let mut stale_sem_unique: HashSet<Uuid> = HashSet::new();
-        stale_sem_unique.extend(stale_semantic_visual_ids);
-        stale_sem_unique.extend(stale_semantic_text_ids);
-        stale_sem_unique.extend(stale_semantic_audio_ids);
-        report.stale_metadata = stale_metadata_ids.len();
-        report.stale_ocr = stale_ocr_ids.len();
+        report.stale_metadata = invalidated_metadata;
+        report.stale_ocr = invalidated_ocr;
         report.stale_semantic = stale_sem_unique.len();
         Ok(report)
     }
@@ -496,21 +601,47 @@ impl Catalog {
         limit: usize,
         max_pdf_pages: usize,
     ) -> Result<usize, Error> {
+        self.ocr_batch(engine, limit, max_pdf_pages, false).await
+    }
+
+    /// Run OCR on up to `limit` OCR-eligible non-trashed assets.
+    /// When `force` is `true`, selects eligible assets even if they already have stored OCR or
+    /// native PDF text, replacing each selected asset's OCR only after extraction succeeds.
+    pub async fn ocr_batch(
+        &mut self,
+        engine: &dyn OcrEngine,
+        limit: usize,
+        max_pdf_pages: usize,
+        force: bool,
+    ) -> Result<usize, Error> {
         if limit == 0 {
             return Ok(0);
         }
-        let rows = sqlx::query(
-            "SELECT a.*, COALESCE(t.native_text, '') AS native_text
-             FROM asset a
-             LEFT JOIN asset_state s ON s.asset_id = a.id
-             LEFT JOIN asset_text t ON t.asset_id = a.id
-             LEFT JOIN asset_stage_state so ON so.asset_id = a.id AND so.stage = ?
-             WHERE COALESCE(s.trashed, 0) = 0 AND so.asset_id IS NULL
-             ORDER BY a.imported_at_unix_ms DESC",
-        )
-        .bind(STAGE_OCR)
-        .fetch_all(&mut self.db)
-        .await?;
+        let rows = if force {
+            sqlx::query(
+                "SELECT a.*, COALESCE(t.native_text, '') AS native_text
+                 FROM asset a
+                 LEFT JOIN asset_state s ON s.asset_id = a.id
+                 LEFT JOIN asset_text t ON t.asset_id = a.id
+                 WHERE COALESCE(s.trashed, 0) = 0
+                 ORDER BY a.imported_at_unix_ms DESC",
+            )
+            .fetch_all(&mut self.db)
+            .await?
+        } else {
+            sqlx::query(
+                "SELECT a.*, COALESCE(t.native_text, '') AS native_text
+                 FROM asset a
+                 LEFT JOIN asset_state s ON s.asset_id = a.id
+                 LEFT JOIN asset_text t ON t.asset_id = a.id
+                 LEFT JOIN asset_stage_state so ON so.asset_id = a.id AND so.stage = ?
+                 WHERE COALESCE(s.trashed, 0) = 0 AND so.asset_id IS NULL
+                 ORDER BY a.imported_at_unix_ms DESC",
+            )
+            .bind(STAGE_OCR)
+            .fetch_all(&mut self.db)
+            .await?
+        };
 
         let mut candidates = Vec::new();
         for row in &rows {
@@ -519,7 +650,8 @@ impl Catalog {
                 continue;
             }
             let native_text: String = row.try_get("native_text")?;
-            if asset.format == Format::Pdf
+            if !force
+                && asset.format == Format::Pdf
                 && native_text.chars().filter(|c| !c.is_whitespace()).count()
                     >= PDF_NATIVE_TEXT_MIN_CHARS
             {
@@ -532,17 +664,26 @@ impl Catalog {
         }
 
         let mut processed = 0usize;
+        let mut first_error: Option<String> = None;
         for (asset, native_text) in candidates {
             let fingerprint = file_fingerprint(&asset.path);
+            let effective_native = if force { "" } else { native_text.as_str() };
             let extracted = match extract_text_from_asset(
                 engine,
                 &asset.path,
                 asset.format,
-                &native_text,
+                effective_native,
                 max_pdf_pages,
             ) {
                 Ok(text) => text.unwrap_or_default(),
-                Err(_) => String::new(),
+                Err(err) => {
+                    // Do not write a completion marker or overwrite text on extraction failure;
+                    // leave the asset eligible for retry in a future run.
+                    if first_error.is_none() {
+                        first_error = Some(err.to_string());
+                    }
+                    continue;
+                }
             };
             let now_ms = Utc::now().timestamp_millis();
             let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
@@ -567,10 +708,16 @@ impl Catalog {
             tx.commit().await?;
             processed += 1;
         }
+        if processed == 0
+            && let Some(err_msg) = first_error
+        {
+            return Err(Error::Io(std::io::Error::other(err_msg)));
+        }
         Ok(processed)
     }
 
-    /// Clear extracted OCR text and OCR stage markers so OCR can run fresh on all assets.
+    /// Clear extracted OCR text and OCR stage markers so OCR can run fresh on all assets
+    /// (also invalidates semantic text stages/embeddings while keeping visual and audio intact).
     pub async fn reset_ocr(&mut self) -> Result<(), Error> {
         let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("DELETE FROM asset_stage_state WHERE stage = ?")
@@ -578,6 +725,13 @@ impl Catalog {
             .execute(&mut *tx)
             .await?;
         sqlx::query("UPDATE asset_text SET ocr_text = ''")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM asset_stage_state WHERE stage = ?")
+            .bind(STAGE_SEMANTIC_TEXT)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM asset_embedding WHERE modality = 'text'")
             .execute(&mut *tx)
             .await?;
         rebuild_fts_in_tx(&mut tx).await?;
@@ -732,6 +886,75 @@ impl Catalog {
         Ok(())
     }
 
+    /// Create a new tag together with its optional color, parent, and aliases atomically.
+    pub async fn create_tag_with_config(
+        &mut self,
+        name: &str,
+        color: Option<&str>,
+        parent: Option<&str>,
+        aliases: &[String],
+    ) -> Result<(), Error> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(Error::EmptyTagName);
+        }
+        let color = color.map(str::trim).filter(|s| !s.is_empty());
+        let parent = parent.map(str::trim).filter(|s| !s.is_empty());
+        if parent == Some(name) {
+            return Err(Error::InvalidRecord("tag cannot be its own parent"));
+        }
+
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        let taken: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM library_tag WHERE name = ?)")
+                .bind(name)
+                .fetch_one(&mut *tx)
+                .await?;
+        if taken {
+            return Err(Error::TagExists);
+        }
+        if let Some(p) = parent {
+            let parent_exists: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM library_tag WHERE name = ?)")
+                    .bind(p)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if !parent_exists {
+                return Err(Error::UnknownTag);
+            }
+        }
+        sqlx::query("INSERT INTO library_tag (name, color, parent) VALUES (?, ?, ?)")
+            .bind(name)
+            .bind(color)
+            .bind(parent)
+            .execute(&mut *tx)
+            .await?;
+
+        let mut seen = HashSet::new();
+        for alias in aliases {
+            let trimmed = alias.trim();
+            if trimmed.is_empty() || !seen.insert(trimmed.to_ascii_lowercase()) {
+                continue;
+            }
+            let conflict: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM tag_alias WHERE LOWER(alias) = LOWER(?))",
+            )
+            .bind(trimmed)
+            .fetch_one(&mut *tx)
+            .await?;
+            if conflict {
+                return Err(Error::TagExists);
+            }
+            sqlx::query("INSERT INTO tag_alias (alias, tag) VALUES (?, ?)")
+                .bind(trimmed)
+                .bind(name)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn update_tag(
         &mut self,
         old_name: &str,
@@ -798,6 +1021,25 @@ impl Catalog {
                 .bind(old_name)
                 .execute(&mut *tx)
                 .await?;
+            // Renaming a tag changes the direct tag text embedded in semantic text vectors;
+            // invalidate semantic text stage and stale text vectors for affected assets.
+            sqlx::query(
+                "DELETE FROM asset_stage_state
+                 WHERE stage = ?
+                   AND asset_id IN (SELECT asset_id FROM asset_tag WHERE tag = ?)",
+            )
+            .bind(STAGE_SEMANTIC_TEXT)
+            .bind(new_name)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "DELETE FROM asset_embedding
+                 WHERE modality = 'text'
+                   AND asset_id IN (SELECT asset_id FROM asset_tag WHERE tag = ?)",
+            )
+            .bind(new_name)
+            .execute(&mut *tx)
+            .await?;
         }
 
         if let Some(p) = parent {
@@ -843,6 +1085,15 @@ impl Catalog {
             if trimmed.is_empty() || !seen.insert(trimmed.to_ascii_lowercase()) {
                 continue;
             }
+            let conflict: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM tag_alias WHERE LOWER(alias) = LOWER(?))",
+            )
+            .bind(trimmed)
+            .fetch_one(&mut *tx)
+            .await?;
+            if conflict {
+                return Err(Error::TagExists);
+            }
             let res = sqlx::query(
                 "INSERT INTO tag_alias (alias, tag) VALUES (?, ?) ON CONFLICT DO NOTHING",
             )
@@ -874,6 +1125,15 @@ impl Catalog {
                 .await?;
         if !exists {
             return Err(Error::UnknownTag);
+        }
+        let conflict: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM tag_alias WHERE LOWER(alias) = LOWER(?))",
+        )
+        .bind(alias)
+        .fetch_one(&mut *tx)
+        .await?;
+        if conflict {
+            return Err(Error::TagExists);
         }
         let res =
             sqlx::query("INSERT INTO tag_alias (alias, tag) VALUES (?, ?) ON CONFLICT DO NOTHING")
@@ -961,9 +1221,10 @@ impl Catalog {
         if name.is_empty() {
             return Err(Error::EmptyCategoryName);
         }
+        let normalized_rules = validate_and_normalize_rules(rules)?;
         let id = Uuid::new_v4();
-        let rules_json =
-            serde_json::to_string(rules).map_err(|_| Error::InvalidRecord("smart folder rules"))?;
+        let rules_json = serde_json::to_string(&normalized_rules)
+            .map_err(|_| Error::InvalidRecord("smart folder rules"))?;
         let icon = if appearance.icon.trim().is_empty() {
             "sparkles".to_owned()
         } else {
@@ -993,7 +1254,7 @@ impl Catalog {
             id,
             name: name.to_owned(),
             appearance: Appearance { icon, color },
-            rules: rules.clone(),
+            rules: normalized_rules,
         })
     }
 
@@ -1008,8 +1269,9 @@ impl Catalog {
         if name.is_empty() {
             return Err(Error::EmptyCategoryName);
         }
-        let rules_json =
-            serde_json::to_string(rules).map_err(|_| Error::InvalidRecord("smart folder rules"))?;
+        let normalized_rules = validate_and_normalize_rules(rules)?;
+        let rules_json = serde_json::to_string(&normalized_rules)
+            .map_err(|_| Error::InvalidRecord("smart folder rules"))?;
         let icon = if appearance.icon.trim().is_empty() {
             "sparkles".to_owned()
         } else {
@@ -1103,9 +1365,31 @@ impl Catalog {
         }
 
         let mut groups = Vec::new();
-        let mut by_sha: BTreeMap<[u8; 32], Vec<usize>> = BTreeMap::new();
+
+        // Exact duplicates: group readable files by current on-disk byte length first,
+        // then verify actual current SHA-256 contents for size-matching candidates so edited
+        // or unreadable files are never falsely reported as `ExactSha256`.
+        let mut by_size: HashMap<u64, Vec<usize>> = HashMap::new();
         for (idx, (asset, _)) in items.iter().enumerate() {
-            by_sha.entry(asset.sha256_at_import).or_default().push(idx);
+            if let Ok(meta) = std::fs::metadata(&asset.path)
+                && meta.is_file()
+            {
+                by_size.entry(meta.len()).or_default().push(idx);
+            }
+        }
+
+        let mut verified_sha: HashMap<usize, [u8; 32]> = HashMap::new();
+        let mut by_sha: BTreeMap<[u8; 32], Vec<usize>> = BTreeMap::new();
+        for indices in by_size.values() {
+            if indices.len() < 2 {
+                continue;
+            }
+            for &idx in indices {
+                if let Some(digest) = hash_file_sha256(&items[idx].0.path) {
+                    verified_sha.insert(idx, digest);
+                    by_sha.entry(digest).or_default().push(idx);
+                }
+            }
         }
 
         let mut exact_members: HashSet<usize> = HashSet::new();
@@ -1121,7 +1405,9 @@ impl Catalog {
             }
         }
 
-        // Visual perceptual duplicates via connected components of Hamming distance <= max_hamming.
+        // Visual perceptual duplicates via Multi-Index Hashing (pigeonhole candidate index)
+        // + exact Hamming check + secondary appearance check for low-information dHashes +
+        // connected components via Disjoint Set Union.
         let hashed: Vec<(usize, u64)> = items
             .iter()
             .enumerate()
@@ -1129,43 +1415,129 @@ impl Catalog {
             .collect();
 
         let n = hashed.len();
-        let mut visited = vec![false; n];
-        for i in 0..n {
-            if visited[i] {
-                continue;
-            }
-            let mut stack = vec![i];
-            visited[i] = true;
-            let mut component = Vec::new();
-            let mut max_dist = 0u32;
-            while let Some(cur) = stack.pop() {
-                component.push(hashed[cur].0);
-                let h_cur = hashed[cur].1;
-                for j in 0..n {
-                    if !visited[j] {
-                        let d = hamming_distance(h_cur, hashed[j].1);
-                        if d <= max_hamming {
-                            visited[j] = true;
-                            if d > max_dist {
-                                max_dist = d;
+        if n >= 2 {
+            let mut parent: Vec<usize> = (0..n).collect();
+            let mut comp_max_dist: Vec<u32> = vec![0; n];
+            let mut luma_cache: HashMap<usize, Option<[u8; 72]>> = HashMap::new();
+
+            let mut consider_pair = |a: usize, b: usize| {
+                let ha = hashed[a].1;
+                let hb = hashed[b].1;
+                let d = hamming_distance(ha, hb);
+                if d > max_hamming {
+                    return;
+                }
+                if is_low_info_dhash(ha) || is_low_info_dhash(hb) {
+                    let idx_a = hashed[a].0;
+                    let idx_b = hashed[b].0;
+                    let grid_a = *luma_cache
+                        .entry(idx_a)
+                        .or_insert_with(|| load_asset_luma_grid(&items[idx_a].0));
+                    let grid_b = *luma_cache
+                        .entry(idx_b)
+                        .or_insert_with(|| load_asset_luma_grid(&items[idx_b].0));
+                    let Some((ga, gb)) = grid_a.zip(grid_b) else {
+                        return;
+                    };
+                    if !luma_grids_match(&ga, &gb) {
+                        return;
+                    }
+                }
+                let ra = dsu_find(&mut parent, a);
+                let rb = dsu_find(&mut parent, b);
+                if ra != rb {
+                    parent[rb] = ra;
+                    comp_max_dist[ra] = comp_max_dist[ra].max(comp_max_dist[rb]).max(d);
+                } else {
+                    comp_max_dist[ra] = comp_max_dist[ra].max(d);
+                }
+            };
+
+            if max_hamming == 0 {
+                let mut exact_buckets: HashMap<u64, Vec<usize>> = HashMap::with_capacity(n);
+                for (pos, &(_, h)) in hashed.iter().enumerate() {
+                    exact_buckets.entry(h).or_default().push(pos);
+                }
+                for bucket in exact_buckets.values() {
+                    if bucket.len() < 2 {
+                        continue;
+                    }
+                    // For low-info hashes, compare every pair in bucket because appearance check
+                    // may split the bucket into multiple visual components.
+                    if is_low_info_dhash(hashed[bucket[0]].1) {
+                        for x in 0..bucket.len() {
+                            for y in (x + 1)..bucket.len() {
+                                consider_pair(bucket[x], bucket[y]);
                             }
-                            stack.push(j);
+                        }
+                    } else {
+                        let first = bucket[0];
+                        for &other in &bucket[1..] {
+                            consider_pair(first, other);
                         }
                     }
                 }
+            } else if max_hamming <= 15 {
+                // Pigeonhole multi-index hashing: splitting 64 bits into `T + 1` disjoint slices
+                // guarantees any pair with Hamming distance `<= T` shares at least one slice.
+                let blocks = (max_hamming as usize) + 1;
+                let mut tables: Vec<HashMap<u64, Vec<usize>>> =
+                    (0..blocks).map(|_| HashMap::new()).collect();
+                for (pos, &(_, h)) in hashed.iter().enumerate() {
+                    for (b, table) in tables.iter_mut().enumerate() {
+                        let key = hash_block(h, b, blocks);
+                        table.entry(key).or_default().push(pos);
+                    }
+                }
+                let mut seen_candidates: Vec<usize> = Vec::new();
+                let mut seen_stamp: Vec<usize> = vec![0; n];
+                for (pos, &(_, h)) in hashed.iter().enumerate() {
+                    let stamp = pos + 1;
+                    seen_candidates.clear();
+                    for (b, table) in tables.iter().enumerate() {
+                        let key = hash_block(h, b, blocks);
+                        if let Some(bucket) = table.get(&key) {
+                            for &other in bucket {
+                                if other > pos && seen_stamp[other] != stamp {
+                                    seen_stamp[other] = stamp;
+                                    seen_candidates.push(other);
+                                }
+                            }
+                        }
+                    }
+                    for &other in &seen_candidates {
+                        consider_pair(pos, other);
+                    }
+                }
+            } else {
+                for i in 0..n {
+                    for j in (i + 1)..n {
+                        consider_pair(i, j);
+                    }
+                }
             }
-            if component.len() >= 2 {
-                // Skip if all members already belong to the exact same SHA-256 group.
-                let first_sha = items[component[0]].0.sha256_at_import;
-                if component.iter().all(|&idx| {
-                    items[idx].0.sha256_at_import == first_sha && exact_members.contains(&idx)
-                }) {
+
+            let mut components: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+            for (pos, &(idx, _)) in hashed.iter().enumerate() {
+                let root = dsu_find(&mut parent, pos);
+                components.entry(root).or_default().push(idx);
+            }
+            for (root, mut component) in components {
+                if component.len() < 2 {
+                    continue;
+                }
+                // Skip if all members already belong to the exact same verified SHA-256 group.
+                if let Some(&first_sha) = verified_sha.get(&component[0])
+                    && component.iter().all(|&idx| {
+                        verified_sha.get(&idx) == Some(&first_sha) && exact_members.contains(&idx)
+                    })
+                {
                     continue;
                 }
                 component.sort_unstable();
                 groups.push(DuplicateGroup {
                     kind: DuplicateKind::VisualPerceptual {
-                        max_distance: max_dist,
+                        max_distance: comp_max_dist[root],
                     },
                     assets: component
                         .into_iter()
@@ -1254,10 +1626,20 @@ impl Catalog {
             .execute(&mut *tx)
             .await?;
 
-            // Merge point comments
+            // Merge point comments idempotently so repeating a metadata-only merge does not
+            // create duplicate copies of comments already present on the kept asset.
             sqlx::query(
                 "INSERT INTO asset_comment (asset_id, x, y, body)
-                 SELECT ?, x, y, body FROM asset_comment WHERE asset_id = ?",
+                 SELECT ?1, src.x, src.y, src.body
+                 FROM asset_comment src
+                 WHERE src.asset_id = ?2
+                   AND NOT EXISTS (
+                       SELECT 1 FROM asset_comment dst
+                       WHERE dst.asset_id = ?1
+                         AND dst.x = src.x
+                         AND dst.y = src.y
+                         AND dst.body = src.body
+                   )",
             )
             .bind(keep_bytes)
             .bind(dup_bytes)
@@ -1277,7 +1659,10 @@ impl Catalog {
                 let u: String = row.try_get("source_url")?;
                 best_rating = best_rating.max(r);
                 let n_trim = n.trim();
-                if !n_trim.is_empty() && !merged_notes.contains(n_trim) {
+                let already_present = !n_trim.is_empty()
+                    && (merged_notes.trim() == n_trim
+                        || merged_notes.lines().any(|line| line.trim() == n_trim));
+                if !n_trim.is_empty() && !already_present {
                     if !merged_notes.trim().is_empty() {
                         merged_notes.push('\n');
                     }
@@ -1440,38 +1825,52 @@ pub(crate) async fn write_extracted_index(
 }
 
 pub(crate) async fn sync_fts_asset(db: &mut SqliteConnection, id: Uuid) -> Result<(), Error> {
-    sync_fts_asset_inner(db, id, true).await
+    sync_fts_asset_inner(db, id, true, true).await
 }
 
 async fn sync_fts_asset_inner(
     db: &mut SqliteConnection,
     id: Uuid,
     invalidate_semantic_text: bool,
+    delete_existing: bool,
 ) -> Result<(), Error> {
     let id_hex = id.simple().to_string();
     let id_bytes = id.as_bytes().as_slice();
     if invalidate_semantic_text {
         // Updating OCR, native text, notes, tags, or display name invalidates ONLY the text
-        // semantic stage so visual embeddings remain intact.
+        // semantic stage and stale text-modality vectors so visual/audio embeddings stay intact.
         sqlx::query("DELETE FROM asset_stage_state WHERE asset_id = ? AND stage = ?")
             .bind(id_bytes)
             .bind(STAGE_SEMANTIC_TEXT)
             .execute(&mut *db)
             .await?;
+        sqlx::query("DELETE FROM asset_embedding WHERE asset_id = ? AND modality = 'text'")
+            .bind(id_bytes)
+            .execute(&mut *db)
+            .await?;
     }
-    sqlx::query("DELETE FROM asset_fts WHERE asset_id = ?")
-        .bind(&id_hex)
-        .execute(&mut *db)
-        .await?;
 
-    let Some(display_name): Option<String> =
-        sqlx::query_scalar("SELECT display_name FROM asset WHERE id = ?")
+    let Some((rowid, display_name)): Option<(i64, String)> =
+        sqlx::query_as("SELECT rowid, display_name FROM asset WHERE id = ?")
             .bind(id_bytes)
             .fetch_optional(&mut *db)
             .await?
     else {
+        if delete_existing {
+            sqlx::query("DELETE FROM asset_fts WHERE asset_id = ?")
+                .bind(&id_hex)
+                .execute(&mut *db)
+                .await?;
+        }
         return Ok(());
     };
+
+    if delete_existing {
+        sqlx::query("DELETE FROM asset_fts WHERE rowid = ?")
+            .bind(rowid)
+            .execute(&mut *db)
+            .await?;
+    }
 
     // Gather direct tags, their ancestor tags, and aliases for all of them.
     let tag_terms: Vec<String> = sqlx::query_scalar(
@@ -1530,10 +1929,11 @@ async fn sync_fts_asset_inner(
 
     sqlx::query(
         "INSERT INTO asset_fts (
-             asset_id, display_name, tags, notes, source_url, comments,
+             rowid, asset_id, display_name, tags, notes, source_url, comments,
              metadata_text, native_text, ocr_text
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
+    .bind(rowid)
     .bind(&id_hex)
     .bind(&display_name)
     .bind(&tags_text)
@@ -1549,10 +1949,12 @@ async fn sync_fts_asset_inner(
     Ok(())
 }
 
-pub(crate) async fn delete_fts_asset(db: &mut SqliteConnection, id: Uuid) -> Result<(), Error> {
-    let id_hex = id.simple().to_string();
-    sqlx::query("DELETE FROM asset_fts WHERE asset_id = ?")
-        .bind(&id_hex)
+pub(crate) async fn delete_fts_asset_rowid(
+    db: &mut SqliteConnection,
+    rowid: i64,
+) -> Result<(), Error> {
+    sqlx::query("DELETE FROM asset_fts WHERE rowid = ?")
+        .bind(rowid)
         .execute(&mut *db)
         .await?;
     Ok(())
@@ -1599,7 +2001,7 @@ pub(crate) async fn rebuild_fts_in_tx(db: &mut SqliteConnection) -> Result<(), E
         .await?;
     for row in rows {
         let id = read_id(&row)?;
-        sync_fts_asset_inner(db, id, false).await?;
+        sync_fts_asset_inner(db, id, false, false).await?;
     }
     Ok(())
 }
@@ -1618,9 +2020,28 @@ async fn sync_fts_for_tag(db: &mut SqliteConnection, tag: &str) -> Result<(), Er
     .await?;
     for row in rows {
         let id = read_id(&row)?;
-        sync_fts_asset_inner(db, id, false).await?;
+        sync_fts_asset_inner(db, id, false, true).await?;
     }
     Ok(())
+}
+
+async fn load_smart_folder_rules_for_view(
+    db: &mut SqliteConnection,
+    view: &AssetView,
+) -> Result<Option<Option<SmartFolderRules>>, Error> {
+    if let AssetView::SmartFolder(sf_id) = view {
+        let row =
+            sqlx::query("SELECT id, name, icon, color, rules_json FROM smart_folder WHERE id = ?")
+                .bind(sf_id.as_bytes().as_slice())
+                .fetch_optional(&mut *db)
+                .await?;
+        match row {
+            Some(row) => Ok(Some(Some(read_smart_folder(&row)?.rules))),
+            None => Ok(None),
+        }
+    } else {
+        Ok(Some(None))
+    }
 }
 
 /// Core unified search evaluator used by `Catalog::read_filtered` and `Catalog::find_by_rules`.
@@ -1633,84 +2054,36 @@ pub(crate) async fn query_assets_with_rules(
     include_subcategories: bool,
     explicit_rules: Option<&SmartFolderRules>,
 ) -> Result<Vec<(Asset, AssetState)>, Error> {
-    // Load SmartFolder rules if view is AssetView::SmartFolder(id).
-    let loaded_rules = if let AssetView::SmartFolder(sf_id) = view {
-        let row =
-            sqlx::query("SELECT id, name, icon, color, rules_json FROM smart_folder WHERE id = ?")
-                .bind(sf_id.as_bytes().as_slice())
-                .fetch_optional(&mut *db)
-                .await?;
-        match row {
-            Some(row) => Some(read_smart_folder(&row)?.rules),
-            None => return Ok(Vec::new()),
-        }
-    } else {
-        None
-    };
-    let merged_rules;
-    let rules = match (explicit_rules, loaded_rules.as_ref()) {
-        (Some(explicit), Some(loaded)) => {
-            let mut combined = loaded.clone();
-            if !explicit.query.trim().is_empty() {
-                if combined.query.trim().is_empty() {
-                    combined.query = explicit.query.clone();
-                } else {
-                    combined.query = format!("{} {}", combined.query, explicit.query);
-                }
-            }
-            combined
-                .include_tags
-                .extend(explicit.include_tags.iter().cloned());
-            combined
-                .exclude_tags
-                .extend(explicit.exclude_tags.iter().cloned());
-            combined.formats.extend(explicit.formats.iter().cloned());
-            combined.colors.extend(explicit.colors.iter().cloned());
-            if let Some(min_rating) = explicit.min_rating {
-                combined.min_rating = Some(
-                    combined
-                        .min_rating
-                        .map_or(min_rating, |r| r.max(min_rating)),
-                );
-            }
-            combined.favorite_only |= explicit.favorite_only;
-            combined.untagged_only |= explicit.untagged_only;
-            if explicit.has_alpha.is_some() {
-                combined.has_alpha = explicit.has_alpha;
-            }
-            if explicit.is_animated.is_some() {
-                combined.is_animated = explicit.is_animated;
-            }
-            if explicit.is_hdr.is_some() {
-                combined.is_hdr = explicit.is_hdr;
-            }
-            if explicit.has_text.is_some() {
-                combined.has_text = explicit.has_text;
-            }
-            if explicit.orientation.is_some() {
-                combined.orientation = explicit.orientation;
-            }
-            if let Some(w) = explicit.min_width {
-                combined.min_width = Some(combined.min_width.map_or(w, |cur| cur.max(w)));
-            }
-            if let Some(h) = explicit.min_height {
-                combined.min_height = Some(combined.min_height.map_or(h, |cur| cur.max(h)));
-            }
-            if !explicit.source_url_contains.trim().is_empty() {
-                combined.source_url_contains = explicit.source_url_contains.clone();
-            }
-            merged_rules = combined;
-            Some(&merged_rules)
-        }
-        (Some(explicit), None) => Some(explicit),
-        (None, Some(loaded)) => Some(loaded),
-        (None, None) => None,
-    };
-
     let parsed = parse_search_query(needle);
-    let rules_parsed = rules
-        .map(|r| parse_search_query(&r.query))
-        .unwrap_or_default();
+    query_assets_with_parsed_and_rules(
+        db,
+        managed_root,
+        view,
+        &parsed,
+        needle,
+        tag,
+        include_subcategories,
+        explicit_rules,
+    )
+    .await
+}
+
+/// Unified evaluator accepting a pre-parsed query (used by semantic/hybrid search so positive
+/// text terms can be cleared while keeping inline and explicit structured filters independent).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn query_assets_with_parsed_and_rules(
+    db: &mut SqliteConnection,
+    managed_root: Option<&Path>,
+    view: AssetView,
+    parsed: &ParsedQuery,
+    raw_needle: &str,
+    tag: Option<&str>,
+    include_subcategories: bool,
+    explicit_rules: Option<&SmartFolderRules>,
+) -> Result<Vec<(Asset, AssetState)>, Error> {
+    let Some(loaded_rules) = load_smart_folder_rules_for_view(db, &view).await? else {
+        return Ok(Vec::new());
+    };
 
     let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
         "SELECT asset.*, COALESCE(asset_state.favorite, 0) AS favorite,
@@ -1721,13 +2094,92 @@ pub(crate) async fn query_assets_with_rules(
          LEFT JOIN asset_meta ON asset_meta.asset_id = asset.id
          WHERE COALESCE(asset_state.trashed, 0) = ",
     );
-    query.push_bind(view == AssetView::Trash);
+    push_filtered_where_clause(
+        &mut query,
+        &view,
+        parsed,
+        raw_needle,
+        tag,
+        include_subcategories,
+        loaded_rules.as_ref(),
+        explicit_rules,
+    );
+
+    if view == AssetView::Recent {
+        query.push(" ORDER BY asset.imported_at_unix_ms DESC, asset.display_name, asset.path");
+    } else {
+        query.push(" ORDER BY asset.display_name, asset.path");
+    }
+
+    let rows = query.build().fetch_all(&mut *db).await?;
+    rows.iter()
+        .map(|row| {
+            Ok((
+                read_asset(row, managed_root)?,
+                AssetState {
+                    favorite: row.try_get("favorite")?,
+                    trashed: row.try_get("trashed")?,
+                },
+            ))
+        })
+        .collect()
+}
+
+/// Count assets matching view + needle + smart folder / explicit rules without sorting or decoding rows.
+pub(crate) async fn count_assets_with_rules(
+    db: &mut SqliteConnection,
+    view: AssetView,
+    needle: &str,
+    tag: Option<&str>,
+    include_subcategories: bool,
+    explicit_rules: Option<&SmartFolderRules>,
+) -> Result<u64, Error> {
+    let Some(loaded_rules) = load_smart_folder_rules_for_view(db, &view).await? else {
+        return Ok(0);
+    };
+    let parsed = parse_search_query(needle);
+
+    let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+        "SELECT COUNT(*)
+         FROM asset
+         LEFT JOIN asset_state ON asset_state.asset_id = asset.id
+         LEFT JOIN asset_details ON asset_details.asset_id = asset.id
+         LEFT JOIN asset_meta ON asset_meta.asset_id = asset.id
+         WHERE COALESCE(asset_state.trashed, 0) = ",
+    );
+    push_filtered_where_clause(
+        &mut query,
+        &view,
+        &parsed,
+        needle,
+        tag,
+        include_subcategories,
+        loaded_rules.as_ref(),
+        explicit_rules,
+    );
+
+    let count: i64 = query.build_query_scalar().fetch_one(&mut *db).await?;
+    Ok(count.max(0) as u64)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_filtered_where_clause(
+    query: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
+    view: &AssetView,
+    parsed: &ParsedQuery,
+    raw_needle: &str,
+    tag: Option<&str>,
+    include_subcategories: bool,
+    loaded_rules: Option<&SmartFolderRules>,
+    explicit_rules: Option<&SmartFolderRules>,
+) {
+    query.push_bind(*view == AssetView::Trash);
 
     // Apply parsed user needle query (FTS5 + substring fallback for exact compatibility).
-    apply_parsed_query(&mut query, &parsed, needle);
+    apply_parsed_query(query, parsed, raw_needle);
 
     // Apply view constraints
-    match &view {
+    match view {
         AssetView::Recent => {
             let cutoff = Utc::now() - chrono::Duration::days(30);
             query
@@ -1759,108 +2211,116 @@ pub(crate) async fn query_assets_with_rules(
             }
         }
         AssetView::Tag(tag_name) => {
-            push_tag_hierarchy_filter(&mut query, tag_name, true);
+            push_tag_hierarchy_filter(query, tag_name, true);
         }
         AssetView::SmartFolder(_) | AssetView::All | AssetView::Random | AssetView::Trash => {}
     }
 
     if let Some(tag_name) = tag {
-        push_tag_hierarchy_filter(&mut query, tag_name, true);
+        push_tag_hierarchy_filter(query, tag_name, true);
     }
 
-    // Apply SmartFolder / explicit rules
-    if let Some(r) = rules {
-        if !r.query.trim().is_empty() {
-            apply_parsed_query(&mut query, &rules_parsed, &r.query);
-        }
-        for t in &r.include_tags {
-            push_tag_hierarchy_filter(&mut query, t, true);
-        }
-        for t in &r.exclude_tags {
-            push_tag_hierarchy_filter(&mut query, t, false);
-        }
-        if !r.formats.is_empty() {
-            query.push(" AND LOWER(asset.format) IN (");
-            let mut sep = query.separated(", ");
-            for f in &r.formats {
-                sep.push_bind(f.trim().to_ascii_lowercase());
-            }
-            query.push(")");
-        }
-        for cf in &r.colors {
-            push_color_filter(&mut query, cf);
-        }
-        if let Some(min_rating) = r.min_rating {
-            query
-                .push(" AND COALESCE(asset_details.rating, 0) >= ")
-                .push_bind(i64::from(min_rating));
-        }
-        if r.favorite_only {
-            query.push(" AND COALESCE(asset_state.favorite, 0) = 1");
-        }
-        if r.untagged_only {
-            query.push(
-                " AND NOT EXISTS (SELECT 1 FROM asset_tag WHERE asset_tag.asset_id = asset.id)",
-            );
-        }
-        if let Some(has_alpha) = r.has_alpha {
-            query
-                .push(" AND COALESCE(asset_meta.has_alpha, 0) = ")
-                .push_bind(i64::from(has_alpha));
-        }
-        if let Some(is_animated) = r.is_animated {
-            query
-                .push(" AND COALESCE(asset_meta.is_animated, 0) = ")
-                .push_bind(i64::from(is_animated));
-        }
-        if let Some(is_hdr) = r.is_hdr {
-            query
-                .push(" AND COALESCE(asset_meta.is_hdr, 0) = ")
-                .push_bind(i64::from(is_hdr));
-        }
-        if let Some(has_text) = r.has_text {
-            push_has_text_filter(&mut query, has_text);
-        }
-        if let Some(orient) = r.orientation {
-            push_orientation_filter(&mut query, orient);
-        }
-        if let Some(min_w) = r.min_width {
-            query
-                .push(" AND asset_meta.width >= ")
-                .push_bind(i64::from(min_w));
-        }
-        if let Some(min_h) = r.min_height {
-            query
-                .push(" AND asset_meta.height >= ")
-                .push_bind(i64::from(min_h));
-        }
-        let url_needle = r.source_url_contains.trim();
-        if !url_needle.is_empty() {
-            query
-                .push(" AND instr(LOWER(COALESCE(asset_details.source_url, '')), LOWER(")
-                .push_bind(url_needle.to_owned())
-                .push(")) > 0");
-        }
+    // Apply saved SmartFolder rules and interactive explicit rules independently (conjunction)
+    // so an interactive browse filter (e.g. Portrait) narrows or yields empty against a saved
+    // rule (e.g. Landscape) instead of overwriting it.
+    if let Some(r) = loaded_rules {
+        push_smart_folder_rules(query, r);
     }
+    if let Some(r) = explicit_rules {
+        push_smart_folder_rules(query, r);
+    }
+}
 
-    if view == AssetView::Recent {
-        query.push(" ORDER BY asset.imported_at_unix_ms DESC, asset.display_name, asset.path");
+fn push_smart_folder_rules(query: &mut sqlx::QueryBuilder<sqlx::Sqlite>, r: &SmartFolderRules) {
+    if !r.query.trim().is_empty() {
+        let rules_parsed = parse_search_query(&r.query);
+        apply_parsed_query(query, &rules_parsed, &r.query);
+    }
+    for t in &r.include_tags {
+        push_tag_hierarchy_filter(query, t, true);
+    }
+    for t in &r.exclude_tags {
+        push_tag_hierarchy_filter(query, t, false);
+    }
+    if !r.formats.is_empty() {
+        query.push(" AND LOWER(asset.format) IN (");
+        let mut sep = query.separated(", ");
+        for f in &r.formats {
+            sep.push_bind(f.trim().to_ascii_lowercase());
+        }
+        query.push(")");
+    }
+    for cf in &r.colors {
+        push_color_filter(query, cf);
+    }
+    if let Some(min_rating) = r.min_rating {
+        query
+            .push(" AND COALESCE(asset_details.rating, 0) >= ")
+            .push_bind(i64::from(min_rating));
+    }
+    if r.favorite_only {
+        query.push(" AND COALESCE(asset_state.favorite, 0) = 1");
+    }
+    if r.untagged_only {
+        query.push(" AND NOT EXISTS (SELECT 1 FROM asset_tag WHERE asset_tag.asset_id = asset.id)");
+    }
+    if let Some(has_alpha) = r.has_alpha {
+        query
+            .push(" AND COALESCE(asset_meta.has_alpha, 0) = ")
+            .push_bind(i64::from(has_alpha));
+    }
+    if let Some(is_animated) = r.is_animated {
+        query
+            .push(" AND COALESCE(asset_meta.is_animated, 0) = ")
+            .push_bind(i64::from(is_animated));
+    }
+    if let Some(is_hdr) = r.is_hdr {
+        query
+            .push(" AND COALESCE(asset_meta.is_hdr, 0) = ")
+            .push_bind(i64::from(is_hdr));
+    }
+    if let Some(has_text) = r.has_text {
+        push_has_text_filter(query, has_text);
+    }
+    if let Some(orient) = r.orientation {
+        push_orientation_filter(query, orient);
+    }
+    if let Some(min_w) = r.min_width {
+        query
+            .push(" AND asset_meta.width >= ")
+            .push_bind(i64::from(min_w));
+    }
+    if let Some(min_h) = r.min_height {
+        query
+            .push(" AND asset_meta.height >= ")
+            .push_bind(i64::from(min_h));
+    }
+    let url_needle = r.source_url_contains.trim();
+    if !url_needle.is_empty() {
+        query
+            .push(" AND instr(LOWER(COALESCE(asset_details.source_url, '')), LOWER(")
+            .push_bind(url_needle.to_owned())
+            .push(")) > 0");
+    }
+}
+
+fn push_literal_term_predicate(
+    query: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
+    term: &str,
+    positive: bool,
+) {
+    let owned = term.to_owned();
+    if positive {
+        query.push(" AND (");
     } else {
-        query.push(" ORDER BY asset.display_name, asset.path");
+        query.push(" AND NOT (");
     }
-
-    let rows = query.build().fetch_all(&mut *db).await?;
-    rows.iter()
-        .map(|row| {
-            Ok((
-                read_asset(row, managed_root)?,
-                AssetState {
-                    favorite: row.try_get("favorite")?,
-                    trashed: row.try_get("trashed")?,
-                },
-            ))
-        })
-        .collect()
+    query
+        .push("instr(asset.display_name, ")
+        .push_bind(owned.clone())
+        .push(") > 0 OR EXISTS (SELECT 1 FROM asset_tag WHERE asset_tag.asset_id = asset.id AND instr(asset_tag.tag, ")
+        .push_bind(owned)
+        .push(") > 0))");
 }
 
 fn apply_parsed_query(
@@ -1872,12 +2332,19 @@ fn apply_parsed_query(
         return;
     }
 
-    if let Some(fts_expr) = parsed.fts_match_expr() {
-        query.push(" AND (EXISTS (SELECT 1 FROM asset_fts WHERE asset_fts.asset_id = LOWER(HEX(asset.id)) AND asset_fts MATCH ");
+    let fts_match = parsed.fts_match_expr();
+    let literal_includes = parsed.literal_include_terms();
+
+    if let Some(fts_expr) = fts_match {
+        // Uncorrelated IN subquery so SQLite evaluates each FTS5 MATCH once per search.
+        query.push(" AND (asset.rowid IN (SELECT rowid FROM asset_fts WHERE asset_fts MATCH ");
         query.push_bind(fts_expr);
         query.push(")");
-        // Substring fallback on display_name/tag when user types a mid-word substring (e.g. "cat" in "my_cat.png").
-        if parsed.include_terms.len() == 1 && !parsed.has_structured_filters() {
+        // Substring fallback on display_name/tag when user types a single mid-word substring.
+        if parsed.include_terms.len() == 1
+            && literal_includes.is_empty()
+            && !parsed.has_structured_filters()
+        {
             let term = parsed.include_terms[0].clone();
             query
                 .push(" OR instr(LOWER(asset.display_name), LOWER(")
@@ -1887,22 +2354,27 @@ fn apply_parsed_query(
                 .push(")) > 0)");
         }
         query.push(")");
-    } else if !raw_needle.trim().is_empty() && !parsed.has_structured_filters() {
-        // Pure punctuation / non-FTS fallback (case-sensitive literal match)
-        let term = raw_needle.trim().to_owned();
-        query
-            .push(" AND (instr(asset.display_name, ")
-            .push_bind(term.clone())
-            .push(") > 0 OR EXISTS (SELECT 1 FROM asset_tag WHERE asset_tag.asset_id = asset.id AND instr(asset_tag.tag, ")
-            .push_bind(term)
-            .push(") > 0))");
+    } else if literal_includes.is_empty()
+        && !raw_needle.trim().is_empty()
+        && !parsed.has_structured_filters()
+    {
+        // Pure punctuation / non-FTS fallback (case-sensitive literal match).
+        push_literal_term_predicate(query, raw_needle.trim(), true);
+    }
+
+    for term in literal_includes {
+        push_literal_term_predicate(query, term, true);
     }
 
     if let Some(exclude_expr) = parsed.fts_exclude_expr() {
         query
-            .push(" AND NOT EXISTS (SELECT 1 FROM asset_fts WHERE asset_fts.asset_id = LOWER(HEX(asset.id)) AND asset_fts MATCH ")
+            .push(" AND asset.rowid NOT IN (SELECT rowid FROM asset_fts WHERE asset_fts MATCH ")
             .push_bind(exclude_expr)
             .push(")");
+    }
+
+    for term in parsed.literal_exclude_terms() {
+        push_literal_term_predicate(query, term, false);
     }
 
     for t in &parsed.include_tags {
@@ -1916,6 +2388,24 @@ fn apply_parsed_query(
         let mut sep = query.separated(", ");
         for f in &parsed.formats {
             sep.push_bind(f.clone());
+        }
+        query.push(")");
+    }
+    if !parsed.extensions.is_empty() {
+        query.push(" AND (");
+        for (idx, ext) in parsed.extensions.iter().enumerate() {
+            if idx > 0 {
+                query.push(" OR ");
+            }
+            let escaped = ext
+                .to_ascii_lowercase()
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            query
+                .push("LOWER(asset.display_name) LIKE ")
+                .push_bind(format!("%.{escaped}"))
+                .push(" ESCAPE '\\'");
         }
         query.push(")");
     }
@@ -2000,7 +2490,12 @@ fn push_color_filter(query: &mut sqlx::QueryBuilder<sqlx::Sqlite>, filter: &Colo
     let Some(lab) = filter.oklab() else {
         return;
     };
-    let max_dist_sq = f64::from(filter.tolerance) * f64::from(filter.tolerance);
+    let tol = if filter.tolerance.is_finite() && filter.tolerance > 0.0 {
+        filter.tolerance.clamp(0.01, 1.0)
+    } else {
+        crate::search::DEFAULT_COLOR_TOLERANCE
+    };
+    let max_dist_sq = f64::from(tol) * f64::from(tol);
     let l = f64::from(lab[0]);
     let a = f64::from(lab[1]);
     let b = f64::from(lab[2]);
@@ -2079,4 +2574,83 @@ pub(crate) fn read_smart_folder(row: &sqlx::sqlite::SqliteRow) -> Result<SmartFo
         },
         rules,
     })
+}
+
+fn validate_and_normalize_rules(rules: &SmartFolderRules) -> Result<SmartFolderRules, Error> {
+    let mut normalized = rules.clone();
+    let mut colors = Vec::with_capacity(rules.colors.len());
+    for cf in &rules.colors {
+        let valid = ColorFilter::from_hex(&cf.hex, cf.tolerance)
+            .ok_or(Error::InvalidRecord("smart folder color filter"))?;
+        colors.push(valid);
+    }
+    normalized.colors = colors;
+    Ok(normalized)
+}
+
+fn hash_file_sha256(path: &Path) -> Option<[u8; 32]> {
+    let mut file = local_file::open_read(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    Some(digest)
+}
+
+fn dsu_find(parent: &mut [usize], mut x: usize) -> usize {
+    while parent[x] != x {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+    }
+    x
+}
+
+/// Extract the `block`-th disjoint bit slice of a 64-bit hash partitioned into `blocks` slices.
+#[inline]
+fn hash_block(hash: u64, block: usize, blocks: usize) -> u64 {
+    let start = (block * 64) / blocks;
+    let end = ((block + 1) * 64) / blocks;
+    let width = end - start;
+    let mask = if width >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << width) - 1
+    };
+    (hash >> start) & mask
+}
+
+fn load_asset_luma_grid(asset: &Asset) -> Option<[u8; 72]> {
+    let codec = asset
+        .format
+        .codec()
+        .filter(|c| c.is_enabled() && c.caps().read)?;
+    let mut file = local_file::open_read(&asset.path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > 32 * 1024 * 1024 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.read_to_end(&mut bytes).ok()?;
+    let opts = craft::image_codecs::DecodeOptions {
+        limits: craft::image_codecs::Limits {
+            max_width: 16_384,
+            max_height: 16_384,
+            max_pixels: 64_000_000,
+            max_alloc: 128 * 1024 * 1024,
+        },
+        ..Default::default()
+    };
+    let image = craft::image_codecs::decode_as_with(codec, &bytes, &opts).ok()?;
+    let rgba = image.to_rgba8();
+    compute_luma_grid_rgba(image.width(), image.height(), &rgba)
 }

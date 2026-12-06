@@ -377,7 +377,7 @@ impl Operation {
                 let _ = catalog.close().await;
                 outcome
             }
-            Self::Find(path, browse, semantic_ctx) => {
+            Self::Find(path, browse, semantic_ctx, preserve_workspace) => {
                 let mut catalog = Catalog::open(&path).await?;
                 let rules = browse.filters.to_rules();
                 let (mut assets, categories, organization) = catalog
@@ -391,44 +391,37 @@ impl Operation {
                     .await?;
 
                 // When semantic search is active (Hybrid or Semantic mode) and the query has text,
-                // fuse FTS5 results with semantic embeddings via RRF while keeping view/category scope.
+                // fuse FTS5 results with semantic embeddings via RRF while keeping view/category
+                // scope applied inside the core before the relative similarity cutoff.
+                let mut applied_search_mode = assetcraft::SearchMode::Keyword;
                 if let Some(ctx) = semantic_ctx
                     && ctx.mode != assetcraft::SearchMode::Keyword
                     && browse.view != AssetView::Trash
                     && !browse.query.trim().is_empty()
                     && assetcraft::semantic_model_status(ctx.profile).installed
                 {
-                    ctx.engine.set_interactive_active(true);
-                    let query_vec = ctx
-                        .engine
-                        .get_or_load(ctx.profile, ctx.eg2_soft_tokens, ctx.compute)
-                        .and_then(|eng| {
-                            let v = eng
-                                .embed_text_query(&browse.query)
-                                .map_err(|e| e.to_string())?;
-                            Ok((v, eng.model_id().to_owned(), eng.similarity_thresholds()))
-                        });
-                    ctx.engine.set_interactive_active(false);
+                    let query_vec = {
+                        let _interactive = ctx.engine.acquire_interactive();
+                        ctx.engine
+                            .get_or_load(ctx.profile, ctx.eg2_soft_tokens, ctx.compute)
+                            .and_then(|eng| {
+                                let v = eng
+                                    .embed_text_query(&browse.query)
+                                    .map_err(|e| e.to_string())?;
+                                Ok((v, eng.model_id().to_owned(), eng.similarity_thresholds()))
+                            })
+                    };
                     if let Ok((q_vec, model_id, thresholds)) = query_vec {
                         ctx.engine.touch();
-                        // Scope candidate pool to the current view (e.g. Category / Favorites / Untagged).
-                        let (view_scope, _, _) = catalog
-                            .browse_snapshot_with_rules(
-                                browse.view.clone(),
-                                "",
-                                browse.filters.tag.as_deref(),
-                                !browse.hide_subcategories,
-                                rules.as_ref(),
-                            )
-                            .await?;
-                        let allowed: HashSet<Uuid> = view_scope.iter().map(|(a, _)| a.id).collect();
                         let mut full_rules = rules.unwrap_or_default();
                         full_rules.query = browse.query.clone();
                         if let Some(ref tag) = browse.filters.tag {
                             full_rules.include_tags.push(tag.clone());
                         }
-                        if let Ok(hybrid_rows) = catalog
-                            .find_hybrid_with_thresholds(
+                        if let Ok(scoped) = catalog
+                            .find_hybrid_in_view_with_thresholds(
+                                browse.view.clone(),
+                                !browse.hide_subcategories,
                                 &full_rules,
                                 ctx.mode,
                                 Some(&q_vec),
@@ -436,133 +429,119 @@ impl Operation {
                                 thresholds,
                             )
                             .await
+                            && (!scoped.is_empty() || ctx.mode == assetcraft::SearchMode::Semantic)
                         {
-                            let scoped: Vec<(Asset, AssetState)> = hybrid_rows
-                                .into_iter()
-                                .filter(|(a, _)| allowed.contains(&a.id))
-                                .collect();
-                            if !scoped.is_empty() || ctx.mode == assetcraft::SearchMode::Semantic {
-                                assets = scoped;
-                            }
+                            assets = scoped;
+                            applied_search_mode = ctx.mode;
                         }
                     }
                 }
                 catalog.close().await?;
                 let rows = browse_rows(assets, &browse);
-                Ok(Update::Found(browse, rows, categories, organization))
+                Ok(Update::Found {
+                    browse,
+                    rows,
+                    categories,
+                    organization,
+                    search_mode: applied_search_mode,
+                    preserve_workspace,
+                })
             }
             Self::FindSimilarAsset(path, asset_id, label, ctx, browse) => {
-                ctx.engine.set_interactive_active(true);
+                let _interactive = ctx.engine.acquire_interactive();
                 let engine = ctx
                     .engine
                     .get_or_load(ctx.profile, ctx.eg2_soft_tokens, ctx.compute)
-                    .map_err(|msg| Error::Io(std::io::Error::other(msg)));
-                let result = match engine {
-                    Ok(engine) => {
-                        let mut catalog = Catalog::open(&path).await?;
-                        let provider = crate::desktop_semantic::DesktopMediaProvider;
-                        let _ = catalog
-                            .embed_asset_with_providers(
-                                asset_id,
-                                engine.as_ref(),
-                                &provider,
-                                &provider,
-                            )
-                            .await?;
-                        let thumb = catalog
-                            .find("")
-                            .await
+                    .map_err(|msg| Error::Io(std::io::Error::other(msg)))?;
+                let mut catalog = Catalog::open(&path).await?;
+                let provider = crate::desktop_semantic::DesktopMediaProvider;
+                let _ = catalog
+                    .embed_asset_with_providers(asset_id, engine.as_ref(), &provider, &provider)
+                    .await?;
+                let thumb = catalog
+                    .find("")
+                    .await
+                    .ok()
+                    .and_then(|all| all.into_iter().find(|a| a.id == asset_id))
+                    .and_then(|a| {
+                        use assetcraft::VisualFrameProvider;
+                        provider
+                            .extract_frames(&a.path, a.format)
                             .ok()
-                            .and_then(|all| all.into_iter().find(|a| a.id == asset_id))
-                            .and_then(|a| {
-                                use assetcraft::VisualFrameProvider;
-                                provider
-                                    .extract_frames(&a.path, a.format)
-                                    .ok()
-                                    .and_then(|mut f| f.drain(..).next())
-                            })
-                            .and_then(|frame| {
-                                downscale_rgb8_for_banner(&frame.rgb, frame.width, frame.height)
-                            });
-                        let matches = catalog
-                            .find_similar_assets(asset_id, engine.model_id(), 60)
-                            .await?;
-                        let categories = catalog.categories().await?;
-                        let organization = catalog.organization().await?;
-                        catalog.close().await?;
-                        ctx.engine.touch();
-                        let scores: HashMap<Uuid, f32> =
-                            matches.iter().map(|m| (m.asset.id, m.score)).collect();
-                        let pairs: Vec<(Asset, AssetState)> =
-                            matches.into_iter().map(|m| (m.asset, m.state)).collect();
-                        let mut similar_browse = browse.clone();
-                        similar_browse.order = AssetOrder::ViewDefault;
-                        let rows = browse_rows(pairs, &similar_browse);
-                        Ok(Update::SimilarFound {
-                            label,
-                            thumb,
-                            scores,
-                            rows,
-                            categories,
-                            organization,
-                        })
-                    }
-                    Err(err) => Err(err),
-                };
-                ctx.engine.set_interactive_active(false);
-                result
+                            .and_then(|mut f| f.drain(..).next())
+                    })
+                    .and_then(|frame| {
+                        downscale_rgb8_for_banner(&frame.rgb, frame.width, frame.height)
+                    });
+                let matches = catalog
+                    .find_similar_assets(asset_id, engine.model_id(), 60)
+                    .await?;
+                let categories = catalog.categories().await?;
+                let organization = catalog.organization().await?;
+                catalog.close().await?;
+                ctx.engine.touch();
+                let scores: HashMap<Uuid, f32> =
+                    matches.iter().map(|m| (m.asset.id, m.score)).collect();
+                let pairs: Vec<(Asset, AssetState)> =
+                    matches.into_iter().map(|m| (m.asset, m.state)).collect();
+                let mut similar_browse = browse.clone();
+                similar_browse.order = AssetOrder::ViewDefault;
+                let rows = browse_rows(pairs, &similar_browse);
+                Ok(Update::SimilarFound {
+                    label,
+                    thumb,
+                    scores,
+                    rows,
+                    categories,
+                    organization,
+                })
             }
             Self::FindSimilarImage(path, image_path, ctx, browse) => {
-                ctx.engine.set_interactive_active(true);
+                let _interactive = ctx.engine.acquire_interactive();
                 let label = image_path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("image")
                     .to_owned();
-                let result = async {
-                    let (rgb, w, h) = assetcraft::decode_external_image_rgb8(&image_path)
-                        .map_err(|err| Error::Io(std::io::Error::other(err.to_string())))?;
-                    let thumb = downscale_rgb8_for_banner(&rgb, w, h);
-                    let engine = ctx
-                        .engine
-                        .get_or_load(ctx.profile, ctx.eg2_soft_tokens, ctx.compute)
-                        .map_err(|msg| Error::Io(std::io::Error::other(msg)))?;
-                    let vec = engine
-                        .embed_rgb8(&rgb, w, h)
-                        .map_err(|err| Error::Io(std::io::Error::other(err.to_string())))?;
-                    let mut catalog = Catalog::open(&path).await?;
-                    let matches = catalog
-                        .find_similar_to_vector(
-                            &vec,
-                            engine.model_id(),
-                            Some(assetcraft::EmbeddingModality::Visual),
-                            0.0,
-                            60,
-                        )
-                        .await?;
-                    let categories = catalog.categories().await?;
-                    let organization = catalog.organization().await?;
-                    catalog.close().await?;
-                    ctx.engine.touch();
-                    let scores: HashMap<Uuid, f32> =
-                        matches.iter().map(|m| (m.asset.id, m.score)).collect();
-                    let pairs: Vec<(Asset, AssetState)> =
-                        matches.into_iter().map(|m| (m.asset, m.state)).collect();
-                    let mut similar_browse = browse.clone();
-                    similar_browse.order = AssetOrder::ViewDefault;
-                    let rows = browse_rows(pairs, &similar_browse);
-                    Ok(Update::SimilarFound {
-                        label,
-                        thumb,
-                        scores,
-                        rows,
-                        categories,
-                        organization,
-                    })
-                }
-                .await;
-                ctx.engine.set_interactive_active(false);
-                result
+                let (rgb, w, h) = assetcraft::decode_external_image_rgb8(&image_path)
+                    .map_err(|err| Error::Io(std::io::Error::other(err.to_string())))?;
+                let thumb = downscale_rgb8_for_banner(&rgb, w, h);
+                let engine = ctx
+                    .engine
+                    .get_or_load(ctx.profile, ctx.eg2_soft_tokens, ctx.compute)
+                    .map_err(|msg| Error::Io(std::io::Error::other(msg)))?;
+                let vec = engine
+                    .embed_rgb8(&rgb, w, h)
+                    .map_err(|err| Error::Io(std::io::Error::other(err.to_string())))?;
+                let mut catalog = Catalog::open(&path).await?;
+                let matches = catalog
+                    .find_similar_to_vector(
+                        &vec,
+                        engine.model_id(),
+                        Some(assetcraft::EmbeddingModality::Visual),
+                        0.0,
+                        60,
+                    )
+                    .await?;
+                let categories = catalog.categories().await?;
+                let organization = catalog.organization().await?;
+                catalog.close().await?;
+                ctx.engine.touch();
+                let scores: HashMap<Uuid, f32> =
+                    matches.iter().map(|m| (m.asset.id, m.score)).collect();
+                let pairs: Vec<(Asset, AssetState)> =
+                    matches.into_iter().map(|m| (m.asset, m.state)).collect();
+                let mut similar_browse = browse.clone();
+                similar_browse.order = AssetOrder::ViewDefault;
+                let rows = browse_rows(pairs, &similar_browse);
+                Ok(Update::SimilarFound {
+                    label,
+                    thumb,
+                    scores,
+                    rows,
+                    categories,
+                    organization,
+                })
             }
             Self::ApplySuggestedTags(path, asset_ids, tags, browse) => {
                 let mut catalog = Catalog::open(&path).await?;
@@ -634,18 +613,9 @@ impl Operation {
             }
             Self::CreateTag(path, name, color, parent, aliases) => {
                 let mut catalog = Catalog::open(&path).await?;
-                catalog.create_tag(&name).await?;
-                if color.is_some() || parent.is_some() {
-                    catalog
-                        .set_tag_metadata(&name, color.as_deref(), parent.as_deref())
-                        .await?;
-                }
-                for alias in &aliases {
-                    let trimmed = alias.trim();
-                    if !trimmed.is_empty() {
-                        let _ = catalog.add_tag_alias(&name, trimmed).await;
-                    }
-                }
+                catalog
+                    .create_tag_with_config(&name, color.as_deref(), parent.as_deref(), &aliases)
+                    .await?;
                 let organization = catalog.organization().await?;
                 catalog.close().await?;
                 Ok(Update::TagCreated(name, organization))
@@ -809,7 +779,12 @@ impl Operation {
                     .await?;
                 let result = refresh(&mut catalog, &browse).await;
                 catalog.close().await?;
-                Ok(Update::DuplicatesMerged(others.len(), trash_others, result))
+                Ok(Update::DuplicatesMerged(
+                    path,
+                    others.len(),
+                    trash_others,
+                    result,
+                ))
             }
             Self::Edit(path, id, edit, browse) => {
                 let mut catalog = Catalog::open(&path).await?;

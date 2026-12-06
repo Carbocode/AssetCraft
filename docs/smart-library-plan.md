@@ -26,7 +26,7 @@ This document records the approved 4-phase plan for AssetCraft's local-first lib
   - `asset_text` (`native_text`, `ocr_text`) + **SQLite FTS5** (`asset_fts`, `unicode61 remove_diacritics 2`).
   - `asset_details.source_url`, `library_tag.color`, `library_tag.parent`, `tag_alias`, and `smart_folder`.
 - **Pure-Rust Zero-AI Extractors** (`crates/assetcraft-core/src/`):
-  - `palette.rs`: Deterministic K-means++ in OkLab built directly on `craft::color_transform::oklab` (zero external dependencies), exact vector color extraction for SVG, and `.gpl` / CSS export helpers.
+  - `palette.rs`: Deterministic K-means++ in OkLab built directly on `craft::color_transform::oklab` (zero external dependencies), text-based SVG paint color scanning (supports `#rrggbb`, `#rgb`, and `rgb(r,g,b)` inside paint attributes and CSS declarations; named CSS colors and computed gradients are not resolved), and `.gpl` / CSS / Tailwind / JSON export helpers.
   - `phash.rs`: 64-bit `dHash` + Hamming distance.
   - `indexer.rs`: `craft::metadata::extract` (EXIF/IPTC/XMP), raster dimensions/alpha/animation/HDR, native text extraction from SVG and PDF (`craft::pdf`), font metadata (`skrifa`).
   - `search.rs` & `phase1.rs`: FTS5 + `SmartFolderRules` evaluation, OkLab perceptual color matching, tag hierarchy/alias expansion, exact & visual duplicate detection + `merge_duplicates`, and `set_asset_ocr_text` hook ready for Phase 2.
@@ -66,7 +66,7 @@ This document records the approved 4-phase plan for AssetCraft's local-first lib
 5. **UI & CLI (`5A + 5F`):**
    - Inspector `Text` section with selectable/copyable extracted text, `Copy` button, and `Extract text (OCR)` / `Re-run OCR` action (opening the model consent/download dialog if models are missing).
    - `Has text` filter under `Filters ▸ Properties` (native or OCR text) + `SmartFolderRules` support.
-   - CLI `assetcraft ocr` subcommand and Linked + Managed integration tests.
+   - CLI `assetcraft-cli ocr` subcommand and Linked + Managed integration tests.
 
 ---
 
@@ -104,7 +104,7 @@ This document records the approved 4-phase plan for AssetCraft's local-first lib
    - **Hybrid search (RRF, `k = 60`):** combines FTS5 + visual embeddings + text embeddings alongside all existing `Filters` and `SmartFolderRules`, with `Hybrid / Keyword / Semantic` mode selector in `Filters`.
    - **Reverse Image Search:** `Find visually similar` (context menu + Inspector, with active `Similar to: <name>` banner) + `Search by image…` in `Filters`.
    - **Non-invasive Zero-Shot Auto-Tagging:** library tags + curated built-in vocabulary pre-embedded per model, surfaced as clickable `Suggested tags` chips in the Inspector + explicit opt-in batch action for untagged assets.
-   - **CLI:** `assetcraft embed`, `assetcraft find --mode`, `assetcraft similar`, `assetcraft suggest-tags`.
+   - **CLI:** `assetcraft-cli embed`, `assetcraft-cli find --mode`, `assetcraft-cli similar`, `assetcraft-cli suggest-tags`.
 
 ### Execution Steps
 - **Step 3.0 — PoC & Benchmark (`COMPLETED`):** Verified `SigLIP 2 Base INT8` and `EmbeddingGemma 2 FP16` in 100% pure Rust on `rten 0.28.0` + `tokenizers 0.21.4`.

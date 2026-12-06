@@ -933,6 +933,159 @@ fn compute_device_probing_excludes_software_and_honors_cpu_only() {
     assert!(!cpu.is_gpu);
     assert_eq!(cpu.backend, "CPU");
     let _auto = select_compute_device(ComputeDevicePreference::Auto);
+
+    // Deterministic seam test: `run_probe_isolated` runs cleanly inside `block_on` and
+    // preserves both successful probe results and panicking probe isolation.
+    let ok = block_on(async {
+        assetcraft::semantic_gpu::run_probe_isolated(|| block_on(async { 42u32 }))
+    });
+    assert_eq!(ok, Some(42));
+    let panicked: Option<u32> = block_on(async {
+        assetcraft::semantic_gpu::run_probe_isolated(|| panic!("simulated probe panic"))
+    });
+    assert_eq!(panicked, None);
+}
+
+#[test]
+fn semantic_view_cutoff_readonly_suggest_and_modified_file_dedup_regressions() {
+    use assetcraft::AssetView;
+
+    for kind in [LibraryKind::Linked, LibraryKind::Managed] {
+        let f = Fixture::new();
+        let red_strong = f.0.join("strong_red.png");
+        let warm_mild = f.0.join("mild_warm.png");
+        fs::write(&red_strong, make_solid_png(16, 16, [255, 0, 0, 255])).unwrap();
+        // Moderate red + moderate green: weaker sunset score than pure red, but still above threshold.
+        fs::write(&warm_mild, make_solid_png(16, 16, [180, 120, 40, 255])).unwrap();
+
+        let catalog_path = match kind {
+            LibraryKind::Linked => f.0.join(CATALOG),
+            LibraryKind::Managed => {
+                let pkg = f.0.join("SemanticReg.assetcraft");
+                fs::create_dir(&pkg).unwrap();
+                pkg.join(CATALOG)
+            }
+        };
+        let engine = MockSemanticEngine::new("mock-semantic-reg");
+
+        block_on(async {
+            let mut catalog =
+                Catalog::create_with_kind(&catalog_path, "SemReg", &Appearance::default(), kind)
+                    .await
+                    .unwrap();
+            let added = catalog
+                .add(&[red_strong.clone(), warm_mild.clone()])
+                .await
+                .unwrap();
+            let strong_id = match &added[0] {
+                Added::Imported(a) => a.id,
+                other => panic!("unexpected {other:?}"),
+            };
+            let mild_id = match &added[1] {
+                Added::Imported(a) => a.id,
+                other => panic!("unexpected {other:?}"),
+            };
+            let cat_a = catalog.create_category(None, "CatA").await.unwrap();
+            let cat_b = catalog.create_category(None, "CatB").await.unwrap();
+            catalog
+                .edit_metadata(
+                    &[strong_id],
+                    &MetadataEdit::Category {
+                        id: cat_a,
+                        linked: true,
+                    },
+                )
+                .await
+                .unwrap();
+            catalog
+                .edit_metadata(
+                    &[mild_id],
+                    &MetadataEdit::Category {
+                        id: cat_b,
+                        linked: true,
+                    },
+                )
+                .await
+                .unwrap();
+            catalog.create_tag("sunset").await.unwrap();
+            catalog.embed_unindexed(&engine, 10).await.unwrap();
+
+            // 1) View-scoped semantic search: a tighter relative cutoff that would exclude
+            //    `mild_warm` when compared to `strong_red` globally must STILL return `mild_warm`
+            //    when scoped to CatB!
+            let q_vec = engine.embed_text_query("tramonto").unwrap();
+            let rules = SmartFolderRules {
+                query: "tramonto".to_owned(),
+                ..SmartFolderRules::default()
+            };
+            let tight = SemanticThresholds {
+                min_visual: 0.5,
+                min_text: 0.5,
+                min_audio: 0.5,
+                relative_cutoff: 0.95,
+            };
+            let in_cat_b = catalog
+                .find_hybrid_in_view_with_thresholds(
+                    AssetView::Category(cat_b),
+                    true,
+                    &rules,
+                    SearchMode::Semantic,
+                    Some(&q_vec),
+                    Some(engine.model_id()),
+                    tight,
+                )
+                .await
+                .unwrap();
+            assert_eq!(in_cat_b.len(), 1);
+            assert_eq!(in_cat_b[0].0.id, mild_id);
+
+            // 2) Read-only tag suggestion works via `Catalog::open_read_only` without persisting.
+            catalog
+                .reset_semantic(Some(engine.model_id()))
+                .await
+                .unwrap();
+            catalog.close().await.unwrap();
+
+            let mut ro_catalog = Catalog::open_read_only(&catalog_path).await.unwrap();
+            let suggestions = ro_catalog
+                .suggest_tags_for_asset_read_only(strong_id, &engine, true, 5)
+                .await
+                .unwrap();
+            assert!(
+                suggestions.iter().any(|s| s.tag == "sunset"),
+                "read-only tag suggestion should suggest sunset for red asset: {suggestions:?}"
+            );
+            let stats = ro_catalog.semantic_stats(engine.model_id()).await.unwrap();
+            assert_eq!(
+                stats.visual_count, 0,
+                "read-only suggest_tags must not write embeddings"
+            );
+            ro_catalog.close().await.unwrap();
+
+            // 3) Linked-only modified-file visual dedup regression: if a file is modified on disk
+            //    after import, embedding it must NOT reuse another file's cached visual embedding.
+            if kind == LibraryKind::Linked {
+                let mut catalog = Catalog::open(&catalog_path).await.unwrap();
+                let copy_path = f.0.join("strong_red_copy.png");
+                fs::write(&copy_path, fs::read(&red_strong).unwrap()).unwrap();
+                let added_copy = catalog.add(std::slice::from_ref(&copy_path)).await.unwrap();
+                let copy_id = match &added_copy[0] {
+                    Added::Imported(a) => a.id,
+                    other => panic!("unexpected {other:?}"),
+                };
+                // Embed original first, then overwrite copy on disk with blue before embedding copy.
+                catalog.embed_asset(strong_id, &engine).await.unwrap();
+                let calls_before = engine.visual_calls();
+                fs::write(&copy_path, make_solid_png(16, 16, [0, 0, 255, 255])).unwrap();
+                catalog.embed_asset(copy_id, &engine).await.unwrap();
+                assert!(
+                    engine.visual_calls() > calls_before,
+                    "modified linked file must be freshly embedded instead of reusing stale import SHA-256"
+                );
+                catalog.close().await.unwrap();
+            }
+        });
+    }
 }
 
 #[test]

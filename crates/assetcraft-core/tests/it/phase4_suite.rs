@@ -24,7 +24,7 @@ fn shared_model_folders_parser_accepts_valid_entries_and_rejects_traversal() {
                 "default": true,
                 "origin": "chosen",
                 "kinds": {
-                    "embeddings": ["", "siglip", "../escape", "/abs/bad", "a\\b"],
+                    "embeddings": ["", "siglip", "../escape", "/abs/bad", "a\\b", "C:outside", "vision/C:outside"],
                     "clip_vision": ["vision/sub"]
                 }
             },
@@ -149,7 +149,14 @@ fn ipc_asset_provider_roundtrip(kind: LibraryKind) {
         .call("link.resolve", json!({ "asset": moniker.to_string() }))
         .unwrap();
     assert_eq!(resolved["asset"], moniker.to_string());
-    assert!(resolved["path"].as_str().unwrap().ends_with(".svg") || kind == LibraryKind::Managed);
+    // Managed assets are materialized under their original filename (with extension) so
+    // companion apps receive real extensions and companion files.
+    let resolved_path = resolved["path"].as_str().unwrap();
+    assert!(
+        resolved_path.ends_with(".svg"),
+        "expected materialized .svg path, got {resolved_path}"
+    );
+    assert!(std::path::Path::new(resolved_path).is_file());
     assert!(resolved["size"].as_u64().unwrap() > 0);
     assert_eq!(resolved["hash"], described["hash"]);
 
@@ -158,6 +165,7 @@ fn ipc_asset_provider_roundtrip(kind: LibraryKind) {
         .unwrap();
     assert_eq!(refreshed["state"], "current");
     assert_eq!(refreshed["hash"], resolved["hash"]);
+    let epoch_before_change = refreshed["epoch"].as_u64().unwrap();
 
     // Unknown asset ID fails cleanly.
     let bad_moniker = format!("craft://assetcraft/{library_id}/vector/{}", Uuid::new_v4());
@@ -167,14 +175,53 @@ fn ipc_asset_provider_roundtrip(kind: LibraryKind) {
             .is_err()
     );
 
-    // For Linked libraries, removing the original file makes `link.refresh` report `missing`.
+    // For Linked libraries, modifying the file makes `link.refresh` report `modified` and
+    // advance the epoch; removing the file makes it report `missing`.
     if kind == LibraryKind::Linked {
+        fs::write(
+            &svg_path,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="48">
+                <rect width="96" height="48" fill="#cc3366"/>
+            </svg>"##,
+        )
+        .unwrap();
+        let modified = client
+            .call("link.refresh", json!({ "link_id": asset.id.to_string() }))
+            .unwrap();
+        assert_eq!(modified["state"], "modified");
+        let epoch_after_modify = modified["epoch"].as_u64().unwrap();
+        assert!(epoch_after_modify > epoch_before_change);
+        assert_ne!(modified["hash"], resolved["hash"]);
+
+        // A second refresh without further changes is back to `current`.
+        let current_again = client
+            .call("link.refresh", json!({ "link_id": asset.id.to_string() }))
+            .unwrap();
+        assert_eq!(current_again["state"], "current");
+        assert_eq!(current_again["epoch"].as_u64().unwrap(), epoch_after_modify);
+
         fs::remove_file(&svg_path).unwrap();
         let missing = client
             .call("link.refresh", json!({ "link_id": asset.id.to_string() }))
             .unwrap();
         assert_eq!(missing["state"], "missing");
     }
+
+    // Clearing and re-opening the active library strictly advances the epoch (never resets to 1).
+    let reopened_path = if kind == LibraryKind::Managed {
+        fixture.0.join("IpcPhase4.assetcraft").join(CATALOG)
+    } else {
+        fixture.0.join(CATALOG)
+    };
+    server.clear_active_library();
+    server.set_active_library(library_id, "IPC Suite Test".to_owned(), kind, reopened_path);
+    let described_after_reopen = client
+        .call("asset.describe", json!({ "asset": moniker.to_string() }))
+        .unwrap();
+    assert!(
+        described_after_reopen["epoch"].as_u64().unwrap() > epoch_before_change,
+        "epoch must advance monotonically across clear/reopen"
+    );
 
     drop(client);
     server.shutdown().unwrap();

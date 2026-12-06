@@ -487,6 +487,7 @@ dependencies = [
  "flate2",
  "futures-executor",
  "half",
+ "kurbo",
  "ocrs",
  "proptest",
  "rten",

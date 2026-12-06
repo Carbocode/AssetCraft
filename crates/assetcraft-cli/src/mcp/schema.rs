@@ -482,7 +482,7 @@ pub(super) fn write_tools() -> Vec<Value> {
             "Run local CPU OCR on one asset_id or pending assets (only when OCR models are already installed; never downloads models over the network).",
             object(
                 json!({
-                    "catalog": cat,
+                    "catalog": cat.clone(),
                     "asset_id": string("Optional single asset UUID to OCR."),
                     "limit": {
                         "type": "integer",
@@ -494,8 +494,49 @@ pub(super) fn write_tools() -> Vec<Value> {
                     },
                     "force": {
                         "type": "boolean",
-                        "description": "Force OCR on PDFs even if native text exists (default: false)."
+                        "description": "Force OCR even if OCR or PDF native text already exists (default: false)."
                     }
+                }),
+                &[],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "merge_duplicates",
+            "Merge Duplicate Assets",
+            "Merge tags, categories, notes, source URL, favorite status, highest rating, and point comments from duplicate assets into one kept asset, optionally moving duplicates to reversible Trash (never permanently purges).",
+            object(
+                json!({
+                    "catalog": cat.clone(),
+                    "keep_asset_id": string("Asset UUID to keep and receive merged metadata."),
+                    "duplicate_asset_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Duplicate asset UUIDs to merge into keep_asset_id."
+                    },
+                    "trash_duplicates": {
+                        "type": "boolean",
+                        "description": "Move merged duplicate assets to reversible Trash (default: false)."
+                    }
+                }),
+                &["keep_asset_id", "duplicate_asset_ids"],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "embed_library",
+            "Build Local Semantic Embeddings",
+            "Compute and store local multimodal semantic embeddings for one asset_id or pending assets using already-installed models only (never downloads models over the network).",
+            object(
+                json!({
+                    "catalog": cat,
+                    "asset_id": string("Optional single asset UUID to embed."),
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum pending assets to embed when asset_id is omitted (default: 20, max: 200)."
+                    },
+                    "model": string("Model profile: standard or max (default: standard)."),
+                    "device": string("Compute device: auto, gpu, or cpu (default: auto).")
                 }),
                 &[],
             ),

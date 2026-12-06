@@ -340,23 +340,58 @@ fn estimate_cct(avg_linear_srgb: [f64; 3]) -> Option<f32> {
     }
 }
 
-/// Extract exact vector colors from SVG markup (hex `#rrggbb` / `#rgb` and `rgb(r,g,b)`).
-pub fn extract_svg_palette(svg_text: &str, max_colors: usize) -> Vec<PaletteColor> {
-    if max_colors == 0 {
-        return Vec::new();
-    }
-    let mut counts: HashMap<[u8; 3], usize> = HashMap::new();
-    let bytes = svg_text.as_bytes();
+const SVG_PAINT_ATTRS: &[&str] = &[
+    "fill",
+    "stroke",
+    "stop-color",
+    "flood-color",
+    "lighting-color",
+    "color",
+];
+
+const SVG_CSS_PAINT_PROPS: &[&str] = &[
+    "fill",
+    "stroke",
+    "stop-color",
+    "flood-color",
+    "lighting-color",
+    "color",
+    "background",
+    "background-color",
+    "border-color",
+];
+
+/// Bounded linear-time scanner for hex (`#rrggbb` / `#rgb`) and `rgb(r, g, b)` colors inside
+/// a single SVG paint value (skipping `url(...)` fragment references).
+fn scan_svg_paint_value(value: &str, counts: &mut HashMap<[u8; 3], usize>) {
+    const MAX_RGB_INNER: usize = 40;
+    let bytes = value.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
+        // Skip `url(...)` references so fragment IDs like `url(#abc)` are never parsed as hex colors.
+        if bytes[i..].len() >= 4 && bytes[i..i + 4].eq_ignore_ascii_case(b"url(") {
+            i += 4;
+            while i < bytes.len() && bytes[i] != b')' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
         if bytes[i] == b'#' {
             let start = i + 1;
             let mut end = start;
-            while end < bytes.len() && bytes[end].is_ascii_hexdigit() && end - start < 8 {
+            while end < bytes.len() && bytes[end].is_ascii_hexdigit() && end - start < 9 {
                 end += 1;
             }
             let len = end - start;
-            if (len == 6 || len == 3)
+            let valid_boundary = end == bytes.len()
+                || !(bytes[end].is_ascii_alphanumeric()
+                    || bytes[end] == b'-'
+                    || bytes[end] == b'_');
+            if valid_boundary
+                && (len == 6 || len == 3)
                 && let Ok(slice) = std::str::from_utf8(&bytes[start..end])
                 && let Some(rgb) = parse_hex_color(slice)
             {
@@ -365,25 +400,253 @@ pub fn extract_svg_palette(svg_text: &str, max_colors: usize) -> Vec<PaletteColo
             i = end;
             continue;
         }
-        if bytes[i..].starts_with(b"rgb(")
-            && let Some(close_rel) = bytes[i + 4..].iter().position(|&b| b == b')')
-        {
-            if let Ok(inner) = std::str::from_utf8(&bytes[i + 4..i + 4 + close_rel]) {
-                let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-                if parts.len() == 3
-                    && let (Ok(r), Ok(g), Ok(b)) = (
-                        parts[0].parse::<u8>(),
-                        parts[1].parse::<u8>(),
-                        parts[2].parse::<u8>(),
-                    )
+        if bytes[i..].len() >= 4 && bytes[i..i + 4].eq_ignore_ascii_case(b"rgb(") {
+            let inner_start = i + 4;
+            let scan_end = (inner_start + MAX_RGB_INNER).min(bytes.len());
+            if let Some(close_rel) = bytes[inner_start..scan_end].iter().position(|&b| b == b')') {
+                if let Ok(inner) = std::str::from_utf8(&bytes[inner_start..inner_start + close_rel])
                 {
-                    *counts.entry([r, g, b]).or_default() += 1;
+                    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+                    if parts.len() == 3
+                        && let (Ok(r), Ok(g), Ok(b)) = (
+                            parts[0].parse::<u8>(),
+                            parts[1].parse::<u8>(),
+                            parts[2].parse::<u8>(),
+                        )
+                    {
+                        *counts.entry([r, g, b]).or_default() += 1;
+                    }
                 }
+                i = inner_start + close_rel + 1;
+                continue;
             }
-            i += 4 + close_rel + 1;
+            i = inner_start;
             continue;
         }
         i += 1;
+    }
+}
+
+/// Scan CSS declaration lists (`prop: value; ...`) for paint properties in linear time.
+fn scan_svg_css_declarations(css: &str, counts: &mut HashMap<[u8; 3], usize>) {
+    for decl in css.split(';') {
+        let Some((raw_prop, raw_val)) = decl.split_once(':') else {
+            continue;
+        };
+        let prop = raw_prop.trim();
+        if SVG_CSS_PAINT_PROPS
+            .iter()
+            .any(|p| prop.eq_ignore_ascii_case(p))
+        {
+            scan_svg_paint_value(raw_val, counts);
+        }
+    }
+}
+
+/// Scan a `<style>` block by extracting declarations inside `{ ... }` blocks (skipping `/* ... */` comments).
+fn scan_svg_style_block(css: &str, counts: &mut HashMap<[u8; 3], usize>) {
+    let bytes = css.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"/*") {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == b'{' {
+            let start = i + 1;
+            i = start;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i..].starts_with(b"/*") {
+                    i += 2;
+                    while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == b'{' {
+                    depth += 1;
+                } else if bytes[i] == b'}' {
+                    depth -= 1;
+                    if depth == 0 {
+                        if let Ok(inner) = std::str::from_utf8(&bytes[start..i]) {
+                            scan_svg_css_declarations(inner, counts);
+                        }
+                        i += 1;
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+}
+
+/// Extract vector paint colors from SVG markup (`#rrggbb`, `#rgb`, and `rgb(r,g,b)` inside
+/// paint attributes and CSS declarations; excludes non-paint attributes like `href="#abc"`).
+pub fn extract_svg_palette(svg_text: &str, max_colors: usize) -> Vec<PaletteColor> {
+    if max_colors == 0 {
+        return Vec::new();
+    }
+    let mut counts: HashMap<[u8; 3], usize> = HashMap::new();
+    let bytes = svg_text.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        // Skip XML comments `<!-- ... -->`.
+        if bytes[i..].starts_with(b"<!--") {
+            if let Some(rel) = svg_text[i + 4..].find("-->") {
+                i += 4 + rel + 3;
+                continue;
+            }
+            break;
+        }
+        // Skip CDATA sections outside `<style>`.
+        if bytes[i..].starts_with(b"<![CDATA[") {
+            if let Some(rel) = svg_text[i + 9..].find("]]>") {
+                i += 9 + rel + 3;
+                continue;
+            }
+            break;
+        }
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= bytes.len() {
+            break;
+        }
+        // Skip closing tags, processing instructions, and DOCTYPE/declarations.
+        if matches!(bytes[i], b'/' | b'!' | b'?') {
+            while i < bytes.len() && bytes[i] != b'>' {
+                i += 1;
+            }
+            i = (i + 1).min(bytes.len());
+            continue;
+        }
+        // Read tag name.
+        let tag_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        let tag_name = &svg_text[tag_start..i];
+        let is_style_tag = tag_name.eq_ignore_ascii_case("style");
+        let mut self_closing = false;
+
+        // Parse attributes inside this start tag in linear time.
+        while i < bytes.len() {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            if bytes[i] == b'>' {
+                i += 1;
+                break;
+            }
+            if bytes[i] == b'/' {
+                self_closing = true;
+                i += 1;
+                if i < bytes.len() && bytes[i] == b'>' {
+                    i += 1;
+                    break;
+                }
+                continue;
+            }
+            let attr_start = i;
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && bytes[i] != b'='
+                && bytes[i] != b'>'
+                && bytes[i] != b'/'
+            {
+                i += 1;
+            }
+            let attr_name = &svg_text[attr_start..i];
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() || bytes[i] != b'=' {
+                continue;
+            }
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let val_slice = if bytes[i] == b'"' || bytes[i] == b'\'' {
+                let quote = bytes[i];
+                i += 1;
+                let val_start = i;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                let val = &svg_text[val_start..i];
+                if i < bytes.len() {
+                    i += 1;
+                }
+                val
+            } else {
+                let val_start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                &svg_text[val_start..i]
+            };
+
+            // Strip optional XML namespace prefix (e.g. `svg:fill`).
+            let local_attr = attr_name.rsplit_once(':').map_or(attr_name, |(_, l)| l);
+            if local_attr.eq_ignore_ascii_case("style") {
+                scan_svg_css_declarations(val_slice, &mut counts);
+            } else if SVG_PAINT_ATTRS
+                .iter()
+                .any(|p| local_attr.eq_ignore_ascii_case(p))
+            {
+                scan_svg_paint_value(val_slice, &mut counts);
+            }
+        }
+
+        // If this was a `<style>...</style>` element, scan its CSS block in linear time.
+        if is_style_tag && !self_closing {
+            let content_start = i;
+            // Find case-insensitive `</style` forward.
+            let mut end = bytes.len();
+            let mut cursor = content_start;
+            while cursor + 7 <= bytes.len() {
+                if bytes[cursor] == b'<'
+                    && bytes[cursor + 1] == b'/'
+                    && bytes[cursor + 2..cursor + 7].eq_ignore_ascii_case(b"style")
+                {
+                    end = cursor;
+                    break;
+                }
+                cursor += 1;
+            }
+            let body = &svg_text[content_start..end];
+            // Strip optional `<![CDATA[ ... ]]>` wrapper inside `<style>`.
+            let trimmed = body.trim();
+            let css_body = trimmed
+                .strip_prefix("<![CDATA[")
+                .and_then(|s| s.strip_suffix("]]>"))
+                .unwrap_or(body);
+            scan_svg_style_block(css_body, &mut counts);
+            i = end;
+        }
     }
 
     let mut ranked: Vec<([u8; 3], usize)> = counts.into_iter().collect();
