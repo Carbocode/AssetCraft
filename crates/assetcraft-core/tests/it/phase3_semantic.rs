@@ -1,6 +1,6 @@
 use crate::common::{CATALOG, Fixture};
 use assetcraft::{
-    Added, Appearance, AudioPcmProvider, AudioSegment, Catalog, ColorFilter,
+    Added, Appearance, AssetView, AudioPcmProvider, AudioSegment, Catalog, ColorFilter,
     ComputeDevicePreference, EmbeddingModality, Format, LibraryKind, MetadataEdit,
     QuantizedEmbedding, SearchMode, SemanticEngine, SemanticError, SemanticThresholds,
     SmartFolderRules, VisualFrame, VisualFrameProvider, chunk_text_segments,
@@ -59,6 +59,37 @@ fn make_solid_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
     push_chunk(&mut out, b"IHDR", &ihdr);
     push_chunk(&mut out, b"IDAT", &compressed);
     push_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+fn make_solid_bmp(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
+    let row_bytes = w as usize * 3;
+    let padded = row_bytes.div_ceil(4) * 4;
+    let image_size = padded * h as usize;
+    let file_size = 54 + image_size;
+    let mut out = Vec::with_capacity(file_size);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&(file_size as u32).to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(w as i32).to_le_bytes());
+    out.extend_from_slice(&(h as i32).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&24u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(image_size as u32).to_le_bytes());
+    out.extend_from_slice(&2835i32.to_le_bytes());
+    out.extend_from_slice(&2835i32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    let pad = padded - row_bytes;
+    for _ in 0..h {
+        for _ in 0..w {
+            out.extend_from_slice(&[rgb[2], rgb[1], rgb[0]]);
+        }
+        out.extend(std::iter::repeat_n(0, pad));
+    }
     out
 }
 
@@ -1204,4 +1235,80 @@ fn gpu_batched_indexing_and_within_batch_dedup_equal_on_linked_and_managed() {
             catalog.close().await.unwrap();
         });
     }
+}
+
+#[test]
+fn format_rules_scope_the_relative_cutoff_before_ranking() {
+    let fixture = Fixture::new();
+    let bmp = fixture.0.join("strong.bmp");
+    let png = fixture.0.join("mild.png");
+    fs::write(&bmp, make_solid_bmp(64, 64, [255, 0, 0])).unwrap();
+    fs::write(&png, make_solid_png(64, 64, [120, 120, 120, 255])).unwrap();
+    let engine = MockSemanticEngine::new("mock-format-scope");
+
+    block_on(async {
+        let mut catalog = Catalog::create(&fixture.0.join(CATALOG), "FormatScope")
+            .await
+            .unwrap();
+        let added = catalog.add(&[bmp, png]).await.unwrap();
+        let bmp_id = match &added[0] {
+            Added::Imported(a) => a.id,
+            other => panic!("unexpected {other:?}"),
+        };
+        let png_id = match &added[1] {
+            Added::Imported(a) => a.id,
+            other => panic!("unexpected {other:?}"),
+        };
+        catalog.embed_unindexed(&engine, 10).await.unwrap();
+
+        let query = engine.embed_text_query("red").unwrap();
+        let tight = SemanticThresholds {
+            min_visual: 0.5,
+            // Ignore the weak text embeddings so only the visual scores define the cutoff.
+            min_text: 0.9,
+            min_audio: 0.9,
+            relative_cutoff: 0.95,
+        };
+        let mut rules = SmartFolderRules {
+            query: "red".to_owned(),
+            ..SmartFolderRules::default()
+        };
+
+        // The high-scoring BMP sets the cutoff when it is eligible, so the milder PNG is
+        // filtered out before the browse format filter would ever see it.
+        let all = catalog
+            .find_hybrid_in_view_with_thresholds(
+                AssetView::All,
+                true,
+                &rules,
+                SearchMode::Semantic,
+                Some(&query),
+                Some(engine.model_id()),
+                tight,
+            )
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].0.id, bmp_id);
+
+        // Restricting candidates to PNG removes the excluded BMP before ranking, so the PNG's
+        // own score defines the cutoff and it survives.
+        rules.formats = vec![Format::Png.as_str().to_owned()];
+        let png_only = catalog
+            .find_hybrid_in_view_with_thresholds(
+                AssetView::All,
+                true,
+                &rules,
+                SearchMode::Semantic,
+                Some(&query),
+                Some(engine.model_id()),
+                tight,
+            )
+            .await
+            .unwrap();
+        assert_eq!(png_only.len(), 1);
+        assert_eq!(png_only[0].0.id, png_id);
+
+        catalog.close().await.unwrap();
+    });
 }

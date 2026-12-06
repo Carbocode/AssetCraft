@@ -100,9 +100,11 @@ const PHASE2_OCR_STAGE_VERSION: u32 = 21;
 const PHASE3_SEMANTIC_VERSION: u32 = 22;
 const FTS_ROWID_VERSION: u32 = 23;
 const CURSOR_INDEX_VERSION: u32 = 24;
-const SCHEMA_VERSION: u32 = CURSOR_INDEX_VERSION;
+const FORCED_OCR_VERSION: u32 = 25;
+const SCHEMA_VERSION: u32 = FORCED_OCR_VERSION;
 const LIBRARY_FORMAT_VERSION: u32 = 1;
 const CONTENT_LIBRARY_FORMAT: u32 = 2;
+const FORCED_OCR_SCHEMA: &str = include_str!("../migrations/schema_25.sql");
 const CURSOR_INDEX_SCHEMA: &str = include_str!("../migrations/schema_24.sql");
 const FTS_ROWID_SCHEMA: &str = include_str!("../migrations/schema_23.sql");
 const PHASE3_SEMANTIC_SCHEMA: &str = include_str!("../migrations/schema_22.sql");
@@ -599,6 +601,11 @@ impl Catalog {
 
 /// Identity pin for a single catalog file (used by MCP `--catalog`) so subsequent opens
 /// verify the underlying file identity rather than trusting only a pathname string.
+///
+/// The lifetime handle also prevents pathname replacement on Windows: it is opened with
+/// `FILE_SHARE_READ | FILE_SHARE_WRITE` but without `FILE_SHARE_DELETE`, so another process
+/// cannot rename or delete a file over the pinned path while the pin is alive. Unix keeps the
+/// device/inode check and verifies the opened SQLite descriptor (see `verify_open_handle`).
 pub struct CatalogFilePin {
     path: PathBuf,
     _handle: fs::File,
@@ -1993,6 +2000,7 @@ async fn apply_migrations(db: &mut SqliteConnection, from_version: u32) -> Resul
         (PHASE3_SEMANTIC_VERSION, PHASE3_SEMANTIC_SCHEMA, false),
         (FTS_ROWID_VERSION, FTS_ROWID_SCHEMA, false),
         (CURSOR_INDEX_VERSION, CURSOR_INDEX_SCHEMA, false),
+        (FORCED_OCR_VERSION, FORCED_OCR_SCHEMA, false),
     ];
     for &(target_version, sql, check_foreign_keys) in MIGRATIONS {
         if from_version < target_version {

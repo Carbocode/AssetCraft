@@ -413,11 +413,7 @@ impl Operation {
                     };
                     if let Ok((q_vec, model_id, thresholds)) = query_vec {
                         ctx.engine.touch();
-                        let mut full_rules = rules.unwrap_or_default();
-                        full_rules.query = browse.query.clone();
-                        if let Some(ref tag) = browse.filters.tag {
-                            full_rules.include_tags.push(tag.clone());
-                        }
+                        let full_rules = hybrid_rules(&browse, rules);
                         if let Ok(scoped) = catalog
                             .find_hybrid_in_view_with_thresholds(
                                 browse.view.clone(),
@@ -1090,6 +1086,20 @@ pub(super) async fn refresh(
     ))
 }
 
+/// Extend the browse-derived structured rules with the text query and tag constraint used by
+/// every hybrid/semantic call site (`refresh_with_mode` and `Operation::Find`).
+pub(super) fn hybrid_rules(
+    browse: &Browse,
+    rules: Option<assetcraft::SmartFolderRules>,
+) -> assetcraft::SmartFolderRules {
+    let mut full_rules = rules.unwrap_or_default();
+    full_rules.query = browse.query.clone();
+    if let Some(ref tag) = browse.filters.tag {
+        full_rules.include_tags.push(tag.clone());
+    }
+    full_rules
+}
+
 pub(super) async fn refresh_with_mode(
     catalog: &mut Catalog,
     browse: &Browse,
@@ -1125,11 +1135,7 @@ pub(super) async fn refresh_with_mode(
         };
         if let Ok((q_vec, model_id, thresholds)) = query_vec {
             ctx.engine.touch();
-            let mut full_rules = rules.unwrap_or_default();
-            full_rules.query = browse.query.clone();
-            if let Some(ref tag) = browse.filters.tag {
-                full_rules.include_tags.push(tag.clone());
-            }
+            let full_rules = hybrid_rules(browse, rules);
             if let Ok(scoped) = catalog
                 .find_hybrid_in_view_with_thresholds(
                     browse.view.clone(),

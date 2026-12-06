@@ -424,7 +424,13 @@ fn bounded_forced_ocr_keeps_native_text_pdfs_resumable() {
                 Added::Imported(a) => a.id,
                 other => panic!("unexpected {other:?}"),
             };
-            catalog.add(std::slice::from_ref(&image)).await.unwrap();
+            // Import the image strictly later so the bounded newest-first batch picks it.
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let image_asset = catalog.add(std::slice::from_ref(&image)).await.unwrap();
+            let image_id = match &image_asset[0] {
+                Added::Imported(a) => a.id,
+                other => panic!("unexpected {other:?}"),
+            };
             assert_eq!(catalog.index_unindexed(10).await.unwrap(), 2);
 
             let native = catalog.asset_text(pdf_id).await.unwrap().native_text;
@@ -462,11 +468,27 @@ fn bounded_forced_ocr_keeps_native_text_pdfs_resumable() {
                     .unwrap(),
                 1
             );
+            assert!(
+                catalog
+                    .asset_text(pdf_id)
+                    .await
+                    .unwrap()
+                    .ocr_text
+                    .is_empty(),
+                "bounded forced run must defer the native-text PDF"
+            );
             assert_eq!(
                 catalog.ocr_pending_count().await.unwrap(),
                 1,
                 "deferred native-text PDF must remain pending after a bounded forced run"
             );
+            // Refresh intent lives outside engine provenance: the image keeps its real engine
+            // and the never-OCR'd PDF still reports no engine.
+            assert_eq!(
+                catalog.asset_ocr_engine(image_id).await.unwrap().as_deref(),
+                Some("mock-ocr-v1")
+            );
+            assert_eq!(catalog.asset_ocr_engine(pdf_id).await.unwrap(), None);
             assert_eq!(
                 catalog
                     .ocr_unindexed(&engine, 1, DEFAULT_BACKGROUND_PDF_MAX_PAGES)

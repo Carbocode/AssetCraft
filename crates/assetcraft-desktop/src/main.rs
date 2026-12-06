@@ -8788,14 +8788,20 @@ fn file_manager_blocks_mutations_overlapping_active_jobs_or_open_library() {
 }
 
 #[test]
-fn browse_format_filter_constrains_semantic_candidates_before_ranking() {
+fn browse_format_filter_reaches_shared_hybrid_rules() {
     let expected = FileFilter::Video.expand_formats();
     assert!(!expected.is_empty());
-    let rules = Filters {
-        format: Some(FileFilter::Video),
-        ..Filters::default()
-    }
-    .to_rules()
-    .expect("format filter must produce rules even when no other filter is active");
+    let browse = Browse {
+        query: "sunset".to_owned(),
+        filters: Filters {
+            format: Some(FileFilter::Video),
+            ..Filters::default()
+        },
+        ..Browse::default()
+    };
+    // Both `refresh_with_mode` and `Operation::Find` route through this helper, so the format
+    // restriction cannot be dropped by one call site while the other keeps it.
+    let rules = desktop_operations::hybrid_rules(&browse, browse.filters.to_rules());
     assert_eq!(rules.formats, expected);
+    assert_eq!(rules.query, "sunset");
 }

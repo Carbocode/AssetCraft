@@ -25,9 +25,6 @@ use std::time::UNIX_EPOCH;
 use uuid::Uuid;
 
 const METADATA_STAGE_ENGINE: &str = "phase1-v1";
-/// Sentinel engine recorded on an OCR stage that must be refreshed even after a bounded
-/// forced run ends. Keeping the row preserves the last successful fingerprint for reconcile.
-const OCR_FORCED_REFRESH_ENGINE: &str = "forced-refresh";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ReconcileReport {
@@ -77,6 +74,27 @@ pub(crate) async fn write_stage_state(
     .bind(file_mtime_ms)
     .bind(engine)
     .bind(updated_at_unix_ms)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+/// Persist forced OCR refresh intent without touching the engine recorded by the last
+/// successful OCR stage. Existing entries keep their older fingerprint so reconcile can still
+/// detect a changed original.
+pub(crate) async fn write_ocr_refresh(
+    tx: &mut SqliteConnection,
+    asset_id: Uuid,
+    fingerprint: Option<(i64, i64)>,
+) -> Result<(), Error> {
+    let (file_size, file_mtime_ms) = fingerprint.unwrap_or((0, 0));
+    sqlx::query(
+        "INSERT INTO asset_ocr_refresh (asset_id, file_size, file_mtime_ms) VALUES (?, ?, ?)
+         ON CONFLICT(asset_id) DO NOTHING",
+    )
+    .bind(asset_id.as_bytes().as_slice())
+    .bind(file_size)
+    .bind(file_mtime_ms)
     .execute(&mut *tx)
     .await?;
     Ok(())
@@ -304,6 +322,9 @@ impl Catalog {
                     so.file_size AS ocr_size,
                     so.file_mtime_ms AS ocr_mtime,
                     (so.asset_id IS NOT NULL) AS has_ocr_stage,
+                    oro.file_size AS ocr_refresh_size,
+                    oro.file_mtime_ms AS ocr_refresh_mtime,
+                    (oro.asset_id IS NOT NULL) AS has_ocr_refresh,
                     ssv.file_size AS sv_size,
                     ssv.file_mtime_ms AS sv_mtime,
                     (ssv.asset_id IS NOT NULL) AS has_sv_stage,
@@ -318,6 +339,7 @@ impl Catalog {
              LEFT JOIN asset_meta m ON m.asset_id = a.id
              LEFT JOIN asset_stage_state sm ON sm.asset_id = a.id AND sm.stage = ?
              LEFT JOIN asset_stage_state so ON so.asset_id = a.id AND so.stage = ?
+             LEFT JOIN asset_ocr_refresh oro ON oro.asset_id = a.id
              LEFT JOIN asset_stage_state ssv ON ssv.asset_id = a.id AND ssv.stage = ?
              LEFT JOIN asset_stage_state sst ON sst.asset_id = a.id AND sst.stage = ?
              LEFT JOIN asset_stage_state ssa ON ssa.asset_id = a.id AND ssa.stage = ?
@@ -351,6 +373,9 @@ impl Catalog {
             let has_ocr_stage: bool = row.try_get::<i64, _>("has_ocr_stage")? != 0;
             let ocr_size: Option<i64> = row.try_get("ocr_size")?;
             let ocr_mtime: Option<i64> = row.try_get("ocr_mtime")?;
+            let has_ocr_refresh: bool = row.try_get::<i64, _>("has_ocr_refresh")? != 0;
+            let ocr_refresh_size: Option<i64> = row.try_get("ocr_refresh_size")?;
+            let ocr_refresh_mtime: Option<i64> = row.try_get("ocr_refresh_mtime")?;
             let has_sv_stage: bool = row.try_get::<i64, _>("has_sv_stage")? != 0;
             let sv_size: Option<i64> = row.try_get("sv_size")?;
             let sv_mtime: Option<i64> = row.try_get("sv_mtime")?;
@@ -374,7 +399,16 @@ impl Catalog {
                 _ => {}
             }
 
-            if has_ocr_stage && (ocr_size != Some(cur_size) || ocr_mtime != Some(cur_mtime)) {
+            let ocr_recorded = if has_ocr_stage {
+                Some((ocr_size, ocr_mtime))
+            } else if has_ocr_refresh {
+                Some((ocr_refresh_size, ocr_refresh_mtime))
+            } else {
+                None
+            };
+            if let Some((Some(size), Some(mtime))) = ocr_recorded
+                && (size != cur_size || mtime != cur_mtime)
+            {
                 stale_ocr_ids.push(asset.id);
             }
             if has_sv_stage && (sv_size != Some(cur_size) || sv_mtime != Some(cur_mtime)) {
@@ -472,16 +506,24 @@ impl Catalog {
             else {
                 continue;
             };
-            let stored: Option<(i64, i64)> = sqlx::query_as(
+            let stored_stage: Option<(i64, i64)> = sqlx::query_as(
                 "SELECT file_size, file_mtime_ms FROM asset_stage_state WHERE asset_id = ? AND stage = ?",
             )
             .bind(id.as_bytes().as_slice())
             .bind(STAGE_OCR)
             .fetch_optional(&mut *tx)
             .await?;
-            if let Some((sz, mt)) = stored
-                && (sz != fresh_size || mt != fresh_mtime)
-            {
+            let stored_refresh: Option<(i64, i64)> = sqlx::query_as(
+                "SELECT file_size, file_mtime_ms FROM asset_ocr_refresh WHERE asset_id = ?",
+            )
+            .bind(id.as_bytes().as_slice())
+            .fetch_optional(&mut *tx)
+            .await?;
+            let stale = stored_stage
+                .into_iter()
+                .chain(stored_refresh)
+                .any(|(sz, mt)| sz != fresh_size || mt != fresh_mtime);
+            if stale {
                 sqlx::query("UPDATE asset_text SET ocr_text = '' WHERE asset_id = ?")
                     .bind(id.as_bytes().as_slice())
                     .execute(&mut *tx)
@@ -489,6 +531,10 @@ impl Catalog {
                 sqlx::query("DELETE FROM asset_stage_state WHERE asset_id = ? AND stage = ?")
                     .bind(id.as_bytes().as_slice())
                     .bind(STAGE_OCR)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("DELETE FROM asset_ocr_refresh WHERE asset_id = ?")
+                    .bind(id.as_bytes().as_slice())
                     .execute(&mut *tx)
                     .await?;
                 invalidated_ocr += 1;
@@ -598,16 +644,17 @@ impl Catalog {
     /// that do not have a completed OCR stage yet.
     pub async fn ocr_pending_count(&mut self) -> Result<u64, Error> {
         let rows = sqlx::query(
-            "SELECT a.format, COALESCE(t.native_text, '') AS native_text, so.engine AS ocr_engine
+            "SELECT a.format, COALESCE(t.native_text, '') AS native_text,
+                    (ro.asset_id IS NOT NULL) AS forced_refresh
              FROM asset a
              LEFT JOIN asset_state s ON s.asset_id = a.id
              LEFT JOIN asset_text t ON t.asset_id = a.id
              LEFT JOIN asset_stage_state so ON so.asset_id = a.id AND so.stage = ?
+             LEFT JOIN asset_ocr_refresh ro ON ro.asset_id = a.id
              WHERE COALESCE(s.trashed, 0) = 0
-               AND (so.asset_id IS NULL OR so.engine = ?)",
+               AND (so.asset_id IS NULL OR ro.asset_id IS NOT NULL)",
         )
         .bind(STAGE_OCR)
-        .bind(OCR_FORCED_REFRESH_ENGINE)
         .fetch_all(&mut self.db)
         .await?;
 
@@ -620,8 +667,7 @@ impl Catalog {
             if !is_ocr_eligible_format(format) {
                 continue;
             }
-            let forced_refresh: Option<String> = row.try_get("ocr_engine")?;
-            let forced_refresh = forced_refresh.as_deref() == Some(OCR_FORCED_REFRESH_ENGINE);
+            let forced_refresh = row.try_get::<i64, _>("forced_refresh")? != 0;
             if format == Format::Pdf && !forced_refresh {
                 let native_text: String = row.try_get("native_text")?;
                 if native_text.chars().filter(|c| !c.is_whitespace()).count()
@@ -693,6 +739,10 @@ impl Catalog {
             now_ms,
         )
         .await?;
+        sqlx::query("DELETE FROM asset_ocr_refresh WHERE asset_id = ?")
+            .bind(id.as_bytes().as_slice())
+            .execute(&mut *tx)
+            .await?;
         sync_fts_asset(&mut tx, id).await?;
         tx.commit().await?;
         Ok(text.trim().to_owned())
@@ -706,41 +756,36 @@ impl Catalog {
     /// eligible until the forced refresh actually reaches them.
     pub async fn mark_ocr_stale(&mut self) -> Result<(), Error> {
         let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
-        // Existing stages keep their last successful fingerprint so reconcile can still detect
-        // and clear stale text when the original changes.
-        sqlx::query("UPDATE asset_stage_state SET engine = ? WHERE stage = ? AND engine != ?")
-            .bind(OCR_FORCED_REFRESH_ENGINE)
-            .bind(STAGE_OCR)
-            .bind(OCR_FORCED_REFRESH_ENGINE)
-            .execute(&mut *tx)
-            .await?;
-        // Native-text PDFs normally never receive an OCR stage. Persist a forced marker for
+        // Existing stages keep both their engine provenance and their last successful
+        // fingerprint; only the separate refresh intent is recorded.
+        sqlx::query(
+            "INSERT INTO asset_ocr_refresh (asset_id, file_size, file_mtime_ms)
+             SELECT asset_id, file_size, file_mtime_ms FROM asset_stage_state WHERE stage = ?
+             ON CONFLICT(asset_id) DO NOTHING",
+        )
+        .bind(STAGE_OCR)
+        .execute(&mut *tx)
+        .await?;
+        // Native-text PDFs normally never receive an OCR stage. Persist a refresh intent for
         // every eligible asset without one so the bounded run's remaining work is visible and a
         // normal follow-up (without --force) still reaches them.
         let rows = sqlx::query(
             "SELECT a.* FROM asset a
              LEFT JOIN asset_state s ON s.asset_id = a.id
              LEFT JOIN asset_stage_state so ON so.asset_id = a.id AND so.stage = ?
-             WHERE COALESCE(s.trashed, 0) = 0 AND so.asset_id IS NULL",
+             LEFT JOIN asset_ocr_refresh ro ON ro.asset_id = a.id
+             WHERE COALESCE(s.trashed, 0) = 0
+               AND so.asset_id IS NULL AND ro.asset_id IS NULL",
         )
         .bind(STAGE_OCR)
         .fetch_all(&mut *tx)
         .await?;
-        let now_ms = Utc::now().timestamp_millis();
         for row in &rows {
             let asset = read_asset(row, self.managed_root.as_deref())?;
             if !is_ocr_eligible_format(asset.format) {
                 continue;
             }
-            write_stage_state(
-                &mut tx,
-                asset.id,
-                STAGE_OCR,
-                file_fingerprint(&asset.path),
-                OCR_FORCED_REFRESH_ENGINE,
-                now_ms,
-            )
-            .await?;
+            write_ocr_refresh(&mut tx, asset.id, file_fingerprint(&asset.path)).await?;
         }
         tx.commit().await?;
         Ok(())
@@ -820,20 +865,19 @@ impl Catalog {
             let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
                 "SELECT a.*,
                         SUBSTR(COALESCE(t.native_text, ''), 1, 256) AS native_text_prefix,
-                        COALESCE(so.engine = ",
-            );
-            qb.push_bind(OCR_FORCED_REFRESH_ENGINE);
-            qb.push(
-                ", 0) AS forced_refresh
+                        (ro.asset_id IS NOT NULL) AS forced_refresh
                  FROM asset a
                  LEFT JOIN asset_state s ON s.asset_id = a.id
                  LEFT JOIN asset_text t ON t.asset_id = a.id
                  LEFT JOIN asset_stage_state so ON so.asset_id = a.id AND so.stage = ",
             );
             qb.push_bind(STAGE_OCR);
-            qb.push(" WHERE COALESCE(s.trashed, 0) = 0 AND (so.asset_id IS NULL OR so.engine = ");
-            qb.push_bind(OCR_FORCED_REFRESH_ENGINE);
-            qb.push(") AND LOWER(a.format) IN (");
+            qb.push(
+                " LEFT JOIN asset_ocr_refresh ro ON ro.asset_id = a.id
+                  WHERE COALESCE(s.trashed, 0) = 0
+                    AND (so.asset_id IS NULL OR ro.asset_id IS NOT NULL)
+                    AND LOWER(a.format) IN (",
+            );
             {
                 let mut sep = qb.separated(", ");
                 for fmt in &ocr_formats {
@@ -917,9 +961,9 @@ impl Catalog {
                 ) {
                     Ok(text) => text.unwrap_or_default(),
                     Err(err) => {
-                        // Keep the stage pending (absent or forced-refresh marker) so the asset
-                        // stays retryable in a later run, but defer it for the rest of this run
-                        // so older readable assets proceed.
+                        // Keep the stage/refresh intent pending so the asset stays retryable in
+                        // a later run, but defer it for the rest of this run so older readable
+                        // assets proceed.
                         skip_ids.insert(asset.id);
                         if first_error.is_none() {
                             first_error = Some(err.to_string());
@@ -946,6 +990,10 @@ impl Catalog {
                     now_ms,
                 )
                 .await?;
+                sqlx::query("DELETE FROM asset_ocr_refresh WHERE asset_id = ?")
+                    .bind(asset.id.as_bytes().as_slice())
+                    .execute(&mut *tx)
+                    .await?;
                 sync_fts_asset(&mut tx, asset.id).await?;
                 tx.commit().await?;
                 processed += 1;
@@ -969,6 +1017,9 @@ impl Catalog {
         let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("DELETE FROM asset_stage_state WHERE stage = ?")
             .bind(STAGE_OCR)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM asset_ocr_refresh")
             .execute(&mut *tx)
             .await?;
         sqlx::query("UPDATE asset_text SET ocr_text = ''")
