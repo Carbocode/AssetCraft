@@ -32,6 +32,10 @@ pub(crate) struct McpConfig {
     pub(crate) write_roots: Vec<PathBuf>,
 }
 
+fn is_hot_journal(error: &assetcraft::Error) -> bool {
+    error.is_hot_journal()
+}
+
 #[derive(Clone)]
 pub(super) struct ResolvedCatalog(Arc<CatalogFilePin>);
 
@@ -51,7 +55,20 @@ impl ResolvedCatalog {
     /// Validate targets through a read-only pinned open so a write tool that will refuse an
     /// edit cannot first commit a schema migration as a side effect.
     pub(super) async fn ensure_assets_exist(&self, ids: &[Uuid]) -> Result<(), String> {
-        let mut catalog = self.open_read_only().await?;
+        let mut catalog = match Catalog::open_read_only_pinned(&self.0).await {
+            Ok(catalog) => catalog,
+            Err(err) if is_hot_journal(&err) => {
+                // A hot journal needs a writable connection to replay. Recover it without
+                // applying schema migrations, then retry the read-only preflight.
+                Catalog::recover_hot_journal_pinned(&self.0)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                Catalog::open_read_only_pinned(&self.0)
+                    .await
+                    .map_err(|err| err.to_string())?
+            }
+            Err(err) => return Err(err.to_string()),
+        };
         for &id in ids {
             if catalog
                 .asset(id)

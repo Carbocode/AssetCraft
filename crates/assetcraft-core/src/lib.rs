@@ -153,6 +153,18 @@ pub enum Error {
     Relink(String),
 }
 
+impl Error {
+    /// SQLITE_READONLY_ROLLBACK: the catalog has a hot journal that requires a writable
+    /// connection to replay before a read-only open can proceed.
+    pub fn is_hot_journal(&self) -> bool {
+        matches!(
+            self,
+            Self::Database(sqlx::Error::Database(inner))
+                if inner.code().as_deref() == Some("776")
+        )
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -624,6 +636,12 @@ impl CatalogFilePin {
         if !meta.is_file() {
             return Err(Error::NotARegularFile);
         }
+        if !opened_path_matches(&handle, &path) {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Access denied: catalog path changed after authorization",
+            )));
+        }
         #[cfg(unix)]
         let dev_ino = {
             use std::os::unix::fs::MetadataExt;
@@ -714,6 +732,19 @@ impl CatalogFilePin {
     }
 }
 
+/// Confirm that an open handle still resolves to the canonical path that passed authorization.
+#[cfg(target_os = "linux")]
+fn opened_path_matches(file: &fs::File, expected: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+    let link = format!("/proc/self/fd/{}", file.as_raw_fd());
+    fs::read_link(link).is_ok_and(|opened| opened == expected)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn opened_path_matches(_file: &fs::File, expected: &Path) -> bool {
+    fs::canonicalize(expected).is_ok_and(|current| current == expected)
+}
+
 impl Catalog {
     /// Open a pinned catalog for writing, verifying its underlying file identity before and
     /// after opening the SQLite connection.
@@ -725,6 +756,27 @@ impl Catalog {
     /// after opening the SQLite connection.
     pub async fn open_read_only_pinned(pin: &CatalogFilePin) -> Result<Self, Error> {
         Self::open_catalog_inner(&pin.path, Some(pin), true).await
+    }
+
+    /// Replay a hot rollback journal through a writable connection without running schema
+    /// migrations, so a later read-only preflight can succeed.
+    pub async fn recover_hot_journal_pinned(pin: &CatalogFilePin) -> Result<(), Error> {
+        let path = pin.path();
+        let mut header = local_file::open_catalog_header(path)?;
+        pin.verify_file(&header)?;
+        check_header_file(&mut header)?;
+        let mut db = SqliteConnection::connect_with(&catalog_options().filename(path)).await?;
+        let recovery = sqlx::query("SELECT id FROM library LIMIT 1")
+            .fetch_optional(&mut db)
+            .await;
+        if let Err(err) = pin.verify_open_handle(&header) {
+            let _ = db.close().await;
+            return Err(err);
+        }
+        let closed = db.close().await;
+        recovery?;
+        closed?;
+        Ok(())
     }
 }
 
