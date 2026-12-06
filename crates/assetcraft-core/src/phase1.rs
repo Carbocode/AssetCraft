@@ -125,12 +125,14 @@ async fn ensure_ocr_refresh(
     .execute(&mut **tx)
     .await?;
     let rows = sqlx::query(
-        "SELECT a.* FROM asset a
+        "SELECT a.*,
+                (so.asset_id IS NOT NULL) AS has_stage,
+                (ro.asset_id IS NOT NULL) AS has_refresh
+         FROM asset a
          LEFT JOIN asset_state s ON s.asset_id = a.id
          LEFT JOIN asset_stage_state so ON so.asset_id = a.id AND so.stage = ?
          LEFT JOIN asset_ocr_refresh ro ON ro.asset_id = a.id
-         WHERE COALESCE(s.trashed, 0) = 0
-           AND so.asset_id IS NULL AND ro.asset_id IS NULL",
+         WHERE COALESCE(s.trashed, 0) = 0",
     )
     .bind(STAGE_OCR)
     .fetch_all(&mut **tx)
@@ -140,7 +142,22 @@ async fn ensure_ocr_refresh(
         if !is_ocr_eligible_format(asset.format) {
             continue;
         }
-        write_ocr_refresh(tx, asset.id, file_fingerprint(&asset.path)).await?;
+        // Advance the revision even when a stage row is later deleted, so an extraction that
+        // started before this reset/force request can never publish its older result.
+        sqlx::query(
+            "INSERT INTO asset_stage_revision (asset_id, stage, revision) VALUES (?, ?, 1)
+             ON CONFLICT(asset_id, stage) DO UPDATE SET
+               revision = asset_stage_revision.revision + 1",
+        )
+        .bind(asset.id.as_bytes().as_slice())
+        .bind(STAGE_OCR)
+        .execute(&mut **tx)
+        .await?;
+        let has_stage = row.try_get::<i64, _>("has_stage")? != 0;
+        let has_refresh = row.try_get::<i64, _>("has_refresh")? != 0;
+        if !has_stage && !has_refresh {
+            write_ocr_refresh(tx, asset.id, file_fingerprint(&asset.path)).await?;
+        }
     }
     Ok(())
 }

@@ -97,6 +97,8 @@ struct MockOcrEngine {
     calls: AtomicUsize,
     /// Optional catalog/asset/text used to commit a competing OCR result while extraction runs.
     intervene: Option<(std::path::PathBuf, uuid::Uuid, String)>,
+    /// Optional catalog whose OCR reset runs while extraction is active.
+    reset_catalog: Option<std::path::PathBuf>,
 }
 
 impl MockOcrEngine {
@@ -104,6 +106,7 @@ impl MockOcrEngine {
         Self {
             calls: AtomicUsize::new(0),
             intervene: None,
+            reset_catalog: None,
         }
     }
 
@@ -111,6 +114,15 @@ impl MockOcrEngine {
         Self {
             calls: AtomicUsize::new(0),
             intervene: Some((catalog, asset, text.to_owned())),
+            reset_catalog: None,
+        }
+    }
+
+    fn with_reset(catalog: std::path::PathBuf) -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            intervene: None,
+            reset_catalog: Some(catalog),
         }
     }
 
@@ -119,6 +131,21 @@ impl MockOcrEngine {
     }
 
     fn commit_intervention(&self) {
+        if let Some(catalog) = &self.reset_catalog {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        block_on(async {
+                            let mut catalog = Catalog::open(catalog).await.unwrap();
+                            catalog.reset_ocr().await.unwrap();
+                            catalog.close().await.unwrap();
+                        });
+                    })
+                    .join()
+                    .unwrap();
+            });
+            return;
+        }
         let Some((catalog, asset, text)) = &self.intervene else {
             return;
         };
@@ -637,6 +664,51 @@ fn bounded_forced_ocr_keeps_native_text_pdfs_resumable() {
             catalog.close().await.unwrap();
         });
     }
+}
+
+#[test]
+fn ocr_reset_invalidates_in_flight_extraction() {
+    let fixture = Fixture::new();
+    let image = fixture.0.join("scan.png");
+    fs::write(&image, make_solid_png(16, 16, [240, 10, 10, 255])).unwrap();
+    let engine = MockOcrEngine::new();
+    block_on(async {
+        let path = fixture.0.join(CATALOG);
+        let mut catalog = Catalog::create(&path, "Reset OCR").await.unwrap();
+        let added = catalog.add(std::slice::from_ref(&image)).await.unwrap();
+        let id = match &added[0] {
+            Added::Imported(a) => a.id,
+            other => panic!("unexpected {other:?}"),
+        };
+        catalog.index_unindexed(10).await.unwrap();
+        catalog
+            .ocr_unindexed(&engine, 1, DEFAULT_BACKGROUND_PDF_MAX_PAGES)
+            .await
+            .unwrap();
+        assert!(!catalog.asset_text(id).await.unwrap().ocr_text.is_empty());
+
+        // A reset commits while extraction is still running; its cleared state must win.
+        let resetting = MockOcrEngine::with_reset(path.clone());
+        let returned = catalog
+            .ocr_asset(id, &resetting, DEFAULT_BACKGROUND_PDF_MAX_PAGES, false)
+            .await
+            .unwrap();
+        assert_eq!(returned, "");
+        assert!(catalog.asset_text(id).await.unwrap().ocr_text.is_empty());
+        assert_eq!(catalog.ocr_pending_count().await.unwrap(), 1);
+
+        // The batch path must also refuse to republish after an intervening reset.
+        assert_eq!(
+            catalog
+                .ocr_unindexed(&resetting, 1, DEFAULT_BACKGROUND_PDF_MAX_PAGES)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(catalog.asset_text(id).await.unwrap().ocr_text.is_empty());
+        assert_eq!(catalog.ocr_pending_count().await.unwrap(), 1);
+        catalog.close().await.unwrap();
+    });
 }
 
 #[test]
