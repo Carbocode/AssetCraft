@@ -420,8 +420,8 @@ fn bounded_forced_ocr_keeps_native_text_pdfs_resumable() {
             .await
             .unwrap();
             let pdf_asset = catalog.add(std::slice::from_ref(&pdf)).await.unwrap();
-            let pdf_id = match &pdf_asset[0] {
-                Added::Imported(a) => a.id,
+            let (pdf_id, pdf_stored) = match &pdf_asset[0] {
+                Added::Imported(a) => (a.id, a.path.clone()),
                 other => panic!("unexpected {other:?}"),
             };
             // Import the image strictly later so the bounded newest-first batch picks it.
@@ -489,6 +489,22 @@ fn bounded_forced_ocr_keeps_native_text_pdfs_resumable() {
                 Some("mock-ocr-v1")
             );
             assert_eq!(catalog.asset_ocr_engine(pdf_id).await.unwrap(), None);
+
+            // Modifying the pending PDF invalidates its old output but must not silently drop
+            // the forced-refresh intent while a bounded run still owes work.
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let mut changed = fs::read(&pdf_stored).unwrap();
+            let marker = changed.windows(5).position(|w| w == b"older").unwrap();
+            changed[marker..marker + 5].copy_from_slice(b"newer");
+            fs::write(&pdf_stored, &changed).unwrap();
+            let reconciled = catalog.reconcile_library().await.unwrap();
+            assert_eq!(reconciled.stale_ocr, 1);
+            assert_eq!(
+                catalog.ocr_pending_count().await.unwrap(),
+                1,
+                "reconcile must preserve unfinished forced-refresh work"
+            );
+
             assert_eq!(
                 catalog
                     .ocr_unindexed(&engine, 1, DEFAULT_BACKGROUND_PDF_MAX_PAGES)

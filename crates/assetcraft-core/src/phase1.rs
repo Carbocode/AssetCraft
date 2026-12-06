@@ -519,6 +519,7 @@ impl Catalog {
             .bind(id.as_bytes().as_slice())
             .fetch_optional(&mut *tx)
             .await?;
+            let had_refresh = stored_refresh.is_some();
             let stale = stored_stage
                 .into_iter()
                 .chain(stored_refresh)
@@ -533,10 +534,23 @@ impl Catalog {
                     .bind(STAGE_OCR)
                     .execute(&mut *tx)
                     .await?;
-                sqlx::query("DELETE FROM asset_ocr_refresh WHERE asset_id = ?")
+                if had_refresh {
+                    // Invalidation clears stale output, not the user's forced-refresh intent:
+                    // keep the pending marker and re-baseline it on the current file so a
+                    // normal follow-up still reaches native-text PDFs.
+                    sqlx::query(
+                        "INSERT INTO asset_ocr_refresh (asset_id, file_size, file_mtime_ms)
+                         VALUES (?, ?, ?)
+                         ON CONFLICT(asset_id) DO UPDATE SET
+                           file_size = excluded.file_size,
+                           file_mtime_ms = excluded.file_mtime_ms",
+                    )
                     .bind(id.as_bytes().as_slice())
+                    .bind(fresh_size)
+                    .bind(fresh_mtime)
                     .execute(&mut *tx)
                     .await?;
+                }
                 invalidated_ocr += 1;
                 fts_refresh_ids.insert(id);
             }

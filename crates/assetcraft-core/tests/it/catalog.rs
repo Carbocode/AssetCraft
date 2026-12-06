@@ -346,3 +346,51 @@ fn copy_before_upgrade_removes_destination_catalog_when_file_copy_fails() {
         assert!(!destination.exists());
     });
 }
+
+#[test]
+fn schema_25_preserves_schema_24_forced_ocr_markers() {
+    let fixture = Fixture::new();
+    fixture.write("scan.png", PNG);
+    block_on(async {
+        let path = fixture.0.join(CATALOG);
+        let mut catalog = Catalog::create(&path, "Forced markers").await.unwrap();
+        let added = catalog.add(&[fixture.0.join("scan.png")]).await.unwrap();
+        let id = match &added[0] {
+            assetcraft::Added::Imported(a) => a.id,
+            other => panic!("unexpected {other:?}"),
+        };
+        catalog.close().await.unwrap();
+
+        // Recreate the schema-24 representation: an OCR stage row carrying the forced marker
+        // and no separate refresh table.
+        let mut db = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
+            .await
+            .unwrap();
+        sqlx::query("DROP TABLE asset_ocr_refresh")
+            .execute(&mut db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO asset_stage_state
+             (asset_id, stage, file_size, file_mtime_ms, engine, updated_at_unix_ms)
+             VALUES (?, 'ocr', 0, 0, 'forced-refresh', 0)",
+        )
+        .bind(id.as_bytes().as_slice())
+        .execute(&mut db)
+        .await
+        .unwrap();
+        sqlx::query("PRAGMA user_version = 24")
+            .execute(&mut db)
+            .await
+            .unwrap();
+        db.close().await.unwrap();
+
+        let mut catalog = Catalog::open(&path).await.unwrap();
+        assert_eq!(
+            catalog.ocr_pending_count().await.unwrap(),
+            1,
+            "schema 25 must copy the schema-24 forced-refresh marker"
+        );
+        catalog.close().await.unwrap();
+    });
+}
