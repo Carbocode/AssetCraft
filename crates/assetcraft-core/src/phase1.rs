@@ -118,7 +118,10 @@ async fn ensure_ocr_refresh(
 ) -> Result<(), Error> {
     sqlx::query(
         "INSERT INTO asset_ocr_refresh (asset_id, file_size, file_mtime_ms)
-         SELECT asset_id, file_size, file_mtime_ms FROM asset_stage_state WHERE stage = ?
+         SELECT ss.asset_id, ss.file_size, ss.file_mtime_ms
+         FROM asset_stage_state ss
+         LEFT JOIN asset_state s ON s.asset_id = ss.asset_id
+         WHERE ss.stage = ? AND COALESCE(s.trashed, 0) = 0
          ON CONFLICT(asset_id) DO NOTHING",
     )
     .bind(STAGE_OCR)
@@ -127,12 +130,12 @@ async fn ensure_ocr_refresh(
     let rows = sqlx::query(
         "SELECT a.*,
                 (so.asset_id IS NOT NULL) AS has_stage,
-                (ro.asset_id IS NOT NULL) AS has_refresh
+                (ro.asset_id IS NOT NULL) AS has_refresh,
+                COALESCE(s.trashed, 0) AS trashed
          FROM asset a
          LEFT JOIN asset_state s ON s.asset_id = a.id
          LEFT JOIN asset_stage_state so ON so.asset_id = a.id AND so.stage = ?
-         LEFT JOIN asset_ocr_refresh ro ON ro.asset_id = a.id
-         WHERE COALESCE(s.trashed, 0) = 0",
+         LEFT JOIN asset_ocr_refresh ro ON ro.asset_id = a.id",
     )
     .bind(STAGE_OCR)
     .fetch_all(&mut **tx)
@@ -142,8 +145,9 @@ async fn ensure_ocr_refresh(
         if !is_ocr_eligible_format(asset.format) {
             continue;
         }
-        // Advance the revision even when a stage row is later deleted, so an extraction that
-        // started before this reset/force request can never publish its older result.
+        // Advance the revision even for trashed assets and even when the stage row is later
+        // deleted, so an extraction started before this reset/force request can never publish
+        // its older result after trash/restore.
         sqlx::query(
             "INSERT INTO asset_stage_revision (asset_id, stage, revision) VALUES (?, ?, 1)
              ON CONFLICT(asset_id, stage) DO UPDATE SET
@@ -155,7 +159,8 @@ async fn ensure_ocr_refresh(
         .await?;
         let has_stage = row.try_get::<i64, _>("has_stage")? != 0;
         let has_refresh = row.try_get::<i64, _>("has_refresh")? != 0;
-        if !has_stage && !has_refresh {
+        let trashed = row.try_get::<i64, _>("trashed")? != 0;
+        if !trashed && !has_stage && !has_refresh {
             write_ocr_refresh(tx, asset.id, file_fingerprint(&asset.path)).await?;
         }
     }
