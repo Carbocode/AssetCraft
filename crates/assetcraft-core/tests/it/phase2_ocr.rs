@@ -534,14 +534,39 @@ fn bounded_forced_ocr_keeps_native_text_pdfs_resumable() {
                 .unwrap();
             assert!(!direct.is_empty());
             assert_eq!(catalog.ocr_pending_count().await.unwrap(), 0);
+            let forced_text = catalog.asset_text(pdf_id).await.unwrap().ocr_text;
             assert!(
-                !catalog
+                !forced_text.is_empty(),
+                "forced single-asset refresh must replace the PDF's skipped result"
+            );
+
+            // A later ordinary single-asset request must report the existing text and must not
+            // replace it with an empty skip result.
+            let returned = catalog
+                .ocr_asset(pdf_id, &engine, DEFAULT_BACKGROUND_PDF_MAX_PAGES, false)
+                .await
+                .unwrap();
+            assert_eq!(returned, forced_text.trim());
+            assert_eq!(
+                catalog.asset_text(pdf_id).await.unwrap().ocr_text,
+                forced_text
+            );
+
+            // A full OCR reset must keep native-text PDFs in the pending set instead of
+            // silently completing them with the ordinary native-text skip rule.
+            catalog.reset_ocr().await.unwrap();
+            assert!(
+                catalog
                     .asset_text(pdf_id)
                     .await
                     .unwrap()
                     .ocr_text
-                    .is_empty(),
-                "forced single-asset refresh must replace the PDF's skipped result"
+                    .is_empty()
+            );
+            assert_eq!(
+                catalog.ocr_pending_count().await.unwrap(),
+                2,
+                "reset must leave both OCR-eligible assets (image and native PDF) pending"
             );
 
             catalog.close().await.unwrap();

@@ -707,7 +707,10 @@ impl Catalog {
     ) -> Result<String, Error> {
         let row = sqlx::query(
             "SELECT a.*, COALESCE(t.native_text, '') AS native_text,
-                    (ro.asset_id IS NOT NULL) AS forced_refresh
+                    COALESCE(t.ocr_text, '') AS ocr_text,
+                    (ro.asset_id IS NOT NULL) AS forced_refresh,
+                    ro.file_size AS refresh_size,
+                    ro.file_mtime_ms AS refresh_mtime
              FROM asset a
              LEFT JOIN asset_text t ON t.asset_id = a.id
              LEFT JOIN asset_ocr_refresh ro ON ro.asset_id = a.id
@@ -719,7 +722,13 @@ impl Catalog {
         .ok_or(Error::InvalidRecord("asset ID"))?;
         let asset = read_asset(&row, self.managed_root.as_deref())?;
         let native_text: String = row.try_get("native_text")?;
+        let existing_ocr: String = row.try_get("ocr_text")?;
         let forced_refresh = row.try_get::<i64, _>("forced_refresh")? != 0;
+        // Remember which refresh request this call observed so the acknowledgment below can
+        // never consume a newer marker committed by another catalog handle.
+        let observed_refresh: Option<(i64, i64)> = row
+            .try_get::<Option<i64>, _>("refresh_size")?
+            .zip(row.try_get::<Option<i64>, _>("refresh_mtime")?);
         let fingerprint = file_fingerprint(&asset.path);
         let force_ocr = force_pdf_with_native_text || forced_refresh;
         let effective_native = if force_ocr { "" } else { native_text.as_str() };
@@ -744,7 +753,12 @@ impl Catalog {
         )
         .map_err(|err| Error::Io(std::io::Error::other(err.to_string())))?;
 
-        let text = extracted.unwrap_or_default();
+        let Some(text) = extracted else {
+            // Extraction deliberately skipped (for example a native-text PDF without a pending
+            // forced refresh). Never overwrite previously extracted OCR text or complete a
+            // stage for work that did not run.
+            return Ok(existing_ocr.trim().to_owned());
+        };
         let now_ms = Utc::now().timestamp_millis();
         let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
@@ -764,10 +778,17 @@ impl Catalog {
             now_ms,
         )
         .await?;
-        sqlx::query("DELETE FROM asset_ocr_refresh WHERE asset_id = ?")
+        if let Some((refresh_size, refresh_mtime)) = observed_refresh {
+            sqlx::query(
+                "DELETE FROM asset_ocr_refresh
+                 WHERE asset_id = ? AND file_size = ? AND file_mtime_ms = ?",
+            )
             .bind(id.as_bytes().as_slice())
+            .bind(refresh_size)
+            .bind(refresh_mtime)
             .execute(&mut *tx)
             .await?;
+        }
         sync_fts_asset(&mut tx, id).await?;
         tx.commit().await?;
         Ok(text.trim().to_owned())
@@ -890,7 +911,9 @@ impl Catalog {
             let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
                 "SELECT a.*,
                         SUBSTR(COALESCE(t.native_text, ''), 1, 256) AS native_text_prefix,
-                        (ro.asset_id IS NOT NULL) AS forced_refresh
+                        (ro.asset_id IS NOT NULL) AS forced_refresh,
+                        ro.file_size AS refresh_size,
+                        ro.file_mtime_ms AS refresh_mtime
                  FROM asset a
                  LEFT JOIN asset_state s ON s.asset_id = a.id
                  LEFT JOIN asset_text t ON t.asset_id = a.id
@@ -932,13 +955,16 @@ impl Catalog {
                 let asset = read_asset(row, self.managed_root.as_deref())?;
                 let native_prefix: String = row.try_get("native_text_prefix")?;
                 let forced_refresh: bool = row.try_get::<i64, _>("forced_refresh")? != 0;
-                page_candidates.push((asset, native_prefix, forced_refresh));
+                let refresh_fp: Option<(i64, i64)> = row
+                    .try_get::<Option<i64>, _>("refresh_size")?
+                    .zip(row.try_get::<Option<i64>, _>("refresh_mtime")?);
+                page_candidates.push((asset, native_prefix, forced_refresh, refresh_fp));
             }
-            if let Some((last, _, _)) = page_candidates.last() {
+            if let Some((last, _, _, _)) = page_candidates.last() {
                 cursor = Some((last.imported_at_unix_ms, last.id.as_bytes().to_vec()));
             }
 
-            for (asset, native_prefix, forced_refresh) in page_candidates {
+            for (asset, native_prefix, forced_refresh, refresh_fp) in page_candidates {
                 if processed >= limit {
                     break;
                 }
@@ -1025,10 +1051,19 @@ impl Catalog {
                     now_ms,
                 )
                 .await?;
-                sqlx::query("DELETE FROM asset_ocr_refresh WHERE asset_id = ?")
+                if let Some((refresh_size, refresh_mtime)) = refresh_fp {
+                    // Acknowledge only the request observed before extraction; a marker written
+                    // concurrently by another catalog handle stays pending.
+                    sqlx::query(
+                        "DELETE FROM asset_ocr_refresh
+                         WHERE asset_id = ? AND file_size = ? AND file_mtime_ms = ?",
+                    )
                     .bind(asset.id.as_bytes().as_slice())
+                    .bind(refresh_size)
+                    .bind(refresh_mtime)
                     .execute(&mut *tx)
                     .await?;
+                }
                 sync_fts_asset(&mut tx, asset.id).await?;
                 tx.commit().await?;
                 processed += 1;
@@ -1049,12 +1084,13 @@ impl Catalog {
     /// Clear extracted OCR text and OCR stage markers so OCR can run fresh on all assets
     /// (also invalidates semantic text stages/embeddings while keeping visual and audio intact).
     pub async fn reset_ocr(&mut self) -> Result<(), Error> {
+        // Record refresh intent for every eligible asset (and preserve requests already created
+        // by bounded CLI/MCP runs) before dropping stages; otherwise native-text PDFs would
+        // disappear from the pending set while the reset itself reports success.
+        self.mark_ocr_stale().await?;
         let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("DELETE FROM asset_stage_state WHERE stage = ?")
             .bind(STAGE_OCR)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM asset_ocr_refresh")
             .execute(&mut *tx)
             .await?;
         sqlx::query("UPDATE asset_text SET ocr_text = ''")
