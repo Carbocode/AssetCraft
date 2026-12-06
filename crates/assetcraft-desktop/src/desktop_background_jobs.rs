@@ -7,11 +7,12 @@ use assetcraft::{
 };
 use craft::egui::Context;
 use futures_executor::block_on;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use uuid::Uuid;
 
 #[derive(Clone, Copy)]
 struct SemanticJobConfig {
@@ -124,16 +125,22 @@ impl IncrementalTask {
         ocr_engine: &SharedOcrEngine,
         semantic_engine: &SharedSemanticEngine,
         semantic: SemanticJobConfig,
+        skip_ids: &mut HashSet<Uuid>,
     ) -> Result<usize, assetcraft::Error> {
         match self {
             Self::Reconcile => Ok(0),
-            Self::IndexMetadata => catalog.index_unindexed(limit).await,
+            Self::IndexMetadata => catalog.index_unindexed_skipping(limit, skip_ids).await,
             Self::Ocr => {
                 let engine = ocr_engine
                     .get_or_load()
                     .map_err(|msg| assetcraft::Error::Io(std::io::Error::other(msg)))?;
                 catalog
-                    .ocr_unindexed(engine.as_ref(), limit, DEFAULT_BACKGROUND_PDF_MAX_PAGES)
+                    .ocr_unindexed_skipping(
+                        engine.as_ref(),
+                        limit,
+                        DEFAULT_BACKGROUND_PDF_MAX_PAGES,
+                        skip_ids,
+                    )
                     .await
             }
             Self::SemanticEmbeddings => {
@@ -146,11 +153,12 @@ impl IncrementalTask {
                     .map_err(|msg| assetcraft::Error::Io(std::io::Error::other(msg)))?;
                 let effective_limit = limit.max(engine.preferred_visual_batch_size());
                 let processed = catalog
-                    .embed_unindexed_with_providers(
+                    .embed_unindexed_with_providers_skipping(
                         engine.as_ref(),
                         &DesktopMediaProvider,
                         &DesktopMediaProvider,
                         effective_limit,
+                        skip_ids,
                     )
                     .await?;
                 semantic_engine.touch();
@@ -332,6 +340,7 @@ impl RunningBackgroundJob {
                     w_remaining.store(initial, Ordering::Relaxed);
                     if initial > 0 {
                         let batch = task.batch_size();
+                        let mut skip_ids: HashSet<Uuid> = HashSet::new();
                         while !w_cancel.load(Ordering::Relaxed) {
                             // Yield immediately whenever an interactive user query is running.
                             while task.is_ai_task()
@@ -361,6 +370,7 @@ impl RunningBackgroundJob {
                                         perf: runtime.perf,
                                         compute: runtime.compute,
                                     },
+                                    &mut skip_ids,
                                 )
                                 .await
                             {
@@ -412,7 +422,8 @@ impl RunningBackgroundJob {
             path: job.path,
             library_name: job.library_name,
             task: job.task,
-            semantic_profile: job.semantic_profile,
+            semantic_profile: (job.task == IncrementalTask::SemanticEmbeddings)
+                .then_some(effective_profile),
             suppressed: false,
             cancel,
             done,
@@ -590,23 +601,50 @@ impl BackgroundJobManager {
         task: IncrementalTask,
         force_reset: bool,
     ) {
-        let req_profile =
+        let pinned_profile =
             (task == IncrementalTask::SemanticEmbeddings).then_some(self.semantic_profile);
+        self.enqueue_with_profile(path, library_name, task, force_reset, pinned_profile);
+    }
+
+    fn enqueue_auto(&mut self, path: PathBuf, library_name: String, task: IncrementalTask) {
+        // Automatic semantic jobs leave `semantic_profile` unpinned (`None`) so they start
+        // against whichever profile is active when they actually reach the head of the queue.
+        self.enqueue_with_profile(path, library_name, task, false, None);
+    }
+
+    fn enqueue_with_profile(
+        &mut self,
+        path: PathBuf,
+        library_name: String,
+        task: IncrementalTask,
+        force_reset: bool,
+        pinned_profile: Option<SemanticModelProfile>,
+    ) {
+        let effective_profile = if task == IncrementalTask::SemanticEmbeddings {
+            Some(pinned_profile.unwrap_or(self.semantic_profile))
+        } else {
+            None
+        };
 
         // Remove any stale paused entry for the same (library, task).
         self.paused
             .retain(|job| !(job.path == path && job.task == task));
 
-        // Skip if already active or queued for the same (library, task, semantic_profile) unless force_reset.
+        // Skip if already active or queued for the same (library, task, effective_profile) unless force_reset.
         if !force_reset
             && (self.active.iter().any(|job| {
                 job.path == path
                     && job.task == task
                     && !job.suppressed
                     && !job.is_done()
-                    && job.semantic_profile == req_profile
+                    && job.semantic_profile == effective_profile
             }) || self.queued.iter().any(|job| {
-                job.path == path && job.task == task && job.semantic_profile == req_profile
+                let queued_profile = if job.task == IncrementalTask::SemanticEmbeddings {
+                    Some(job.semantic_profile.unwrap_or(self.semantic_profile))
+                } else {
+                    None
+                };
+                job.path == path && job.task == task && queued_profile == effective_profile
             }))
         {
             return;
@@ -625,16 +663,17 @@ impl BackgroundJobManager {
             for job in &mut self.active {
                 if job.path == path
                     && job.task == IncrementalTask::SemanticEmbeddings
-                    && job.semantic_profile != req_profile
+                    && job.semantic_profile != effective_profile
                 {
                     job.suppressed = true;
                     job.pause();
                 }
             }
             self.queued.retain(|job| {
+                let queued_profile = job.semantic_profile.unwrap_or(self.semantic_profile);
                 !(job.path == path
                     && job.task == IncrementalTask::SemanticEmbeddings
-                    && job.semantic_profile != req_profile)
+                    && Some(queued_profile) != effective_profile)
             });
         }
 
@@ -645,7 +684,7 @@ impl BackgroundJobManager {
             library_name,
             task,
             force_reset,
-            semantic_profile: req_profile,
+            semantic_profile: pinned_profile,
         };
         // Always queue and let `poll()` start eligible jobs through the single
         // `external_busy_catalog` check.
@@ -658,35 +697,23 @@ impl BackgroundJobManager {
         library_name: String,
         auto_ocr: bool,
     ) {
-        self.enqueue(
+        self.enqueue_auto(
             path.clone(),
             library_name.clone(),
             IncrementalTask::Reconcile,
-            false,
         );
-        self.enqueue(
+        self.enqueue_auto(
             path.clone(),
             library_name.clone(),
             IncrementalTask::IndexMetadata,
-            false,
         );
         if auto_ocr && ocrs_model_status().installed {
-            self.enqueue(
-                path.clone(),
-                library_name.clone(),
-                IncrementalTask::Ocr,
-                false,
-            );
+            self.enqueue_auto(path.clone(), library_name.clone(), IncrementalTask::Ocr);
         }
         if self.semantic_perf != SemanticPerfProfile::Off
             && semantic_model_status(self.semantic_profile).installed
         {
-            self.enqueue(
-                path,
-                library_name,
-                IncrementalTask::SemanticEmbeddings,
-                false,
-            );
+            self.enqueue_auto(path, library_name, IncrementalTask::SemanticEmbeddings);
         }
     }
 
@@ -812,29 +839,18 @@ impl BackgroundJobManager {
         self.active = still_running;
 
         for (path, library_name) in followups {
-            self.enqueue(
+            self.enqueue_auto(
                 path.clone(),
                 library_name.clone(),
                 IncrementalTask::IndexMetadata,
-                false,
             );
             if auto_ocr && ocrs_model_status().installed {
-                self.enqueue(
-                    path.clone(),
-                    library_name.clone(),
-                    IncrementalTask::Ocr,
-                    false,
-                );
+                self.enqueue_auto(path.clone(), library_name.clone(), IncrementalTask::Ocr);
             }
             if self.semantic_perf != SemanticPerfProfile::Off
                 && semantic_model_status(self.semantic_profile).installed
             {
-                self.enqueue(
-                    path,
-                    library_name,
-                    IncrementalTask::SemanticEmbeddings,
-                    false,
-                );
+                self.enqueue_auto(path, library_name, IncrementalTask::SemanticEmbeddings);
             }
         }
 

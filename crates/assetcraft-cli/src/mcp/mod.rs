@@ -3,14 +3,15 @@ mod tools_read;
 mod tools_write;
 
 use assetcraft::{
-    Asset, AssetDetails, AssetMeta, AssetState, ComputeDevicePreference, LibraryKind,
-    LocalSemanticEngine, OcrsEngine, SearchMode, SemanticModelProfile,
+    Asset, AssetDetails, AssetMeta, AssetState, Catalog, CatalogFilePin, ComputeDevicePreference,
+    LibraryKind, LocalSemanticEngine, OcrsEngine, SearchMode, SemanticModelProfile,
 };
 use craft::mcp_server::{Incoming, Info, Options, Server, Tools, read_message, text_result};
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use uuid::Uuid;
 
 const MAX_MCP_LINE_BYTES: usize = 4 * 1024 * 1024;
@@ -23,12 +24,36 @@ pub(super) const MAX_SUGGEST_LIMIT: usize = 32;
 pub(super) const MAX_BULK_ASSETS: usize = 500;
 pub(super) const MAX_IMPORT_BATCH: usize = 200;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct McpConfig {
-    pub(crate) default_catalog: Option<PathBuf>,
+    pub(crate) default_catalog: Option<Arc<CatalogFilePin>>,
     pub(crate) allow_write: bool,
     pub(crate) read_roots: Vec<PathBuf>,
     pub(crate) write_roots: Vec<PathBuf>,
+}
+
+#[derive(Clone)]
+pub(super) enum ResolvedCatalog {
+    Pinned(Arc<CatalogFilePin>),
+    Path(PathBuf),
+}
+
+impl ResolvedCatalog {
+    pub(super) async fn open(&self) -> Result<Catalog, String> {
+        match self {
+            Self::Pinned(pin) => Catalog::open_pinned(pin).await,
+            Self::Path(path) => Catalog::open(path).await,
+        }
+        .map_err(|e| e.to_string())
+    }
+
+    pub(super) async fn open_read_only(&self) -> Result<Catalog, String> {
+        match self {
+            Self::Pinned(pin) => Catalog::open_read_only_pinned(pin).await,
+            Self::Path(path) => Catalog::open_read_only(path).await,
+        }
+        .map_err(|e| e.to_string())
+    }
 }
 
 fn canonicalize_root(raw: &Path, flag: &str) -> Result<PathBuf, io::Error> {
@@ -68,7 +93,7 @@ fn canonicalize_catalog_file(raw: &Path) -> Result<PathBuf, io::Error> {
 }
 
 pub(crate) fn parse_mcp_args(args: &[OsString]) -> Result<McpConfig, io::Error> {
-    let mut default_catalog: Option<PathBuf> = None;
+    let mut default_catalog: Option<Arc<CatalogFilePin>> = None;
     let mut allow_write = false;
     let mut read_roots: Vec<PathBuf> = Vec::new();
     let mut write_roots: Vec<PathBuf> = Vec::new();
@@ -90,7 +115,13 @@ pub(crate) fn parse_mcp_args(args: &[OsString]) -> Result<McpConfig, io::Error> 
                         format!("invalid --catalog path {}: {err}", Path::new(raw).display()),
                     )
                 })?;
-                default_catalog = Some(canon);
+                let pin = CatalogFilePin::capture(&canon).map_err(|err| {
+                    io::Error::other(format!(
+                        "could not pin --catalog {}: {err}",
+                        Path::new(raw).display()
+                    ))
+                })?;
+                default_catalog = Some(Arc::new(pin));
             }
             "--allow-write" => {
                 allow_write = true;
@@ -186,11 +217,11 @@ impl AssetCraftTools {
         roots.iter().any(|root| candidate.starts_with(root))
     }
 
-    pub(super) fn resolve_catalog_path(
+    pub(super) fn resolve_catalog(
         &self,
         raw: Option<&str>,
         for_write: bool,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<ResolvedCatalog, String> {
         if for_write && !self.config.allow_write {
             return Err(
                 "This MCP server is running in read-only mode. Restart with --allow-write to enable edits."
@@ -198,19 +229,30 @@ impl AssetCraftTools {
             );
         }
 
-        let target = match raw.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(path_str) => canonicalize_catalog_file(Path::new(path_str))
-                .map_err(|err| format!("Catalog path is not accessible: {err}"))?,
-            None => self.config.default_catalog.clone().ok_or_else(|| {
-                "Missing 'catalog' argument (or start assetcraft-cli mcp with --catalog <path>)."
-                    .to_owned()
-            })?,
+        let pinned_path = self
+            .config
+            .default_catalog
+            .as_deref()
+            .map(CatalogFilePin::path);
+        let (target, use_pin) = match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(path_str) => {
+                let canon = canonicalize_catalog_file(Path::new(path_str))
+                    .map_err(|err| format!("Catalog path is not accessible: {err}"))?;
+                let matches_pin = pinned_path == Some(canon.as_path());
+                (canon, matches_pin)
+            }
+            None => {
+                let pin = self.config.default_catalog.as_ref().ok_or_else(|| {
+                    "Missing 'catalog' argument (or start assetcraft-cli mcp with --catalog <path>)."
+                        .to_owned()
+                })?;
+                (pin.path().to_path_buf(), true)
+            }
         };
 
-        // Single-catalog `--catalog` pin grants access ONLY to that exact canonical database file;
+        // Single-catalog `--catalog` pin grants access ONLY to that exact pinned file identity;
         // explicit `--automation-read-root` entries grant directory-tree containment.
-        let read_ok = self.config.default_catalog.as_deref() == Some(target.as_path())
-            || Self::path_allowed(&target, &self.config.read_roots);
+        let read_ok = use_pin || Self::path_allowed(&target, &self.config.read_roots);
         if !read_ok {
             return Err(
                 "Access denied: catalog path is outside the authorized --catalog / --automation-read-root boundaries."
@@ -222,7 +264,7 @@ impl AssetCraftTools {
             let write_ok = if !self.config.write_roots.is_empty() {
                 Self::path_allowed(&target, &self.config.write_roots)
             } else {
-                self.config.default_catalog.as_deref() == Some(target.as_path())
+                use_pin
             };
             if !write_ok {
                 return Err(
@@ -232,7 +274,11 @@ impl AssetCraftTools {
             }
         }
 
-        Ok(target)
+        if use_pin && let Some(pin) = self.config.default_catalog.as_ref() {
+            Ok(ResolvedCatalog::Pinned(Arc::clone(pin)))
+        } else {
+            Ok(ResolvedCatalog::Path(target))
+        }
     }
 
     pub(super) fn resolve_read_file_path(&self, raw: &str, field: &str) -> Result<PathBuf, String> {

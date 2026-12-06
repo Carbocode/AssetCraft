@@ -120,56 +120,109 @@ impl Catalog {
     /// Index up to `limit` non-trashed assets that have not been indexed yet.
     /// Returns the number of assets indexed in this batch.
     pub async fn index_unindexed(&mut self, limit: usize) -> Result<usize, Error> {
+        let mut skipped = HashSet::new();
+        self.index_unindexed_skipping(limit, &mut skipped).await
+    }
+
+    /// Index up to `limit` pending non-trashed assets, paging past unavailable/unreadable files
+    /// and recording them in `skip_ids` so the current run advances to older readable assets
+    /// while leaving failed originals pending for a future run.
+    pub async fn index_unindexed_skipping(
+        &mut self,
+        limit: usize,
+        skip_ids: &mut HashSet<Uuid>,
+    ) -> Result<usize, Error> {
         if limit == 0 {
             return Ok(0);
         }
-        let rows = sqlx::query(
-            "SELECT a.* FROM asset a
-             LEFT JOIN asset_state s ON s.asset_id = a.id
-             LEFT JOIN asset_meta m ON m.asset_id = a.id
-             WHERE COALESCE(s.trashed, 0) = 0 AND m.asset_id IS NULL
-             ORDER BY a.imported_at_unix_ms DESC
-             LIMIT ?",
-        )
-        .bind(limit as i64)
-        .fetch_all(&mut self.db)
-        .await?;
-
-        let mut assets = Vec::with_capacity(rows.len());
-        for row in &rows {
-            assets.push(read_asset(row, self.managed_root.as_deref())?);
-        }
-
+        let page_size = limit.clamp(16, 128) as i64;
+        let mut cursor: Option<(i64, Vec<u8>)> = None;
         let mut indexed = 0usize;
-        for asset in assets {
-            let fingerprint = file_fingerprint(&asset.path);
-            let Ok(mut extracted) = extract_asset_index(&asset.path, asset.format) else {
-                // Preserve any previous state and leave temporarily unreadable files retryable.
-                continue;
+
+        while indexed < limit {
+            let rows = if let Some((cur_ts, ref cur_id)) = cursor {
+                sqlx::query(
+                    "SELECT a.* FROM asset a
+                     LEFT JOIN asset_state s ON s.asset_id = a.id
+                     LEFT JOIN asset_meta m ON m.asset_id = a.id
+                     WHERE COALESCE(s.trashed, 0) = 0
+                       AND m.asset_id IS NULL
+                       AND (a.imported_at_unix_ms < ? OR (a.imported_at_unix_ms = ? AND a.id < ?))
+                     ORDER BY a.imported_at_unix_ms DESC, a.id DESC
+                     LIMIT ?",
+                )
+                .bind(cur_ts)
+                .bind(cur_ts)
+                .bind(cur_id.as_slice())
+                .bind(page_size)
+                .fetch_all(&mut self.db)
+                .await?
+            } else {
+                sqlx::query(
+                    "SELECT a.* FROM asset a
+                     LEFT JOIN asset_state s ON s.asset_id = a.id
+                     LEFT JOIN asset_meta m ON m.asset_id = a.id
+                     WHERE COALESCE(s.trashed, 0) = 0 AND m.asset_id IS NULL
+                     ORDER BY a.imported_at_unix_ms DESC, a.id DESC
+                     LIMIT ?",
+                )
+                .bind(page_size)
+                .fetch_all(&mut self.db)
+                .await?
             };
-            let now_ms = Utc::now().timestamp_millis();
-            extracted.meta.indexed_at_unix_ms = now_ms;
-            let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
-            write_extracted_index(
-                &mut tx,
-                asset.id,
-                &extracted.meta,
-                &extracted.colors,
-                &extracted.native_text,
-            )
-            .await?;
-            write_stage_state(
-                &mut tx,
-                asset.id,
-                STAGE_METADATA,
-                fingerprint,
-                METADATA_STAGE_ENGINE,
-                now_ms,
-            )
-            .await?;
-            sync_fts_asset(&mut tx, asset.id).await?;
-            tx.commit().await?;
-            indexed += 1;
+            if rows.is_empty() {
+                break;
+            }
+            let fetched = rows.len() as i64;
+            let mut assets = Vec::with_capacity(rows.len());
+            for row in &rows {
+                assets.push(read_asset(row, self.managed_root.as_deref())?);
+            }
+            if let Some(last) = assets.last() {
+                cursor = Some((last.imported_at_unix_ms, last.id.as_bytes().to_vec()));
+            }
+
+            for asset in assets {
+                if indexed >= limit {
+                    break;
+                }
+                if skip_ids.contains(&asset.id) {
+                    continue;
+                }
+                let fingerprint = file_fingerprint(&asset.path);
+                let Ok(mut extracted) = extract_asset_index(&asset.path, asset.format) else {
+                    // Preserve any previous state and defer temporarily unreadable files for this run.
+                    skip_ids.insert(asset.id);
+                    continue;
+                };
+                let now_ms = Utc::now().timestamp_millis();
+                extracted.meta.indexed_at_unix_ms = now_ms;
+                let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+                write_extracted_index(
+                    &mut tx,
+                    asset.id,
+                    &extracted.meta,
+                    &extracted.colors,
+                    &extracted.native_text,
+                )
+                .await?;
+                write_stage_state(
+                    &mut tx,
+                    asset.id,
+                    STAGE_METADATA,
+                    fingerprint,
+                    METADATA_STAGE_ENGINE,
+                    now_ms,
+                )
+                .await?;
+                sync_fts_asset(&mut tx, asset.id).await?;
+                tx.commit().await?;
+                indexed += 1;
+            }
+
+            if fetched < page_size {
+                break;
+            }
         }
         Ok(indexed)
     }
@@ -258,11 +311,11 @@ impl Catalog {
         .await?;
 
         let mut report = ReconcileReport::default();
-        let mut stale_metadata_ids: Vec<(Uuid, i64, i64)> = Vec::new();
-        let mut stale_ocr_ids: Vec<(Uuid, i64, i64)> = Vec::new();
-        let mut stale_semantic_visual_ids: Vec<(Uuid, i64, i64)> = Vec::new();
-        let mut stale_semantic_text_ids: Vec<(Uuid, i64, i64)> = Vec::new();
-        let mut stale_semantic_audio_ids: Vec<(Uuid, i64, i64)> = Vec::new();
+        let mut stale_metadata_ids: Vec<(Uuid, std::path::PathBuf)> = Vec::new();
+        let mut stale_ocr_ids: Vec<(Uuid, std::path::PathBuf)> = Vec::new();
+        let mut stale_semantic_visual_ids: Vec<(Uuid, std::path::PathBuf)> = Vec::new();
+        let mut stale_semantic_text_ids: Vec<(Uuid, std::path::PathBuf)> = Vec::new();
+        let mut stale_semantic_audio_ids: Vec<(Uuid, std::path::PathBuf)> = Vec::new();
         let mut backfill_meta: Vec<(Uuid, i64, i64)> = Vec::new();
 
         for row in &rows {
@@ -290,7 +343,7 @@ impl Catalog {
             match (meta_size, meta_mtime) {
                 (Some(rec_size), Some(rec_mtime)) => {
                     if rec_size != cur_size || rec_mtime != cur_mtime {
-                        stale_metadata_ids.push((asset.id, cur_size, cur_mtime));
+                        stale_metadata_ids.push((asset.id, asset.path.clone()));
                     }
                 }
                 _ if has_meta => {
@@ -301,16 +354,16 @@ impl Catalog {
             }
 
             if has_ocr_stage && (ocr_size != Some(cur_size) || ocr_mtime != Some(cur_mtime)) {
-                stale_ocr_ids.push((asset.id, cur_size, cur_mtime));
+                stale_ocr_ids.push((asset.id, asset.path.clone()));
             }
             if has_sv_stage && (sv_size != Some(cur_size) || sv_mtime != Some(cur_mtime)) {
-                stale_semantic_visual_ids.push((asset.id, cur_size, cur_mtime));
+                stale_semantic_visual_ids.push((asset.id, asset.path.clone()));
             }
             if has_st_stage && (st_size != Some(cur_size) || st_mtime != Some(cur_mtime)) {
-                stale_semantic_text_ids.push((asset.id, cur_size, cur_mtime));
+                stale_semantic_text_ids.push((asset.id, asset.path.clone()));
             }
             if has_sa_stage && (sa_size != Some(cur_size) || sa_mtime != Some(cur_mtime)) {
-                stale_semantic_audio_ids.push((asset.id, cur_size, cur_mtime));
+                stale_semantic_audio_ids.push((asset.id, asset.path));
             }
         }
 
@@ -352,7 +405,10 @@ impl Catalog {
         let mut stale_sem_unique: HashSet<Uuid> = HashSet::new();
         let mut fts_refresh_ids: HashSet<Uuid> = HashSet::new();
 
-        for (id, cur_size, cur_mtime) in stale_metadata_ids {
+        for (id, path) in stale_metadata_ids {
+            let Some((fresh_size, fresh_mtime)) = file_fingerprint(&path) else {
+                continue;
+            };
             let stored: Option<(i64, i64)> = sqlx::query_as(
                 "SELECT file_size, file_mtime_ms FROM asset_stage_state WHERE asset_id = ? AND stage = ?",
             )
@@ -360,9 +416,10 @@ impl Catalog {
             .bind(STAGE_METADATA)
             .fetch_optional(&mut *tx)
             .await?;
-            // Re-check under the write lock so a concurrent fresh index is never wiped.
+            // Compare the reloaded stage against a fresh on-disk stat under the write lock so
+            // a concurrent update+index of a newer version C is never wiped.
             if let Some((sz, mt)) = stored
-                && (sz != cur_size || mt != cur_mtime)
+                && (sz != fresh_size || mt != fresh_mtime)
             {
                 sqlx::query("DELETE FROM asset_color WHERE asset_id = ?")
                     .bind(id.as_bytes().as_slice())
@@ -385,7 +442,10 @@ impl Catalog {
                 fts_refresh_ids.insert(id);
             }
         }
-        for (id, cur_size, cur_mtime) in stale_ocr_ids {
+        for (id, path) in stale_ocr_ids {
+            let Some((fresh_size, fresh_mtime)) = file_fingerprint(&path) else {
+                continue;
+            };
             let stored: Option<(i64, i64)> = sqlx::query_as(
                 "SELECT file_size, file_mtime_ms FROM asset_stage_state WHERE asset_id = ? AND stage = ?",
             )
@@ -394,7 +454,7 @@ impl Catalog {
             .fetch_optional(&mut *tx)
             .await?;
             if let Some((sz, mt)) = stored
-                && (sz != cur_size || mt != cur_mtime)
+                && (sz != fresh_size || mt != fresh_mtime)
             {
                 sqlx::query("UPDATE asset_text SET ocr_text = '' WHERE asset_id = ?")
                     .bind(id.as_bytes().as_slice())
@@ -409,7 +469,10 @@ impl Catalog {
                 fts_refresh_ids.insert(id);
             }
         }
-        for (id, cur_size, cur_mtime) in stale_semantic_visual_ids {
+        for (id, path) in stale_semantic_visual_ids {
+            let Some((fresh_size, fresh_mtime)) = file_fingerprint(&path) else {
+                continue;
+            };
             let stored: Option<(i64, i64)> = sqlx::query_as(
                 "SELECT file_size, file_mtime_ms FROM asset_stage_state WHERE asset_id = ? AND stage = ?",
             )
@@ -418,7 +481,7 @@ impl Catalog {
             .fetch_optional(&mut *tx)
             .await?;
             if let Some((sz, mt)) = stored
-                && (sz != cur_size || mt != cur_mtime)
+                && (sz != fresh_size || mt != fresh_mtime)
             {
                 sqlx::query(
                     "DELETE FROM asset_embedding WHERE asset_id = ? AND modality = 'visual'",
@@ -434,7 +497,10 @@ impl Catalog {
                 stale_sem_unique.insert(id);
             }
         }
-        for (id, cur_size, cur_mtime) in stale_semantic_text_ids {
+        for (id, path) in stale_semantic_text_ids {
+            let Some((fresh_size, fresh_mtime)) = file_fingerprint(&path) else {
+                continue;
+            };
             let stored: Option<(i64, i64)> = sqlx::query_as(
                 "SELECT file_size, file_mtime_ms FROM asset_stage_state WHERE asset_id = ? AND stage = ?",
             )
@@ -443,7 +509,7 @@ impl Catalog {
             .fetch_optional(&mut *tx)
             .await?;
             if let Some((sz, mt)) = stored
-                && (sz != cur_size || mt != cur_mtime)
+                && (sz != fresh_size || mt != fresh_mtime)
             {
                 sqlx::query("DELETE FROM asset_embedding WHERE asset_id = ? AND modality = 'text'")
                     .bind(id.as_bytes().as_slice())
@@ -457,7 +523,10 @@ impl Catalog {
                 stale_sem_unique.insert(id);
             }
         }
-        for (id, cur_size, cur_mtime) in stale_semantic_audio_ids {
+        for (id, path) in stale_semantic_audio_ids {
+            let Some((fresh_size, fresh_mtime)) = file_fingerprint(&path) else {
+                continue;
+            };
             let stored: Option<(i64, i64)> = sqlx::query_as(
                 "SELECT file_size, file_mtime_ms FROM asset_stage_state WHERE asset_id = ? AND stage = ?",
             )
@@ -466,7 +535,7 @@ impl Catalog {
             .fetch_optional(&mut *tx)
             .await?;
             if let Some((sz, mt)) = stored
-                && (sz != cur_size || mt != cur_mtime)
+                && (sz != fresh_size || mt != fresh_mtime)
             {
                 sqlx::query(
                     "DELETE FROM asset_embedding WHERE asset_id = ? AND modality = 'audio'",
@@ -593,6 +662,19 @@ impl Catalog {
         Ok(text.trim().to_owned())
     }
 
+    /// Mark all OCR stages as pending without deleting existing `ocr_text` so bounded
+    /// forced OCR refreshes remain resumable with `ocr_pending_count()` and normal follow-ups
+    /// while preserving previously extracted text until replacement succeeds.
+    pub async fn mark_ocr_stale(&mut self) -> Result<(), Error> {
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("DELETE FROM asset_stage_state WHERE stage = ?")
+            .bind(STAGE_OCR)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Run OCR on up to `limit` pending OCR-eligible non-trashed assets.
     /// Returns the number of assets processed in this batch.
     pub async fn ocr_unindexed(
@@ -601,12 +683,27 @@ impl Catalog {
         limit: usize,
         max_pdf_pages: usize,
     ) -> Result<usize, Error> {
-        self.ocr_batch(engine, limit, max_pdf_pages, false).await
+        let mut skipped = HashSet::new();
+        self.ocr_batch_skipping(engine, limit, max_pdf_pages, false, &mut skipped)
+            .await
+    }
+
+    /// Run OCR on up to `limit` pending OCR-eligible non-trashed assets, paging past unreadable
+    /// candidates recorded in `skip_ids` so one bad file never stalls the rest of the library.
+    pub async fn ocr_unindexed_skipping(
+        &mut self,
+        engine: &dyn OcrEngine,
+        limit: usize,
+        max_pdf_pages: usize,
+        skip_ids: &mut HashSet<Uuid>,
+    ) -> Result<usize, Error> {
+        self.ocr_batch_skipping(engine, limit, max_pdf_pages, false, skip_ids)
+            .await
     }
 
     /// Run OCR on up to `limit` OCR-eligible non-trashed assets.
-    /// When `force` is `true`, selects eligible assets even if they already have stored OCR or
-    /// native PDF text, replacing each selected asset's OCR only after extraction succeeds.
+    /// When `force` is `true`, marks OCR stages stale (preserving existing `ocr_text` until
+    /// replacement succeeds) so bounded runs can be resumed cleanly without `--force`.
     pub async fn ocr_batch(
         &mut self,
         engine: &dyn OcrEngine,
@@ -614,99 +711,147 @@ impl Catalog {
         max_pdf_pages: usize,
         force: bool,
     ) -> Result<usize, Error> {
+        let mut skipped = HashSet::new();
+        self.ocr_batch_skipping(engine, limit, max_pdf_pages, force, &mut skipped)
+            .await
+    }
+
+    async fn ocr_batch_skipping(
+        &mut self,
+        engine: &dyn OcrEngine,
+        limit: usize,
+        max_pdf_pages: usize,
+        force: bool,
+        skip_ids: &mut HashSet<Uuid>,
+    ) -> Result<usize, Error> {
         if limit == 0 {
             return Ok(0);
         }
-        let rows = if force {
-            sqlx::query(
-                "SELECT a.*, COALESCE(t.native_text, '') AS native_text
-                 FROM asset a
-                 LEFT JOIN asset_state s ON s.asset_id = a.id
-                 LEFT JOIN asset_text t ON t.asset_id = a.id
-                 WHERE COALESCE(s.trashed, 0) = 0
-                 ORDER BY a.imported_at_unix_ms DESC",
-            )
-            .fetch_all(&mut self.db)
-            .await?
-        } else {
-            sqlx::query(
-                "SELECT a.*, COALESCE(t.native_text, '') AS native_text
-                 FROM asset a
-                 LEFT JOIN asset_state s ON s.asset_id = a.id
-                 LEFT JOIN asset_text t ON t.asset_id = a.id
-                 LEFT JOIN asset_stage_state so ON so.asset_id = a.id AND so.stage = ?
-                 WHERE COALESCE(s.trashed, 0) = 0 AND so.asset_id IS NULL
-                 ORDER BY a.imported_at_unix_ms DESC",
-            )
-            .bind(STAGE_OCR)
-            .fetch_all(&mut self.db)
-            .await?
-        };
-
-        let mut candidates = Vec::new();
-        for row in &rows {
-            let asset = read_asset(row, self.managed_root.as_deref())?;
-            if !is_ocr_eligible_format(asset.format) {
-                continue;
-            }
-            let native_text: String = row.try_get("native_text")?;
-            if !force
-                && asset.format == Format::Pdf
-                && native_text.chars().filter(|c| !c.is_whitespace()).count()
-                    >= PDF_NATIVE_TEXT_MIN_CHARS
-            {
-                continue;
-            }
-            candidates.push((asset, native_text));
-            if candidates.len() >= limit {
-                break;
-            }
+        if force {
+            self.mark_ocr_stale().await?;
+        }
+        let ocr_formats: Vec<&'static str> = Format::ALL
+            .iter()
+            .copied()
+            .filter(|&fmt| is_ocr_eligible_format(fmt))
+            .map(Format::as_str)
+            .collect();
+        if ocr_formats.is_empty() {
+            return Ok(0);
         }
 
+        let page_size = limit.clamp(16, 64) as i64;
+        let mut cursor: Option<(i64, Vec<u8>)> = None;
         let mut processed = 0usize;
         let mut first_error: Option<String> = None;
-        for (asset, native_text) in candidates {
-            let fingerprint = file_fingerprint(&asset.path);
-            let effective_native = if force { "" } else { native_text.as_str() };
-            let extracted = match extract_text_from_asset(
-                engine,
-                &asset.path,
-                asset.format,
-                effective_native,
-                max_pdf_pages,
-            ) {
-                Ok(text) => text.unwrap_or_default(),
-                Err(err) => {
-                    // Do not write a completion marker or overwrite text on extraction failure;
-                    // leave the asset eligible for retry in a future run.
-                    if first_error.is_none() {
-                        first_error = Some(err.to_string());
-                    }
+
+        while processed < limit {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "SELECT a.*,
+                        SUBSTR(COALESCE(t.native_text, ''), 1, 256) AS native_text_prefix
+                 FROM asset a
+                 LEFT JOIN asset_state s ON s.asset_id = a.id
+                 LEFT JOIN asset_text t ON t.asset_id = a.id
+                 LEFT JOIN asset_stage_state so ON so.asset_id = a.id AND so.stage = ",
+            );
+            qb.push_bind(STAGE_OCR);
+            qb.push(" WHERE COALESCE(s.trashed, 0) = 0 AND so.asset_id IS NULL AND LOWER(a.format) IN (");
+            {
+                let mut sep = qb.separated(", ");
+                for fmt in &ocr_formats {
+                    sep.push_bind(*fmt);
+                }
+            }
+            qb.push(")");
+            if let Some((cur_ts, ref cur_id)) = cursor {
+                qb.push(" AND (a.imported_at_unix_ms < ")
+                    .push_bind(cur_ts)
+                    .push(" OR (a.imported_at_unix_ms = ")
+                    .push_bind(cur_ts)
+                    .push(" AND a.id < ")
+                    .push_bind(cur_id.as_slice())
+                    .push("))");
+            }
+            qb.push(" ORDER BY a.imported_at_unix_ms DESC, a.id DESC LIMIT ")
+                .push_bind(page_size);
+
+            let rows = qb.build().fetch_all(&mut self.db).await?;
+            if rows.is_empty() {
+                break;
+            }
+            let fetched = rows.len() as i64;
+            let mut page_candidates = Vec::with_capacity(rows.len());
+            for row in &rows {
+                let asset = read_asset(row, self.managed_root.as_deref())?;
+                let native_prefix: String = row.try_get("native_text_prefix")?;
+                page_candidates.push((asset, native_prefix));
+            }
+            if let Some((last, _)) = page_candidates.last() {
+                cursor = Some((last.imported_at_unix_ms, last.id.as_bytes().to_vec()));
+            }
+
+            for (asset, native_prefix) in page_candidates {
+                if processed >= limit {
+                    break;
+                }
+                if skip_ids.contains(&asset.id) {
                     continue;
                 }
-            };
-            let now_ms = Utc::now().timestamp_millis();
-            let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
-            sqlx::query(
-                "INSERT INTO asset_text (asset_id, ocr_text) VALUES (?, ?)
-                 ON CONFLICT(asset_id) DO UPDATE SET ocr_text = excluded.ocr_text",
-            )
-            .bind(asset.id.as_bytes().as_slice())
-            .bind(extracted.trim())
-            .execute(&mut *tx)
-            .await?;
-            write_stage_state(
-                &mut tx,
-                asset.id,
-                STAGE_OCR,
-                fingerprint,
-                engine.engine_id(),
-                now_ms,
-            )
-            .await?;
-            sync_fts_asset(&mut tx, asset.id).await?;
-            tx.commit().await?;
-            processed += 1;
+                if !force
+                    && asset.format == Format::Pdf
+                    && native_prefix.chars().filter(|c| !c.is_whitespace()).count()
+                        >= PDF_NATIVE_TEXT_MIN_CHARS
+                {
+                    continue;
+                }
+
+                let fingerprint = file_fingerprint(&asset.path);
+                let effective_native = if force { "" } else { native_prefix.as_str() };
+                let extracted = match extract_text_from_asset(
+                    engine,
+                    &asset.path,
+                    asset.format,
+                    effective_native,
+                    max_pdf_pages,
+                ) {
+                    Ok(text) => text.unwrap_or_default(),
+                    Err(err) => {
+                        // Leave STAGE_OCR absent so the asset stays retryable in a later run,
+                        // but defer it for the rest of this run so older readable assets proceed.
+                        skip_ids.insert(asset.id);
+                        if first_error.is_none() {
+                            first_error = Some(err.to_string());
+                        }
+                        continue;
+                    }
+                };
+                let now_ms = Utc::now().timestamp_millis();
+                let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+                sqlx::query(
+                    "INSERT INTO asset_text (asset_id, ocr_text) VALUES (?, ?)
+                     ON CONFLICT(asset_id) DO UPDATE SET ocr_text = excluded.ocr_text",
+                )
+                .bind(asset.id.as_bytes().as_slice())
+                .bind(extracted.trim())
+                .execute(&mut *tx)
+                .await?;
+                write_stage_state(
+                    &mut tx,
+                    asset.id,
+                    STAGE_OCR,
+                    fingerprint,
+                    engine.engine_id(),
+                    now_ms,
+                )
+                .await?;
+                sync_fts_asset(&mut tx, asset.id).await?;
+                tx.commit().await?;
+                processed += 1;
+            }
+
+            if fetched < page_size {
+                break;
+            }
         }
         if processed == 0
             && let Some(err_msg) = first_error

@@ -215,8 +215,7 @@ impl Assets for CatalogAssetProvider {
             } else {
                 fingerprint(&resolved_path)?
             };
-            let path_str = require_utf8_path(&resolved_path)?;
-            let epoch = {
+            let (epoch, final_path) = {
                 let mut guard = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
                 let key = (active.library_id, asset_id);
                 let (epoch, existing_dir, existing_path) = match guard.remove(&key) {
@@ -228,10 +227,20 @@ impl Assets for CatalogAssetProvider {
                     Some(_) => (self.next_epoch(), None, None),
                     None => (active.epoch, None, None),
                 };
-                let (mat_dir, mat_path) = if let Some(dir) = new_temp {
-                    (Some(dir), Some(resolved_path))
-                } else {
-                    (existing_dir, existing_path)
+                // Preserve any already-published live materialization for the same hash so
+                // concurrent resolve calls never delete a peer's returned path.
+                let (mat_dir, mat_path, chosen_path) = match (existing_dir, existing_path) {
+                    (Some(dir), Some(path)) if path.is_file() => {
+                        let chosen = path.clone();
+                        (Some(dir), Some(path), chosen)
+                    }
+                    _ => match new_temp {
+                        Some(dir) => {
+                            let chosen = resolved_path.clone();
+                            (Some(dir), Some(resolved_path), chosen)
+                        }
+                        None => (None, None, resolved_path),
+                    },
                 };
                 guard.insert(
                     key,
@@ -242,8 +251,9 @@ impl Assets for CatalogAssetProvider {
                         materialized_path: mat_path,
                     },
                 );
-                epoch
+                (epoch, chosen_path)
             };
+            let path_str = require_utf8_path(&final_path)?;
             Ok(Resolved::from_fingerprint(
                 asset.clone(),
                 &path_str,
@@ -354,8 +364,7 @@ impl Assets for CatalogAssetProvider {
                     None,
                 ));
             };
-            let path_str = require_utf8_path(&resolved_path)?;
-            let (file_state, epoch) = {
+            let (file_state, epoch, final_path) = {
                 let mut guard = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
                 let key = (active.library_id, asset_id);
                 let (state, epoch, existing_dir, existing_path) = match guard.remove(&key) {
@@ -368,10 +377,18 @@ impl Assets for CatalogAssetProvider {
                     Some(_) => (FileState::Modified, self.next_epoch(), None, None),
                     None => (FileState::Current, active.epoch, None, None),
                 };
-                let (mat_dir, mat_path) = if let Some(dir) = new_temp {
-                    (Some(dir), Some(resolved_path))
-                } else {
-                    (existing_dir, existing_path)
+                let (mat_dir, mat_path, chosen_path) = match (existing_dir, existing_path) {
+                    (Some(dir), Some(path)) if path.is_file() => {
+                        let chosen = path.clone();
+                        (Some(dir), Some(path), chosen)
+                    }
+                    _ => match new_temp {
+                        Some(dir) => {
+                            let chosen = resolved_path.clone();
+                            (Some(dir), Some(resolved_path), chosen)
+                        }
+                        None => (None, None, resolved_path),
+                    },
                 };
                 guard.insert(
                     key,
@@ -382,8 +399,9 @@ impl Assets for CatalogAssetProvider {
                         materialized_path: mat_path,
                     },
                 );
-                (state, epoch)
+                (state, epoch, chosen_path)
             };
+            let path_str = require_utf8_path(&final_path)?;
             Ok(Refreshed::new(
                 link_id,
                 epoch,

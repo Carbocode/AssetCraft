@@ -434,7 +434,14 @@ pub fn semantic_model_status(profile: SemanticModelProfile) -> SemanticModelStat
     }
 
     if !installed {
+        let primary_canon = primary_dir
+            .as_deref()
+            .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
         for shared_dir in crate::model_folders::semantic_read_dirs(profile.dir_name()) {
+            let shared_canon = fs::canonicalize(&shared_dir).unwrap_or_else(|_| shared_dir.clone());
+            if primary_canon.as_deref() == Some(shared_canon.as_path()) {
+                continue;
+            }
             let (ok, bytes) = inspect_shared_dir(&shared_dir);
             if ok {
                 installed = true;
@@ -585,11 +592,16 @@ pub(crate) fn resolve_semantic_audio_addon_dir(extra_dir: Option<&Path>) -> Opti
             return Some((dir.to_path_buf(), bytes));
         }
     }
+    let primary_canon = primary
+        .as_deref()
+        .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+    let extra_canon = extra_dir.map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
     for shared_dir in crate::model_folders::semantic_read_dirs(
         SemanticModelProfile::MaxEmbeddingGemma2.dir_name(),
     ) {
-        if extra_dir == Some(shared_dir.as_path())
-            || primary.as_deref() == Some(shared_dir.as_path())
+        let shared_canon = fs::canonicalize(&shared_dir).unwrap_or_else(|_| shared_dir.clone());
+        if extra_canon.as_deref() == Some(shared_canon.as_path())
+            || primary_canon.as_deref() == Some(shared_canon.as_path())
         {
             continue;
         }

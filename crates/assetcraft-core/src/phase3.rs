@@ -31,6 +31,7 @@ pub struct SemanticEmbedReport {
     pub visual_embedded: usize,
     pub text_embedded: usize,
     pub audio_embedded: usize,
+    pub stages_committed: usize,
     pub reused_by_hash: usize,
     pub skipped: usize,
 }
@@ -290,6 +291,7 @@ impl Catalog {
 
         // 1) Visual embedding(s) (raster, PDF, SVG, video keyframes, 3D, PSD/XCF/RAW, CAD, Lottie).
         let mut visual_segments: Vec<(i64, String, QuantizedEmbedding)> = Vec::new();
+        let mut visual_sha256: Option<[u8; 32]> = None;
         let mut mark_visual_stage = false;
         if need_visual {
             let cached = if let Some(ref sha) = current_sha256 {
@@ -300,50 +302,66 @@ impl Catalog {
             };
             if !cached.is_empty() {
                 visual_segments = cached;
+                visual_sha256 = current_sha256;
                 mark_visual_stage = true;
                 report.visual_embedded += 1;
                 report.reused_by_hash += 1;
             } else {
                 match visual_provider.extract_frames(&asset.path, asset.format) {
                     Ok(frames) if !frames.is_empty() => {
-                        let vecs: Vec<Option<Vec<f32>>> = if frames.len() > 1 {
-                            let refs: Vec<(&[u8], u32, u32)> = frames
-                                .iter()
-                                .map(|f| (f.rgb.as_slice(), f.width, f.height))
-                                .collect();
-                            match engine.embed_rgb8_batch(&refs) {
-                                Ok(list) if list.len() == frames.len() => {
-                                    list.into_iter().map(Some).collect()
-                                }
-                                _ => frames
-                                    .iter()
-                                    .map(|f| engine.embed_rgb8(&f.rgb, f.width, f.height).ok())
-                                    .collect(),
-                            }
-                        } else {
-                            vec![
-                                engine
-                                    .embed_rgb8(&frames[0].rgb, frames[0].width, frames[0].height)
-                                    .ok(),
-                            ]
-                        };
-                        for (idx, (frame, maybe_vec)) in frames.into_iter().zip(vecs).enumerate() {
-                            if let Some(vec) = maybe_vec
-                                && !vec.is_empty()
-                            {
-                                visual_segments.push((
-                                    idx as i64,
-                                    frame.segment_ref,
-                                    QuantizedEmbedding::from_f32(&vec),
-                                ));
-                            }
-                        }
-                        if visual_segments.is_empty() {
-                            // Leave stage pending so transient inference/model failures can be retried.
+                        // Verify file bytes did not change between hashing and decoding so we
+                        // never publish an embedding under a mismatched content digest.
+                        let post_sha = hash_file_sha256(&asset.path);
+                        let stable = current_sha256.is_some() && post_sha == current_sha256;
+                        if !stable {
                             report.skipped += 1;
                         } else {
-                            mark_visual_stage = true;
-                            report.visual_embedded += 1;
+                            let vecs: Vec<Option<Vec<f32>>> = if frames.len() > 1 {
+                                let refs: Vec<(&[u8], u32, u32)> = frames
+                                    .iter()
+                                    .map(|f| (f.rgb.as_slice(), f.width, f.height))
+                                    .collect();
+                                match engine.embed_rgb8_batch(&refs) {
+                                    Ok(list) if list.len() == frames.len() => {
+                                        list.into_iter().map(Some).collect()
+                                    }
+                                    _ => frames
+                                        .iter()
+                                        .map(|f| engine.embed_rgb8(&f.rgb, f.width, f.height).ok())
+                                        .collect(),
+                                }
+                            } else {
+                                vec![
+                                    engine
+                                        .embed_rgb8(
+                                            &frames[0].rgb,
+                                            frames[0].width,
+                                            frames[0].height,
+                                        )
+                                        .ok(),
+                                ]
+                            };
+                            for (idx, (frame, maybe_vec)) in
+                                frames.into_iter().zip(vecs).enumerate()
+                            {
+                                if let Some(vec) = maybe_vec
+                                    && !vec.is_empty()
+                                {
+                                    visual_segments.push((
+                                        idx as i64,
+                                        frame.segment_ref,
+                                        QuantizedEmbedding::from_f32(&vec),
+                                    ));
+                                }
+                            }
+                            if visual_segments.is_empty() {
+                                // Leave stage pending so transient inference/model failures can be retried.
+                                report.skipped += 1;
+                            } else {
+                                visual_sha256 = post_sha;
+                                mark_visual_stage = true;
+                                report.visual_embedded += 1;
+                            }
                         }
                     }
                     Ok(_) => {
@@ -447,6 +465,7 @@ impl Catalog {
 
         // 3) Optional audio embedding(s) when supported by both engine and provider.
         let mut audio_segments: Vec<(i64, String, QuantizedEmbedding)> = Vec::new();
+        let mut audio_sha256: Option<[u8; 32]> = None;
         let mut mark_audio_stage = false;
         if need_audio {
             let cached = if let Some(ref sha) = current_sha256 {
@@ -457,29 +476,37 @@ impl Catalog {
             };
             if !cached.is_empty() {
                 audio_segments = cached;
+                audio_sha256 = current_sha256;
                 mark_audio_stage = true;
                 report.audio_embedded += 1;
                 report.reused_by_hash += 1;
             } else {
                 match audio_provider.extract_audio(&asset.path, asset.format) {
                     Ok(segments) if !segments.is_empty() => {
-                        for (idx, seg) in segments.into_iter().enumerate() {
-                            if let Ok(vec) = engine.embed_audio_pcm16k(&seg.pcm_16k_mono)
-                                && !vec.is_empty()
-                            {
-                                audio_segments.push((
-                                    idx as i64,
-                                    seg.segment_ref,
-                                    QuantizedEmbedding::from_f32(&vec),
-                                ));
-                            }
-                        }
-                        if audio_segments.is_empty() {
-                            // Leave audio stage pending so transient inference errors can be retried.
+                        let post_sha = hash_file_sha256(&asset.path);
+                        let stable = current_sha256.is_some() && post_sha == current_sha256;
+                        if !stable {
                             report.skipped += 1;
                         } else {
-                            mark_audio_stage = true;
-                            report.audio_embedded += 1;
+                            for (idx, seg) in segments.into_iter().enumerate() {
+                                if let Ok(vec) = engine.embed_audio_pcm16k(&seg.pcm_16k_mono)
+                                    && !vec.is_empty()
+                                {
+                                    audio_segments.push((
+                                        idx as i64,
+                                        seg.segment_ref,
+                                        QuantizedEmbedding::from_f32(&vec),
+                                    ));
+                                }
+                            }
+                            if audio_segments.is_empty() {
+                                // Leave audio stage pending so transient inference errors can be retried.
+                                report.skipped += 1;
+                            } else {
+                                audio_sha256 = post_sha;
+                                mark_audio_stage = true;
+                                report.audio_embedded += 1;
+                            }
                         }
                     }
                     Ok(_) => {
@@ -509,7 +536,7 @@ impl Catalog {
                 EmbeddingModality::Visual,
                 model_id,
                 &visual_segments,
-                current_sha256.as_ref(),
+                visual_sha256.as_ref(),
                 now_ms,
             )
             .await?;
@@ -522,6 +549,7 @@ impl Catalog {
                 now_ms,
             )
             .await?;
+            report.stages_committed += 1;
         }
 
         if mark_text_stage {
@@ -548,6 +576,7 @@ impl Catalog {
                     now_ms,
                 )
                 .await?;
+                report.stages_committed += 1;
             }
         }
 
@@ -558,7 +587,7 @@ impl Catalog {
                 EmbeddingModality::Audio,
                 model_id,
                 &audio_segments,
-                current_sha256.as_ref(),
+                audio_sha256.as_ref(),
                 now_ms,
             )
             .await?;
@@ -571,6 +600,7 @@ impl Catalog {
                 now_ms,
             )
             .await?;
+            report.stages_committed += 1;
         }
         tx.commit().await?;
 
@@ -602,6 +632,28 @@ impl Catalog {
         audio_provider: &dyn AudioPcmProvider,
         limit: usize,
     ) -> Result<usize, Error> {
+        let mut skipped = HashSet::new();
+        self.embed_unindexed_with_providers_skipping(
+            engine,
+            visual_provider,
+            audio_provider,
+            limit,
+            &mut skipped,
+        )
+        .await
+    }
+
+    /// Incrementally compute multimodal semantic embeddings for up to `limit` pending non-trashed
+    /// assets, paging past retryable failures recorded in `skip_ids` so a missing/unreadable
+    /// newest asset never blocks older readable assets in the same run.
+    pub async fn embed_unindexed_with_providers_skipping(
+        &mut self,
+        engine: &dyn SemanticEngine,
+        visual_provider: &dyn VisualFrameProvider,
+        audio_provider: &dyn AudioPcmProvider,
+        limit: usize,
+        skip_ids: &mut HashSet<Uuid>,
+    ) -> Result<usize, Error> {
         if limit == 0 {
             return Ok(0);
         }
@@ -624,75 +676,129 @@ impl Catalog {
             Vec::new()
         };
 
-        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-            "SELECT a.id
-             FROM asset a
-             LEFT JOIN asset_state s ON s.asset_id = a.id
-             LEFT JOIN asset_stage_state sv ON sv.asset_id = a.id AND sv.stage = ",
-        );
-        query.push_bind(STAGE_SEMANTIC_VISUAL);
-        query
-            .push(" LEFT JOIN asset_stage_state st ON st.asset_id = a.id AND st.stage = ")
-            .push_bind(STAGE_SEMANTIC_TEXT);
-        query
-            .push(" LEFT JOIN asset_stage_state sa ON sa.asset_id = a.id AND sa.stage = ")
-            .push_bind(STAGE_SEMANTIC_AUDIO);
-        query.push(" WHERE COALESCE(s.trashed, 0) = 0 AND ((st.asset_id IS NULL OR st.engine != ");
-        query.push_bind(model_id);
-        query.push(")");
-        if !visual_formats.is_empty() {
-            query.push(" OR (LOWER(a.format) IN (");
-            let mut sep = query.separated(", ");
-            for f in &visual_formats {
-                sep.push_bind(*f);
-            }
-            query
-                .push(") AND (sv.asset_id IS NULL OR sv.engine != ")
-                .push_bind(model_id)
-                .push("))");
-        }
-        if !audio_formats.is_empty() {
-            query.push(" OR (LOWER(a.format) IN (");
-            let mut sep = query.separated(", ");
-            for f in &audio_formats {
-                sep.push_bind(*f);
-            }
-            query
-                .push(") AND (sa.asset_id IS NULL OR sa.engine != ")
-                .push_bind(model_id)
-                .push("))");
-        }
-        query
-            .push(") ORDER BY a.imported_at_unix_ms DESC, a.display_name ASC LIMIT ")
-            .push_bind(limit as i64);
-
-        let rows = query.build().fetch_all(&mut self.db).await?;
-        let mut targets = Vec::with_capacity(rows.len());
-        for row in rows {
-            targets.push(read_id(&row)?);
-        }
-
-        let mut processed = 0usize;
         let batch_size = engine.preferred_visual_batch_size().max(1);
-        if batch_size > 1 && targets.len() > 1 {
-            for chunk in targets.chunks(batch_size) {
-                processed += self
-                    .embed_asset_batch_with_providers(
-                        chunk,
-                        engine,
-                        visual_provider,
-                        audio_provider,
-                    )
-                    .await?;
-            }
-        } else {
-            for id in targets {
-                let rep = self
-                    .embed_asset_with_providers(id, engine, visual_provider, audio_provider)
-                    .await?;
-                if rep.visual_embedded > 0 || rep.text_embedded > 0 || rep.audio_embedded > 0 {
-                    processed += 1;
+        let page_size = limit.max(batch_size).clamp(16, 128) as i64;
+        let mut cursor: Option<(i64, Vec<u8>)> = None;
+        let mut processed = 0usize;
+
+        while processed < limit {
+            let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "SELECT a.id, a.imported_at_unix_ms
+                 FROM asset a
+                 LEFT JOIN asset_state s ON s.asset_id = a.id
+                 LEFT JOIN asset_stage_state sv ON sv.asset_id = a.id AND sv.stage = ",
+            );
+            query.push_bind(STAGE_SEMANTIC_VISUAL);
+            query
+                .push(" LEFT JOIN asset_stage_state st ON st.asset_id = a.id AND st.stage = ")
+                .push_bind(STAGE_SEMANTIC_TEXT);
+            query
+                .push(" LEFT JOIN asset_stage_state sa ON sa.asset_id = a.id AND sa.stage = ")
+                .push_bind(STAGE_SEMANTIC_AUDIO);
+            query.push(
+                " WHERE COALESCE(s.trashed, 0) = 0 AND ((st.asset_id IS NULL OR st.engine != ",
+            );
+            query.push_bind(model_id);
+            query.push(")");
+            if !visual_formats.is_empty() {
+                query.push(" OR (LOWER(a.format) IN (");
+                let mut sep = query.separated(", ");
+                for f in &visual_formats {
+                    sep.push_bind(*f);
                 }
+                query
+                    .push(") AND (sv.asset_id IS NULL OR sv.engine != ")
+                    .push_bind(model_id)
+                    .push("))");
+            }
+            if !audio_formats.is_empty() {
+                query.push(" OR (LOWER(a.format) IN (");
+                let mut sep = query.separated(", ");
+                for f in &audio_formats {
+                    sep.push_bind(*f);
+                }
+                query
+                    .push(") AND (sa.asset_id IS NULL OR sa.engine != ")
+                    .push_bind(model_id)
+                    .push("))");
+            }
+            query.push(")");
+            if let Some((cur_ts, ref cur_id)) = cursor {
+                query
+                    .push(" AND (a.imported_at_unix_ms < ")
+                    .push_bind(cur_ts)
+                    .push(" OR (a.imported_at_unix_ms = ")
+                    .push_bind(cur_ts)
+                    .push(" AND a.id < ")
+                    .push_bind(cur_id.as_slice())
+                    .push("))");
+            }
+            query
+                .push(" ORDER BY a.imported_at_unix_ms DESC, a.id DESC LIMIT ")
+                .push_bind(page_size);
+
+            let rows = query.build().fetch_all(&mut self.db).await?;
+            if rows.is_empty() {
+                break;
+            }
+            let fetched = rows.len() as i64;
+            let mut page_targets: Vec<(i64, Uuid)> = Vec::with_capacity(rows.len());
+            let mut page_last: Option<(i64, Vec<u8>)> = None;
+            for row in rows {
+                let id = read_id(&row)?;
+                let ts: i64 = row.try_get("imported_at_unix_ms")?;
+                page_last = Some((ts, id.as_bytes().to_vec()));
+                if !skip_ids.contains(&id) {
+                    page_targets.push((ts, id));
+                }
+            }
+            // Advance past the whole page even when every candidate was skipped, so a page full
+            // of retryable failures can never stall the scan.
+            cursor = page_last;
+
+            if batch_size > 1 && page_targets.len() > 1 {
+                let mut idx = 0usize;
+                while idx < page_targets.len() && processed < limit {
+                    let take = (limit - processed)
+                        .min(batch_size)
+                        .min(page_targets.len() - idx);
+                    let chunk = &page_targets[idx..idx + take];
+                    idx += take;
+                    let ids: Vec<Uuid> = chunk.iter().map(|(_, id)| *id).collect();
+                    let (committed, failed_ids) = self
+                        .embed_asset_batch_with_providers(
+                            &ids,
+                            engine,
+                            visual_provider,
+                            audio_provider,
+                        )
+                        .await?;
+                    processed += committed;
+                    for failed in failed_ids {
+                        skip_ids.insert(failed);
+                    }
+                    let (ts, id) = chunk[chunk.len() - 1];
+                    cursor = Some((ts, id.as_bytes().to_vec()));
+                }
+            } else {
+                for (ts, id) in page_targets {
+                    if processed >= limit {
+                        break;
+                    }
+                    cursor = Some((ts, id.as_bytes().to_vec()));
+                    let rep = self
+                        .embed_asset_with_providers(id, engine, visual_provider, audio_provider)
+                        .await?;
+                    if rep.stages_committed > 0 {
+                        processed += 1;
+                    } else {
+                        skip_ids.insert(id);
+                    }
+                }
+            }
+
+            if fetched < page_size {
+                break;
             }
         }
         Ok(processed)
@@ -707,10 +813,11 @@ impl Catalog {
         engine: &dyn SemanticEngine,
         visual_provider: &dyn VisualFrameProvider,
         audio_provider: &dyn AudioPcmProvider,
-    ) -> Result<usize, Error> {
+    ) -> Result<(usize, Vec<Uuid>), Error> {
         struct PendingBatchAsset {
             id: Uuid,
-            sha256: Option<[u8; 32]>,
+            visual_sha256: Option<[u8; 32]>,
+            audio_sha256: Option<[u8; 32]>,
             display_name: String,
             fingerprint: Option<(i64, i64)>,
             text_snapshot_hash: Option<[u8; 32]>,
@@ -788,7 +895,8 @@ impl Catalog {
             let slot_idx = items.len();
             let mut item = PendingBatchAsset {
                 id,
-                sha256: current_sha256,
+                visual_sha256: None,
+                audio_sha256: None,
                 display_name: asset.display_name.clone(),
                 fingerprint: file_fingerprint(&asset.path),
                 text_snapshot_hash: (!has_text).then(|| {
@@ -817,19 +925,25 @@ impl Catalog {
                 };
                 if !cached.is_empty() {
                     item.visual_segments = cached;
+                    item.visual_sha256 = current_sha256;
                     item.mark_visual_stage = true;
                 } else if let Some(ref sha) = current_sha256
                     && let Some(&leader_slot) = sha_visual_pending.get(sha)
                 {
+                    item.visual_sha256 = current_sha256;
                     sha_visual_followers.push((slot_idx, leader_slot));
                 } else {
                     match visual_provider.extract_frames(&asset.path, asset.format) {
                         Ok(frames) if !frames.is_empty() => {
-                            if let Some(sha) = current_sha256 {
-                                sha_visual_pending.insert(sha, slot_idx);
-                            }
-                            for (idx, frame) in frames.into_iter().enumerate() {
-                                visual_jobs.push((slot_idx, idx as i64, frame));
+                            let post_sha = hash_file_sha256(&asset.path);
+                            if current_sha256.is_some() && post_sha == current_sha256 {
+                                item.visual_sha256 = post_sha;
+                                if let Some(sha) = post_sha {
+                                    sha_visual_pending.insert(sha, slot_idx);
+                                }
+                                for (idx, frame) in frames.into_iter().enumerate() {
+                                    visual_jobs.push((slot_idx, idx as i64, frame));
+                                }
                             }
                         }
                         Ok(_) => {
@@ -889,23 +1003,28 @@ impl Catalog {
                 };
                 if !cached.is_empty() {
                     item.audio_segments = cached;
+                    item.audio_sha256 = current_sha256;
                     item.mark_audio_stage = true;
                 } else {
                     match audio_provider.extract_audio(&asset.path, asset.format) {
                         Ok(segments) if !segments.is_empty() => {
-                            for (idx, seg) in segments.into_iter().enumerate() {
-                                if let Ok(vec) = engine.embed_audio_pcm16k(&seg.pcm_16k_mono)
-                                    && !vec.is_empty()
-                                {
-                                    item.audio_segments.push((
-                                        idx as i64,
-                                        seg.segment_ref,
-                                        QuantizedEmbedding::from_f32(&vec),
-                                    ));
+                            let post_sha = hash_file_sha256(&asset.path);
+                            if current_sha256.is_some() && post_sha == current_sha256 {
+                                for (idx, seg) in segments.into_iter().enumerate() {
+                                    if let Ok(vec) = engine.embed_audio_pcm16k(&seg.pcm_16k_mono)
+                                        && !vec.is_empty()
+                                    {
+                                        item.audio_segments.push((
+                                            idx as i64,
+                                            seg.segment_ref,
+                                            QuantizedEmbedding::from_f32(&vec),
+                                        ));
+                                    }
                                 }
-                            }
-                            if !item.audio_segments.is_empty() {
-                                item.mark_audio_stage = true;
+                                if !item.audio_segments.is_empty() {
+                                    item.audio_sha256 = post_sha;
+                                    item.mark_audio_stage = true;
+                                }
                             }
                         }
                         Ok(_) => {
@@ -986,6 +1105,7 @@ impl Catalog {
         // 3) Single SQLite transaction for the entire batch.
         let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
         let mut committed_assets = 0usize;
+        let mut failed_ids = Vec::new();
         for item in &items {
             let mut wrote_any = false;
             if item.mark_visual_stage {
@@ -995,7 +1115,7 @@ impl Catalog {
                     EmbeddingModality::Visual,
                     model_id,
                     &item.visual_segments,
-                    item.sha256.as_ref(),
+                    item.visual_sha256.as_ref(),
                     now_ms,
                 )
                 .await?;
@@ -1042,7 +1162,7 @@ impl Catalog {
                     EmbeddingModality::Audio,
                     model_id,
                     &item.audio_segments,
-                    item.sha256.as_ref(),
+                    item.audio_sha256.as_ref(),
                     now_ms,
                 )
                 .await?;
@@ -1059,10 +1179,12 @@ impl Catalog {
             }
             if wrote_any {
                 committed_assets += 1;
+            } else {
+                failed_ids.push(item.id);
             }
         }
         tx.commit().await?;
-        Ok(committed_assets)
+        Ok((committed_assets, failed_ids))
     }
 
     /// Reset semantic embeddings and stage markers (either for one `model_id` or all models).

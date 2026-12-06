@@ -292,6 +292,11 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
                 let remaining = remaining?;
                 closed?;
                 println!("ocr\t{processed}\tremaining\t{remaining}");
+                if force && remaining > 0 {
+                    eprintln!(
+                        "Note: {remaining} assets still need OCR refresh; re-run without --force to continue."
+                    );
+                }
             }
         }
         [command, path, rest @ ..] if command == "embed" => {

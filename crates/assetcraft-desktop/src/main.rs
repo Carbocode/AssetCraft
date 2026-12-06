@@ -176,7 +176,13 @@ enum Operation {
     Find(PathBuf, Browse, Option<SemanticSearchCtx>, bool),
     FindSimilarAsset(PathBuf, Uuid, String, SemanticSearchCtx, Browse),
     FindSimilarImage(PathBuf, PathBuf, SemanticSearchCtx, Browse),
-    ApplySuggestedTags(PathBuf, Vec<Uuid>, Vec<String>, Browse),
+    ApplySuggestedTags(
+        PathBuf,
+        Vec<Uuid>,
+        Vec<String>,
+        Browse,
+        Option<SemanticSearchCtx>,
+    ),
     CreateCategory(PathBuf, Category),
     SetCategoryAppearance(PathBuf, Uuid, Appearance),
     SetLibraryAppearance(PathBuf, Appearance),
@@ -184,8 +190,14 @@ enum Operation {
     DeleteLibrary(PathBuf),
     ConvertLibrary(PathBuf, PathBuf, bool),
     EmptyTrash(PathBuf, LibraryKind, Browse),
-    Edit(PathBuf, Uuid, AssetEdit, Browse),
-    Metadata(PathBuf, Vec<Uuid>, MetadataEdit, Browse),
+    Edit(PathBuf, Uuid, AssetEdit, Browse, Option<SemanticSearchCtx>),
+    Metadata(
+        PathBuf,
+        Vec<Uuid>,
+        MetadataEdit,
+        Browse,
+        Option<SemanticSearchCtx>,
+    ),
     DeleteCategory(PathBuf, Uuid, Browse),
     CreateSmartFolder(PathBuf, String, Appearance, assetcraft::SmartFolderRules),
     UpdateSmartFolder(
@@ -1213,7 +1225,10 @@ enum Update {
         bool,
         Result<Vec<RecentLibrary>, craft::settings::SettingsError>,
     ),
-    Edited(&'static str, Result<(Vec<Row>, Organization), Error>),
+    Edited(
+        &'static str,
+        Result<(Vec<Row>, Organization, assetcraft::SearchMode), Error>,
+    ),
     Added(
         Vec<Added>,
         Result<(Vec<Row>, Organization), Error>,
@@ -3715,11 +3730,12 @@ impl Desktop {
                 }
             }
             Ok(Update::Edited(message, rows)) => match rows {
-                Ok((rows, organization)) => {
+                Ok((rows, organization, search_mode)) => {
                     self.similar_label = None;
                     self.similar_scores.clear();
                     self.similar_thumb_raw = None;
                     self.similar_thumb = None;
+                    self.displayed_search_mode = search_mode;
                     self.organization = organization;
                     self.replace_rows(rows);
                     self.announcement = Some(message.to_owned());
@@ -4428,8 +4444,9 @@ impl Desktop {
             && !assets.is_empty()
             && let Some(library) = &self.library
         {
+            let ctx = self.semantic_search_ctx();
             self.submit(
-                Operation::Metadata(library.path.clone(), assets, edit, self.browse.clone()),
+                Operation::Metadata(library.path.clone(), assets, edit, self.browse.clone(), ctx),
                 Word::plain("Saving asset details…"),
             );
         }
@@ -4748,12 +4765,14 @@ impl Desktop {
             .clicked()
             && let Some(library) = &self.library
         {
+            let ctx = self.semantic_search_ctx();
             self.submit(
                 Operation::Edit(
                     library.path.clone(),
                     selected,
                     AssetEdit::Trash(!state.trashed),
                     self.browse.clone(),
+                    ctx,
                 ),
                 Word::plain("Updating asset…"),
             );
@@ -5125,12 +5144,14 @@ impl Desktop {
                 } else {
                     Word::plain("Applying tag…")
                 };
+                let ctx = self.semantic_search_ctx();
                 self.submit(
                     Operation::ApplySuggestedTags(
                         library.path.clone(),
                         ids.to_vec(),
                         apply_tags,
                         self.browse.clone(),
+                        ctx,
                     ),
                     notice,
                 );
@@ -5435,12 +5456,14 @@ impl Desktop {
         if favorite != state.favorite
             && let Some(library) = &self.library
         {
+            let ctx = self.semantic_search_ctx();
             self.submit(
                 Operation::Edit(
                     library.path.clone(),
                     id,
                     AssetEdit::Favorite(favorite),
                     self.browse.clone(),
+                    ctx,
                 ),
                 Word::plain("Updating asset…"),
             );

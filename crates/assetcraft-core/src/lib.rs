@@ -97,9 +97,12 @@ const CONTENT_LIBRARY_VERSION: u32 = 18;
 const PERFORMANCE_INDEXES_VERSION: u32 = 19;
 const PHASE1_INTELLIGENCE_VERSION: u32 = 20;
 const PHASE2_OCR_STAGE_VERSION: u32 = 21;
-const SCHEMA_VERSION: u32 = 22;
+const PHASE3_SEMANTIC_VERSION: u32 = 22;
+const FTS_ROWID_VERSION: u32 = 23;
+const SCHEMA_VERSION: u32 = FTS_ROWID_VERSION;
 const LIBRARY_FORMAT_VERSION: u32 = 1;
 const CONTENT_LIBRARY_FORMAT: u32 = 2;
+const FTS_ROWID_SCHEMA: &str = include_str!("../migrations/schema_23.sql");
 const PHASE3_SEMANTIC_SCHEMA: &str = include_str!("../migrations/schema_22.sql");
 const PHASE2_OCR_STAGE_SCHEMA: &str = include_str!("../migrations/schema_21.sql");
 const PHASE1_INTELLIGENCE_SCHEMA: &str = include_str!("../migrations/schema_20.sql");
@@ -590,14 +593,121 @@ impl Catalog {
         catalog.close().await?;
         Ok(comments)
     }
+}
 
-    async fn open_catalog(path: &Path, read_only: bool) -> Result<Self, Error> {
+/// Identity pin for a single catalog file (used by MCP `--catalog`) so subsequent opens
+/// verify the underlying file identity rather than trusting only a pathname string.
+pub struct CatalogFilePin {
+    path: PathBuf,
+    _handle: fs::File,
+    #[cfg(unix)]
+    dev_ino: (u64, u64),
+}
+
+impl CatalogFilePin {
+    /// Capture the canonical path and live file identity of an existing catalog file.
+    pub fn capture(path: &Path) -> Result<Self, Error> {
         let path = database_path(path)?;
-        // Reject unrelated SQLite databases before SQLite can recover one of their journals.
-        check_header(&path)?;
+        let handle = local_file::open_catalog_header(&path)?;
+        let meta = handle.metadata()?;
+        if !meta.is_file() {
+            return Err(Error::NotARegularFile);
+        }
+        #[cfg(unix)]
+        let dev_ino = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        Ok(Self {
+            path,
+            _handle: handle,
+            #[cfg(unix)]
+            dev_ino,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn verify_file(&self, file: &fs::File) -> Result<(), Error> {
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(Error::NotARegularFile);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (meta.dev(), meta.ino()) != self.dev_ino {
+                return Err(Error::Io(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Access denied: catalog file identity no longer matches pinned --catalog",
+                )));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let resolved = fs::canonicalize(&self.path)?;
+            if resolved != self.path {
+                return Err(Error::Io(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Access denied: catalog path no longer resolves to pinned --catalog",
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Catalog {
+    /// Open a pinned catalog for writing, verifying its underlying file identity before and
+    /// after opening the SQLite connection.
+    pub async fn open_pinned(pin: &CatalogFilePin) -> Result<Self, Error> {
+        Self::open_catalog_inner(&pin.path, Some(pin), false).await
+    }
+
+    /// Open a pinned catalog read-only, verifying its underlying file identity before and
+    /// after opening the SQLite connection.
+    pub async fn open_read_only_pinned(pin: &CatalogFilePin) -> Result<Self, Error> {
+        Self::open_catalog_inner(&pin.path, Some(pin), true).await
+    }
+}
+
+impl Catalog {
+    async fn open_catalog(path: &Path, read_only: bool) -> Result<Self, Error> {
+        Self::open_catalog_inner(path, None, read_only).await
+    }
+
+    async fn open_catalog_inner(
+        path: &Path,
+        pin: Option<&CatalogFilePin>,
+        read_only: bool,
+    ) -> Result<Self, Error> {
+        let path = if let Some(pin) = pin {
+            pin.path.clone()
+        } else {
+            database_path(path)?
+        };
+        // Reject unrelated SQLite databases (and swapped pinned files) before SQLite can
+        // recover a journal or read/write the file.
+        let mut header_file = local_file::open_catalog_header(&path)?;
+        if let Some(pin) = pin {
+            pin.verify_file(&header_file)?;
+        }
+        check_header_file(&mut header_file)?;
+        drop(header_file);
         let mut db =
             SqliteConnection::connect_with(&catalog_options().filename(&path).read_only(read_only))
                 .await?;
+        if let Some(pin) = pin {
+            let verify_res = local_file::open_catalog_header(&path)
+                .map_err(Error::from)
+                .and_then(|file| pin.verify_file(&file));
+            if let Err(err) = verify_res {
+                let _ = db.close().await;
+                return Err(err);
+            }
+        }
         let application_id: u32 = sqlx::query_scalar("PRAGMA application_id")
             .fetch_one(&mut db)
             .await?;
@@ -1771,6 +1881,10 @@ fn publish_catalog(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 fn check_header(path: &Path) -> Result<(), Error> {
     let mut file = local_file::open_catalog_header(path)?;
+    check_header_file(&mut file)
+}
+
+fn check_header_file(file: &mut fs::File) -> Result<(), Error> {
     if !file.metadata()?.is_file() {
         return Err(Error::NotARegularFile);
     }
@@ -1824,7 +1938,8 @@ async fn apply_migrations(db: &mut SqliteConnection, from_version: u32) -> Resul
             false,
         ),
         (PHASE2_OCR_STAGE_VERSION, PHASE2_OCR_STAGE_SCHEMA, false),
-        (SCHEMA_VERSION, PHASE3_SEMANTIC_SCHEMA, false),
+        (PHASE3_SEMANTIC_VERSION, PHASE3_SEMANTIC_SCHEMA, false),
+        (FTS_ROWID_VERSION, FTS_ROWID_SCHEMA, false),
     ];
     for &(target_version, sql, check_foreign_keys) in MIGRATIONS {
         if from_version < target_version {
@@ -1841,6 +1956,8 @@ async fn apply_migrations(db: &mut SqliteConnection, from_version: u32) -> Resul
     }
     if from_version < PHASE1_INTELLIGENCE_VERSION {
         phase1::ensure_v20_columns(db).await?;
+    }
+    if from_version < FTS_ROWID_VERSION {
         phase1::rebuild_fts_in_tx(db).await?;
     }
     Ok(())

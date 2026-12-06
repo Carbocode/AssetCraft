@@ -1082,6 +1082,48 @@ fn semantic_view_cutoff_readonly_suggest_and_modified_file_dedup_regressions() {
                     engine.visual_calls() > calls_before,
                     "modified linked file must be freshly embedded instead of reusing stale import SHA-256"
                 );
+
+                // 4) Advancing past a missing newest Linked original & marker-only progress count:
+                //    delete `copy_path` after reset, embed with limit=1, and verify older readable
+                //    assets still make progress while the missing asset stays pending.
+                catalog
+                    .reset_semantic(Some(engine.model_id()))
+                    .await
+                    .unwrap();
+                fs::remove_file(&copy_path).unwrap();
+                let mut skip_ids = std::collections::HashSet::new();
+                // First pass completes text for copy_id, then subsequent passes skip copy_id's
+                // retryable visual failure and embed older readable assets.
+                let mut total_progressed = 0usize;
+                for _ in 0..6 {
+                    let n = catalog
+                        .embed_unindexed_with_providers_skipping(
+                            &engine,
+                            &assetcraft::CoreVisualFrameProvider,
+                            &assetcraft::NoopAudioProvider,
+                            1,
+                            &mut skip_ids,
+                        )
+                        .await
+                        .unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    total_progressed += n;
+                }
+                assert!(
+                    total_progressed >= 2,
+                    "older readable assets must still be embedded despite missing newest file"
+                );
+                let final_stats = catalog.semantic_stats(engine.model_id()).await.unwrap();
+                assert_eq!(
+                    final_stats.visual_count, 2,
+                    "both readable images must be visually embedded"
+                );
+                assert_eq!(
+                    final_stats.pending_assets, 1,
+                    "missing original must remain pending for future retry"
+                );
                 catalog.close().await.unwrap();
             }
         });

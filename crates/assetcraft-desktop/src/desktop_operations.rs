@@ -543,7 +543,7 @@ impl Operation {
                     organization,
                 })
             }
-            Self::ApplySuggestedTags(path, asset_ids, tags, browse) => {
+            Self::ApplySuggestedTags(path, asset_ids, tags, browse, semantic_ctx) => {
                 let mut catalog = Catalog::open(&path).await?;
                 for tag in &tags {
                     match catalog.create_tag(tag).await {
@@ -564,7 +564,7 @@ impl Operation {
                         },
                     )
                     .await?;
-                let result = refresh(&mut catalog, &browse).await;
+                let result = refresh_with_mode(&mut catalog, &browse, semantic_ctx).await;
                 catalog.close().await?;
                 let msg = if applied_count > 1 {
                     "Tags applied"
@@ -674,10 +674,10 @@ impl Operation {
                 .await;
                 Ok(Update::CommentChanged(asset, retry, result))
             }
-            Self::Metadata(path, assets, edit, browse) => {
+            Self::Metadata(path, assets, edit, browse, semantic_ctx) => {
                 let mut catalog = Catalog::open(&path).await?;
                 catalog.edit_metadata(&assets, &edit).await?;
-                let result = refresh(&mut catalog, &browse).await;
+                let result = refresh_with_mode(&mut catalog, &browse, semantic_ctx).await;
                 catalog.close().await?;
                 Ok(Update::Edited("Asset details saved", result))
             }
@@ -786,7 +786,7 @@ impl Operation {
                     result,
                 ))
             }
-            Self::Edit(path, id, edit, browse) => {
+            Self::Edit(path, id, edit, browse, semantic_ctx) => {
                 let mut catalog = Catalog::open(&path).await?;
                 let message = match edit {
                     AssetEdit::Favorite(value) => {
@@ -806,7 +806,7 @@ impl Operation {
                         }
                     }
                 };
-                let rows = refresh(&mut catalog, &browse).await;
+                let rows = refresh_with_mode(&mut catalog, &browse, semantic_ctx).await;
                 catalog.close().await?;
                 Ok(Update::Edited(message, rows))
             }
@@ -1088,6 +1088,67 @@ pub(super) async fn refresh(
         lookup(catalog, browse).await?,
         catalog.organization().await?,
     ))
+}
+
+pub(super) async fn refresh_with_mode(
+    catalog: &mut Catalog,
+    browse: &Browse,
+    semantic_ctx: Option<SemanticSearchCtx>,
+) -> Result<(Vec<Row>, Organization, assetcraft::SearchMode), Error> {
+    let rules = browse.filters.to_rules();
+    let (mut assets, _, organization) = catalog
+        .browse_snapshot_with_rules(
+            browse.view.clone(),
+            &browse.query,
+            browse.filters.tag.as_deref(),
+            !browse.hide_subcategories,
+            rules.as_ref(),
+        )
+        .await?;
+    let mut applied_mode = assetcraft::SearchMode::Keyword;
+    if let Some(ctx) = semantic_ctx
+        && ctx.mode != assetcraft::SearchMode::Keyword
+        && browse.view != AssetView::Trash
+        && !browse.query.trim().is_empty()
+        && assetcraft::semantic_model_status(ctx.profile).installed
+    {
+        let query_vec = {
+            let _interactive = ctx.engine.acquire_interactive();
+            ctx.engine
+                .get_or_load(ctx.profile, ctx.eg2_soft_tokens, ctx.compute)
+                .and_then(|eng| {
+                    let v = eng
+                        .embed_text_query(&browse.query)
+                        .map_err(|e| e.to_string())?;
+                    Ok((v, eng.model_id().to_owned(), eng.similarity_thresholds()))
+                })
+        };
+        if let Ok((q_vec, model_id, thresholds)) = query_vec {
+            ctx.engine.touch();
+            let mut full_rules = rules.unwrap_or_default();
+            full_rules.query = browse.query.clone();
+            if let Some(ref tag) = browse.filters.tag {
+                full_rules.include_tags.push(tag.clone());
+            }
+            if let Ok(scoped) = catalog
+                .find_hybrid_in_view_with_thresholds(
+                    browse.view.clone(),
+                    !browse.hide_subcategories,
+                    &full_rules,
+                    ctx.mode,
+                    Some(&q_vec),
+                    Some(&model_id),
+                    thresholds,
+                )
+                .await
+                && (!scoped.is_empty() || ctx.mode == assetcraft::SearchMode::Semantic)
+            {
+                assets = scoped;
+                applied_mode = ctx.mode;
+            }
+        }
+    }
+    Ok((browse_rows(assets, browse), organization, applied_mode))
 }
 
 pub(super) async fn lookup(catalog: &mut Catalog, browse: &Browse) -> Result<Vec<Row>, Error> {

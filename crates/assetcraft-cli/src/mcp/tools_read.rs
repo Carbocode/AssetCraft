@@ -6,10 +6,10 @@ use super::{
 };
 use assetcraft::search::DEFAULT_COLOR_TOLERANCE;
 use assetcraft::{
-    Asset, AssetState, AssetView, Catalog, ColorFilter, DuplicateKind, EmbeddingModality,
-    OrientationFilter, PaletteExportFormat, SearchMode, SemanticEngine, SemanticModelProfile,
-    asset_moniker, decode_external_image_rgb8, discover_shared_model_folders, format_palette,
-    ocrs_model_status, semantic_model_status,
+    Asset, AssetState, AssetView, ColorFilter, DuplicateKind, EmbeddingModality, OrientationFilter,
+    PaletteExportFormat, SearchMode, SemanticEngine, SemanticModelProfile, asset_moniker,
+    decode_external_image_rgb8, discover_shared_model_folders, format_palette, ocrs_model_status,
+    semantic_model_status,
 };
 use futures_executor::block_on;
 use serde_json::{Value, json};
@@ -17,11 +17,9 @@ use uuid::Uuid;
 
 impl AssetCraftTools {
     pub(super) fn tool_library_info(&self, args: &Value) -> Result<Value, String> {
-        let catalog_path = self.resolve_catalog_path(arg_str(args, "catalog"), false)?;
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), false)?;
         block_on(async move {
-            let mut catalog = Catalog::open_read_only(&catalog_path)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut catalog = catalog_ref.open_read_only().await?;
             let lib = catalog.library().clone();
             let format_version = catalog.library_format_version();
             let org = catalog.organization().await.map_err(|e| e.to_string());
@@ -69,11 +67,9 @@ impl AssetCraftTools {
     }
 
     pub(super) fn tool_list_categories(&self, args: &Value) -> Result<Value, String> {
-        let catalog_path = self.resolve_catalog_path(arg_str(args, "catalog"), false)?;
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), false)?;
         block_on(async move {
-            let mut catalog = Catalog::open_read_only(&catalog_path)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut catalog = catalog_ref.open_read_only().await?;
             let categories = catalog.categories().await.map_err(|e| e.to_string());
             let org = catalog.organization().await.map_err(|e| e.to_string());
             let closed = catalog.close().await.map_err(|e| e.to_string());
@@ -104,11 +100,9 @@ impl AssetCraftTools {
     }
 
     pub(super) fn tool_list_tags(&self, args: &Value) -> Result<Value, String> {
-        let catalog_path = self.resolve_catalog_path(arg_str(args, "catalog"), false)?;
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), false)?;
         block_on(async move {
-            let mut catalog = Catalog::open_read_only(&catalog_path)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut catalog = catalog_ref.open_read_only().await?;
             let tags = catalog.tags_info().await.map_err(|e| e.to_string());
             let closed = catalog.close().await.map_err(|e| e.to_string());
             let tags = tags?;
@@ -118,11 +112,9 @@ impl AssetCraftTools {
     }
 
     pub(super) fn tool_list_smart_folders(&self, args: &Value) -> Result<Value, String> {
-        let catalog_path = self.resolve_catalog_path(arg_str(args, "catalog"), false)?;
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), false)?;
         block_on(async move {
-            let mut catalog = Catalog::open_read_only(&catalog_path)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut catalog = catalog_ref.open_read_only().await?;
             let folders = catalog.smart_folders().await.map_err(|e| e.to_string());
             let closed = catalog.close().await.map_err(|e| e.to_string());
             let folders = folders?;
@@ -144,7 +136,7 @@ impl AssetCraftTools {
     }
 
     pub(super) fn tool_search_assets(&mut self, args: &Value) -> Result<Value, String> {
-        let catalog_path = self.resolve_catalog_path(arg_str(args, "catalog"), false)?;
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), false)?;
         let requested_mode = match arg_str(args, "mode") {
             Some(raw) => SearchMode::from_cli_name(raw)
                 .ok_or_else(|| "mode must be one of hybrid, keyword, semantic".to_owned())?,
@@ -203,9 +195,7 @@ impl AssetCraftTools {
         // Load organization & resolve any referenced Smart Folder FIRST so its saved query
         // participates in mode selection and semantic embedding.
         let (library_id, org, saved_sf_rules) = block_on(async {
-            let mut catalog = Catalog::open_read_only(&catalog_path)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut catalog = catalog_ref.open_read_only().await?;
             let library_id = catalog.library().id;
             let org = catalog.organization().await.map_err(|e| e.to_string());
             let closed = catalog.close().await.map_err(|e| e.to_string());
@@ -312,9 +302,7 @@ impl AssetCraftTools {
         };
 
         block_on(async move {
-            let mut catalog = Catalog::open_read_only(&catalog_path)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut catalog = catalog_ref.open_read_only().await?;
             let view = category_id.map_or(AssetView::All, AssetView::Category);
             let rows: Result<Vec<(Asset, AssetState)>, String> =
                 if let Some((ref qvec, ref model_id, thresholds)) = semantic_query {
@@ -370,7 +358,7 @@ impl AssetCraftTools {
     }
 
     pub(super) fn tool_find_similar(&mut self, args: &Value) -> Result<Value, String> {
-        let catalog_path = self.resolve_catalog_path(arg_str(args, "catalog"), false)?;
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), false)?;
         let asset_id_raw = arg_str(args, "asset_id");
         let image_path_raw = arg_str(args, "image_path");
         if asset_id_raw.is_some() == image_path_raw.is_some() {
@@ -396,9 +384,7 @@ impl AssetCraftTools {
         };
 
         block_on(async move {
-            let mut catalog = Catalog::open_read_only(&catalog_path)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut catalog = catalog_ref.open_read_only().await?;
             let (model_id, matches) = if let Some(id) = asset_id {
                 let mid = profile.model_id().to_owned();
                 let res = catalog
@@ -441,13 +427,11 @@ impl AssetCraftTools {
     }
 
     pub(super) fn tool_get_asset(&self, args: &Value) -> Result<Value, String> {
-        let catalog_path = self.resolve_catalog_path(arg_str(args, "catalog"), false)?;
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), false)?;
         let asset_id = parse_required_uuid(args, "asset_id")?;
 
         block_on(async move {
-            let mut catalog = Catalog::open_read_only(&catalog_path)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut catalog = catalog_ref.open_read_only().await?;
             let library_id = catalog.library().id;
             let found = catalog.asset(asset_id).await.map_err(|e| e.to_string());
             let Some((asset, state)) = (match found {
@@ -539,16 +523,14 @@ impl AssetCraftTools {
     }
 
     pub(super) fn tool_export_palette(&self, args: &Value) -> Result<Value, String> {
-        let catalog_path = self.resolve_catalog_path(arg_str(args, "catalog"), false)?;
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), false)?;
         let asset_id = parse_required_uuid(args, "asset_id")?;
         let fmt_raw = arg_str(args, "format").ok_or_else(|| "missing format".to_owned())?;
         let format = PaletteExportFormat::from_cli_name(fmt_raw)
             .ok_or_else(|| "format must be one of gpl, css, tailwind, json".to_owned())?;
 
         block_on(async move {
-            let mut catalog = Catalog::open_read_only(&catalog_path)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut catalog = catalog_ref.open_read_only().await?;
             let asset = catalog.asset(asset_id).await.map_err(|e| e.to_string());
             let Some((asset, _)) = (match asset {
                 Ok(v) => v,
@@ -581,16 +563,14 @@ impl AssetCraftTools {
     }
 
     pub(super) fn tool_find_duplicates(&self, args: &Value) -> Result<Value, String> {
-        let catalog_path = self.resolve_catalog_path(arg_str(args, "catalog"), false)?;
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), false)?;
         let max_hamming = args
             .get("max_hamming")
             .and_then(Value::as_u64)
             .unwrap_or(6)
             .min(64) as u32;
         block_on(async move {
-            let mut catalog = Catalog::open_read_only(&catalog_path)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut catalog = catalog_ref.open_read_only().await?;
             let groups = catalog
                 .find_duplicates(max_hamming)
                 .await
@@ -631,7 +611,7 @@ impl AssetCraftTools {
     }
 
     pub(super) fn tool_suggest_tags(&mut self, args: &Value) -> Result<Value, String> {
-        let catalog_path = self.resolve_catalog_path(arg_str(args, "catalog"), false)?;
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), false)?;
         let asset_id = parse_required_uuid(args, "asset_id")?;
         let profile = parse_profile_opt(arg_str(args, "model"))?;
         let device = parse_device_opt(arg_str(args, "device"))?;
@@ -651,9 +631,7 @@ impl AssetCraftTools {
         let model_id = engine.model_id().to_owned();
 
         block_on(async {
-            let mut catalog = Catalog::open_read_only(&catalog_path)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut catalog = catalog_ref.open_read_only().await?;
             let suggestions = catalog
                 .suggest_tags_for_asset_read_only(asset_id, engine, include_builtin, limit)
                 .await

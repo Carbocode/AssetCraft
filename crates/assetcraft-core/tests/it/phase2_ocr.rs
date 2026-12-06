@@ -253,3 +253,104 @@ fn phase2_ocr_and_reconcile_linked() {
 fn phase2_ocr_and_reconcile_managed() {
     phase2_ocr_and_reconcile_workflow(LibraryKind::Managed);
 }
+
+#[test]
+fn bounded_forced_ocr_is_resumable_and_advances_past_missing_originals() {
+    for kind in [LibraryKind::Linked, LibraryKind::Managed] {
+        let fixture = Fixture::new();
+        let catalog_path = if kind == LibraryKind::Managed {
+            let pkg = fixture.0.join("ForcedOcr.assetcraft");
+            fs::create_dir(&pkg).unwrap();
+            pkg.join(CATALOG)
+        } else {
+            fixture.0.join(CATALOG)
+        };
+        let img1 = fixture.0.join("older_receipt.png");
+        let img2 = fixture.0.join("newer_poster.png");
+        fs::write(&img1, make_solid_png(16, 16, [200, 10, 10, 255])).unwrap();
+        fs::write(&img2, make_solid_png(20, 12, [150, 10, 10, 255])).unwrap();
+
+        let engine = MockOcrEngine::new();
+        block_on(async {
+            let mut catalog = Catalog::create_with_kind(
+                &catalog_path,
+                "Forced OCR Test",
+                &Appearance::default(),
+                kind,
+            )
+            .await
+            .unwrap();
+            let a1 = catalog.add(std::slice::from_ref(&img1)).await.unwrap();
+            let id1 = match &a1[0] {
+                Added::Imported(a) => a.id,
+                other => panic!("unexpected {other:?}"),
+            };
+            let a2 = catalog.add(std::slice::from_ref(&img2)).await.unwrap();
+            let id2 = match &a2[0] {
+                Added::Imported(a) => a.id,
+                other => panic!("unexpected {other:?}"),
+            };
+
+            // Initial OCR on both images.
+            assert_eq!(
+                catalog
+                    .ocr_unindexed(&engine, 10, DEFAULT_BACKGROUND_PDF_MAX_PAGES)
+                    .await
+                    .unwrap(),
+                2
+            );
+            assert_eq!(catalog.ocr_pending_count().await.unwrap(), 0);
+
+            // Bounded forced OCR (`limit=1`): refreshes 1 image, reports `remaining == 1`,
+            // preserves the other image's existing OCR text until replacement succeeds,
+            // and a normal non-forced follow-up finishes the remaining image.
+            assert_eq!(
+                catalog
+                    .ocr_batch(&engine, 1, DEFAULT_BACKGROUND_PDF_MAX_PAGES, true)
+                    .await
+                    .unwrap(),
+                1
+            );
+            assert_eq!(catalog.ocr_pending_count().await.unwrap(), 1);
+            // Both assets still have non-empty OCR text while one awaits refresh.
+            assert!(!catalog.asset_text(id1).await.unwrap().ocr_text.is_empty());
+            assert!(!catalog.asset_text(id2).await.unwrap().ocr_text.is_empty());
+
+            // Normal non-forced follow-up finishes the second image!
+            assert_eq!(
+                catalog
+                    .ocr_unindexed(&engine, 1, DEFAULT_BACKGROUND_PDF_MAX_PAGES)
+                    .await
+                    .unwrap(),
+                1
+            );
+            assert_eq!(catalog.ocr_pending_count().await.unwrap(), 0);
+
+            // Linked-only: a missing newest original must NOT block metadata indexing or OCR
+            // of older readable assets.
+            if kind == LibraryKind::Linked {
+                let missing = fixture.0.join("vanished_newest.png");
+                fs::write(&missing, make_solid_png(16, 16, [50, 50, 50, 255])).unwrap();
+                let a3 = catalog.add(std::slice::from_ref(&missing)).await.unwrap();
+                let _id3 = match &a3[0] {
+                    Added::Imported(a) => a.id,
+                    other => panic!("unexpected {other:?}"),
+                };
+                fs::remove_file(&missing).unwrap();
+                catalog.mark_ocr_stale().await.unwrap();
+                // Even with limit=1, metadata indexing & OCR skip the missing newest file and
+                // process an older readable asset!
+                assert_eq!(catalog.index_unindexed(1).await.unwrap(), 1);
+                assert_eq!(
+                    catalog
+                        .ocr_unindexed(&engine, 1, DEFAULT_BACKGROUND_PDF_MAX_PAGES)
+                        .await
+                        .unwrap(),
+                    1
+                );
+            }
+
+            catalog.close().await.unwrap();
+        });
+    }
+}

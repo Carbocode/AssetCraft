@@ -453,6 +453,29 @@ fn run_cli_palette_and_mcp_suite(kind: LibraryKind) {
 
         #[cfg(unix)]
         {
+            // Verify `--catalog` pins the live file identity (CWE-367): swapping the catalog file
+            // at the pinned pathname after startup MUST be rejected on subsequent MCP tool calls.
+            let swap_dir = root.join("pin_swap");
+            fs::create_dir_all(&swap_dir).unwrap();
+            let (pinned_cat, _, _) = setup_library(&swap_dir, LibraryKind::Linked);
+            let mut mcp_pin =
+                McpClient::spawn(&root, &["mcp", "--catalog", pinned_cat.to_str().unwrap()]);
+            mcp_pin.initialize();
+            let (err, ok_info) = mcp_pin.call_tool("library_info", json!({}));
+            assert!(
+                !err,
+                "initial pinned library_info should succeed: {ok_info}"
+            );
+            let backup = swap_dir.join("orig_moved.sqlite");
+            fs::rename(&pinned_cat, &backup).unwrap();
+            fs::copy(&outside_catalog, &pinned_cat).unwrap();
+            let (err, swap_denied) = mcp_pin.call_tool("library_info", json!({}));
+            assert!(
+                err,
+                "swapping pinned --catalog file after startup must be denied, got {swap_denied}"
+            );
+            assert!(swap_denied.as_str().unwrap().contains("Access denied"));
+
             let mut mcp_root = McpClient::spawn(
                 &root,
                 &["mcp", "--automation-read-root", root.to_str().unwrap()],

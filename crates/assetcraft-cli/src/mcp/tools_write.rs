@@ -4,7 +4,7 @@ use super::{
     parse_target_asset_ids,
 };
 use assetcraft::{
-    Added, Appearance, Catalog, CategoryAppearance, DEFAULT_BACKGROUND_PDF_MAX_PAGES,
+    Added, Appearance, CategoryAppearance, DEFAULT_BACKGROUND_PDF_MAX_PAGES,
     DEFAULT_EG2_SOFT_TOKENS, MetadataEdit, SemanticEngine, SmartFolderRules, ocrs_model_status,
     semantic_model_status,
 };
@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 impl AssetCraftTools {
     pub(super) fn tool_set_asset_tags(&self, args: &Value) -> Result<Value, String> {
-        let catalog_path = self.resolve_catalog_path(arg_str(args, "catalog"), true)?;
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), true)?;
         let asset_ids = parse_target_asset_ids(args)?;
         let add = arg_string_vec(args, "add_tags")?;
         let remove = arg_string_vec(args, "remove_tags")?;
@@ -24,9 +24,7 @@ impl AssetCraftTools {
         }
 
         block_on(async move {
-            let mut catalog = Catalog::open(&catalog_path)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut catalog = catalog_ref.open().await?;
             for &id in &asset_ids {
                 if catalog
                     .asset(id)
@@ -89,7 +87,7 @@ impl AssetCraftTools {
     }
 
     pub(super) fn tool_set_asset_metadata(&self, args: &Value) -> Result<Value, String> {
-        let catalog_path = self.resolve_catalog_path(arg_str(args, "catalog"), true)?;
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), true)?;
         let asset_ids = parse_target_asset_ids(args)?;
         let notes = arg_str(args, "notes").map(str::to_owned);
         let source_url = arg_str(args, "source_url").map(str::to_owned);
@@ -107,9 +105,7 @@ impl AssetCraftTools {
         }
 
         block_on(async move {
-            let mut catalog = Catalog::open(&catalog_path)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut catalog = catalog_ref.open().await?;
             for &id in &asset_ids {
                 if catalog
                     .asset(id)
@@ -199,15 +195,13 @@ impl AssetCraftTools {
     }
 
     pub(super) fn tool_set_asset_categories(&self, args: &Value) -> Result<Value, String> {
-        let catalog_path = self.resolve_catalog_path(arg_str(args, "catalog"), true)?;
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), true)?;
         let asset_ids = parse_target_asset_ids(args)?;
         let category_id = parse_required_uuid(args, "category_id")?;
         let linked = args.get("linked").and_then(Value::as_bool).unwrap_or(true);
 
         block_on(async move {
-            let mut catalog = Catalog::open(&catalog_path)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut catalog = catalog_ref.open().await?;
             for &id in &asset_ids {
                 if catalog
                     .asset(id)
@@ -242,7 +236,7 @@ impl AssetCraftTools {
     }
 
     pub(super) fn tool_set_asset_trashed(&self, args: &Value) -> Result<Value, String> {
-        let catalog_path = self.resolve_catalog_path(arg_str(args, "catalog"), true)?;
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), true)?;
         let asset_ids = parse_target_asset_ids(args)?;
         let trashed = args
             .get("trashed")
@@ -250,9 +244,7 @@ impl AssetCraftTools {
             .ok_or_else(|| "missing boolean `trashed`".to_owned())?;
 
         block_on(async move {
-            let mut catalog = Catalog::open(&catalog_path)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut catalog = catalog_ref.open().await?;
             for &id in &asset_ids {
                 if catalog
                     .asset(id)
@@ -279,7 +271,7 @@ impl AssetCraftTools {
     }
 
     pub(super) fn tool_create_category(&self, args: &Value) -> Result<Value, String> {
-        let catalog_path = self.resolve_catalog_path(arg_str(args, "catalog"), true)?;
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), true)?;
         let name = arg_str(args, "name")
             .ok_or_else(|| "missing `name`".to_owned())?
             .to_owned();
@@ -304,9 +296,7 @@ impl AssetCraftTools {
         }
 
         block_on(async move {
-            let mut catalog = Catalog::open(&catalog_path)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut catalog = catalog_ref.open().await?;
             let created = catalog
                 .create_category_with_appearance(parent_id, &name, &appearance)
                 .await
@@ -325,7 +315,7 @@ impl AssetCraftTools {
     }
 
     pub(super) fn tool_create_smart_folder(&self, args: &Value) -> Result<Value, String> {
-        let catalog_path = self.resolve_catalog_path(arg_str(args, "catalog"), true)?;
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), true)?;
         let name = arg_str(args, "name")
             .ok_or_else(|| "missing `name`".to_owned())?
             .to_owned();
@@ -347,9 +337,7 @@ impl AssetCraftTools {
         };
 
         block_on(async move {
-            let mut catalog = Catalog::open(&catalog_path)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut catalog = catalog_ref.open().await?;
             let sf = catalog
                 .create_smart_folder(&name, appearance, &rules)
                 .await
@@ -368,7 +356,7 @@ impl AssetCraftTools {
     }
 
     pub(super) fn tool_update_smart_folder(&self, args: &Value) -> Result<Value, String> {
-        let catalog_path = self.resolve_catalog_path(arg_str(args, "catalog"), true)?;
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), true)?;
         let id = parse_required_uuid(args, "smart_folder_id")?;
         let name = arg_str(args, "name")
             .ok_or_else(|| "missing `name`".to_owned())?
@@ -382,9 +370,7 @@ impl AssetCraftTools {
         let color_supplied = args.get("color");
 
         block_on(async move {
-            let mut catalog = Catalog::open(&catalog_path)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut catalog = catalog_ref.open().await?;
             let existing = catalog
                 .smart_folders()
                 .await
@@ -439,12 +425,10 @@ impl AssetCraftTools {
     }
 
     pub(super) fn tool_delete_smart_folder(&self, args: &Value) -> Result<Value, String> {
-        let catalog_path = self.resolve_catalog_path(arg_str(args, "catalog"), true)?;
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), true)?;
         let id = parse_required_uuid(args, "smart_folder_id")?;
         block_on(async move {
-            let mut catalog = Catalog::open(&catalog_path)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut catalog = catalog_ref.open().await?;
             let deleted = catalog
                 .delete_smart_folder(id)
                 .await
@@ -457,7 +441,7 @@ impl AssetCraftTools {
     }
 
     pub(super) fn tool_update_tag(&self, args: &Value) -> Result<Value, String> {
-        let catalog_path = self.resolve_catalog_path(arg_str(args, "catalog"), true)?;
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), true)?;
         let old_name = arg_str(args, "name")
             .ok_or_else(|| "missing `name`".to_owned())?
             .to_owned();
@@ -471,9 +455,7 @@ impl AssetCraftTools {
         let aliases = arg_string_vec(args, "aliases")?;
 
         block_on(async move {
-            let mut catalog = Catalog::open(&catalog_path)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut catalog = catalog_ref.open().await?;
             let updated = catalog
                 .update_tag(
                     &old_name,
@@ -501,7 +483,7 @@ impl AssetCraftTools {
     }
 
     pub(super) fn tool_add_point_comment(&self, args: &Value) -> Result<Value, String> {
-        let catalog_path = self.resolve_catalog_path(arg_str(args, "catalog"), true)?;
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), true)?;
         let asset_id = parse_required_uuid(args, "asset_id")?;
         let x = args
             .get("x")
@@ -516,9 +498,7 @@ impl AssetCraftTools {
             .to_owned();
 
         block_on(async move {
-            let mut catalog = Catalog::open(&catalog_path)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut catalog = catalog_ref.open().await?;
             let added = catalog
                 .add_point_comment(asset_id, [x, y], &body)
                 .await
@@ -536,7 +516,7 @@ impl AssetCraftTools {
     }
 
     pub(super) fn tool_edit_point_comment(&self, args: &Value) -> Result<Value, String> {
-        let catalog_path = self.resolve_catalog_path(arg_str(args, "catalog"), true)?;
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), true)?;
         let asset_id = parse_required_uuid(args, "asset_id")?;
         let comment_id = args
             .get("comment_id")
@@ -547,9 +527,7 @@ impl AssetCraftTools {
             .to_owned();
 
         block_on(async move {
-            let mut catalog = Catalog::open(&catalog_path)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut catalog = catalog_ref.open().await?;
             let edited = catalog
                 .edit_point_comment(asset_id, comment_id, &body)
                 .await
@@ -567,7 +545,7 @@ impl AssetCraftTools {
     }
 
     pub(super) fn tool_move_point_comment(&self, args: &Value) -> Result<Value, String> {
-        let catalog_path = self.resolve_catalog_path(arg_str(args, "catalog"), true)?;
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), true)?;
         let asset_id = parse_required_uuid(args, "asset_id")?;
         let comment_id = args
             .get("comment_id")
@@ -583,9 +561,7 @@ impl AssetCraftTools {
             .ok_or_else(|| "missing numeric `y`".to_owned())?;
 
         block_on(async move {
-            let mut catalog = Catalog::open(&catalog_path)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut catalog = catalog_ref.open().await?;
             let moved = catalog
                 .move_point_comment(asset_id, comment_id, [x, y])
                 .await
@@ -603,7 +579,7 @@ impl AssetCraftTools {
     }
 
     pub(super) fn tool_delete_point_comment(&self, args: &Value) -> Result<Value, String> {
-        let catalog_path = self.resolve_catalog_path(arg_str(args, "catalog"), true)?;
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), true)?;
         let asset_id = parse_required_uuid(args, "asset_id")?;
         let comment_id = args
             .get("comment_id")
@@ -611,9 +587,7 @@ impl AssetCraftTools {
             .ok_or_else(|| "missing integer `comment_id`".to_owned())?;
 
         block_on(async move {
-            let mut catalog = Catalog::open(&catalog_path)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut catalog = catalog_ref.open().await?;
             let deleted = catalog
                 .delete_point_comment(asset_id, comment_id)
                 .await
@@ -629,7 +603,7 @@ impl AssetCraftTools {
     }
 
     pub(super) fn tool_import_assets(&self, args: &Value) -> Result<Value, String> {
-        let catalog_path = self.resolve_catalog_path(arg_str(args, "catalog"), true)?;
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), true)?;
         let raw_paths = arg_string_vec(args, "paths")?;
         if raw_paths.is_empty() {
             return Err("`paths` must contain at least one file path.".to_owned());
@@ -652,9 +626,7 @@ impl AssetCraftTools {
         }
 
         block_on(async move {
-            let mut catalog = Catalog::open(&catalog_path)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut catalog = catalog_ref.open().await?;
             let res = catalog
                 .add_to_category_tracking_originals(&verified_paths, category_id)
                 .await
@@ -696,13 +668,11 @@ impl AssetCraftTools {
     }
 
     pub(super) fn tool_index_library(&self, args: &Value) -> Result<Value, String> {
-        let catalog_path = self.resolve_catalog_path(arg_str(args, "catalog"), true)?;
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), true)?;
         let limit = parse_optional_positive_usize(args, "limit", usize::MAX)?;
 
         block_on(async move {
-            let mut catalog = Catalog::open(&catalog_path)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut catalog = catalog_ref.open().await?;
             let reconcile = catalog.reconcile_library().await.map_err(|e| e.to_string());
             let indexed = if reconcile.is_ok() {
                 catalog
@@ -735,7 +705,7 @@ impl AssetCraftTools {
     }
 
     pub(super) fn tool_run_ocr(&mut self, args: &Value) -> Result<Value, String> {
-        let catalog_path = self.resolve_catalog_path(arg_str(args, "catalog"), true)?;
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), true)?;
         let asset_id = parse_optional_uuid(args, "asset_id")?;
         let limit = parse_optional_positive_usize(args, "limit", 20)?.min(200);
         let max_pages =
@@ -752,9 +722,7 @@ impl AssetCraftTools {
         let engine = self.ocr_engine()?;
 
         block_on(async {
-            let mut catalog = Catalog::open(&catalog_path)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut catalog = catalog_ref.open().await?;
             if let Some(id) = asset_id {
                 let text = catalog
                     .ocr_asset(id, engine, max_pages, force)
@@ -785,16 +753,22 @@ impl AssetCraftTools {
                 let processed = processed?;
                 let remaining = remaining?;
                 closed?;
-                Ok(json!({
+                let mut out = json!({
                     "processed": processed,
                     "remaining": remaining,
-                }))
+                });
+                if force && remaining > 0 {
+                    out["continuation_hint"] = json!(
+                        "Call run_ocr again with force=false to continue refreshing remaining assets."
+                    );
+                }
+                Ok(out)
             }
         })
     }
 
     pub(super) fn tool_merge_duplicates(&self, args: &Value) -> Result<Value, String> {
-        let catalog_path = self.resolve_catalog_path(arg_str(args, "catalog"), true)?;
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), true)?;
         let keep_id = parse_required_uuid(args, "keep_asset_id")?;
         let raw_dups = arg_string_vec(args, "duplicate_asset_ids")?;
         if raw_dups.is_empty() {
@@ -820,9 +794,7 @@ impl AssetCraftTools {
             .unwrap_or(false);
 
         block_on(async move {
-            let mut catalog = Catalog::open(&catalog_path)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut catalog = catalog_ref.open().await?;
             let merged = catalog
                 .merge_duplicates(keep_id, &duplicate_ids, trash_duplicates)
                 .await
@@ -839,7 +811,7 @@ impl AssetCraftTools {
     }
 
     pub(super) fn tool_embed_library(&mut self, args: &Value) -> Result<Value, String> {
-        let catalog_path = self.resolve_catalog_path(arg_str(args, "catalog"), true)?;
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), true)?;
         let asset_id = parse_optional_uuid(args, "asset_id")?;
         let limit = parse_optional_positive_usize(args, "limit", 20)?.min(200);
         let profile = parse_profile_opt(arg_str(args, "model"))?;
@@ -857,9 +829,7 @@ impl AssetCraftTools {
         let model_id = engine.model_id().to_owned();
 
         block_on(async {
-            let mut catalog = Catalog::open(&catalog_path)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut catalog = catalog_ref.open().await?;
             if let Some(id) = asset_id {
                 let report = catalog
                     .embed_asset(id, engine)
