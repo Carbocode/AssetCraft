@@ -359,19 +359,33 @@ pub(super) fn copy(
     destination: &Path,
     progress: &dyn Fn(u64) -> io::Result<()>,
 ) -> io::Result<()> {
+    copy_with_sync(source, destination, false, progress).map(|_| ())
+}
+
+fn copy_with_sync(
+    source: &Path,
+    destination: &Path,
+    sync_destination: bool,
+    progress: &dyn Fn(u64) -> io::Result<()>,
+) -> io::Result<Option<String>> {
     progress(0)?;
     check_vacant(destination)?;
     let parent = destination.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    if source.symlink_metadata()?.is_dir()
-        && parent.canonicalize()?.starts_with(source.canonicalize()?)
-    {
+    let source_meta = source.symlink_metadata()?;
+    if source_meta.is_dir() && parent.canonicalize()?.starts_with(source.canonicalize()?) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "A folder cannot be placed inside itself",
         ));
     }
     let _apartment = Apartment::open()?;
-    publish_shell_copy(&item(source)?, destination, progress)
+    publish_shell_copy_with_options(
+        &item(source)?,
+        Some((source, &source_meta)),
+        destination,
+        sync_destination,
+        progress,
+    )
 }
 
 fn publish_shell_copy(
@@ -379,63 +393,227 @@ fn publish_shell_copy(
     destination: &Path,
     progress: &dyn Fn(u64) -> io::Result<()>,
 ) -> io::Result<()> {
+    publish_shell_copy_with_options(source_item, None, destination, false, progress).map(|_| ())
+}
+
+fn publish_shell_copy_with_options(
+    source_item: &IShellItem,
+    verify_source: Option<(&Path, &std::fs::Metadata)>,
+    destination: &Path,
+    sync_destination: bool,
+    progress: &dyn Fn(u64) -> io::Result<()>,
+) -> io::Result<Option<String>> {
+    use craft::atomic::{AtomicFs, RealFs};
+
     check_vacant(destination)?;
     let parent = destination.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let stage = tempfile::Builder::new()
         .prefix(".assetcraft-copy-")
         .tempdir_in(parent)?;
-    let folder = item(stage.path())?;
-    let operation = operation(FOF_NO_UI | FOFX_EARLYFAILURE)?;
-    // SAFETY: Both items and the operation are live in this apartment. The name is a static UTF-16 string.
-    unsafe {
-        operation.CopyItem(
-            source_item,
-            &folder,
-            w!("entry"),
-            None::<&IFileOperationProgressSink>,
-        )
+    let entry = stage.path().join("entry");
+    let result = (|| -> io::Result<()> {
+        let folder = item(stage.path())?;
+        let operation = operation(FOF_NO_UI | FOFX_EARLYFAILURE)?;
+        // SAFETY: Both items and the operation are live in this apartment. The name is a static UTF-16 string.
+        unsafe {
+            operation.CopyItem(
+                source_item,
+                &folder,
+                w!("entry"),
+                None::<&IFileOperationProgressSink>,
+            )
+        }
+        .map_err(io::Error::other)?;
+        perform(&operation)?;
+        if let Some((source_path, before)) = verify_source
+            && before.is_file()
+        {
+            let after = source_path.symlink_metadata()?;
+            if !after.is_file()
+                || after.len() != before.len()
+                || after.modified().ok() != before.modified().ok()
+            {
+                return Err(io::Error::other(
+                    "The source file changed while it was being copied",
+                ));
+            }
+        }
+        if sync_destination {
+            sync_entry_windows(&entry)?;
+        }
+        progress(0)?;
+        rename(&entry, destination)?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let recovery_name = stage
+            .path()
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if let Err(cleanup) = stage.close() {
+            return Err(io::Error::other(format!(
+                "{error}. Could not remove the partial copy in the destination folder ({recovery_name}): {cleanup}"
+            )));
+        }
+        return Err(error);
     }
-    .map_err(io::Error::other)?;
-    perform(&operation)?;
-    progress(0)?;
-    rename(&stage.path().join("entry"), destination)
+    if sync_destination && let Err(error) = RealFs.sync_dir(parent) {
+        return Ok(Some(format!("Destination directory sync failed: {error}")));
+    }
+    Ok(None)
+}
+
+fn sync_file_windows(path: &Path, meta: &std::fs::Metadata) -> io::Result<()> {
+    use craft::atomic::{AtomicFs, RealFs};
+    let was_readonly = meta.permissions().readonly();
+    if was_readonly {
+        let mut perms = meta.permissions();
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "Windows-only: temporarily clears FILE_ATTRIBUTE_READONLY so FlushFileBuffers can run"
+        )]
+        perms.set_readonly(false);
+        std::fs::set_permissions(path, perms)?;
+    }
+    let sync_result = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|file| RealFs.sync(&file));
+    if was_readonly {
+        let mut perms = meta.permissions();
+        perms.set_readonly(true);
+        let restore = std::fs::set_permissions(path, perms);
+        sync_result?;
+        restore?;
+    } else {
+        sync_result?;
+    }
+    Ok(())
+}
+
+fn sync_entry_windows(path: &Path) -> io::Result<()> {
+    use craft::atomic::{AtomicFs, RealFs};
+    let meta = path.symlink_metadata()?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.is_file() {
+        return sync_file_windows(path, &meta);
+    }
+    if meta.is_dir() {
+        let mut stack = vec![path.to_path_buf()];
+        let mut dirs = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir)? {
+                let entry = entry?;
+                let child = entry.path();
+                let child_meta = child.symlink_metadata()?;
+                if child_meta.file_type().is_symlink() {
+                    continue;
+                }
+                if child_meta.is_dir() {
+                    stack.push(child);
+                } else if child_meta.is_file() {
+                    sync_file_windows(&child, &child_meta)?;
+                }
+            }
+            dirs.push(dir);
+        }
+        for dir in dirs.into_iter().rev() {
+            RealFs.sync_dir(&dir)?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn move_item(
     source: &Path,
     destination: &Path,
     progress: &dyn Fn(u64) -> io::Result<()>,
-) -> io::Result<Option<String>> {
+) -> io::Result<Option<(String, crate::desktop_move_recovery::MoveRecord)>> {
+    use craft::atomic::{AtomicFs, RealFs};
+    use std::io::Write;
+
     progress(0)?;
     match rename(source, destination) {
         Ok(()) => return Ok(None),
         Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {}
         Err(error) => return Err(error),
     }
-    let holding = tempfile::Builder::new()
-        .prefix(".assetcraft-move-")
-        .tempdir_in(source.parent().ok_or(io::ErrorKind::InvalidInput)?)?
-        .keep();
-    let original = holding.join(source.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+    let parent = source.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let source_name = source.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let holding_dir = tempfile::Builder::new()
+        .prefix("AssetCraft recovery-")
+        .tempdir_in(parent)?;
+    let original = holding_dir.path().join(source_name);
+    let sidecar_name = if source_name
+        .to_str()
+        .is_some_and(|name| name.eq_ignore_ascii_case("Recovery.txt"))
+    {
+        "AssetCraft recovery.txt"
+    } else {
+        "Recovery.txt"
+    };
+    let record_path = holding_dir.path().join(sidecar_name);
+    let mut record = std::fs::File::create_new(&record_path)?;
+    writeln!(
+        record,
+        "Source: {}\nDestination: {}\nRetained: {}",
+        source.display(),
+        destination.display(),
+        original.display()
+    )?;
+    record.sync_all()?;
+    let registry = crate::desktop_move_recovery::registry()?;
+    let tracking = crate::desktop_move_recovery::MoveRecord::create(
+        &registry,
+        source,
+        &original,
+        destination,
+    )?;
+    let holding = holding_dir.keep();
     if let Err(error) = rename(source, &original) {
+        let _ = std::fs::remove_file(&record_path);
         let _ = std::fs::remove_dir(&holding);
+        tracking.discard();
         return Err(error);
     }
-    if let Err(error) = copy(&original, destination, progress) {
-        if let Err(rollback) = rename(&original, source) {
-            return Err(io::Error::other(format!(
-                "{error}. Could not return the original: {rollback}. Original kept at {}",
-                original.display()
-            )));
+    let sync_warning = match RealFs
+        .sync_dir(&holding)
+        .and_then(|()| RealFs.sync_dir(parent))
+        .and_then(|()| copy_with_sync(&original, destination, true, progress))
+    {
+        Ok(warning) => warning,
+        Err(error) => {
+            if let Err(rollback) = rename(&original, source) {
+                return Err(io::Error::other(format!(
+                    "{error}. Could not return the original: {rollback}. Original kept at {}",
+                    original.display()
+                )));
+            }
+            if let Err(sync_error) = RealFs.sync_dir(parent) {
+                return Err(io::Error::other(format!(
+                    "{error}. Restored original at {}, but could not sync parent directory: {sync_error}",
+                    source.display()
+                )));
+            }
+            let _ = std::fs::remove_file(&record_path);
+            let _ = std::fs::remove_dir(&holding);
+            tracking.discard();
+            return Err(error);
         }
-        let _ = std::fs::remove_dir(&holding);
-        return Err(error);
-    }
-    Ok(Some(format!(
+    };
+    let mut message = format!(
         "Published {}. Original retained at {} to preserve writes through open handles.",
         destination.display(),
         original.display()
-    )))
+    );
+    if let Some(warning) = sync_warning {
+        message.push(' ');
+        message.push_str(&warning);
+    }
+    Ok(Some((message, tracking)))
 }
 
 #[cfg(test)]

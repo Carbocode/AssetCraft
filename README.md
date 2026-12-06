@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/icon.svg" width="112" height="112" alt="AssetCraft icon">
+  <img src="assets/icon.png" width="112" height="112" alt="AssetCraft icon">
 </p>
 
 <h1 align="center">AssetCraft</h1>
@@ -13,7 +13,7 @@
 <p align="center">
   <a href="https://github.com/Carbocode/AssetCraft/actions/workflows/ci.yml"><img src="https://github.com/Carbocode/AssetCraft/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-3a3a3a?style=flat-square" alt="Apache-2.0"></a>
-  <img src="https://img.shields.io/badge/status-preview-236b87?style=flat-square" alt="Preview">
+  <a href="https://github.com/Carbocode/AssetCraft/releases/latest"><img src="https://img.shields.io/github/v/release/Carbocode/AssetCraft?style=flat-square" alt="Latest release"></a>
 </p>
 
 <p align="center">
@@ -26,7 +26,7 @@
 </p>
 
 <p align="center">
-  <a href="#screenshots"><img src="docs/screenshots/assetcraft-020.webp" width="880" alt="The AssetCraft 0.2.0 desktop app showing a color-coded creative library and the Flight Helmet model in the HDR-lit 3D viewer"></a>
+  <a href="#screenshots"><img src="docs/screenshots/assetcraft-promo.png" width="880" alt="AssetCraft with a grid of creative assets and the interactive 3D viewer"></a>
 </p>
 
 ## Features
@@ -56,17 +56,25 @@ Preview support depends on the encoding, linked resources, and content inside ea
 
 ## Screenshots
 
-These captures show the Linux desktop preview with a selection from the format test library. Open an image for a larger view.
+These captures show AssetCraft v0.3.0 on Linux with the public demo library. Open an image for a larger view.
 
 | Creative library | Interactive 3D | Media and fonts |
 | --- | --- | --- |
-| [![A grid of assets and color-coded categories](docs/screenshots/creative-library.webp)](docs/screenshots/creative-library.webp) | [![Flight Helmet in the HDR-lit viewport and wireframe view](docs/screenshots/model-viewer.webp)](docs/screenshots/model-viewer.webp) | [![The video player, audio waveform, and editable font specimen](docs/screenshots/media-and-fonts.webp)](docs/screenshots/media-and-fonts.webp) |
+| [![A grid of creative assets in the demo library](docs/screenshots/assetcraft-library.png)](docs/screenshots/assetcraft-library.png) | [![A model in the shaded viewport and wireframe view](docs/screenshots/assetcraft-3d.png)](docs/screenshots/assetcraft-3d.png) | [![The video player, audio waveform, and editable font specimen](docs/screenshots/assetcraft-media-and-fonts.png)](docs/screenshots/assetcraft-media-and-fonts.png) |
 
-[See the full preview gallery](docs/screenshots/README.md) · [Sample credits](ATTRIBUTION.md#preview-gallery)
+[v0.2.0 gallery](docs/screenshots/README.md) · [Sample credits](ATTRIBUTION.md#release-gallery)
 
 ## Get started
 
-Pre-release archives are available for Linux x64, macOS Apple Silicon and Windows x64 on the [Releases page](https://github.com/Carbocode/AssetCraft/releases). Extract the archive and run `assetcraft-desktop` from the extracted directory (`assetcraft-desktop.exe` on Windows). The archives contain unsigned preview builds.
+Release archives are available for Linux x64, macOS Apple Silicon and Windows x64 on the [Releases page](https://github.com/Carbocode/AssetCraft/releases). Extract the archive and run `assetcraft-desktop` from the extracted directory (`assetcraft-desktop.exe` on Windows). The archives contain unsigned builds.
+
+For testing, download the `assetcraft-test-installers-*` artifact from a maintainer-run [Release workflow on main](https://github.com/Carbocode/AssetCraft/actions/workflows/release-preview.yml?query=branch%3Amain+event%3Aworkflow_dispatch). The workflow builds Windows MSI, macOS DMG, and Linux DEB, RPM, and Arch `.pkg.tar.zst` packages. The `assetcraft-ci-installers-*` artifacts are for CI validation. Windows test installers are unsigned and the macOS disk image is not notarized.
+
+Linux test builds can share the same package version. To replace a same-version build, run the command for your package from the download directory:
+
+- DEB: `sudo apt install --reinstall ./assetcraft-linux-x86_64.deb`
+- RPM: `sudo dnf reinstall ./assetcraft-linux-x86_64.rpm`
+- Arch: `sudo pacman -U ./assetcraft-<version>-1-x86_64.pkg.tar.zst` (use the downloaded filename and confirm reinstallation).
 
 To build from source, install Rust 1.95 or newer and the platform C toolchain. On Linux, also install the native windowing, ALSA and PipeWire build dependencies listed in the [Linux CI workflow](.github/workflows/ci.yml).
 
@@ -115,9 +123,11 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 ```
 
-### Release previews
+### Releases
 
-Run **Release preview** from GitHub Actions to build archives for all three platforms without publishing. Pushing a version tag that matches `Cargo.toml`, such as `v0.2.0`, runs the same builds and publishes a GitHub pre-release with the three archives and `SHA256SUMS` after all builds pass.
+Run **Release** from GitHub Actions to build archives for all three platforms without publishing. Pushing a version tag that matches `Cargo.toml`, such as `v0.3.0`, runs the same builds and publishes a stable GitHub release after all builds pass. Each release includes the three archives, a PNG icon, a 1280 × 640 social preview stamped with the release tag, four promotional images, an archive of the individual preview captures, and `SHA256SUMS`.
+
+To render the images locally with ImageMagick, Fontconfig, and Open Sans, run `bash .github/scripts/render-branding.sh v0.3.0 target/branding`. To display the social preview on repository links, upload the generated PNG under **Settings → Social preview** on GitHub.
 
 ## License
 

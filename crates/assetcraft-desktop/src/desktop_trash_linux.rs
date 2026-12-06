@@ -579,6 +579,8 @@ fn trash_file(path: &std::path::Path, verified: Option<&std::fs::File>) -> io::R
                         RenameFlags::NOREPLACE,
                     )?;
                 }
+                let _ = rustix::fs::fsync(&directories.info);
+                let _ = rustix::fs::fsync(&directories.files);
                 Ok(())
             })();
             match result {

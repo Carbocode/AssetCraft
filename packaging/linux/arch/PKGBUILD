@@ -1,0 +1,26 @@
+pkgname=assetcraft
+pkgver=${ASSETCRAFT_VERSION:?set the AssetCraft version}
+pkgrel=1
+pkgdesc='Organize and preview creative assets'
+arch=('x86_64')
+url='https://github.com/Carbocode/AssetCraft'
+license=('Apache-2.0')
+depends=(
+    'glibc>=2.39' 'gcc-libs' 'alsa-lib' 'libpipewire' 'vulkan-icd-loader'
+    'libxkbcommon' 'libxkbcommon-x11' 'wayland' 'libx11' 'libxcursor'
+    'libxi' 'libxrandr' 'glib2' 'coreutils>=9.4'
+)
+options=('!strip' '!debug')
+# These files come from the same CI run and checkout as this recipe.
+source=('assetcraft-linux-x86_64.tar.gz' 'assetcraft.desktop' 'assetcraft.png')
+sha256sums=('SKIP' 'SKIP' 'SKIP')
+
+package() {
+    install -Dm755 "$srcdir/assetcraft-cli" "$pkgdir/usr/bin/assetcraft-cli"
+    install -Dm755 "$srcdir/assetcraft-desktop" "$pkgdir/usr/bin/assetcraft-desktop"
+    install -Dm644 "$srcdir/assetcraft.desktop" "$pkgdir/usr/share/applications/assetcraft.desktop"
+    install -Dm644 "$srcdir/assetcraft.png" "$pkgdir/usr/share/icons/hicolor/512x512/apps/assetcraft.png"
+    for notice in LICENSE NOTICE ATTRIBUTION.md; do
+        install -Dm644 "$srcdir/$notice" "$pkgdir/usr/share/licenses/assetcraft/$notice"
+    done
+}

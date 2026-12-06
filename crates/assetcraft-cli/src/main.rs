@@ -69,13 +69,15 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
         [command, path, files @ ..] if command == "add" && !files.is_empty() => {
             let files: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
             let mut catalog = Catalog::open(Path::new(path)).await?;
-            let (outcomes, originals) = catalog
+            let added = catalog
                 .add_to_category_tracking_originals(&files, None)
-                .await?;
+                .await;
+            let closed = catalog.close().await;
+            let (outcomes, originals) = added?;
+            closed?;
             for warning in originals.into_warnings() {
                 eprintln!("assetcraft: {warning}");
             }
-            catalog.close().await?;
             let mut rejected = false;
             for outcome in outcomes {
                 match outcome {
@@ -655,21 +657,23 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
         [command, path, asset, x, y, body] if command == "comment-add" => {
             let asset = Uuid::parse_str(text_arg(asset)?)?;
             let point = [text_arg(x)?.parse()?, text_arg(y)?.parse()?];
+            let body = text_arg(body)?;
             let mut catalog = Catalog::open(Path::new(path)).await?;
-            let comment = catalog
-                .add_point_comment(asset, point, text_arg(body)?)
-                .await?;
-            catalog.close().await?;
+            let added = catalog.add_point_comment(asset, point, body).await;
+            let closed = catalog.close().await;
+            let comment = added?;
+            closed?;
             println!("added\t{}", comment.id);
         }
         [command, path, asset, id, body] if command == "comment-edit" => {
             let asset = Uuid::parse_str(text_arg(asset)?)?;
             let id = text_arg(id)?.parse()?;
+            let body = text_arg(body)?;
             let mut catalog = Catalog::open(Path::new(path)).await?;
-            catalog
-                .edit_point_comment(asset, id, text_arg(body)?)
-                .await?;
-            catalog.close().await?;
+            let edited = catalog.edit_point_comment(asset, id, body).await;
+            let closed = catalog.close().await;
+            edited?;
+            closed?;
             println!("edited\t{id}");
         }
         [command, path, asset, id, x, y] if command == "comment-move" => {
@@ -677,16 +681,20 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
             let id = text_arg(id)?.parse()?;
             let point = [text_arg(x)?.parse()?, text_arg(y)?.parse()?];
             let mut catalog = Catalog::open(Path::new(path)).await?;
-            catalog.move_point_comment(asset, id, point).await?;
-            catalog.close().await?;
+            let moved = catalog.move_point_comment(asset, id, point).await;
+            let closed = catalog.close().await;
+            moved?;
+            closed?;
             println!("moved\t{id}");
         }
         [command, path, asset, id] if command == "comment-delete" => {
             let asset = Uuid::parse_str(text_arg(asset)?)?;
             let id = text_arg(id)?.parse()?;
             let mut catalog = Catalog::open(Path::new(path)).await?;
-            catalog.delete_point_comment(asset, id).await?;
-            catalog.close().await?;
+            let deleted = catalog.delete_point_comment(asset, id).await;
+            let closed = catalog.close().await;
+            deleted?;
+            closed?;
             println!("deleted\t{id}");
         }
         [command, path, asset] if command == "comments" => {

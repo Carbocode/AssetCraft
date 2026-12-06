@@ -316,3 +316,23 @@ fn find_by_formats_filters_using_indexed_formats_and_excludes_trashed() {
         catalog.close().await.unwrap();
     });
 }
+
+#[test]
+fn copy_before_upgrade_removes_destination_catalog_when_file_copy_fails() {
+    let fixture = Fixture::new();
+    let source = fixture.0.join(CATALOG);
+    let destination = fixture.0.join("backup.sqlite");
+
+    block_on(async {
+        let catalog = Catalog::create(&source, "Backup").await.unwrap();
+        catalog.close().await.unwrap();
+
+        let err = Catalog::copy_before_upgrade(&source, &destination, || {
+            Err(std::io::Error::other("simulated package copy failure"))
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("simulated package copy failure"));
+        assert!(!destination.exists());
+    });
+}

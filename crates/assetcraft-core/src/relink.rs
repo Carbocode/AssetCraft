@@ -31,6 +31,10 @@ impl RelinkPlan {
     pub fn issues(&self) -> &[RelinkIssue] {
         &self.issues
     }
+
+    pub fn destination(&self) -> &Path {
+        &self.destination
+    }
 }
 
 #[derive(Debug)]
@@ -82,13 +86,13 @@ impl Catalog {
         snapshot.commit().await?;
         let mut occupied = HashSet::with_capacity(rows.len());
         let mut assets = Vec::new();
-        let destination_is_subfolder = destination.starts_with(source);
+        let destination_is_subfolder = strip_folder_prefix(&destination, source).is_some();
         for row in rows {
             let path = local_file::decode_path(row.try_get("path")?)
                 .ok_or(Error::InvalidRecord("path"))?;
-            if path.starts_with(source)
-                && path != source
-                && !(destination_is_subfolder && path.starts_with(&destination))
+            if strip_folder_prefix(&path, source)
+                .is_some_and(|relative| !relative.as_os_str().is_empty())
+                && !(destination_is_subfolder && strip_folder_prefix(&path, &destination).is_some())
             {
                 assets.push(read_asset(&row, None)?);
             }
@@ -106,11 +110,8 @@ impl Catalog {
             issues: Vec::new(),
         };
         for asset in assets {
-            let relative_path = asset
-                .path
-                .strip_prefix(source)
-                .map_err(|_| Error::InvalidRecord("asset path"))?
-                .to_path_buf();
+            let relative_path = strip_folder_prefix(&asset.path, source)
+                .ok_or(Error::InvalidRecord("asset path"))?;
             let result = verified_path(&plan.destination, &relative_path, asset.sha256_at_import)
                 .and_then(|VerifiedPath { path, .. }| {
                     if occupied.insert(path.clone()) {
@@ -237,4 +238,30 @@ fn verified_path(
         #[cfg(windows)]
         _handle: file,
     })
+}
+
+fn strip_folder_prefix(path: &Path, prefix: &Path) -> Option<PathBuf> {
+    if let Ok(relative) = path.strip_prefix(prefix) {
+        return Some(relative.to_path_buf());
+    }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let mut path_components = path.components();
+        for prefix_component in prefix.components() {
+            let path_component = path_components.next()?;
+            let matches = match (
+                path_component.as_os_str().to_str(),
+                prefix_component.as_os_str().to_str(),
+            ) {
+                (Some(left), Some(right)) => left.to_lowercase() == right.to_lowercase(),
+                _ => path_component == prefix_component,
+            };
+            if !matches {
+                return None;
+            }
+        }
+        Some(path_components.as_path().to_path_buf())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    None
 }

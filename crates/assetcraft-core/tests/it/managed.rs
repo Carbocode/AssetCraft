@@ -1314,10 +1314,12 @@ fn compact_managed_preserves_modified_copies_and_reopens_verified_assets() {
         assert_eq!(result.removed_copies, 1);
         assert_eq!(result.removed_bytes, PNG.len() as u64);
         assert_eq!(result.warnings.len(), 1);
+        assert_eq!(catalog.library_format_version(), 1);
         assert!(!verified_copy.exists());
         assert_eq!(fs::read(&changed_copy).unwrap(), JPEG);
         assert_eq!(fs::read(&changed.path).unwrap(), second_image);
         catalog.close().await.unwrap();
+        assert!(Catalog::needs_upgrade(&path).await.unwrap());
 
         let mut catalog = Catalog::open(&path).await.unwrap();
         assert_eq!(catalog.compact_managed().await.unwrap().removed_copies, 0);
@@ -1543,5 +1545,45 @@ fn nested_svg_css_parent_dir_inside_asset_root_is_resolved() {
                     && file.digest.is_some())
         );
         catalog.close().await.unwrap();
+    });
+}
+
+#[test]
+fn materialize_managed_preview_at_reads_without_mutating_and_prunes_stale_conversion_markers() {
+    let fixture = Fixture::new();
+    fixture.write("pic.png", PNG);
+    let source = fixture.0.join("pic.png");
+    let package = fixture.0.join("Preview.assetcraft");
+    fs::create_dir(&package).unwrap();
+    let catalog_path = package.join(CATALOG);
+
+    block_on(async {
+        let mut catalog = Catalog::create_with_kind(
+            &catalog_path,
+            "Preview",
+            &assetcraft::Appearance::default(),
+            assetcraft::LibraryKind::Managed,
+        )
+        .await
+        .unwrap();
+        let outcomes = catalog.add(std::slice::from_ref(&source)).await.unwrap();
+        let assetcraft::Added::Imported(asset) = &outcomes[0] else {
+            panic!("expected imported png");
+        };
+        let shard = package.join("originals").join("aa");
+        fs::create_dir_all(&shard).unwrap();
+        let stale_marker = shard.join("deadbeef.png.conversion-sha256");
+        fs::write(&stale_marker, [0u8; 32]).unwrap();
+        catalog.compact_managed().await.unwrap();
+        assert!(!stale_marker.exists());
+        assert!(!package.join("originals").exists());
+        catalog.close().await.unwrap();
+
+        let dest = fixture.0.join("preview_out");
+        let materialized = Catalog::materialize_managed_preview_at(&catalog_path, asset.id, &dest)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fs::read(materialized).unwrap(), PNG);
     });
 }
