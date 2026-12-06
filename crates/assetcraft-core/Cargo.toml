@@ -12,20 +12,42 @@ name = "assetcraft"
 path = "src/lib.rs"
 
 [features]
-serde = ["dep:serde"]
+serde = []
 
 [dependencies]
+burn.workspace = true
 cap-primitives.workspace = true
 chrono.workspace = true
 craft.workspace = true
 flate2.workspace = true
 futures-executor.workspace = true
-serde = { workspace = true, optional = true }
+half.workspace = true
+kurbo = "0.13"
+ocrs.workspace = true
+rten.workspace = true
+rten-onnx.workspace = true
+rten-tensor.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+skrifa.workspace = true
 sqlx.workspace = true
 tempfile.workspace = true
+tokenizers.workspace = true
+ureq.workspace = true
 uuid.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+burn = { workspace = true, features = ["vulkan"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+burn = { workspace = true, features = ["metal"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+craft = { workspace = true, features = ["ipc"] }
+
+[dev-dependencies]
+proptest.workspace = true
 
 [[test]]
 name = "integration"

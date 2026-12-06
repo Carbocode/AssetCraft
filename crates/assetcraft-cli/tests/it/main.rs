@@ -1,5 +1,7 @@
 #![allow(unused_imports)]
 
+mod phase4;
+
 use assetcraft::{AssetView, Catalog, Format};
 use craft::image_codecs::{self, ChannelLayout, EncodeOptions, Image};
 use futures_executor::block_on;
@@ -537,11 +539,11 @@ fn catalog_open_and_create_preserve_unrecognized_or_unsupported_files() {
 
     fs::rename(fixture.0.join(CATALOG), fixture.0.join("untouched")).unwrap();
     fixture.create();
-    block_on(fixture.execute_sql("PRAGMA user_version = 20"));
+    block_on(fixture.execute_sql("PRAGMA user_version = 27"));
     let expected = fs::read(fixture.0.join(CATALOG)).unwrap();
     let output = fixture.run(["add", CATALOG, "image.png"]);
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("version 20 is unsupported"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("version 27 is unsupported"));
     assert_eq!(fs::read(fixture.0.join(CATALOG)).unwrap(), expected);
 
     block_on(fixture.execute_sql("PRAGMA user_version = 5"));
@@ -1305,4 +1307,17 @@ fn managed_dwg_import_uses_the_cli_worker_and_preserves_drawing_bytes() {
         let asset = catalog.find("").await.unwrap().remove(0);
         assert_eq!(fs::read(asset.path).unwrap(), dwg);
     });
+}
+
+#[test]
+fn ocr_rejects_a_zero_pdf_page_limit() {
+    let fixture = Fixture::new();
+    fixture.create();
+    let output = fixture.run(["ocr", CATALOG, "--max-pages", "0"]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("--max-pages must be at least 1"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

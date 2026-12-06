@@ -1,4 +1,8 @@
-use assetcraft::{Appearance, Library, LibraryKind, local_file};
+use super::desktop_semantic::SemanticPerfProfile;
+use assetcraft::{
+    Appearance, ComputeDevicePreference, Library, LibraryKind, SearchMode, SemanticModelProfile,
+    local_file,
+};
 use craft::settings::{Location, MergeRule, Settings, SettingsError, SettingsStore};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -30,7 +34,15 @@ impl RecentLibrary {
     }
 }
 
-#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+fn default_semantic_profile() -> SemanticModelProfile {
+    SemanticModelProfile::CompactSiglip2
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct DesktopSettings {
     recent_libraries: Vec<RecentLibrary>,
@@ -38,6 +50,35 @@ struct DesktopSettings {
     pinned_folders: Vec<PinnedFolder>,
     #[cfg(target_os = "macos")]
     trash_access_intro_seen: bool,
+    ocr_prompt_seen: bool,
+    #[serde(default = "default_true")]
+    auto_ocr: bool,
+    #[serde(default = "default_semantic_profile")]
+    semantic_profile: SemanticModelProfile,
+    #[serde(default)]
+    semantic_perf: SemanticPerfProfile,
+    #[serde(default)]
+    semantic_compute: ComputeDevicePreference,
+    #[serde(default)]
+    semantic_search_mode: SearchMode,
+}
+
+impl Default for DesktopSettings {
+    fn default() -> Self {
+        Self {
+            recent_libraries: Vec::new(),
+            recent_appearances: BTreeMap::new(),
+            pinned_folders: Vec::new(),
+            #[cfg(target_os = "macos")]
+            trash_access_intro_seen: false,
+            ocr_prompt_seen: false,
+            auto_ocr: true,
+            semantic_profile: SemanticModelProfile::CompactSiglip2,
+            semantic_perf: SemanticPerfProfile::Balanced,
+            semantic_compute: ComputeDevicePreference::Auto,
+            semantic_search_mode: SearchMode::Hybrid,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -139,6 +180,72 @@ pub fn dismiss_trash_access_intro() -> Result<(), SettingsError> {
     let (mut store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
     store.update(|settings| settings.trash_access_intro_seen = true);
     store.flush()
+}
+
+pub fn ocr_prompt_seen() -> bool {
+    let (store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    store.get().ocr_prompt_seen
+}
+
+pub fn mark_ocr_prompt_seen() {
+    let (mut store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    store.update(|settings| settings.ocr_prompt_seen = true);
+    let _ = store.flush();
+}
+
+pub fn auto_ocr_enabled() -> bool {
+    let (store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    store.get().auto_ocr
+}
+
+pub fn set_auto_ocr_enabled(enabled: bool) {
+    let (mut store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    store.update(|settings| settings.auto_ocr = enabled);
+    let _ = store.flush();
+}
+
+pub fn semantic_profile() -> SemanticModelProfile {
+    let (store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    store.get().semantic_profile
+}
+
+pub fn set_semantic_profile(profile: SemanticModelProfile) {
+    let (mut store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    store.update(|settings| settings.semantic_profile = profile);
+    let _ = store.flush();
+}
+
+pub(super) fn semantic_perf() -> SemanticPerfProfile {
+    let (store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    store.get().semantic_perf
+}
+
+pub(super) fn set_semantic_perf(perf: SemanticPerfProfile) {
+    let (mut store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    store.update(|settings| settings.semantic_perf = perf);
+    let _ = store.flush();
+}
+
+pub fn semantic_compute() -> ComputeDevicePreference {
+    let (store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    store.get().semantic_compute
+}
+
+pub fn set_semantic_compute(compute: ComputeDevicePreference) {
+    let (mut store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    store.update(|settings| settings.semantic_compute = compute);
+    let _ = store.flush();
+}
+
+pub fn semantic_search_mode() -> SearchMode {
+    let (store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    store.get().semantic_search_mode
+}
+
+pub fn set_semantic_search_mode(mode: SearchMode) {
+    let (mut store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    store.update(|settings| settings.semantic_search_mode = mode);
+    let _ = store.flush();
 }
 
 pub fn set_folder_pin(path: PathBuf, pinned: bool) -> Result<Vec<PathBuf>, SettingsError> {

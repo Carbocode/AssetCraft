@@ -82,6 +82,273 @@ pub fn render(file: File, format: Format, edge: u32, cancel: &Cancel) -> StillPr
     })
 }
 
+/// Extract up to `max_frames` representative keyframes spaced across a video timeline
+/// for multimodal semantic indexing, falling back to a single poster frame when needed.
+pub fn sample_keyframes(
+    file: File,
+    format: Format,
+    edge: u32,
+    max_frames: usize,
+    cancel: &Cancel,
+) -> Vec<(String, Image)> {
+    let edge = edge.max(1);
+    let max_frames = max_frames.clamp(1, 6);
+    if let Ok(cloned) = file.try_clone() {
+        let sampled = match format {
+            Format::Mp4 | Format::Mov => sample_mp4_keyframes(cloned, edge, max_frames, cancel),
+            Format::WebM | Format::Mkv => sample_mkv_keyframes(cloned, edge, max_frames, cancel),
+            _ => Vec::new(),
+        };
+        if !sampled.is_empty() {
+            return sampled;
+        }
+    }
+    match render(file, format, edge, cancel).image {
+        Ok(img) => vec![("poster".to_owned(), img)],
+        Err(_) => Vec::new(),
+    }
+}
+
+fn pick_spaced_indices(len: usize, max_frames: usize) -> Vec<usize> {
+    if len == 0 || max_frames == 0 {
+        return Vec::new();
+    }
+    if len <= max_frames {
+        return (0..len).collect();
+    }
+    if max_frames == 1 {
+        return vec![0];
+    }
+    let mut picked = Vec::with_capacity(max_frames);
+    // Sample across [10%, 50%, 85%] style positions to skip blank fade-in/out frames.
+    for i in 0..max_frames {
+        let frac = (i as f64 + 0.5) / (max_frames as f64);
+        let idx = ((len as f64) * frac).floor() as usize;
+        let clamped = idx.min(len - 1);
+        if !picked.contains(&clamped) {
+            picked.push(clamped);
+        }
+    }
+    picked
+}
+
+fn format_timestamp_ref(seconds: f64) -> String {
+    if !seconds.is_finite() || seconds < 0.0 {
+        return "keyframe".to_owned();
+    }
+    let total = seconds.round() as u64;
+    let mins = total / 60;
+    let secs = total % 60;
+    format!("t={mins}:{secs:02}")
+}
+
+fn sample_mp4_keyframes(
+    file: File,
+    edge: u32,
+    max_frames: usize,
+    cancel: &Cancel,
+) -> Vec<(String, Image)> {
+    let Ok(stream) = ReadSeekSource::new(file) else {
+        return Vec::new();
+    };
+    let src = Source {
+        stream,
+        bytes_left: Cell::new(READ_BUDGET),
+        reads_left: Cell::new(110_000),
+        cancel,
+    };
+    if check_movie_headers(&src).is_err() {
+        return Vec::new();
+    }
+    let Ok(movie) = isobmff::open(&src) else {
+        return Vec::new();
+    };
+    let Some(index) = movie.track_of_kind(isobmff::TrackKind::Video) else {
+        return Vec::new();
+    };
+    let track = &movie.tracks[index];
+    let first = track.codec_params();
+    if !supported(first.codec) {
+        return Vec::new();
+    }
+    let rotation = track.display_rotation().unwrap_or(0);
+    let sync_indices: Vec<usize> = track
+        .samples
+        .iter()
+        .enumerate()
+        .filter(|(_, sample)| sample.is_sync && u64::from(sample.size) <= MAX_SAMPLE_BYTES)
+        .map(|(i, _)| i)
+        .collect();
+    let chosen = pick_spaced_indices(sync_indices.len(), max_frames);
+    let mut out = Vec::with_capacity(chosen.len());
+    for pos in chosen {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let sample_index = sync_indices[pos];
+        let sample = &track.samples[sample_index];
+        let params = track.codec_params_for(sample.description_index);
+        let Ok(packet) = movie.read_sample(&src, index, sample_index) else {
+            continue;
+        };
+        let Ok(frame) = decode_keyframe(&params, &packet, sample.pts) else {
+            continue;
+        };
+        if let Ok(img) = poster(&frame, rotation, edge) {
+            let secs = if track.timescale > 0 {
+                (sample.pts.max(0) as f64) / f64::from(track.timescale)
+            } else {
+                0.0
+            };
+            out.push((format_timestamp_ref(secs), img));
+        }
+    }
+    out
+}
+
+fn sample_mkv_keyframes(
+    file: File,
+    edge: u32,
+    max_frames: usize,
+    cancel: &Cancel,
+) -> Vec<(String, Image)> {
+    let Ok(stream) = ReadSeekSource::new(file) else {
+        return Vec::new();
+    };
+    let src = Source {
+        stream,
+        bytes_left: Cell::new(READ_BUDGET),
+        reads_left: Cell::new(110_000),
+        cancel,
+    };
+    let Ok(mut demuxer) = matroska::Demuxer::with_options(
+        &src,
+        matroska::OpenOptions {
+            index: false,
+            ..Default::default()
+        },
+    ) else {
+        return Vec::new();
+    };
+    let Some(index) = demuxer.file().track_of_kind(matroska::TrackKind::Video) else {
+        return Vec::new();
+    };
+    let (params, rotation, track_number, cue_times_ns) = {
+        let track = &demuxer.tracks()[index];
+        let params = track.codec_params();
+        if !supported(params.codec) || !track.frames_readable() {
+            return Vec::new();
+        }
+        let rotation = track
+            .video
+            .as_ref()
+            .and_then(|video| video.display_rotation())
+            .unwrap_or(0);
+        let track_number = track.number;
+        let mut cue_times_ns: Vec<i64> = demuxer
+            .file()
+            .cues
+            .iter()
+            .filter(|cue| cue.positions.iter().any(|pos| pos.track == track_number))
+            .filter_map(|cue| i64::try_from(cue.time).ok())
+            .map(|ticks| track.ticks_to_ns(ticks))
+            .collect();
+        cue_times_ns.sort_unstable();
+        cue_times_ns.dedup();
+        (params, rotation, track_number, cue_times_ns)
+    };
+
+    if cue_times_ns.len() >= 2 {
+        let chosen = pick_spaced_indices(cue_times_ns.len(), max_frames);
+        let mut out = Vec::with_capacity(chosen.len());
+        let mut seen_offsets = std::collections::HashSet::new();
+        for pos in chosen {
+            if cancel.is_cancelled() {
+                break;
+            }
+            if demuxer.seek(index, cue_times_ns[pos]).is_err() {
+                continue;
+            }
+            for _ in 0..64 {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let Ok(Some(pkt)) = demuxer.next_packet() else {
+                    break;
+                };
+                if pkt.track != index || !pkt.keyframe {
+                    continue;
+                }
+                if !seen_offsets.insert(pkt.offset) || (pkt.data.len() as u64) > MAX_SAMPLE_BYTES {
+                    break;
+                }
+                if let Ok(frame) = decode_keyframe(&params, &pkt.data, pkt.pts)
+                    && let Ok(img) = poster(&frame, rotation, edge)
+                {
+                    let secs = (pkt.pts_ns.max(0) as f64) * 1e-9;
+                    out.push((format_timestamp_ref(secs), img));
+                }
+                break;
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    let _ = track_number;
+    let movie = if demuxer.build_index().is_ok() {
+        demuxer.into_parts().1
+    } else {
+        let Ok(movie) = matroska::open_with(
+            &src,
+            &matroska::OpenOptions {
+                index_limit: Some(8 << 20),
+                ..Default::default()
+            },
+        ) else {
+            return Vec::new();
+        };
+        movie
+    };
+    let Some(track) = movie.tracks.get(index) else {
+        return Vec::new();
+    };
+    let sync_indices: Vec<usize> = track
+        .samples
+        .iter()
+        .enumerate()
+        .filter(|(idx, sample)| {
+            sample.keyframe
+                && track
+                    .sample_size(*idx)
+                    .is_some_and(|bytes| bytes <= MAX_SAMPLE_BYTES)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let chosen = pick_spaced_indices(sync_indices.len(), max_frames);
+    let mut out = Vec::with_capacity(chosen.len());
+    for pos in chosen {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let sample_index = sync_indices[pos];
+        let sample = &track.samples[sample_index];
+        let Ok(packet) = movie.read_sample(&src, index, sample_index) else {
+            continue;
+        };
+        let Ok(frame) = decode_keyframe(&params, &packet, sample.pts) else {
+            continue;
+        };
+        if let Ok(img) = poster(&frame, rotation, edge) {
+            let pts_ns = track.ticks_to_ns(sample.pts);
+            let secs = (pts_ns.max(0) as f64) * 1e-9;
+            out.push((format_timestamp_ref(secs), img));
+        }
+    }
+    out
+}
+
 fn failed(error: impl std::fmt::Display) -> ThumbError {
     ThumbError::Failed(error.to_string())
 }

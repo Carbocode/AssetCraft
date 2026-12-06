@@ -1,6 +1,14 @@
 #![forbid(unsafe_code)]
 
-use assetcraft::{Added, Catalog};
+mod mcp;
+
+use assetcraft::{
+    Added, Catalog, ComputeDevicePreference, DEFAULT_BACKGROUND_PDF_MAX_PAGES,
+    DEFAULT_EG2_SOFT_TOKENS, EmbeddingModality, LocalSemanticEngine, OcrsEngine,
+    PaletteExportFormat, SearchMode, SemanticEngine, SemanticModelProfile, SmartFolderRules,
+    decode_external_image_rgb8, download_ocrs_models, download_semantic_models, format_palette,
+    import_semantic_models_from_dir, ocrs_model_status, semantic_model_status,
+};
 use futures_executor::block_on;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
@@ -11,7 +19,18 @@ use uuid::Uuid;
 
 const USAGE: &str = "assetcraft-cli create <catalog> <name>\n\
                      assetcraft-cli add <catalog> <file>...\n\
-                     assetcraft-cli find <catalog> <query>\n\
+                     assetcraft-cli find <catalog> <query> [--mode hybrid|keyword|semantic] [--model standard|max] [--device auto|gpu|cpu]\n\
+                     assetcraft-cli reconcile <catalog>\n\
+                     assetcraft-cli index <catalog> [limit]\n\
+                     assetcraft-cli ocr <catalog> [--download-models] [--force] [--asset <id>] [--limit <n>] [--max-pages <n>]\n\
+                     assetcraft-cli embed <catalog> [--model standard|max] [--device auto|gpu|cpu] [--download-models] [--import-models <dir>] [--reset] [--asset <id>] [--limit <n>] [--max-tokens <70|140|280>]\n\
+                     assetcraft-cli similar <catalog> <asset-id | image-path> [--model standard|max] [--device auto|gpu|cpu] [--limit <n>]\n\
+                     assetcraft-cli suggest-tags <catalog> <asset-id> [--model standard|max] [--device auto|gpu|cpu] [--library-only] [--limit <n>]\n\
+                     assetcraft-cli colors <catalog> <asset-id> [--format table|gpl|css|tailwind|json] [--output <file>]\n\
+                     assetcraft-cli mcp [--catalog <path>] [--allow-write] [--automation-read-root <dir>]... [--automation-write-root <dir>]...\n\
+                     assetcraft-cli duplicates <catalog> [max-hamming]\n\
+                     assetcraft-cli smart-folders <catalog>\n\
+                     assetcraft-cli rebuild-fts <catalog>\n\
                      assetcraft-cli compact-managed <catalog>\n\
                      assetcraft-cli comment-add <catalog> <asset-id> <relative-x> <relative-y> <text>\n\
                      assetcraft-cli comment-edit <catalog> <asset-id> <comment-id> <text>\n\
@@ -23,6 +42,15 @@ fn text_arg(argument: &OsStr) -> Result<&str, io::Error> {
     argument
         .to_str()
         .ok_or_else(|| io::Error::other("The argument must be UTF-8"))
+}
+
+fn parse_device_arg(raw: &str) -> Result<ComputeDevicePreference, io::Error> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(ComputeDevicePreference::Auto),
+        "gpu" => Ok(ComputeDevicePreference::Gpu),
+        "cpu" | "cpu_only" => Ok(ComputeDevicePreference::CpuOnly),
+        _ => Err(io::Error::other("expected --device auto|gpu|cpu")),
+    }
 }
 
 async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
@@ -83,11 +111,70 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
                 compacted.removed_copies, compacted.removed_bytes
             );
         }
-        [command, path, query] if command == "find" => {
+        [command, path, query, rest @ ..] if command == "find" => {
             let query = query
                 .to_str()
                 .ok_or_else(|| io::Error::other("The search query must be UTF-8"))?;
-            let assets = Catalog::find_at(Path::new(path), query).await?;
+            let mut mode = SearchMode::Keyword;
+            let mut profile = SemanticModelProfile::CompactSiglip2;
+            let mut device = ComputeDevicePreference::Auto;
+            let mut idx = 0usize;
+            while idx < rest.len() {
+                match text_arg(&rest[idx])? {
+                    "--mode" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --mode"))?;
+                        mode = SearchMode::from_cli_name(text_arg(raw)?).ok_or_else(|| {
+                            io::Error::other("expected --mode hybrid|keyword|semantic")
+                        })?;
+                    }
+                    "--model" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --model"))?;
+                        profile = SemanticModelProfile::from_cli_name(text_arg(raw)?)
+                            .ok_or_else(|| io::Error::other("expected --model standard|max"))?;
+                    }
+                    "--device" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --device"))?;
+                        device = parse_device_arg(text_arg(raw)?)?;
+                    }
+                    other => {
+                        return Err(io::Error::other(format!("unknown find flag: {other}")).into());
+                    }
+                }
+                idx += 1;
+            }
+            let assets = if mode == SearchMode::Keyword {
+                Catalog::find_at(Path::new(path), query).await?
+            } else {
+                let engine = LocalSemanticEngine::open_default(profile, device)?;
+                let query_vec = engine.embed_text_query(query)?;
+                let mut catalog = Catalog::open_read_only(Path::new(path)).await?;
+                let rules = SmartFolderRules {
+                    query: query.to_owned(),
+                    ..SmartFolderRules::default()
+                };
+                let rows = catalog
+                    .find_hybrid_with_thresholds(
+                        &rules,
+                        mode,
+                        Some(&query_vec),
+                        Some(engine.model_id()),
+                        engine.similarity_thresholds(),
+                    )
+                    .await;
+                let closed = catalog.close().await;
+                let rows = rows?;
+                closed?;
+                rows.into_iter().map(|(asset, _)| asset).collect()
+            };
             for asset in assets {
                 let availability = if asset.path.is_file() {
                     "available"
@@ -103,6 +190,486 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
                     asset.path
                 );
             }
+        }
+        [command, path] if command == "reconcile" => {
+            let mut catalog = Catalog::open(Path::new(path)).await?;
+            let report = catalog.reconcile_library().await;
+            let closed = catalog.close().await;
+            let report = report?;
+            closed?;
+            println!(
+                "reconciled\t{}\tstale_metadata\t{}\tstale_ocr\t{}\tstale_semantic\t{}",
+                report.checked, report.stale_metadata, report.stale_ocr, report.stale_semantic
+            );
+        }
+        [command, path] if command == "index" => {
+            let mut catalog = Catalog::open(Path::new(path)).await?;
+            let _ = catalog.reconcile_library().await?;
+            let indexed = catalog.index_unindexed(usize::MAX).await;
+            let remaining = catalog.unindexed_count().await;
+            let closed = catalog.close().await;
+            let indexed = indexed?;
+            let remaining = remaining?;
+            closed?;
+            println!("indexed\t{indexed}\tremaining\t{remaining}");
+        }
+        [command, path, limit] if command == "index" => {
+            let limit: usize = text_arg(limit)?.parse()?;
+            let mut catalog = Catalog::open(Path::new(path)).await?;
+            let _ = catalog.reconcile_library().await?;
+            let indexed = catalog.index_unindexed(limit).await;
+            let remaining = catalog.unindexed_count().await;
+            let closed = catalog.close().await;
+            let indexed = indexed?;
+            let remaining = remaining?;
+            closed?;
+            println!("indexed\t{indexed}\tremaining\t{remaining}");
+        }
+        [command, path, rest @ ..] if command == "ocr" => {
+            let mut download_models = false;
+            let mut force = false;
+            let mut asset_id: Option<Uuid> = None;
+            let mut limit = usize::MAX;
+            let mut max_pages = DEFAULT_BACKGROUND_PDF_MAX_PAGES;
+            let mut idx = 0usize;
+            while idx < rest.len() {
+                match text_arg(&rest[idx])? {
+                    "--download-models" => download_models = true,
+                    "--force" => force = true,
+                    "--asset" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --asset"))?;
+                        asset_id = Some(Uuid::parse_str(text_arg(raw)?)?);
+                    }
+                    "--limit" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --limit"))?;
+                        limit = text_arg(raw)?.parse()?;
+                    }
+                    "--max-pages" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --max-pages"))?;
+                        max_pages = text_arg(raw)?.parse()?;
+                    }
+                    other => {
+                        return Err(io::Error::other(format!("unknown ocr flag: {other}")).into());
+                    }
+                }
+                idx += 1;
+            }
+            if max_pages == 0 {
+                return Err(io::Error::other("--max-pages must be at least 1").into());
+            }
+
+            if !ocrs_model_status().installed {
+                if download_models {
+                    eprintln!("Downloading OCR models (~12 MB)...");
+                    download_ocrs_models(|_| true)?;
+                } else {
+                    return Err(io::Error::other(
+                        "OCR models are not installed. Re-run with --download-models to download them (~12 MB).",
+                    )
+                    .into());
+                }
+            }
+            let engine = OcrsEngine::load_default()?;
+            let mut catalog = Catalog::open(Path::new(path)).await?;
+            if let Some(id) = asset_id {
+                let text = catalog.ocr_asset(id, &engine, max_pages, force).await;
+                let closed = catalog.close().await;
+                let text = text?;
+                closed?;
+                println!("{text}");
+            } else {
+                let _ = catalog.reconcile_library().await?;
+                let processed = catalog.ocr_batch(&engine, limit, max_pages, force).await;
+                let remaining = catalog.ocr_pending_count().await;
+                let closed = catalog.close().await;
+                let processed = processed?;
+                let remaining = remaining?;
+                closed?;
+                println!("ocr\t{processed}\tremaining\t{remaining}");
+                if force && remaining > 0 {
+                    eprintln!(
+                        "Note: {remaining} assets still need OCR refresh; re-run without --force to continue."
+                    );
+                }
+            }
+        }
+        [command, path, rest @ ..] if command == "embed" => {
+            let mut profile = SemanticModelProfile::CompactSiglip2;
+            let mut device = ComputeDevicePreference::Auto;
+            let mut download_models = false;
+            let mut import_dir: Option<PathBuf> = None;
+            let mut reset = false;
+            let mut asset_id: Option<Uuid> = None;
+            let mut limit = usize::MAX;
+            let mut max_tokens = DEFAULT_EG2_SOFT_TOKENS;
+            let mut idx = 0usize;
+            while idx < rest.len() {
+                match text_arg(&rest[idx])? {
+                    "--model" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --model"))?;
+                        profile = SemanticModelProfile::from_cli_name(text_arg(raw)?)
+                            .ok_or_else(|| io::Error::other("expected --model standard|max"))?;
+                    }
+                    "--device" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --device"))?;
+                        device = parse_device_arg(text_arg(raw)?)?;
+                    }
+                    "--download-models" => download_models = true,
+                    "--import-models" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --import-models"))?;
+                        import_dir = Some(PathBuf::from(raw));
+                    }
+                    "--reset" => reset = true,
+                    "--asset" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --asset"))?;
+                        asset_id = Some(Uuid::parse_str(text_arg(raw)?)?);
+                    }
+                    "--limit" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --limit"))?;
+                        limit = text_arg(raw)?.parse()?;
+                    }
+                    "--max-tokens" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --max-tokens"))?;
+                        max_tokens = text_arg(raw)?.parse()?;
+                    }
+                    other => {
+                        return Err(io::Error::other(format!("unknown embed flag: {other}")).into());
+                    }
+                }
+                idx += 1;
+            }
+
+            if reset && asset_id.is_some() {
+                return Err(io::Error::other(
+                    "--reset cannot be combined with --asset; omit --asset to reset the library embeddings for this model",
+                )
+                .into());
+            }
+
+            if let Some(src_dir) = import_dir {
+                import_semantic_models_from_dir(profile, &src_dir)?;
+            } else if !semantic_model_status(profile).installed {
+                if download_models {
+                    let status = semantic_model_status(profile);
+                    let mb = status.total_download_bytes / (1024 * 1024);
+                    eprintln!(
+                        "Downloading {} semantic models (~{mb} MB)...",
+                        profile.display_name()
+                    );
+                    download_semantic_models(profile, |_| true)?;
+                } else {
+                    let status = semantic_model_status(profile);
+                    let mb = status.total_download_bytes / (1024 * 1024);
+                    return Err(io::Error::other(format!(
+                        "{} models are not installed (~{mb} MB). Re-run with --download-models or --import-models <dir>.",
+                        profile.display_name()
+                    ))
+                    .into());
+                }
+            }
+
+            let engine = LocalSemanticEngine::open_default(profile, device)?
+                .with_eg2_max_soft_tokens(max_tokens);
+            let mut catalog = Catalog::open(Path::new(path)).await?;
+            if let Some(id) = asset_id {
+                let report = catalog.embed_asset(id, &engine).await;
+                let closed = catalog.close().await;
+                let report = report?;
+                closed?;
+                println!(
+                    "embedded\t{}\tvisual\t{}\ttext\t{}\treused\t{}",
+                    engine.model_id(),
+                    report.visual_embedded,
+                    report.text_embedded,
+                    report.reused_by_hash
+                );
+            } else {
+                let _ = catalog.reconcile_library().await?;
+                if reset {
+                    catalog.reset_semantic(Some(engine.model_id())).await?;
+                }
+                let processed = catalog.embed_unindexed(&engine, limit).await;
+                let remaining = catalog.semantic_pending_count(engine.model_id()).await;
+                let closed = catalog.close().await;
+                let processed = processed?;
+                let remaining = remaining?;
+                closed?;
+                println!(
+                    "embedded\t{}\tprocessed\t{processed}\tremaining\t{remaining}",
+                    engine.model_id()
+                );
+            }
+        }
+        [command, path, target, rest @ ..] if command == "similar" => {
+            let mut profile = SemanticModelProfile::CompactSiglip2;
+            let mut device = ComputeDevicePreference::Auto;
+            let mut limit = 20usize;
+            let mut idx = 0usize;
+            while idx < rest.len() {
+                match text_arg(&rest[idx])? {
+                    "--model" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --model"))?;
+                        profile = SemanticModelProfile::from_cli_name(text_arg(raw)?)
+                            .ok_or_else(|| io::Error::other("expected --model standard|max"))?;
+                    }
+                    "--device" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --device"))?;
+                        device = parse_device_arg(text_arg(raw)?)?;
+                    }
+                    "--limit" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --limit"))?;
+                        limit = text_arg(raw)?.parse()?;
+                    }
+                    other => {
+                        return Err(
+                            io::Error::other(format!("unknown similar flag: {other}")).into()
+                        );
+                    }
+                }
+                idx += 1;
+            }
+            let target_str = text_arg(target)?;
+            let mut catalog = Catalog::open(Path::new(path)).await?;
+            let matches = if let Ok(asset_id) = Uuid::parse_str(target_str) {
+                catalog
+                    .find_similar_assets(asset_id, profile.model_id(), limit)
+                    .await
+            } else {
+                let engine = LocalSemanticEngine::open_default(profile, device)?;
+                let (rgb, w, h) = decode_external_image_rgb8(Path::new(target))?;
+                let vec = engine.embed_rgb8(&rgb, w, h)?;
+                catalog
+                    .find_similar_to_vector(
+                        &vec,
+                        engine.model_id(),
+                        Some(EmbeddingModality::Visual),
+                        0.0,
+                        limit,
+                    )
+                    .await
+            };
+            let closed = catalog.close().await;
+            let matches = matches?;
+            closed?;
+            for m in matches {
+                println!(
+                    "{}\t{:.4}\t{:?}\t{:?}",
+                    m.asset.id, m.score, m.asset.display_name, m.asset.path
+                );
+            }
+        }
+        [command, path, asset, rest @ ..] if command == "suggest-tags" => {
+            let asset_id = Uuid::parse_str(text_arg(asset)?)?;
+            let mut profile = SemanticModelProfile::CompactSiglip2;
+            let mut device = ComputeDevicePreference::Auto;
+            let mut include_builtin = true;
+            let mut limit = 8usize;
+            let mut idx = 0usize;
+            while idx < rest.len() {
+                match text_arg(&rest[idx])? {
+                    "--model" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --model"))?;
+                        profile = SemanticModelProfile::from_cli_name(text_arg(raw)?)
+                            .ok_or_else(|| io::Error::other("expected --model standard|max"))?;
+                    }
+                    "--device" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --device"))?;
+                        device = parse_device_arg(text_arg(raw)?)?;
+                    }
+                    "--library-only" => include_builtin = false,
+                    "--limit" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --limit"))?;
+                        limit = text_arg(raw)?.parse()?;
+                    }
+                    other => {
+                        return Err(io::Error::other(format!(
+                            "unknown suggest-tags flag: {other}"
+                        ))
+                        .into());
+                    }
+                }
+                idx += 1;
+            }
+            let engine = LocalSemanticEngine::open_default(profile, device)?;
+            let mut catalog = Catalog::open(Path::new(path)).await?;
+            let suggestions = catalog
+                .suggest_tags_for_asset(asset_id, &engine, include_builtin, limit)
+                .await;
+            let closed = catalog.close().await;
+            let suggestions = suggestions?;
+            closed?;
+            for s in suggestions {
+                let source = if s.is_library_tag {
+                    "library"
+                } else {
+                    "builtin"
+                };
+                println!("{}\t{:.4}\t{source}", s.tag, s.score);
+            }
+        }
+        [command, path, asset, rest @ ..] if command == "colors" => {
+            let asset_id = Uuid::parse_str(text_arg(asset)?)?;
+            let mut export_format: Option<PaletteExportFormat> = None;
+            let mut output_path: Option<PathBuf> = None;
+            let mut idx = 0usize;
+            while idx < rest.len() {
+                match text_arg(&rest[idx])? {
+                    "--format" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --format"))?;
+                        let val = text_arg(raw)?;
+                        if val.eq_ignore_ascii_case("table") {
+                            export_format = None;
+                        } else {
+                            export_format =
+                                Some(PaletteExportFormat::from_cli_name(val).ok_or_else(|| {
+                                    io::Error::other(
+                                        "expected --format table|gpl|css|tailwind|json",
+                                    )
+                                })?);
+                        }
+                    }
+                    "--output" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --output"))?;
+                        output_path = Some(PathBuf::from(raw));
+                    }
+                    other => {
+                        return Err(
+                            io::Error::other(format!("unknown colors flag: {other}")).into()
+                        );
+                    }
+                }
+                idx += 1;
+            }
+            let mut catalog = Catalog::open_read_only(Path::new(path)).await?;
+            let found = catalog.asset(asset_id).await;
+            let asset = match found {
+                Ok(Some((asset, _))) => asset,
+                Ok(None) => {
+                    let _ = catalog.close().await;
+                    return Err(io::Error::other(format!("asset not found: {asset_id}")).into());
+                }
+                Err(err) => {
+                    let _ = catalog.close().await;
+                    return Err(err.into());
+                }
+            };
+            let asset_name = asset.display_name;
+            let colors = catalog.asset_colors(asset_id).await;
+            let closed = catalog.close().await;
+            let colors = colors?;
+            closed?;
+            let rendered = match export_format {
+                Some(fmt) => format_palette(fmt, &asset_name, &colors),
+                None => {
+                    let mut lines = String::new();
+                    for color in colors {
+                        lines.push_str(&format!("{}\t{:.4}\n", color.hex, color.weight));
+                    }
+                    lines
+                }
+            };
+            if let Some(dest) = output_path {
+                craft::atomic::atomic_write(&dest, rendered.as_bytes())?;
+                println!("exported\t{}", dest.display());
+            } else if export_format.is_some() {
+                println!("{rendered}");
+            } else {
+                print!("{rendered}");
+            }
+        }
+        [command, path] | [command, path, _] if command == "duplicates" => {
+            let max_hamming: u32 = match args.get(2) {
+                Some(raw) => text_arg(raw)?.parse()?,
+                None => 6,
+            };
+            let mut catalog = Catalog::open(Path::new(path)).await?;
+            let groups = catalog.find_duplicates(max_hamming).await;
+            let closed = catalog.close().await;
+            let groups = groups?;
+            closed?;
+            for (idx, group) in groups.iter().enumerate() {
+                let kind = match group.kind {
+                    assetcraft::DuplicateKind::ExactSha256 => "exact".to_owned(),
+                    assetcraft::DuplicateKind::VisualPerceptual { max_distance } => {
+                        format!("visual:{max_distance}")
+                    }
+                };
+                for asset in &group.assets {
+                    println!(
+                        "group-{idx}\t{kind}\t{}\t{:?}",
+                        asset.id, asset.display_name
+                    );
+                }
+            }
+        }
+        [command, path] if command == "smart-folders" => {
+            let mut catalog = Catalog::open(Path::new(path)).await?;
+            let folders = catalog.smart_folders().await;
+            let closed = catalog.close().await;
+            let folders = folders?;
+            closed?;
+            for folder in folders {
+                println!("{}\t{:?}", folder.id, folder.name);
+            }
+        }
+        [command, path] if command == "rebuild-fts" => {
+            let mut catalog = Catalog::open(Path::new(path)).await?;
+            let rebuilt = catalog.rebuild_fts_index().await;
+            let closed = catalog.close().await;
+            rebuilt?;
+            closed?;
+            println!("rebuilt");
         }
         [command, path, asset, x, y, body] if command == "comment-add" => {
             let asset = Uuid::parse_str(text_arg(asset)?)?;
@@ -171,6 +738,17 @@ fn main() -> ExitCode {
     }
     craft::dwg::use_own_worker();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some((first, rest)) = args.split_first()
+        && first == "mcp"
+    {
+        return match mcp::parse_mcp_args(rest).and_then(mcp::serve_stdio) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("assetcraft: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     match block_on(run(&args)) {
         Ok(status) => status,
         Err(error) => {

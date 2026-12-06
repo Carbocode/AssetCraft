@@ -1,16 +1,68 @@
 #![forbid(unsafe_code)]
 
 mod formats;
+pub mod indexer;
 #[doc(hidden)]
+#[cfg(not(target_arch = "wasm32"))]
+pub mod ipc;
 pub mod local_file;
 mod managed;
 mod managed_content;
 mod managed_resources;
+pub mod model_folders;
+pub mod ocr;
+pub mod palette;
+mod phase1;
+mod phase3;
+pub mod phash;
 mod relink;
+pub mod search;
+pub mod semantic;
+pub mod semantic_gpu;
 pub use formats::Format;
+pub use indexer::{AssetMeta, AssetText, ExtractedIndex};
+#[cfg(not(target_arch = "wasm32"))]
+pub use ipc::{ActiveIpcCatalog, AssetCraftIpcServer, CatalogAssetProvider, asset_moniker};
 pub use managed::VerifiedOriginals;
 pub use managed_content::{CompactedManaged, ManagedAssetFile, ManagedDependent};
+pub use model_folders::{SharedModelFolder, discover_shared_model_folders};
+pub use ocr::{
+    DEFAULT_BACKGROUND_PDF_MAX_PAGES, OCRS_ENGINE_ID, OcrDownloadProgress, OcrEngine, OcrError,
+    OcrModelPaths, OcrModelStatus, OcrsEngine, PDF_NATIVE_TEXT_MIN_CHARS, STAGE_METADATA,
+    STAGE_OCR, download_ocrs_models, is_ocr_eligible_format, ocrs_model_status,
+};
+pub use palette::{
+    PaletteColor, PaletteExportFormat, PaletteSummary, format_palette, palette_slug,
+    palette_to_css, palette_to_gpl, palette_to_json, palette_to_tailwind,
+};
+pub use phase1::ReconcileReport;
+pub use phase3::{
+    PrecomputedTagVector, SemanticEmbedReport, SemanticStats, SimilarAssetMatch, TagSuggestion,
+};
 pub use relink::{RelinkIssue, RelinkPlan};
+pub use search::{
+    ColorFilter, DuplicateGroup, DuplicateKind, OrientationFilter, ParsedQuery, SearchMode,
+    SmartFolder, SmartFolderRules, TagInfo, parse_search_query,
+};
+pub use semantic::{
+    AudioPcmProvider, AudioSegment, BUILTIN_TAG_VOCABULARY, ComputeDeviceInfo,
+    ComputeDevicePreference, CoreVisualFrameProvider, DEFAULT_EG2_SOFT_TOKENS,
+    EMBEDDINGGEMMA2_MODEL_ID, EmbeddingModality, GEMMA4_AUDIO_MAX_SAMPLES,
+    GEMMA4_AUDIO_SAMPLE_RATE, InMemoryVectorIndex, MAX_EG2_SOFT_TOKENS, NoopAudioProvider,
+    QuantizedEmbedding, RtenSemanticEngine, SIGLIP2_MODEL_ID, STAGE_SEMANTIC_AUDIO,
+    STAGE_SEMANTIC_TEXT, STAGE_SEMANTIC_VISUAL, SemanticAudioAddonStatus, SemanticDownloadProgress,
+    SemanticEngine, SemanticError, SemanticModelProfile, SemanticModelStatus, SemanticThresholds,
+    StoredEmbedding, VisualFrame, VisualFrameProvider, chunk_text_segments,
+    compute_gemma4_log_mel_16k, cosine_similarity_f32_i8, cosine_similarity_i8_pair,
+    decode_asset_rgb8_for_embedding, decode_external_image_rgb8, delete_semantic_audio_addon,
+    delete_semantic_models, download_semantic_audio_addon, download_semantic_models,
+    import_semantic_audio_addon_from_dir, import_semantic_models_from_dir, is_rich_visual_format,
+    is_visual_embedding_eligible, l2_normalize, primary_semantic_model_dir, rgba_to_rgb8_white_bg,
+    semantic_audio_addon_status, semantic_model_status,
+};
+pub use semantic_gpu::{
+    BurnSemanticEngine, LocalSemanticEngine, probe_compute_devices, select_compute_device,
+};
 
 use chrono::Utc;
 use craft::atomic::{AtomicFs, RealFs};
@@ -42,9 +94,24 @@ const MANAGED_CONTENT_VERSION: u32 = 15;
 const SHARED_PRIMARY_VERSION: u32 = 16;
 const LIBRARY_FORMAT_SCHEMA_VERSION: u32 = 17;
 const CONTENT_LIBRARY_VERSION: u32 = 18;
-const SCHEMA_VERSION: u32 = 19;
+const PERFORMANCE_INDEXES_VERSION: u32 = 19;
+const PHASE1_INTELLIGENCE_VERSION: u32 = 20;
+const PHASE2_OCR_STAGE_VERSION: u32 = 21;
+const PHASE3_SEMANTIC_VERSION: u32 = 22;
+const FTS_ROWID_VERSION: u32 = 23;
+const CURSOR_INDEX_VERSION: u32 = 24;
+const FORCED_OCR_VERSION: u32 = 25;
+const STAGE_REVISION_VERSION: u32 = 26;
+const SCHEMA_VERSION: u32 = STAGE_REVISION_VERSION;
 const LIBRARY_FORMAT_VERSION: u32 = 1;
 const CONTENT_LIBRARY_FORMAT: u32 = 2;
+const STAGE_REVISION_SCHEMA: &str = include_str!("../migrations/schema_26.sql");
+const FORCED_OCR_SCHEMA: &str = include_str!("../migrations/schema_25.sql");
+const CURSOR_INDEX_SCHEMA: &str = include_str!("../migrations/schema_24.sql");
+const FTS_ROWID_SCHEMA: &str = include_str!("../migrations/schema_23.sql");
+const PHASE3_SEMANTIC_SCHEMA: &str = include_str!("../migrations/schema_22.sql");
+const PHASE2_OCR_STAGE_SCHEMA: &str = include_str!("../migrations/schema_21.sql");
+const PHASE1_INTELLIGENCE_SCHEMA: &str = include_str!("../migrations/schema_20.sql");
 const PERFORMANCE_INDEXES_SCHEMA: &str = include_str!("../migrations/schema_19.sql");
 const CONTENT_LIBRARY_SCHEMA: &str = include_str!("../migrations/schema_18.sql");
 const SCHEMA: &str = include_str!("../migrations/schema.sql");
@@ -84,6 +151,18 @@ pub enum Error {
     UnsupportedImage,
     FileChanged,
     Relink(String),
+}
+
+impl Error {
+    /// SQLITE_READONLY_ROLLBACK: the catalog has a hot journal that requires a writable
+    /// connection to replay before a read-only open can proceed.
+    pub fn is_hot_journal(&self) -> bool {
+        matches!(
+            self,
+            Self::Database(sqlx::Error::Database(inner))
+                if inner.code().as_deref() == Some("776")
+        )
+    }
 }
 
 impl fmt::Display for Error {
@@ -194,6 +273,7 @@ pub enum AssetView {
     Trash,
     Category(Uuid),
     Tag(String),
+    SmartFolder(Uuid),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -232,8 +312,12 @@ pub struct AssetState {
 pub struct AssetDetails {
     pub rating: u8,
     pub notes: String,
+    pub source_url: String,
     pub tags: Vec<String>,
     pub categories: Vec<Uuid>,
+    pub colors: Vec<PaletteColor>,
+    pub meta: Option<AssetMeta>,
+    pub text: AssetText,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -249,6 +333,8 @@ pub struct Organization {
     pub assets: HashMap<Uuid, AssetDetails>,
     pub counts: HashMap<AssetView, u64>,
     pub tags: BTreeMap<String, u64>,
+    pub tag_infos: BTreeMap<String, TagInfo>,
+    pub smart_folders: Vec<SmartFolder>,
 }
 
 #[derive(Debug)]
@@ -263,6 +349,7 @@ pub enum MetadataEdit {
     },
     Rating(u8),
     Notes(String),
+    SourceUrl(String),
 }
 
 #[derive(Debug)]
@@ -411,6 +498,12 @@ impl Catalog {
         Self::open_catalog(path, false).await
     }
 
+    /// Open a catalog without persisting schema upgrades or writing to the database file on disk.
+    /// Older catalogs are migrated in a private in-memory copy.
+    pub async fn open_read_only(path: &Path) -> Result<Self, Error> {
+        Self::open_catalog(path, true).await
+    }
+
     /// Inspect the on-disk versions before the desktop requests a writable open.
     pub async fn needs_upgrade(path: &Path) -> Result<bool, Error> {
         let path = database_path(path)?;
@@ -501,6 +594,16 @@ impl Catalog {
         Ok(rows)
     }
 
+    /// Read extracted native and OCR text for one asset without migrating or writing the catalog.
+    pub async fn asset_text_at(path: &Path, asset: Uuid) -> Result<AssetText, Error> {
+        let mut catalog = Self::open_catalog(path, true).await?;
+        let text = catalog.asset_text(asset).await;
+        let closed = catalog.close().await;
+        let text = text?;
+        closed?;
+        Ok(text)
+    }
+
     /// Read point comments without migrating the database on disk.
     pub async fn point_comments_at(path: &Path, asset: Uuid) -> Result<Vec<PointComment>, Error> {
         let mut catalog = Self::open_catalog(path, true).await?;
@@ -508,17 +611,302 @@ impl Catalog {
         catalog.close().await?;
         Ok(comments)
     }
+}
 
+/// Capability-pinned root directory (e.g. MCP `--automation-read-root` /
+/// `--automation-write-root`). Holds a live directory handle so catalogs inside this root
+/// are opened via no-follow traversal rooted at the authorized directory handle rather than
+/// re-resolving ambient pathnames after authorization.
+pub struct CatalogRootPin {
+    path: PathBuf,
+    dir: fs::File,
+}
+
+impl CatalogRootPin {
+    /// Canonicalize an existing root directory and open a live handle to it.
+    pub fn open(path: &Path) -> Result<Self, Error> {
+        let canon = fs::canonicalize(path)?;
+        let dir =
+            cap_primitives::fs::open_ambient_dir(&canon, cap_primitives::ambient_authority())?;
+        if !dir.metadata()?.is_dir() {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Expected an authorized root directory",
+            )));
+        }
+        Ok(Self { path: canon, dir })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Pin a catalog file inside this authorized root by traversing every relative path component
+    /// from `self.dir` without following symlinks, preventing symlink-swap escapes on all
+    /// platforms (Linux, macOS, and Windows).
+    pub fn capture_catalog(&self, target: &Path) -> Result<CatalogFilePin, Error> {
+        let rel = target.strip_prefix(&self.path).map_err(|_| {
+            Error::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Access denied: catalog path is outside the authorized root",
+            ))
+        })?;
+        let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
+        for component in rel.components() {
+            match component {
+                std::path::Component::Normal(part) => parts.push(part),
+                _ => {
+                    return Err(Error::Io(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Access denied: catalog path contains non-normal components",
+                    )));
+                }
+            }
+        }
+        let Some((file_name, parent_dirs)) = parts.split_last() else {
+            return Err(Error::NotARegularFile);
+        };
+        let mut current_dir: Option<fs::File> = None;
+        for dir_part in parent_dirs {
+            let parent_ref = current_dir.as_ref().unwrap_or(&self.dir);
+            let next = cap_primitives::fs::open_dir_nofollow(parent_ref, Path::new(dir_part))?;
+            current_dir = Some(next);
+        }
+        let leaf_dir = current_dir.as_ref().unwrap_or(&self.dir);
+        let leaf_name = Path::new(file_name);
+        let lstat =
+            cap_primitives::fs::stat(leaf_dir, leaf_name, cap_primitives::fs::FollowSymlinks::No)?;
+        if !lstat.is_file() {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Access denied: catalog path must not be a symlink or non-regular file",
+            )));
+        }
+        let options = local_file::cap_catalog_header_options();
+        let handle = cap_primitives::fs::open(leaf_dir, leaf_name, &options)?;
+        let full_path = database_path(&self.path.join(rel))?;
+        CatalogFilePin::from_handle(full_path, handle)
+    }
+}
+
+/// Identity pin for a single catalog file (used by MCP `--catalog` and root-authorized catalogs)
+/// so subsequent opens verify the underlying file identity rather than trusting only a pathname.
+///
+/// The lifetime handle also prevents pathname replacement on Windows: it is opened with
+/// `FILE_SHARE_READ | FILE_SHARE_WRITE` but without `FILE_SHARE_DELETE`, so another process
+/// cannot rename or delete a file over the pinned path while the pin is alive. Unix keeps the
+/// device/inode check and verifies the opened SQLite descriptor (see `verify_open_handle`).
+pub struct CatalogFilePin {
+    path: PathBuf,
+    _handle: fs::File,
+    #[cfg(unix)]
+    dev_ino: (u64, u64),
+}
+
+impl CatalogFilePin {
+    fn from_handle(path: PathBuf, handle: fs::File) -> Result<Self, Error> {
+        let meta = handle.metadata()?;
+        if !meta.is_file() {
+            return Err(Error::NotARegularFile);
+        }
+        #[cfg(unix)]
+        let dev_ino = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        Ok(Self {
+            path,
+            _handle: handle,
+            #[cfg(unix)]
+            dev_ino,
+        })
+    }
+
+    /// Capture the canonical path and live file identity of an existing catalog file.
+    pub fn capture(path: &Path) -> Result<Self, Error> {
+        let canon = fs::canonicalize(path)?;
+        let path = database_path(&canon)?;
+        let parent = path.parent().ok_or(Error::NotARegularFile)?;
+        let file_name = path.file_name().ok_or(Error::NotARegularFile)?;
+        let parent_dir =
+            cap_primitives::fs::open_ambient_dir(parent, cap_primitives::ambient_authority())?;
+        let leaf_name = Path::new(file_name);
+        let lstat = cap_primitives::fs::stat(
+            &parent_dir,
+            leaf_name,
+            cap_primitives::fs::FollowSymlinks::No,
+        )?;
+        if !lstat.is_file() {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Access denied: catalog path must not be a symlink or non-regular file",
+            )));
+        }
+        let options = local_file::cap_catalog_header_options();
+        let handle = cap_primitives::fs::open(&parent_dir, leaf_name, &options)?;
+        Self::from_handle(path, handle)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// On Linux, require that the SQLite connection actually holds an open handle to the pinned
+    /// file. The pathname can be swapped between the header check and `connect_with`, so a
+    /// second path lookup cannot prove which file SQLite opened. The connection keeps its main
+    /// database descriptor open, so scanning `/proc/self/fd` closes that race. Other platforms
+    /// return `Ok(())` and rely on the pathname check plus the pin's lifetime handle.
+    fn verify_open_handle(&self, header: &fs::File) -> Result<(), Error> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::fs::MetadataExt;
+            // Exclude the header probe and the pin's own lifetime handle; either remaining
+            // match must belong to the SQLite connection opened for this call.
+            let excluded = [header.as_raw_fd(), self._handle.as_raw_fd()];
+            let Ok(entries) = fs::read_dir("/proc/self/fd") else {
+                return Ok(());
+            };
+            for entry in entries.flatten() {
+                let Ok(fd) = entry.file_name().to_string_lossy().parse::<i32>() else {
+                    continue;
+                };
+                if excluded.contains(&fd) {
+                    continue;
+                }
+                let Ok(meta) = fs::metadata(entry.path()) else {
+                    continue;
+                };
+                if (meta.dev(), meta.ino()) == self.dev_ino {
+                    return Ok(());
+                }
+            }
+            Err(Error::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Access denied: opened catalog is not the pinned --catalog file",
+            )))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // macOS/Windows rely on the pathname check and the pin's lifetime handle; their
+            // descriptor tables are not enumerable with the standard library.
+            let _ = header;
+            Ok(())
+        }
+    }
+
+    fn verify_connected(&self, header: &fs::File) -> Result<(), Error> {
+        self.verify_open_handle(header)?;
+        let post = local_file::open_catalog_header(&self.path)?;
+        self.verify_file(&post)
+    }
+
+    fn verify_file(&self, file: &fs::File) -> Result<(), Error> {
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(Error::NotARegularFile);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (meta.dev(), meta.ino()) != self.dev_ino {
+                return Err(Error::Io(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Access denied: catalog file identity no longer matches pinned --catalog",
+                )));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let resolved = fs::canonicalize(&self.path)?;
+            if resolved != self.path {
+                return Err(Error::Io(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Access denied: catalog path no longer resolves to pinned --catalog",
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Catalog {
+    /// Open a pinned catalog for writing, verifying its underlying file identity before and
+    /// after opening the SQLite connection.
+    pub async fn open_pinned(pin: &CatalogFilePin) -> Result<Self, Error> {
+        Self::open_catalog_inner(&pin.path, Some(pin), false).await
+    }
+
+    /// Open a pinned catalog read-only, verifying its underlying file identity before and
+    /// after opening the SQLite connection.
+    pub async fn open_read_only_pinned(pin: &CatalogFilePin) -> Result<Self, Error> {
+        Self::open_catalog_inner(&pin.path, Some(pin), true).await
+    }
+
+    /// Replay a hot rollback journal through a writable connection without running schema
+    /// migrations, so a later read-only preflight can succeed.
+    pub async fn recover_hot_journal_pinned(pin: &CatalogFilePin) -> Result<(), Error> {
+        let path = pin.path();
+        let mut header = local_file::open_catalog_header(path)?;
+        pin.verify_file(&header)?;
+        check_header_file(&mut header)?;
+        let mut db = SqliteConnection::connect_with(&catalog_options().filename(path)).await?;
+        // Verify that SQLite opened the pinned file before replaying any hot journal.
+        if let Err(err) = pin.verify_connected(&header) {
+            let _ = db.close().await;
+            return Err(err);
+        }
+        let recovery = sqlx::query("SELECT id FROM library LIMIT 1")
+            .fetch_optional(&mut db)
+            .await;
+        if let Err(err) = pin.verify_connected(&header) {
+            let _ = db.close().await;
+            return Err(err);
+        }
+        drop(header);
+        let closed = db.close().await;
+        recovery?;
+        closed?;
+        Ok(())
+    }
+}
+
+impl Catalog {
     async fn open_catalog(path: &Path, read_only: bool) -> Result<Self, Error> {
-        let path = database_path(path)?;
-        // Reject unrelated SQLite databases before SQLite can recover one of their journals.
-        check_header(&path)?;
+        Self::open_catalog_inner(path, None, read_only).await
+    }
+
+    async fn open_catalog_inner(
+        path: &Path,
+        pin: Option<&CatalogFilePin>,
+        read_only: bool,
+    ) -> Result<Self, Error> {
+        let path = if let Some(pin) = pin {
+            pin.path.clone()
+        } else {
+            database_path(path)?
+        };
+        // Reject unrelated SQLite databases (and swapped pinned files) before SQLite can
+        // recover a journal or read/write the file.
+        let mut header_file = local_file::open_catalog_header(&path)?;
+        if let Some(pin) = pin {
+            pin.verify_file(&header_file)?;
+        }
+        check_header_file(&mut header_file)?;
         let mut db =
             SqliteConnection::connect_with(&catalog_options().filename(&path).read_only(read_only))
                 .await?;
+        // Prove SQLite opened the pinned inode before reading page 1 or replaying any journal.
+        if let Some(pin) = pin
+            && let Err(err) = pin.verify_connected(&header_file)
+        {
+            let _ = db.close().await;
+            return Err(err);
+        }
         let application_id: u32 = sqlx::query_scalar("PRAGMA application_id")
             .fetch_one(&mut db)
             .await?;
+        drop(header_file);
         let schema: u32 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut db)
             .await?;
@@ -611,7 +999,8 @@ impl Catalog {
     ) -> Result<PointComment, Error> {
         let body = comment_text(body)?;
         validate_comment_point(point)?;
-        // Drain RETURNING through statement completion so a failed implicit commit is reported.
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        // Drain RETURNING through statement completion before committing with FTS sync.
         let id = sqlx::query_scalar(
             "INSERT INTO asset_comment (asset_id, x, y, body) VALUES (?, ?, ?, ?) RETURNING id",
         )
@@ -619,10 +1008,12 @@ impl Catalog {
         .bind(point[0])
         .bind(point[1])
         .bind(body)
-        .fetch_all(&mut self.db)
+        .fetch_all(&mut *tx)
         .await?
         .pop()
         .ok_or(Error::InvalidRecord("new comment"))?;
+        phase1::sync_fts_asset(&mut tx, asset).await?;
+        tx.commit().await?;
         Ok(PointComment {
             id,
             point,
@@ -637,16 +1028,19 @@ impl Catalog {
         body: &str,
     ) -> Result<PointComment, Error> {
         let body = comment_text(body)?;
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
         let (x, y) = sqlx::query_as(
             "UPDATE asset_comment SET body = ? WHERE asset_id = ? AND id = ? RETURNING x, y",
         )
         .bind(body)
         .bind(asset.as_bytes().as_slice())
         .bind(id)
-        .fetch_all(&mut self.db)
+        .fetch_all(&mut *tx)
         .await?
         .pop()
         .ok_or(Error::CommentMissing)?;
+        phase1::sync_fts_asset(&mut tx, asset).await?;
+        tx.commit().await?;
         Ok(PointComment {
             id,
             point: [x, y],
@@ -676,14 +1070,17 @@ impl Catalog {
     }
 
     pub async fn delete_point_comment(&mut self, asset: Uuid, id: i64) -> Result<(), Error> {
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
         let deleted = sqlx::query("DELETE FROM asset_comment WHERE asset_id = ? AND id = ?")
             .bind(asset.as_bytes().as_slice())
             .bind(id)
-            .execute(&mut self.db)
+            .execute(&mut *tx)
             .await?;
         if deleted.rows_affected() == 0 {
             return Err(Error::CommentMissing);
         }
+        phase1::sync_fts_asset(&mut tx, asset).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -889,6 +1286,11 @@ impl Catalog {
                         .bind(asset.id.as_bytes().as_slice())
                         .execute(&mut *transaction)
                         .await?;
+                }
+            }
+            for outcome in &outcomes {
+                if let Added::Imported(asset) = outcome {
+                    phase1::sync_fts_asset(&mut transaction, asset.id).await?;
                 }
             }
             Ok::<_, Error>(outcomes)
@@ -1123,19 +1525,33 @@ impl Catalog {
                         outcome.failures.push((asset.path, error));
                         continue;
                     }
-                    outcome.removed += sqlx::query("DELETE FROM asset WHERE id = ?")
-                        .bind(asset.id.as_bytes().as_slice())
-                        .execute(&mut *transaction)
-                        .await?
-                        .rows_affected();
+                    let deleted_rowids: Vec<i64> =
+                        sqlx::query_scalar("DELETE FROM asset WHERE id = ? RETURNING rowid")
+                            .bind(asset.id.as_bytes().as_slice())
+                            .fetch_all(&mut *transaction)
+                            .await?;
+                    outcome.removed += deleted_rowids.len() as u64;
+                    for rowid in deleted_rowids {
+                        phase1::delete_fts_asset_rowid(&mut transaction, rowid).await?;
+                    }
                 }
             } else {
+                let trashed_rowids: Vec<i64> = sqlx::query_scalar(
+                    "SELECT a.rowid FROM asset a
+                     JOIN asset_state s ON s.asset_id = a.id
+                     WHERE s.trashed = 1",
+                )
+                .fetch_all(&mut *transaction)
+                .await?;
                 outcome.removed = sqlx::query(
                     "DELETE FROM asset WHERE id IN (SELECT asset_id FROM asset_state WHERE trashed = 1)",
                 )
                 .execute(&mut *transaction)
                 .await?
                 .rows_affected();
+                for rowid in trashed_rowids {
+                    phase1::delete_fts_asset_rowid(&mut transaction, rowid).await?;
+                }
             }
 
             transaction.commit().await?;
@@ -1146,6 +1562,29 @@ impl Catalog {
             .execute(&mut self.db)
             .await;
         outcome
+    }
+
+    pub async fn asset(&mut self, id: Uuid) -> Result<Option<(Asset, AssetState)>, Error> {
+        let row = sqlx::query(
+            "SELECT asset.*,
+                    COALESCE(asset_state.favorite, 0) AS favorite,
+                    COALESCE(asset_state.trashed, 0) AS trashed
+             FROM asset
+             LEFT JOIN asset_state ON asset_state.asset_id = asset.id
+             WHERE asset.id = ?1",
+        )
+        .bind(id.as_bytes().as_slice())
+        .fetch_optional(&mut self.db)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let asset = read_asset(&row, self.managed_root.as_deref())?;
+        let state = AssetState {
+            favorite: row.try_get("favorite")?,
+            trashed: row.try_get("trashed")?,
+        };
+        Ok(Some((asset, state)))
     }
 
     pub async fn find(&mut self, needle: &str) -> Result<Vec<Asset>, Error> {
@@ -1193,15 +1632,28 @@ impl Catalog {
         tag: Option<&str>,
         include_subcategories: bool,
     ) -> Result<Vec<(Asset, AssetState)>, Error> {
+        self.find_filtered_with_rules(view, needle, tag, include_subcategories, None)
+            .await
+    }
+
+    pub async fn find_filtered_with_rules(
+        &mut self,
+        view: AssetView,
+        needle: &str,
+        tag: Option<&str>,
+        include_subcategories: bool,
+        rules: Option<&SmartFolderRules>,
+    ) -> Result<Vec<(Asset, AssetState)>, Error> {
         let mut snapshot = self.db.begin().await?;
         managed::ensure_kind(&mut snapshot, self.library.kind).await?;
-        let rows = Self::read_filtered(
+        let rows = phase1::query_assets_with_rules(
             &mut snapshot,
             self.managed_root.as_deref(),
             view,
             needle,
             tag,
             include_subcategories,
+            rules,
         )
         .await?;
         snapshot.commit().await?;
@@ -1216,108 +1668,48 @@ impl Catalog {
         tag: Option<&str>,
         include_subcategories: bool,
     ) -> Result<(Vec<(Asset, AssetState)>, Vec<Category>, Organization), Error> {
+        self.browse_snapshot_with_rules(view, needle, tag, include_subcategories, None)
+            .await
+    }
+
+    pub async fn browse_snapshot_with_rules(
+        &mut self,
+        view: AssetView,
+        needle: &str,
+        tag: Option<&str>,
+        include_subcategories: bool,
+        rules: Option<&SmartFolderRules>,
+    ) -> Result<(Vec<(Asset, AssetState)>, Vec<Category>, Organization), Error> {
         let mut snapshot = self.db.begin().await?;
         managed::ensure_kind(&mut snapshot, self.library.kind).await?;
-        let rows = Self::read_filtered(
+        let rows = phase1::query_assets_with_rules(
             &mut snapshot,
             self.managed_root.as_deref(),
             view,
             needle,
             tag,
             include_subcategories,
+            rules,
         )
         .await?;
         let categories = Self::read_categories(&mut snapshot).await?;
-        let organization = Self::read_organization(&mut snapshot).await?;
+        let organization =
+            Self::read_organization(&mut snapshot, self.managed_root.as_deref()).await?;
         snapshot.commit().await?;
         Ok((rows, categories, organization))
     }
 
-    async fn read_filtered(
-        db: &mut SqliteConnection,
-        managed_root: Option<&Path>,
-        view: AssetView,
-        needle: &str,
-        tag: Option<&str>,
-        include_subcategories: bool,
-    ) -> Result<Vec<(Asset, AssetState)>, Error> {
-        let mut query = sqlx::QueryBuilder::new(
-            "SELECT asset.*, COALESCE(favorite, 0) AS favorite, COALESCE(trashed, 0) AS trashed
-             FROM asset LEFT JOIN asset_state ON asset_state.asset_id = asset.id
-             WHERE COALESCE(trashed, 0) = ",
-        );
-        query
-            .push_bind(view == AssetView::Trash)
-            .push(" AND (instr(display_name, ")
-            .push_bind(needle)
-            .push(") > 0 OR EXISTS (SELECT 1 FROM asset_tag WHERE asset_tag.asset_id = asset.id AND instr(tag, ")
-            .push_bind(needle)
-            .push(") > 0))");
-        match &view {
-            AssetView::Recent => {
-                let cutoff = Utc::now() - chrono::Duration::days(30);
-                query
-                    .push(" AND imported_at_unix_ms >= ")
-                    .push_bind(cutoff.timestamp_millis());
-            }
-            AssetView::Favorites => {
-                query.push(" AND favorite = 1");
-            }
-            AssetView::Untagged => {
-                query.push(
-                    " AND NOT EXISTS (SELECT 1 FROM asset_tag WHERE asset_tag.asset_id = asset.id)",
-                );
-            }
-            AssetView::Category(id) => {
-                query.push(" AND EXISTS (SELECT 1 FROM folder_asset WHERE folder_asset.asset_id = asset.id AND ");
-                if include_subcategories {
-                    query.push("folder_id IN (WITH RECURSIVE descendants(id) AS (SELECT ")
-                        .push_bind(id.as_bytes().to_vec())
-                        .push(" UNION SELECT folder.id FROM folder JOIN descendants ON folder.parent_id = descendants.id) SELECT id FROM descendants))");
-                } else {
-                    query
-                        .push("folder_id = ")
-                        .push_bind(id.as_bytes().to_vec())
-                        .push(")");
-                }
-            }
-            AssetView::Tag(tag) => {
-                query.push(" AND EXISTS (SELECT 1 FROM asset_tag WHERE asset_tag.asset_id = asset.id AND tag = ")
-                    .push_bind(tag).push(")");
-            }
-            AssetView::All | AssetView::Random | AssetView::Trash => {}
-        }
-        if let Some(tag) = tag {
-            query.push(" AND EXISTS (SELECT 1 FROM asset_tag WHERE asset_tag.asset_id = asset.id AND tag = ")
-                .push_bind(tag).push(")");
-        }
-        if view == AssetView::Recent {
-            query.push(" ORDER BY imported_at_unix_ms DESC, display_name, path");
-        } else {
-            query.push(" ORDER BY display_name, path");
-        }
-        let rows = query.build().fetch_all(db).await?;
-        rows.iter()
-            .map(|row| {
-                Ok((
-                    read_asset(row, managed_root)?,
-                    AssetState {
-                        favorite: row.try_get("favorite")?,
-                        trashed: row.try_get("trashed")?,
-                    },
-                ))
-            })
-            .collect()
-    }
-
     pub async fn organization(&mut self) -> Result<Organization, Error> {
         let mut snapshot = self.db.begin().await?;
-        let result = Self::read_organization(&mut snapshot).await?;
+        let result = Self::read_organization(&mut snapshot, self.managed_root.as_deref()).await?;
         snapshot.commit().await?;
         Ok(result)
     }
 
-    async fn read_organization(db: &mut SqliteConnection) -> Result<Organization, Error> {
+    async fn read_organization(
+        db: &mut SqliteConnection,
+        _managed_root: Option<&Path>,
+    ) -> Result<Organization, Error> {
         let mut result = Organization::default();
         let cutoff = Utc::now() - chrono::Duration::days(30);
         let totals = sqlx::query(
@@ -1344,15 +1736,17 @@ impl Catalog {
                 .counts
                 .insert(view, totals.try_get::<i64, _>(field)? as u64);
         }
-        let details = sqlx::query("SELECT asset_id AS id, rating, notes FROM asset_details")
-            .fetch_all(&mut *db)
-            .await?;
+        let details =
+            sqlx::query("SELECT asset_id AS id, rating, notes, source_url FROM asset_details")
+                .fetch_all(&mut *db)
+                .await?;
         for row in details {
             result.assets.insert(
                 read_id(&row)?,
                 AssetDetails {
                     rating: row.try_get("rating")?,
                     notes: row.try_get("notes")?,
+                    source_url: row.try_get("source_url")?,
                     ..AssetDetails::default()
                 },
             );
@@ -1398,6 +1792,108 @@ impl Catalog {
                 .categories
                 .push(category);
         }
+        let color_rows = sqlx::query(
+            "SELECT asset_id AS id, oklab_l, oklab_a, oklab_b, rgb_hex, weight
+             FROM asset_color ORDER BY asset_id, rank ASC",
+        )
+        .fetch_all(&mut *db)
+        .await?;
+        for row in color_rows {
+            let hex: String = row.try_get("rgb_hex")?;
+            let rgb = palette::parse_hex_color(&hex).unwrap_or([0, 0, 0]);
+            result
+                .assets
+                .entry(read_id(&row)?)
+                .or_default()
+                .colors
+                .push(PaletteColor {
+                    rgb,
+                    hex,
+                    oklab: [
+                        row.try_get::<f64, _>("oklab_l")? as f32,
+                        row.try_get::<f64, _>("oklab_a")? as f32,
+                        row.try_get::<f64, _>("oklab_b")? as f32,
+                    ],
+                    weight: row.try_get::<f64, _>("weight")? as f32,
+                });
+        }
+        let meta_rows = sqlx::query(
+            "SELECT asset_id AS id, width, height, has_alpha, is_animated, is_hdr,
+                    color_space, captured_at, camera_make, camera_model, lens_model,
+                    artist, copyright, exif_title, exif_caption, exif_keywords,
+                    font_family, font_subfamily, avg_luma, avg_cct, phash, indexed_at_unix_ms
+             FROM asset_meta",
+        )
+        .fetch_all(&mut *db)
+        .await?;
+        for row in meta_rows {
+            let id = read_id(&row)?;
+            let meta = phase1::read_asset_meta(&row)?;
+            result.assets.entry(id).or_default().meta = Some(meta);
+        }
+        // Extracted text is intentionally loaded on demand via `Catalog::asset_text`
+        // instead of bulk-loading every document's text on every browse refresh.
+        let tag_meta_rows = sqlx::query(
+            "SELECT name, color, parent FROM library_tag ORDER BY name COLLATE NOCASE ASC",
+        )
+        .fetch_all(&mut *db)
+        .await?;
+        let mut alias_map: HashMap<String, Vec<String>> = HashMap::new();
+        let alias_rows = sqlx::query("SELECT alias, tag FROM tag_alias ORDER BY alias ASC")
+            .fetch_all(&mut *db)
+            .await?;
+        for row in alias_rows {
+            let alias: String = row.try_get("alias")?;
+            let tag: String = row.try_get("tag")?;
+            alias_map.entry(tag).or_default().push(alias);
+        }
+        for row in tag_meta_rows {
+            let name: String = row.try_get("name")?;
+            let count = result.tags.get(&name).copied().unwrap_or(0);
+            let aliases = alias_map.remove(&name).unwrap_or_default();
+            result.tag_infos.insert(
+                name.clone(),
+                TagInfo {
+                    name,
+                    color: row.try_get("color")?,
+                    parent: row.try_get("parent")?,
+                    aliases,
+                    count,
+                },
+            );
+        }
+        for (name, &count) in &result.tags {
+            result
+                .tag_infos
+                .entry(name.clone())
+                .or_insert_with(|| TagInfo {
+                    name: name.clone(),
+                    color: None,
+                    parent: None,
+                    aliases: alias_map.remove(name).unwrap_or_default(),
+                    count,
+                });
+        }
+        let sf_rows = sqlx::query(
+            "SELECT id, name, icon, color, rules_json FROM smart_folder ORDER BY name COLLATE NOCASE ASC",
+        )
+        .fetch_all(&mut *db)
+        .await?;
+        for row in sf_rows {
+            result.smart_folders.push(phase1::read_smart_folder(&row)?);
+        }
+        for sf in &result.smart_folders {
+            let count = phase1::count_assets_with_rules(
+                &mut *db,
+                AssetView::All,
+                "",
+                None,
+                true,
+                Some(&sf.rules),
+            )
+            .await?;
+            result.counts.insert(AssetView::SmartFolder(sf.id), count);
+        }
         Ok(result)
     }
 
@@ -1442,8 +1938,8 @@ impl Catalog {
                 }
             }
         }
-        for id in assets {
-            let id = id.as_bytes().as_slice();
+        for id_uuid in assets {
+            let id = id_uuid.as_bytes().as_slice();
             match edit {
                 MetadataEdit::Tags { add, remove } => {
                     for tag in remove {
@@ -1488,6 +1984,16 @@ impl Catalog {
                     sqlx::query("INSERT INTO asset_details (asset_id, notes) VALUES (?, ?) ON CONFLICT(asset_id) DO UPDATE SET notes = excluded.notes")
                         .bind(id).bind(notes).execute(&mut *transaction).await?;
                 }
+                MetadataEdit::SourceUrl(url) => {
+                    sqlx::query("INSERT INTO asset_details (asset_id, source_url) VALUES (?, ?) ON CONFLICT(asset_id) DO UPDATE SET source_url = excluded.source_url")
+                        .bind(id).bind(url.trim()).execute(&mut *transaction).await?;
+                }
+            }
+            if matches!(
+                edit,
+                MetadataEdit::Tags { .. } | MetadataEdit::Notes(_) | MetadataEdit::SourceUrl(_)
+            ) {
+                phase1::sync_fts_asset(&mut transaction, *id_uuid).await?;
             }
         }
         transaction.commit().await?;
@@ -1571,6 +2077,10 @@ fn publish_catalog(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 fn check_header(path: &Path) -> Result<(), Error> {
     let mut file = local_file::open_catalog_header(path)?;
+    check_header_file(&mut file)
+}
+
+fn check_header_file(file: &mut fs::File) -> Result<(), Error> {
     if !file.metadata()?.is_file() {
         return Err(Error::NotARegularFile);
     }
@@ -1613,7 +2123,22 @@ async fn apply_migrations(db: &mut SqliteConnection, from_version: u32) -> Resul
         (SHARED_PRIMARY_VERSION, SHARED_PRIMARY_SCHEMA, false),
         (LIBRARY_FORMAT_SCHEMA_VERSION, LIBRARY_FORMAT_SCHEMA, false),
         (CONTENT_LIBRARY_VERSION, CONTENT_LIBRARY_SCHEMA, false),
-        (SCHEMA_VERSION, PERFORMANCE_INDEXES_SCHEMA, false),
+        (
+            PERFORMANCE_INDEXES_VERSION,
+            PERFORMANCE_INDEXES_SCHEMA,
+            false,
+        ),
+        (
+            PHASE1_INTELLIGENCE_VERSION,
+            PHASE1_INTELLIGENCE_SCHEMA,
+            false,
+        ),
+        (PHASE2_OCR_STAGE_VERSION, PHASE2_OCR_STAGE_SCHEMA, false),
+        (PHASE3_SEMANTIC_VERSION, PHASE3_SEMANTIC_SCHEMA, false),
+        (FTS_ROWID_VERSION, FTS_ROWID_SCHEMA, false),
+        (CURSOR_INDEX_VERSION, CURSOR_INDEX_SCHEMA, false),
+        (FORCED_OCR_VERSION, FORCED_OCR_SCHEMA, false),
+        (STAGE_REVISION_VERSION, STAGE_REVISION_SCHEMA, false),
     ];
     for &(target_version, sql, check_foreign_keys) in MIGRATIONS {
         if from_version < target_version {
@@ -1627,6 +2152,12 @@ async fn apply_migrations(db: &mut SqliteConnection, from_version: u32) -> Resul
                 return Err(Error::InvalidRecord("foreign keys"));
             }
         }
+    }
+    if from_version < PHASE1_INTELLIGENCE_VERSION {
+        phase1::ensure_v20_columns(db).await?;
+    }
+    if from_version < FTS_ROWID_VERSION {
+        phase1::rebuild_fts_in_tx(db).await?;
     }
     Ok(())
 }
