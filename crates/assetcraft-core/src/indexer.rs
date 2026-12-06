@@ -198,7 +198,7 @@ fn image_codec_for(format: Format) -> Option<ImageCodec> {
 }
 
 fn has_real_transparency(rgba: &[u8]) -> bool {
-    rgba.chunks_exact(4).any(|px| px[3] < 255)
+    rgba.as_chunks::<4>().0.iter().any(|px| px[3] < 255)
 }
 
 fn gif_is_animated(bytes: &[u8]) -> bool {
@@ -531,8 +531,10 @@ impl PdfDevice<'_> for PdfTextDevice {
 fn decode_pdf_actual_text(raw: &[u8]) -> String {
     if raw.starts_with(&[0xfe, 0xff]) && raw.len() >= 4 {
         let units: Vec<u16> = raw[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_be_bytes(c))
             .collect();
         String::from_utf16_lossy(&units)
     } else if raw.starts_with(&[0xef, 0xbb, 0xbf]) {

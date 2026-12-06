@@ -1172,7 +1172,7 @@ fn downscale_rgb8_for_banner(rgb: &[u8], width: u32, height: u32) -> Option<(Vec
         return None;
     }
     let mut rgba = Vec::with_capacity((width as usize) * (height as usize) * 4);
-    for px in rgb.chunks_exact(3) {
+    for px in rgb.as_chunks::<3>().0 {
         rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
     }
     Some(assetcraft::rgba_to_rgb8_white_bg(&rgba, width, height, 72))

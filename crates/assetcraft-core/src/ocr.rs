@@ -539,7 +539,7 @@ fn rgba_to_rgb8_white_bg(
     let max_dim = width.max(height);
     if max_dim <= max_edge {
         let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
-        for px in rgba.chunks_exact(4) {
+        for px in rgba.as_chunks::<4>().0 {
             let a = u16::from(px[3]);
             let inv_a = 255 - a;
             rgb.push(((u16::from(px[0]) * a + 255 * inv_a + 127) / 255) as u8);

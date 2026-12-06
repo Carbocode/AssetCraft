@@ -969,7 +969,7 @@ fn compute_dhash_regression_and_channel_sensitivity() {
     // 18x16 (2x2 pixels per cell): place a single bright pixel in the bottom-right corner
     // (x=7, y=9) of cell (gx=3, gy=4). Only exact cell bounds [x0..x1, y0..y1] pick it up.
     let mut cell_2x2 = vec![0u8; 18 * 16 * 4];
-    for px in cell_2x2.chunks_exact_mut(4) {
+    for px in cell_2x2.as_chunks_mut::<4>().0 {
         px.copy_from_slice(&[40, 40, 40, 255]);
     }
     let hot = (9 * 18 + 7) * 4;

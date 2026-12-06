@@ -281,8 +281,10 @@ impl SiglipOnnxStore {
             t.float_data.clone()
         } else if let Some(raw) = &t.raw_data {
             raw.borrow()
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
                 .collect()
         } else {
             return Err(SemanticError::Engine(format!("no f32 data for {name}")));
@@ -557,12 +559,16 @@ impl ExternalOnnxStore {
         let bytes = self.read_raw_bytes(t)?;
         let vals = match t.data_type {
             Some(DataType::FLOAT) => bytes
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
                 .collect(),
             Some(DataType::FLOAT16) => bytes
-                .chunks_exact(2)
-                .map(|c| f16::from_le_bytes([c[0], c[1]]).to_f32())
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| f16::from_le_bytes(c).to_f32())
                 .collect(),
             dt => {
                 return Err(SemanticError::Engine(format!(
@@ -985,7 +991,9 @@ impl BurnSiglip2Vision {
         );
         let out_f32 = tensor_to_f32_vec(out)?;
         Ok(out_f32
-            .chunks_exact(768)
+            .as_chunks::<768>()
+            .0
+            .iter()
             .map(|c| {
                 let mut v = c.to_vec();
                 l2_normalize(&mut v);
@@ -1090,7 +1098,9 @@ impl BurnSiglip2Text {
         let out = linear3(last, &self.head_w, &self.head_b);
         let out_f32 = tensor_to_f32_vec(out)?;
         Ok(out_f32
-            .chunks_exact(768)
+            .as_chunks::<768>()
+            .0
+            .iter()
             .map(|c| {
                 let mut v = c.to_vec();
                 l2_normalize(&mut v);

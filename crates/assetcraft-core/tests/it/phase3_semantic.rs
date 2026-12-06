@@ -105,7 +105,7 @@ impl SemanticEngine for MockSemanticEngine {
         self.visual_calls.fetch_add(1, Ordering::Relaxed);
         let n = (width as usize * height as usize).max(1) as f32;
         let (mut r, mut g, mut b) = (0.0f32, 0.0f32, 0.0f32);
-        for px in rgb.chunks_exact(3) {
+        for px in rgb.as_chunks::<3>().0 {
             r += f32::from(px[0]) / 255.0;
             g += f32::from(px[1]) / 255.0;
             b += f32::from(px[2]) / 255.0;
@@ -514,7 +514,7 @@ impl SemanticEngine for MultimodalMockEngine {
     fn embed_rgb8(&self, rgb: &[u8], width: u32, height: u32) -> Result<Vec<f32>, SemanticError> {
         let n = (width as usize * height as usize).max(1) as f32;
         let (mut r, mut g, mut b) = (0.0f32, 0.0f32, 0.0f32);
-        for px in rgb.chunks_exact(3) {
+        for px in rgb.as_chunks::<3>().0 {
             r += f32::from(px[0]) / 255.0;
             g += f32::from(px[1]) / 255.0;
             b += f32::from(px[2]) / 255.0;
