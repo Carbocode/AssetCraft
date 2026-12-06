@@ -30,8 +30,11 @@ This guide documents the architectural invariants, module boundaries, cross-plat
 The repository is organized as a standard Rust Cargo Workspace (`Cargo.toml` root):
 
 ### `crates/assetcraft-core` (lib crate `assetcraft`)
-- `migrations/schema.sql` .. `schema_19.sql`: SQLite schema baseline (v6) and migrations.
-- `src/lib.rs`: Public `Catalog` API, domain models, SQLx SQLite setup, declarative `apply_migrations` runner (`v6` → `v19`), CRUD, search, format detection orchestration (`inspect_file`).
+- `migrations/schema.sql` .. `schema_26.sql`: SQLite schema baseline (v6) and migrations.
+- `src/lib.rs`: Public `Catalog` API, domain models, SQLx SQLite setup, declarative `apply_migrations` runner (`v6` → `v26`), CRUD, search, format detection orchestration (`inspect_file`).
+- `src/phase1.rs`, `src/indexer.rs`, `src/palette.rs`, `src/phash.rs`, `src/search.rs`: EXIF/IPTC/XMP & SVG/PDF text extraction, OkLab palettes & export, 64-bit dHash duplicates, FTS5 & Smart Folders, tag hierarchy/aliases.
+- `src/ocr.rs`, `src/semantic.rs`, `src/semantic_gpu.rs`, `src/phase3.rs`, `src/model_folders.rs`: Pure-Rust `ocrs`+`rten` OCR, `SigLIP 2` & `EmbeddingGemma 2` CPU/GPU (`burn`/`wgpu`) embeddings, 4-signal RRF hybrid search, shared read-only model folder discovery.
+- `src/ipc.rs`: Craft Link IPC asset provider (`craft://assetcraft/<library-uuid>/<kind>/<asset-uuid>`).
 - `src/formats.rs`: Format identification (`Format::detect` and sub-detectors). Keep `Format::detect()` and `inspect_file()` detection order identical.
 - `src/local_file.rs`: Lossless native path encoding/decoding, `open_read` / `cap_read_options` (`O_NONBLOCK` / `FILE_SHARE_READ`), `join_slash_path` (safe for Windows `\\?\`), and `normalize_prefix`.
 - `src/managed.rs`: Managed package root validation, legacy `originals/` staging/verification, Linked→Managed conversion (`convert_to_managed_tracking_originals`, `stage_managed_copy_tracking_originals`).
@@ -42,7 +45,8 @@ The repository is organized as a standard Rust Cargo Workspace (`Cargo.toml` roo
 
 ### `crates/assetcraft-cli` (bin `assetcraft-cli`)
 - `src/main.rs`: Thin CLI binary sharing `assetcraft-core`. Always call `catalog.close().await?;` before exiting.
-- `tests/it/main.rs`: End-to-end CLI integration tests exercising `CARGO_BIN_EXE_assetcraft-cli`.
+- `src/mcp/`: Craft-native MCP server (`craft::mcp_server`, 10 read-only + 16 opt-in `--allow-write` tools, path/symlink root containment).
+- `tests/it/`: End-to-end CLI and MCP integration tests (`main.rs`, `phase4.rs`) exercising `CARGO_BIN_EXE_assetcraft-cli`.
 
 ### `crates/assetcraft-desktop` (bin `assetcraft-desktop`)
 - `src/main.rs`: `Desktop` `ShellApp`, `Operation` / `Update` job orchestration, library workspace UI, dialogs.
