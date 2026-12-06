@@ -1308,3 +1308,16 @@ fn managed_dwg_import_uses_the_cli_worker_and_preserves_drawing_bytes() {
         assert_eq!(fs::read(asset.path).unwrap(), dwg);
     });
 }
+
+#[test]
+fn ocr_rejects_a_zero_pdf_page_limit() {
+    let fixture = Fixture::new();
+    fixture.create();
+    let output = fixture.run(["ocr", CATALOG, "--max-pages", "0"]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("--max-pages must be at least 1"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

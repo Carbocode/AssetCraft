@@ -263,6 +263,9 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
                 }
                 idx += 1;
             }
+            if max_pages == 0 {
+                return Err(io::Error::other("--max-pages must be at least 1").into());
+            }
 
             if !ocrs_model_status().installed {
                 if download_models {

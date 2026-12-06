@@ -706,9 +706,11 @@ impl Catalog {
         force_pdf_with_native_text: bool,
     ) -> Result<String, Error> {
         let row = sqlx::query(
-            "SELECT a.*, COALESCE(t.native_text, '') AS native_text
+            "SELECT a.*, COALESCE(t.native_text, '') AS native_text,
+                    (ro.asset_id IS NOT NULL) AS forced_refresh
              FROM asset a
              LEFT JOIN asset_text t ON t.asset_id = a.id
+             LEFT JOIN asset_ocr_refresh ro ON ro.asset_id = a.id
              WHERE a.id = ?",
         )
         .bind(id.as_bytes().as_slice())
@@ -717,12 +719,21 @@ impl Catalog {
         .ok_or(Error::InvalidRecord("asset ID"))?;
         let asset = read_asset(&row, self.managed_root.as_deref())?;
         let native_text: String = row.try_get("native_text")?;
+        let forced_refresh = row.try_get::<i64, _>("forced_refresh")? != 0;
         let fingerprint = file_fingerprint(&asset.path);
-        let effective_native = if force_pdf_with_native_text {
-            ""
-        } else {
-            native_text.as_str()
-        };
+        let force_ocr = force_pdf_with_native_text || forced_refresh;
+        let effective_native = if force_ocr { "" } else { native_text.as_str() };
+        // A pending forced refresh must actually run OCR, including for native-text PDFs.
+        if asset.format == Format::Pdf
+            && max_pdf_pages == 0
+            && effective_native
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .count()
+                < PDF_NATIVE_TEXT_MIN_CHARS
+        {
+            return Err(Error::InvalidRecord("PDF OCR page limit"));
+        }
 
         let extracted = extract_text_from_asset(
             engine,
@@ -963,6 +974,16 @@ impl Catalog {
                     } else {
                         native_for_extraction = native_prefix;
                     }
+                }
+
+                if asset.format == Format::Pdf && max_pdf_pages == 0 {
+                    // Never report a PDF as processed (or drop its refresh marker) when no page
+                    // was actually inspected.
+                    skip_ids.insert(asset.id);
+                    if first_error.is_none() {
+                        first_error = Some("PDF OCR page limit must be at least 1".to_owned());
+                    }
+                    continue;
                 }
 
                 let fingerprint = file_fingerprint(&asset.path);

@@ -499,19 +499,40 @@ fn bounded_forced_ocr_keeps_native_text_pdfs_resumable() {
             fs::write(&pdf_stored, &changed).unwrap();
             let reconciled = catalog.reconcile_library().await.unwrap();
             assert_eq!(reconciled.stale_ocr, 1);
+            // Restore native text so the pending check cannot pass merely because reconcile
+            // cleared it; only a preserved refresh marker keeps this PDF pending.
+            catalog.index_asset(pdf_id).await.unwrap();
+            let restored = catalog.asset_text(pdf_id).await.unwrap().native_text;
+            assert!(
+                restored.chars().filter(|c| !c.is_whitespace()).count()
+                    >= assetcraft::PDF_NATIVE_TEXT_MIN_CHARS
+            );
             assert_eq!(
                 catalog.ocr_pending_count().await.unwrap(),
                 1,
                 "reconcile must preserve unfinished forced-refresh work"
             );
 
-            assert_eq!(
-                catalog
-                    .ocr_unindexed(&engine, 1, DEFAULT_BACKGROUND_PDF_MAX_PAGES)
-                    .await
-                    .unwrap(),
-                1
+            // A zero page limit must not acknowledge the forced refresh without inspecting any
+            // page, through either the batch or the single-asset path.
+            assert!(
+                catalog.ocr_unindexed(&engine, 1, 0).await.is_err(),
+                "zero-page batch must not complete pending PDF OCR"
             );
+            assert_eq!(catalog.ocr_pending_count().await.unwrap(), 1);
+            assert!(
+                catalog.ocr_asset(pdf_id, &engine, 0, false).await.is_err(),
+                "zero-page single-asset OCR must not complete pending PDF OCR"
+            );
+            assert_eq!(catalog.ocr_pending_count().await.unwrap(), 1);
+
+            // A normal single-asset request must honor the pending forced refresh and run
+            // scanned OCR despite the PDF's native text.
+            let direct = catalog
+                .ocr_asset(pdf_id, &engine, DEFAULT_BACKGROUND_PDF_MAX_PAGES, false)
+                .await
+                .unwrap();
+            assert!(!direct.is_empty());
             assert_eq!(catalog.ocr_pending_count().await.unwrap(), 0);
             assert!(
                 !catalog
@@ -520,7 +541,7 @@ fn bounded_forced_ocr_keeps_native_text_pdfs_resumable() {
                     .unwrap()
                     .ocr_text
                     .is_empty(),
-                "forced follow-up must replace the PDF's skipped result with scanned OCR text"
+                "forced single-asset refresh must replace the PDF's skipped result"
             );
 
             catalog.close().await.unwrap();
