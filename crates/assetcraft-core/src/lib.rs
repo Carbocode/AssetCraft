@@ -99,9 +99,11 @@ const PHASE1_INTELLIGENCE_VERSION: u32 = 20;
 const PHASE2_OCR_STAGE_VERSION: u32 = 21;
 const PHASE3_SEMANTIC_VERSION: u32 = 22;
 const FTS_ROWID_VERSION: u32 = 23;
-const SCHEMA_VERSION: u32 = FTS_ROWID_VERSION;
+const CURSOR_INDEX_VERSION: u32 = 24;
+const SCHEMA_VERSION: u32 = CURSOR_INDEX_VERSION;
 const LIBRARY_FORMAT_VERSION: u32 = 1;
 const CONTENT_LIBRARY_FORMAT: u32 = 2;
+const CURSOR_INDEX_SCHEMA: &str = include_str!("../migrations/schema_24.sql");
 const FTS_ROWID_SCHEMA: &str = include_str!("../migrations/schema_23.sql");
 const PHASE3_SEMANTIC_SCHEMA: &str = include_str!("../migrations/schema_22.sql");
 const PHASE2_OCR_STAGE_SCHEMA: &str = include_str!("../migrations/schema_21.sql");
@@ -630,6 +632,52 @@ impl CatalogFilePin {
         &self.path
     }
 
+    /// On Unix, require that the SQLite connection actually holds an open handle to the pinned
+    /// file. The pathname can be swapped between the header check and `connect_with`, so a
+    /// second path lookup cannot prove which file SQLite opened. The connection keeps its main
+    /// database descriptor open, so scanning this process's descriptors closes that race.
+    /// Returns `Ok(())` unchanged on platforms without descriptor enumeration.
+    fn verify_open_handle(&self, header: &fs::File) -> Result<(), Error> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::fs::MetadataExt;
+            // Exclude the header probe and the pin's own lifetime handle; either remaining
+            // match must belong to the SQLite connection opened for this call.
+            let excluded = [header.as_raw_fd(), self._handle.as_raw_fd()];
+            let mut enumerated = false;
+            for dir in ["/proc/self/fd", "/dev/fd"] {
+                let Ok(entries) = fs::read_dir(dir) else {
+                    continue;
+                };
+                enumerated = true;
+                for entry in entries.flatten() {
+                    let Ok(fd) = entry.file_name().to_string_lossy().parse::<i32>() else {
+                        continue;
+                    };
+                    if excluded.contains(&fd) {
+                        continue;
+                    }
+                    let Ok(meta) = fs::metadata(entry.path()) else {
+                        continue;
+                    };
+                    if (meta.dev(), meta.ino()) == self.dev_ino {
+                        return Ok(());
+                    }
+                }
+            }
+            if enumerated {
+                return Err(Error::Io(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Access denied: opened catalog is not the pinned --catalog file",
+                )));
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = header;
+        Ok(())
+    }
+
     fn verify_file(&self, file: &fs::File) -> Result<(), Error> {
         let meta = file.metadata()?;
         if !meta.is_file() {
@@ -695,22 +743,26 @@ impl Catalog {
             pin.verify_file(&header_file)?;
         }
         check_header_file(&mut header_file)?;
-        drop(header_file);
         let mut db =
             SqliteConnection::connect_with(&catalog_options().filename(&path).read_only(read_only))
                 .await?;
+        // Force SQLite to open the database before proving that the opened handle is the pinned
+        // inode, not a file swapped in at the pathname after the header check.
+        let application_id: u32 = sqlx::query_scalar("PRAGMA application_id")
+            .fetch_one(&mut db)
+            .await?;
         if let Some(pin) = pin {
-            let verify_res = local_file::open_catalog_header(&path)
-                .map_err(Error::from)
-                .and_then(|file| pin.verify_file(&file));
+            let verify_res = pin.verify_open_handle(&header_file).and_then(|()| {
+                local_file::open_catalog_header(&path)
+                    .map_err(Error::from)
+                    .and_then(|file| pin.verify_file(&file))
+            });
             if let Err(err) = verify_res {
                 let _ = db.close().await;
                 return Err(err);
             }
         }
-        let application_id: u32 = sqlx::query_scalar("PRAGMA application_id")
-            .fetch_one(&mut db)
-            .await?;
+        drop(header_file);
         let schema: u32 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut db)
             .await?;
@@ -1940,6 +1992,7 @@ async fn apply_migrations(db: &mut SqliteConnection, from_version: u32) -> Resul
         (PHASE2_OCR_STAGE_VERSION, PHASE2_OCR_STAGE_SCHEMA, false),
         (PHASE3_SEMANTIC_VERSION, PHASE3_SEMANTIC_SCHEMA, false),
         (FTS_ROWID_VERSION, FTS_ROWID_SCHEMA, false),
+        (CURSOR_INDEX_VERSION, CURSOR_INDEX_SCHEMA, false),
     ];
     for &(target_version, sql, check_foreign_keys) in MIGRATIONS {
         if from_version < target_version {

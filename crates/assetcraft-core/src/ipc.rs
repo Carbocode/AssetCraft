@@ -237,9 +237,9 @@ impl Assets for CatalogAssetProvider {
                     _ => match new_temp {
                         Some(dir) => {
                             let chosen = resolved_path.clone();
-                            (Some(dir), Some(resolved_path), chosen)
+                            (Some(dir), Some(resolved_path.clone()), chosen)
                         }
-                        None => (None, None, resolved_path),
+                        None => (None, None, resolved_path.clone()),
                     },
                 };
                 guard.insert(
@@ -252,6 +252,13 @@ impl Assets for CatalogAssetProvider {
                     },
                 );
                 (epoch, chosen_path)
+            };
+            // The retained peer materialization can differ from the one just fingerprinted.
+            // Report metadata for the path actually returned to the caller.
+            let fp = if final_path != resolved_path {
+                fingerprint(&final_path)?
+            } else {
+                fp
             };
             let path_str = require_utf8_path(&final_path)?;
             Ok(Resolved::from_fingerprint(
@@ -385,9 +392,9 @@ impl Assets for CatalogAssetProvider {
                     _ => match new_temp {
                         Some(dir) => {
                             let chosen = resolved_path.clone();
-                            (Some(dir), Some(resolved_path), chosen)
+                            (Some(dir), Some(resolved_path.clone()), chosen)
                         }
-                        None => (None, None, resolved_path),
+                        None => (None, None, resolved_path.clone()),
                     },
                 };
                 guard.insert(
@@ -401,13 +408,24 @@ impl Assets for CatalogAssetProvider {
                 );
                 (state, epoch, chosen_path)
             };
+            // The retained peer materialization can differ from the one just fingerprinted.
+            let final_fp = if final_path != resolved_path {
+                match fingerprint_if_present(&final_path)? {
+                    Some(fp) => fp,
+                    None => {
+                        return Ok(Refreshed::new(link_id, epoch, FileState::Missing, "", None));
+                    }
+                }
+            } else {
+                fp
+            };
             let path_str = require_utf8_path(&final_path)?;
             Ok(Refreshed::new(
                 link_id,
                 epoch,
                 file_state,
                 &path_str,
-                Some(&fp),
+                Some(&final_fp),
             ))
         })
     }

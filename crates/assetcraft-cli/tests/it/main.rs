@@ -539,11 +539,11 @@ fn catalog_open_and_create_preserve_unrecognized_or_unsupported_files() {
 
     fs::rename(fixture.0.join(CATALOG), fixture.0.join("untouched")).unwrap();
     fixture.create();
-    block_on(fixture.execute_sql("PRAGMA user_version = 24"));
+    block_on(fixture.execute_sql("PRAGMA user_version = 25"));
     let expected = fs::read(fixture.0.join(CATALOG)).unwrap();
     let output = fixture.run(["add", CATALOG, "image.png"]);
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("version 24 is unsupported"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("version 25 is unsupported"));
     assert_eq!(fs::read(fixture.0.join(CATALOG)).unwrap(), expected);
 
     block_on(fixture.execute_sql("PRAGMA user_version = 5"));

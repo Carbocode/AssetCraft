@@ -58,6 +58,40 @@ fn make_solid_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
     out
 }
 
+fn make_native_text_pdf(text: &str) -> Vec<u8> {
+    let content = format!("BT /F1 12 Tf 20 100 Td ({text}) Tj ET");
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] \
+         /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>"
+            .to_owned(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
+        format!(
+            "<< /Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        ),
+    ];
+
+    let mut out = String::from("%PDF-1.4\n");
+    let mut offsets = Vec::with_capacity(objects.len());
+    for (index, object) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.push_str(&format!("{} 0 obj\n{object}\nendobj\n", index + 1));
+    }
+    let xref_offset = out.len();
+    out.push_str(&format!("xref\n0 {}\n", objects.len() + 1));
+    out.push_str("0000000000 65535 f \n");
+    for offset in offsets {
+        out.push_str(&format!("{offset:010} 00000 n \n"));
+    }
+    out.push_str(&format!(
+        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+        objects.len() + 1
+    ));
+    out.into_bytes()
+}
+
 struct MockOcrEngine {
     calls: AtomicUsize,
 }
@@ -349,6 +383,107 @@ fn bounded_forced_ocr_is_resumable_and_advances_past_missing_originals() {
                     1
                 );
             }
+
+            catalog.close().await.unwrap();
+        });
+    }
+}
+
+#[test]
+fn bounded_forced_ocr_keeps_native_text_pdfs_resumable() {
+    for kind in [LibraryKind::Linked, LibraryKind::Managed] {
+        let fixture = Fixture::new();
+        let catalog_path = if kind == LibraryKind::Managed {
+            let pkg = fixture.0.join("ForcedPdf.assetcraft");
+            fs::create_dir(&pkg).unwrap();
+            pkg.join(CATALOG)
+        } else {
+            fixture.0.join(CATALOG)
+        };
+        let pdf = fixture.0.join("older_native.pdf");
+        let image = fixture.0.join("newer_scan.png");
+        fs::write(
+            &pdf,
+            make_native_text_pdf("Native invoice text from the older receipt document"),
+        )
+        .unwrap();
+        fs::write(&image, make_solid_png(16, 16, [240, 10, 10, 255])).unwrap();
+
+        let engine = MockOcrEngine::new();
+        block_on(async {
+            let mut catalog = Catalog::create_with_kind(
+                &catalog_path,
+                "Forced PDF",
+                &Appearance::default(),
+                kind,
+            )
+            .await
+            .unwrap();
+            let pdf_asset = catalog.add(std::slice::from_ref(&pdf)).await.unwrap();
+            let pdf_id = match &pdf_asset[0] {
+                Added::Imported(a) => a.id,
+                other => panic!("unexpected {other:?}"),
+            };
+            catalog.add(std::slice::from_ref(&image)).await.unwrap();
+            assert_eq!(catalog.index_unindexed(10).await.unwrap(), 2);
+
+            let native = catalog.asset_text(pdf_id).await.unwrap().native_text;
+            assert!(
+                native.chars().filter(|c| !c.is_whitespace()).count()
+                    >= assetcraft::PDF_NATIVE_TEXT_MIN_CHARS,
+                "test PDF must carry extractable native text: {native:?}"
+            );
+
+            // Normal OCR skips the native-text PDF and only processes the raster image.
+            assert_eq!(catalog.ocr_pending_count().await.unwrap(), 1);
+            assert_eq!(
+                catalog
+                    .ocr_unindexed(&engine, 10, DEFAULT_BACKGROUND_PDF_MAX_PAGES)
+                    .await
+                    .unwrap(),
+                1
+            );
+            assert_eq!(catalog.ocr_pending_count().await.unwrap(), 0);
+            assert!(
+                catalog
+                    .asset_text(pdf_id)
+                    .await
+                    .unwrap()
+                    .ocr_text
+                    .is_empty()
+            );
+
+            // A bounded forced run refreshes only the newest image, but the PDF must stay in the
+            // remaining count and be reachable by a normal follow-up.
+            assert_eq!(
+                catalog
+                    .ocr_batch(&engine, 1, DEFAULT_BACKGROUND_PDF_MAX_PAGES, true)
+                    .await
+                    .unwrap(),
+                1
+            );
+            assert_eq!(
+                catalog.ocr_pending_count().await.unwrap(),
+                1,
+                "deferred native-text PDF must remain pending after a bounded forced run"
+            );
+            assert_eq!(
+                catalog
+                    .ocr_unindexed(&engine, 1, DEFAULT_BACKGROUND_PDF_MAX_PAGES)
+                    .await
+                    .unwrap(),
+                1
+            );
+            assert_eq!(catalog.ocr_pending_count().await.unwrap(), 0);
+            assert!(
+                !catalog
+                    .asset_text(pdf_id)
+                    .await
+                    .unwrap()
+                    .ocr_text
+                    .is_empty(),
+                "forced follow-up must replace the PDF's skipped result with scanned OCR text"
+            );
 
             catalog.close().await.unwrap();
         });

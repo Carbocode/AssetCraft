@@ -287,6 +287,12 @@ impl Filters {
     fn to_rules(&self) -> Option<assetcraft::SmartFolderRules> {
         let mut rules = assetcraft::SmartFolderRules::default();
         let mut any = false;
+        if let Some(filter) = self.format {
+            // Constrain the semantic candidate set before ranking so the relative cutoff is
+            // computed only over formats the browse view can actually display.
+            rules.formats = filter.expand_formats();
+            any = true;
+        }
         if let Some([r, g, b]) = self.color
             && let Some(cf) = assetcraft::ColorFilter::from_hex(
                 &format!("#{r:02x}{g:02x}{b:02x}"),
@@ -8779,4 +8785,17 @@ fn file_manager_blocks_mutations_overlapping_active_jobs_or_open_library() {
             ))
             .is_none()
     );
+}
+
+#[test]
+fn browse_format_filter_constrains_semantic_candidates_before_ranking() {
+    let expected = FileFilter::Video.expand_formats();
+    assert!(!expected.is_empty());
+    let rules = Filters {
+        format: Some(FileFilter::Video),
+        ..Filters::default()
+    }
+    .to_rules()
+    .expect("format filter must produce rules even when no other filter is active");
+    assert_eq!(rules.formats, expected);
 }
