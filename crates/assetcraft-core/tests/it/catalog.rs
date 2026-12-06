@@ -394,3 +394,162 @@ fn schema_25_preserves_schema_24_forced_ocr_markers() {
         catalog.close().await.unwrap();
     });
 }
+
+#[cfg(unix)]
+#[test]
+fn catalog_root_pin_rejects_symlink_escapes_for_linked_and_managed() {
+    use assetcraft::{Appearance, CatalogRootPin, LibraryKind};
+    use std::os::unix::fs::symlink;
+
+    for kind in [LibraryKind::Linked, LibraryKind::Managed] {
+        let fixture = Fixture::new();
+        let authorized_root = fixture.0.join("authorized");
+        let outside_root = fixture.0.join("outside");
+        fs::create_dir_all(&authorized_root).unwrap();
+        fs::create_dir_all(&outside_root).unwrap();
+
+        let inside_dir = match kind {
+            LibraryKind::Linked => authorized_root.join("sub"),
+            LibraryKind::Managed => authorized_root.join("Inside.assetcraft"),
+        };
+        let outside_dir = match kind {
+            LibraryKind::Linked => outside_root.join("secret"),
+            LibraryKind::Managed => outside_root.join("Outside.assetcraft"),
+        };
+        fs::create_dir_all(&inside_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let inside_catalog = inside_dir.join(CATALOG);
+        let outside_catalog = outside_dir.join(CATALOG);
+
+        block_on(async {
+            Catalog::create_with_kind(&inside_catalog, "Inside", &Appearance::default(), kind)
+                .await
+                .unwrap()
+                .close()
+                .await
+                .unwrap();
+            Catalog::create_with_kind(&outside_catalog, "Outside", &Appearance::default(), kind)
+                .await
+                .unwrap()
+                .close()
+                .await
+                .unwrap();
+        });
+
+        let root_pin = CatalogRootPin::open(&authorized_root).unwrap();
+        let canonical_inside = fs::canonicalize(&inside_catalog).unwrap();
+        let captured = root_pin.capture_catalog(&canonical_inside).unwrap();
+        assert_eq!(captured.path(), canonical_inside.as_path());
+        drop(captured);
+
+        // Replace leaf catalog file with a symlink pointing outside the authorized root.
+        fs::remove_file(&inside_catalog).unwrap();
+        symlink(&outside_catalog, &inside_catalog).unwrap();
+        assert!(
+            root_pin.capture_catalog(&canonical_inside).is_err(),
+            "leaf symlink escape must be rejected for {kind:?}"
+        );
+
+        // Replace intermediate directory with a symlink pointing outside the authorized root.
+        fs::remove_file(&inside_catalog).unwrap();
+        fs::remove_dir_all(&inside_dir).unwrap();
+        symlink(&outside_dir, &inside_dir).unwrap();
+        assert!(
+            root_pin.capture_catalog(&canonical_inside).is_err(),
+            "intermediate directory symlink escape must be rejected for {kind:?}"
+        );
+    }
+}
+
+#[test]
+fn recover_hot_journal_pinned_recovers_without_migrating_schema() {
+    use assetcraft::{Appearance, CatalogFilePin, LibraryKind};
+
+    const CHILD: &str = "ASSETCRAFT_TEST_PINNED_HOT_JOURNAL";
+    if let Some(path) = std::env::var_os(CHILD) {
+        block_on(async {
+            let options = SqliteConnectOptions::new().filename(path);
+            let mut db = SqliteConnection::connect_with(&options).await.unwrap();
+            sqlx::raw_sql(
+                "PRAGMA cache_size=5; BEGIN IMMEDIATE; UPDATE library SET name='uncommitted'; CREATE TABLE spill AS SELECT zeroblob(2097152) AS payload;",
+            )
+            .execute(&mut db)
+            .await
+            .unwrap();
+            std::process::exit(0);
+        });
+    }
+
+    for kind in [LibraryKind::Linked, LibraryKind::Managed] {
+        let fixture = Fixture::new();
+        let path = match kind {
+            LibraryKind::Linked => fixture.0.join(CATALOG),
+            LibraryKind::Managed => {
+                let pkg = fixture.0.join("HotJournal.assetcraft");
+                fs::create_dir(&pkg).unwrap();
+                pkg.join(CATALOG)
+            }
+        };
+        block_on(async {
+            Catalog::create_with_kind(&path, "Original", &Appearance::default(), kind)
+                .await
+                .unwrap()
+                .close()
+                .await
+                .unwrap();
+            let mut db =
+                SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
+                    .await
+                    .unwrap();
+            sqlx::query("PRAGMA user_version = 25")
+                .execute(&mut db)
+                .await
+                .unwrap();
+            db.close().await.unwrap();
+        });
+
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "catalog::recover_hot_journal_pinned_recovers_without_migrating_schema",
+            ])
+            .env(CHILD, &path)
+            .status()
+            .unwrap();
+        assert!(child.success());
+
+        block_on(async {
+            let pin = CatalogFilePin::capture(&path).unwrap();
+            let err = match Catalog::open_read_only_pinned(&pin).await {
+                Ok(_) => panic!("expected hot-journal read-only failure for {kind:?}"),
+                Err(err) => err,
+            };
+            assert!(
+                err.is_hot_journal(),
+                "expected SQLITE_READONLY_ROLLBACK, got: {err}"
+            );
+
+            Catalog::recover_hot_journal_pinned(&pin).await.unwrap();
+
+            let ro = Catalog::open_read_only_pinned(&pin).await.unwrap();
+            assert_eq!(ro.library().name, "Original");
+            ro.close().await.unwrap();
+
+            let mut db = SqliteConnection::connect_with(
+                &SqliteConnectOptions::new().filename(&path).read_only(true),
+            )
+            .await
+            .unwrap();
+            let schema: u32 = sqlx::query_scalar("PRAGMA user_version")
+                .fetch_one(&mut db)
+                .await
+                .unwrap();
+            assert_eq!(
+                schema, 25,
+                "hot-journal recovery must not persist a schema upgrade"
+            );
+            db.close().await.unwrap();
+        });
+    }
+}

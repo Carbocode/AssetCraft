@@ -56,6 +56,14 @@ pub(super) fn open_catalog_header(path: &Path) -> io::Result<File> {
 }
 
 pub(crate) fn cap_read_options() -> cap_primitives::fs::OpenOptions {
+    cap_read_options_shared(false)
+}
+
+pub(crate) fn cap_catalog_header_options() -> cap_primitives::fs::OpenOptions {
+    cap_read_options_shared(true)
+}
+
+fn cap_read_options_shared(allow_write: bool) -> cap_primitives::fs::OpenOptions {
     use cap_primitives::fs::OpenOptionsExt as _;
     let mut options = cap_primitives::fs::OpenOptions::new();
     options.read(true);
@@ -84,7 +92,16 @@ pub(crate) fn cap_read_options() -> cap_primitives::fs::OpenOptions {
     ))]
     options.custom_flags(0x0004);
     #[cfg(windows)]
-    options.share_mode(0x0000_0001);
+    {
+        let mode = if allow_write {
+            0x0000_0001 | 0x0000_0002
+        } else {
+            0x0000_0001
+        };
+        options.share_mode(mode);
+    }
+    #[cfg(not(windows))]
+    let _ = allow_write;
     options
 }
 

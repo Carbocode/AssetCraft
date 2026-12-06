@@ -613,8 +613,84 @@ impl Catalog {
     }
 }
 
-/// Identity pin for a single catalog file (used by MCP `--catalog`) so subsequent opens
-/// verify the underlying file identity rather than trusting only a pathname string.
+/// Capability-pinned root directory (e.g. MCP `--automation-read-root` /
+/// `--automation-write-root`). Holds a live directory handle so catalogs inside this root
+/// are opened via no-follow traversal rooted at the authorized directory handle rather than
+/// re-resolving ambient pathnames after authorization.
+pub struct CatalogRootPin {
+    path: PathBuf,
+    dir: fs::File,
+}
+
+impl CatalogRootPin {
+    /// Canonicalize an existing root directory and open a live handle to it.
+    pub fn open(path: &Path) -> Result<Self, Error> {
+        let canon = fs::canonicalize(path)?;
+        let dir =
+            cap_primitives::fs::open_ambient_dir(&canon, cap_primitives::ambient_authority())?;
+        if !dir.metadata()?.is_dir() {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Expected an authorized root directory",
+            )));
+        }
+        Ok(Self { path: canon, dir })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Pin a catalog file inside this authorized root by traversing every relative path component
+    /// from `self.dir` without following symlinks, preventing symlink-swap escapes on all
+    /// platforms (Linux, macOS, and Windows).
+    pub fn capture_catalog(&self, target: &Path) -> Result<CatalogFilePin, Error> {
+        let rel = target.strip_prefix(&self.path).map_err(|_| {
+            Error::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Access denied: catalog path is outside the authorized root",
+            ))
+        })?;
+        let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
+        for component in rel.components() {
+            match component {
+                std::path::Component::Normal(part) => parts.push(part),
+                _ => {
+                    return Err(Error::Io(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Access denied: catalog path contains non-normal components",
+                    )));
+                }
+            }
+        }
+        let Some((file_name, parent_dirs)) = parts.split_last() else {
+            return Err(Error::NotARegularFile);
+        };
+        let mut current_dir: Option<fs::File> = None;
+        for dir_part in parent_dirs {
+            let parent_ref = current_dir.as_ref().unwrap_or(&self.dir);
+            let next = cap_primitives::fs::open_dir_nofollow(parent_ref, Path::new(dir_part))?;
+            current_dir = Some(next);
+        }
+        let leaf_dir = current_dir.as_ref().unwrap_or(&self.dir);
+        let leaf_name = Path::new(file_name);
+        let lstat =
+            cap_primitives::fs::stat(leaf_dir, leaf_name, cap_primitives::fs::FollowSymlinks::No)?;
+        if !lstat.is_file() {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Access denied: catalog path must not be a symlink or non-regular file",
+            )));
+        }
+        let options = local_file::cap_catalog_header_options();
+        let handle = cap_primitives::fs::open(leaf_dir, leaf_name, &options)?;
+        let full_path = database_path(&self.path.join(rel))?;
+        CatalogFilePin::from_handle(full_path, handle)
+    }
+}
+
+/// Identity pin for a single catalog file (used by MCP `--catalog` and root-authorized catalogs)
+/// so subsequent opens verify the underlying file identity rather than trusting only a pathname.
 ///
 /// The lifetime handle also prevents pathname replacement on Windows: it is opened with
 /// `FILE_SHARE_READ | FILE_SHARE_WRITE` but without `FILE_SHARE_DELETE`, so another process
@@ -628,19 +704,10 @@ pub struct CatalogFilePin {
 }
 
 impl CatalogFilePin {
-    /// Capture the canonical path and live file identity of an existing catalog file.
-    pub fn capture(path: &Path) -> Result<Self, Error> {
-        let path = database_path(path)?;
-        let handle = local_file::open_catalog_header(&path)?;
+    fn from_handle(path: PathBuf, handle: fs::File) -> Result<Self, Error> {
         let meta = handle.metadata()?;
         if !meta.is_file() {
             return Err(Error::NotARegularFile);
-        }
-        if !opened_path_matches(&handle, &path) {
-            return Err(Error::Io(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Access denied: catalog path changed after authorization",
-            )));
         }
         #[cfg(unix)]
         let dev_ino = {
@@ -653,6 +720,31 @@ impl CatalogFilePin {
             #[cfg(unix)]
             dev_ino,
         })
+    }
+
+    /// Capture the canonical path and live file identity of an existing catalog file.
+    pub fn capture(path: &Path) -> Result<Self, Error> {
+        let canon = fs::canonicalize(path)?;
+        let path = database_path(&canon)?;
+        let parent = path.parent().ok_or(Error::NotARegularFile)?;
+        let file_name = path.file_name().ok_or(Error::NotARegularFile)?;
+        let parent_dir =
+            cap_primitives::fs::open_ambient_dir(parent, cap_primitives::ambient_authority())?;
+        let leaf_name = Path::new(file_name);
+        let lstat = cap_primitives::fs::stat(
+            &parent_dir,
+            leaf_name,
+            cap_primitives::fs::FollowSymlinks::No,
+        )?;
+        if !lstat.is_file() {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Access denied: catalog path must not be a symlink or non-regular file",
+            )));
+        }
+        let options = local_file::cap_catalog_header_options();
+        let handle = cap_primitives::fs::open(&parent_dir, leaf_name, &options)?;
+        Self::from_handle(path, handle)
     }
 
     pub fn path(&self) -> &Path {
@@ -703,6 +795,12 @@ impl CatalogFilePin {
         }
     }
 
+    fn verify_connected(&self, header: &fs::File) -> Result<(), Error> {
+        self.verify_open_handle(header)?;
+        let post = local_file::open_catalog_header(&self.path)?;
+        self.verify_file(&post)
+    }
+
     fn verify_file(&self, file: &fs::File) -> Result<(), Error> {
         let meta = file.metadata()?;
         if !meta.is_file() {
@@ -732,19 +830,6 @@ impl CatalogFilePin {
     }
 }
 
-/// Confirm that an open handle still resolves to the canonical path that passed authorization.
-#[cfg(target_os = "linux")]
-fn opened_path_matches(file: &fs::File, expected: &Path) -> bool {
-    use std::os::fd::AsRawFd;
-    let link = format!("/proc/self/fd/{}", file.as_raw_fd());
-    fs::read_link(link).is_ok_and(|opened| opened == expected)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn opened_path_matches(_file: &fs::File, expected: &Path) -> bool {
-    fs::canonicalize(expected).is_ok_and(|current| current == expected)
-}
-
 impl Catalog {
     /// Open a pinned catalog for writing, verifying its underlying file identity before and
     /// after opening the SQLite connection.
@@ -766,13 +851,19 @@ impl Catalog {
         pin.verify_file(&header)?;
         check_header_file(&mut header)?;
         let mut db = SqliteConnection::connect_with(&catalog_options().filename(path)).await?;
-        let recovery = sqlx::query("SELECT id FROM library LIMIT 1")
-            .fetch_optional(&mut db)
-            .await;
-        if let Err(err) = pin.verify_open_handle(&header) {
+        // Verify that SQLite opened the pinned file before replaying any hot journal.
+        if let Err(err) = pin.verify_connected(&header) {
             let _ = db.close().await;
             return Err(err);
         }
+        let recovery = sqlx::query("SELECT id FROM library LIMIT 1")
+            .fetch_optional(&mut db)
+            .await;
+        if let Err(err) = pin.verify_connected(&header) {
+            let _ = db.close().await;
+            return Err(err);
+        }
+        drop(header);
         let closed = db.close().await;
         recovery?;
         closed?;
@@ -805,22 +896,16 @@ impl Catalog {
         let mut db =
             SqliteConnection::connect_with(&catalog_options().filename(&path).read_only(read_only))
                 .await?;
-        // Force SQLite to open the database before proving that the opened handle is the pinned
-        // inode, not a file swapped in at the pathname after the header check.
+        // Prove SQLite opened the pinned inode before reading page 1 or replaying any journal.
+        if let Some(pin) = pin
+            && let Err(err) = pin.verify_connected(&header_file)
+        {
+            let _ = db.close().await;
+            return Err(err);
+        }
         let application_id: u32 = sqlx::query_scalar("PRAGMA application_id")
             .fetch_one(&mut db)
             .await?;
-        if let Some(pin) = pin {
-            let verify_res = pin.verify_open_handle(&header_file).and_then(|()| {
-                local_file::open_catalog_header(&path)
-                    .map_err(Error::from)
-                    .and_then(|file| pin.verify_file(&file))
-            });
-            if let Err(err) = verify_res {
-                let _ = db.close().await;
-                return Err(err);
-            }
-        }
         drop(header_file);
         let schema: u32 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&mut db)

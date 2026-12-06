@@ -3,8 +3,9 @@ mod tools_read;
 mod tools_write;
 
 use assetcraft::{
-    Asset, AssetDetails, AssetMeta, AssetState, Catalog, CatalogFilePin, ComputeDevicePreference,
-    LibraryKind, LocalSemanticEngine, OcrsEngine, SearchMode, SemanticModelProfile,
+    Asset, AssetDetails, AssetMeta, AssetState, Catalog, CatalogFilePin, CatalogRootPin,
+    ComputeDevicePreference, LibraryKind, LocalSemanticEngine, OcrsEngine, SearchMode,
+    SemanticModelProfile,
 };
 use craft::mcp_server::{Incoming, Info, Options, Server, Tools, read_message, text_result};
 use serde_json::{Value, json};
@@ -28,8 +29,8 @@ pub(super) const MAX_IMPORT_BATCH: usize = 200;
 pub(crate) struct McpConfig {
     pub(crate) default_catalog: Option<Arc<CatalogFilePin>>,
     pub(crate) allow_write: bool,
-    pub(crate) read_roots: Vec<PathBuf>,
-    pub(crate) write_roots: Vec<PathBuf>,
+    pub(crate) read_roots: Vec<Arc<CatalogRootPin>>,
+    pub(crate) write_roots: Vec<Arc<CatalogRootPin>>,
 }
 
 fn is_hot_journal(error: &assetcraft::Error) -> bool {
@@ -84,13 +85,10 @@ impl ResolvedCatalog {
     }
 }
 
-fn canonicalize_root(raw: &Path, flag: &str) -> Result<PathBuf, io::Error> {
-    std::fs::canonicalize(raw).map_err(|err| {
-        io::Error::new(
-            err.kind(),
-            format!("invalid {flag} path {}: {err}", raw.display()),
-        )
-    })
+fn open_root_pin(raw: &Path, flag: &str) -> Result<Arc<CatalogRootPin>, io::Error> {
+    CatalogRootPin::open(raw)
+        .map(Arc::new)
+        .map_err(|err| io::Error::other(format!("invalid {flag} path {}: {err}", raw.display())))
 }
 
 /// Resolve either a direct SQLite catalog file or a Managed `.assetcraft` package directory
@@ -123,8 +121,8 @@ fn canonicalize_catalog_file(raw: &Path) -> Result<PathBuf, io::Error> {
 pub(crate) fn parse_mcp_args(args: &[OsString]) -> Result<McpConfig, io::Error> {
     let mut default_catalog: Option<Arc<CatalogFilePin>> = None;
     let mut allow_write = false;
-    let mut read_roots: Vec<PathBuf> = Vec::new();
-    let mut write_roots: Vec<PathBuf> = Vec::new();
+    let mut read_roots: Vec<Arc<CatalogRootPin>> = Vec::new();
+    let mut write_roots: Vec<Arc<CatalogRootPin>> = Vec::new();
 
     let mut idx = 0usize;
     while idx < args.len() {
@@ -159,17 +157,14 @@ pub(crate) fn parse_mcp_args(args: &[OsString]) -> Result<McpConfig, io::Error> 
                 let raw = args
                     .get(idx)
                     .ok_or_else(|| io::Error::other("missing value for --automation-read-root"))?;
-                read_roots.push(canonicalize_root(Path::new(raw), "--automation-read-root")?);
+                read_roots.push(open_root_pin(Path::new(raw), "--automation-read-root")?);
             }
             "--automation-write-root" => {
                 idx += 1;
                 let raw = args
                     .get(idx)
                     .ok_or_else(|| io::Error::other("missing value for --automation-write-root"))?;
-                write_roots.push(canonicalize_root(
-                    Path::new(raw),
-                    "--automation-write-root",
-                )?);
+                write_roots.push(open_root_pin(Path::new(raw), "--automation-write-root")?);
             }
             "--headless" => {
                 // Accepted for Craft suite gateway compatibility (`<app>-cli mcp --headless`).
@@ -241,8 +236,14 @@ impl AssetCraftTools {
         }
     }
 
-    fn path_allowed(candidate: &Path, roots: &[PathBuf]) -> bool {
-        roots.iter().any(|root| candidate.starts_with(root))
+    fn best_matching_root<'a>(
+        candidate: &Path,
+        roots: &'a [Arc<CatalogRootPin>],
+    ) -> Option<&'a Arc<CatalogRootPin>> {
+        roots
+            .iter()
+            .filter(|root| candidate.starts_with(root.path()))
+            .max_by_key(|root| root.path().components().count())
     }
 
     pub(super) fn resolve_catalog(
@@ -280,34 +281,62 @@ impl AssetCraftTools {
 
         // Single-catalog `--catalog` pin grants access ONLY to that exact pinned file identity;
         // explicit `--automation-read-root` entries grant directory-tree containment.
-        let read_ok = use_pin || Self::path_allowed(&target, &self.config.read_roots);
-        if !read_ok {
+        let read_root = Self::best_matching_root(&target, &self.config.read_roots);
+        if !use_pin && read_root.is_none() {
             return Err(
                 "Access denied: catalog path is outside the authorized --catalog / --automation-read-root boundaries."
                     .to_owned(),
             );
         }
 
-        if for_write {
-            let write_ok = if !self.config.write_roots.is_empty() {
-                Self::path_allowed(&target, &self.config.write_roots)
+        let write_root = if for_write {
+            if !self.config.write_roots.is_empty() {
+                let matched = Self::best_matching_root(&target, &self.config.write_roots);
+                if matched.is_none() {
+                    return Err(
+                        "Write denied: catalog path is outside the authorized --automation-write-root boundaries."
+                            .to_owned(),
+                    );
+                }
+                matched
+            } else if use_pin {
+                None
             } else {
-                use_pin
-            };
-            if !write_ok {
                 return Err(
                     "Write denied: catalog path is outside the authorized --automation-write-root boundaries."
                         .to_owned(),
                 );
             }
-        }
+        } else {
+            None
+        };
 
         if use_pin && let Some(pin) = self.config.default_catalog.as_ref() {
             return Ok(ResolvedCatalog(Arc::clone(pin)));
         }
-        // Root-authorized catalogs get the same file-identity pin so replacing the pathname
-        // after this check cannot redirect the open outside the authorized root.
-        let pin = CatalogFilePin::capture(&target)
+
+        // Open and pin the catalog strictly through the deepest authorizing root directory handle
+        // using no-follow component traversal so a swapped path component cannot pin a file
+        // outside the authorized root on Linux, macOS, or Windows.
+        let authorizing_root = match (read_root, write_root) {
+            (Some(r), Some(w)) => {
+                if w.path().components().count() >= r.path().components().count() {
+                    w
+                } else {
+                    r
+                }
+            }
+            (Some(r), None) => r,
+            (None, Some(w)) => w,
+            (None, None) => {
+                return Err(
+                    "Access denied: catalog path is outside the authorized --catalog / --automation-read-root boundaries."
+                        .to_owned(),
+                );
+            }
+        };
+        let pin = authorizing_root
+            .capture_catalog(&target)
             .map_err(|err| format!("Catalog path is not accessible: {err}"))?;
         Ok(ResolvedCatalog(Arc::new(pin)))
     }
@@ -319,7 +348,7 @@ impl AssetCraftTools {
         }
         let target = std::fs::canonicalize(Path::new(trimmed))
             .map_err(|err| format!("{field} is not accessible: {err}"))?;
-        if !Self::path_allowed(&target, &self.config.read_roots) {
+        if Self::best_matching_root(&target, &self.config.read_roots).is_none() {
             return Err(format!(
                 "Access denied: {field} is outside the authorized --automation-read-root boundaries."
             ));
