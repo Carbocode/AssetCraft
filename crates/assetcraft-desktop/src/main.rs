@@ -10446,10 +10446,24 @@ mod clipboard_shortcuts_undo_tests {
         path.canonicalize().unwrap_or(path)
     }
 
+    fn new_test_desktop(ctx: &Context) -> Desktop {
+        let mut desktop = Desktop::new(ctx);
+        // Dismiss any first-run / startup prompts so tests are deterministic on
+        // clean CI runners without a pre-existing user config or OCR models.
+        desktop.ocr_download_dialog = None;
+        desktop.semantic_download_dialog = None;
+        desktop.alert = None;
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        {
+            desktop.recovery_notice = None;
+        }
+        desktop
+    }
+
     #[test]
     fn shortcuts_suppressed_when_modal_or_text_input_focused() {
         let ctx = Context::default();
-        let mut desktop = Desktop::new(&ctx);
+        let mut desktop = new_test_desktop(&ctx);
 
         // Baseline: no modal, no text focus -> shortcuts enabled.
         assert!(desktop.workspace_shortcuts_enabled(&ctx));
@@ -10498,7 +10512,7 @@ mod clipboard_shortcuts_undo_tests {
         std::fs::write(&f2, TEST_PNG).unwrap();
 
         let ctx = Context::default();
-        let mut desktop = Desktop::new(&ctx);
+        let mut desktop = new_test_desktop(&ctx);
 
         // File Manager Ctrl/Cmd+A
         desktop
@@ -10572,7 +10586,7 @@ mod clipboard_shortcuts_undo_tests {
 
             let catalog_path = create_test_library(&lib_root, kind);
             let ctx = Context::default();
-            let mut desktop = Desktop::new(&ctx);
+            let mut desktop = new_test_desktop(&ctx);
             let opened = block_on(Operation::Open(catalog_path.clone()).run(None));
             desktop.apply_work(opened, None, None);
 
@@ -10702,7 +10716,7 @@ mod clipboard_shortcuts_undo_tests {
             let catalog_path = create_test_library(&lib_root, kind);
 
             let ctx = Context::default();
-            let mut desktop = Desktop::new(&ctx);
+            let mut desktop = new_test_desktop(&ctx);
             let opened = block_on(Operation::Open(catalog_path.clone()).run(None));
             desktop.apply_work(opened, None, None);
             let added = block_on(
@@ -10895,7 +10909,7 @@ mod clipboard_shortcuts_undo_tests {
         std::fs::create_dir(&sub).unwrap();
 
         let ctx = Context::default();
-        let mut desktop = Desktop::new(&ctx);
+        let mut desktop = new_test_desktop(&ctx);
         desktop
             .files
             .replace_directory(Directory::read(dir.path().to_path_buf()).unwrap());
