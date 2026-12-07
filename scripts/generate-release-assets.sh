@@ -98,10 +98,11 @@ else
   done
 fi
 
-# 3. Stamp version references in README.md, ATTRIBUTION.md, and site/src/data/release.json
+# 3. Snapshot versioned docs if needed and stamp version references
 python3 - "$repo_dir" "$version" "$tag" <<'PY'
 import json
 import re
+import shutil
 import sys
 from pathlib import Path
 
@@ -125,6 +126,26 @@ release_data = {
     json.dumps(release_data, indent=2) + "\n", encoding="utf-8"
 )
 
+docs_root = repo / "site" / "src" / "content" / "docs"
+versions_file = repo / "site" / "src" / "data" / "docs-versions.json"
+if versions_file.is_file():
+    versions_data = json.loads(versions_file.read_text(encoding="utf-8"))
+    prev_latest = versions_data.get("latest", "")
+    versions_list = list(versions_data.get("versions", []))
+    target_dir = docs_root / tag
+    if not target_dir.exists() and prev_latest and (docs_root / prev_latest).is_dir():
+        shutil.copytree(docs_root / prev_latest, target_dir)
+        for md in target_dir.rglob("*.md"):
+            content = md.read_text(encoding="utf-8")
+            content = re.sub(r"^version:\s*v[0-9]+\.[0-9]+\.[0-9]+$", f"version: {tag}", content, flags=re.M)
+            content = content.replace(prev_latest, tag)
+            md.write_text(content, encoding="utf-8")
+    if tag not in versions_list:
+        versions_list.insert(0, tag)
+    versions_data["latest"] = tag
+    versions_data["versions"] = versions_list
+    versions_file.write_text(json.dumps(versions_data, indent=2) + "\n", encoding="utf-8")
+
 def replace_in_file(path: Path, patterns):
     if not path.is_file():
         return
@@ -144,6 +165,12 @@ replace_in_file(
          f"such as `{tag}`"),
         (r"scripts/generate-release-assets\.sh v[0-9]+\.[0-9]+\.[0-9]+",
          f"scripts/generate-release-assets.sh {tag}"),
+        (r"AssetCraft/docs/v[0-9]+\.[0-9]+\.[0-9]+/",
+         f"AssetCraft/docs/{tag}/"),
+        (r"Current Documentation \(`v[0-9]+\.[0-9]+\.[0-9]+`\)",
+         f"Current Documentation (`{tag}`)"),
+        (r"site/src/content/docs/v[0-9]+\.[0-9]+\.[0-9]+/",
+         f"site/src/content/docs/{tag}/"),
     ],
 )
 

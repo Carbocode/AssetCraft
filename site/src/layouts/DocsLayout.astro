@@ -1,0 +1,222 @@
+---
+import Layout from './Layout.astro';
+import docsVersions from '../data/docs-versions.json';
+import type { DocMeta, DocSection } from '../lib/docs';
+
+interface Heading {
+  depth: number;
+  slug: string;
+  text: string;
+}
+
+interface Props {
+  title: string;
+  description: string;
+  version: string;
+  sections: DocSection[];
+  activeHref: string;
+  headings?: Heading[];
+  prev?: DocMeta | null;
+  next?: DocMeta | null;
+  githubUrl?: string;
+}
+
+const {
+  title,
+  description,
+  version,
+  sections,
+  activeHref,
+  headings = [],
+  prev = null,
+  next = null,
+  githubUrl,
+} = Astro.props;
+
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const repoUrl = 'https://github.com/Carbocode/AssetCraft';
+const isLatest = version === docsVersions.latest;
+const tocHeadings = headings.filter((h) => h.depth >= 2 && h.depth <= 3);
+
+const searchIndex = sections.flatMap((sec) =>
+  sec.items.map((item) => ({
+    title: item.entry.data.title,
+    description: item.entry.data.description,
+    section: sec.name,
+    href: item.href,
+  })),
+);
+---
+
+<Layout title={`${title} — AssetCraft ${version} Docs`} description={description}>
+  <header class="site-header">
+    <div class="wrap nav-bar">
+      <div class="docs-brand-group">
+        <a class="brand" href={`${base}/`}>
+          <img src={`${base}/assets/icon.png`} alt="AssetCraft icon" width="32" height="32" />
+          <span>AssetCraft</span>
+        </a>
+        <span class="docs-sep" aria-hidden="true">/</span>
+        <a class="docs-home-link" href={`${base}/docs/${version}/`}>Docs</a>
+        <label class="version-select-wrap" aria-label="Documentation version">
+          <select id="docs-version-select" class="version-select">
+            {docsVersions.versions.map((v) => (
+              <option value={`${base}/docs/${v}/`} selected={v === version}>
+                {v}{v === docsVersions.latest ? ' (latest)' : ''}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+      <nav class="nav-links" aria-label="Primary">
+        <a href={`${base}/`}>Home</a>
+        <a href={`${base}/docs/${version}/`}>Docs Index</a>
+        <a href={`${base}/#download`}>Download</a>
+        <a href={repoUrl} target="_blank" rel="noreferrer">GitHub ↗</a>
+      </nav>
+    </div>
+  </header>
+
+  <div class="wrap docs-shell">
+    <aside class="docs-sidebar" aria-label="Documentation navigation">
+      <div class="docs-search">
+        <input
+          id="docs-search-input"
+          type="search"
+          placeholder={`Search ${version} docs…`}
+          aria-label="Search documentation"
+          autocomplete="off"
+        />
+        <div id="docs-search-results" class="docs-search-results" hidden></div>
+      </div>
+
+      <nav class="docs-nav">
+        <a
+          class:list={['docs-nav-overview', { active: activeHref === `${base}/docs/${version}/` }]}
+          href={`${base}/docs/${version}/`}
+        >
+          Documentation Overview ({version})
+        </a>
+        {sections.map((section) => (
+          <div class="docs-nav-section">
+            <div class="docs-nav-heading">{section.name}</div>
+            <ul>
+              {section.items.map((item) => (
+                <li>
+                  <a
+                    class:list={['docs-nav-link', { active: activeHref === item.href }]}
+                    href={item.href}
+                  >
+                    {item.entry.data.title}
+                  </a>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ))}
+      </nav>
+    </aside>
+
+    <main class="docs-main">
+      {!isLatest && (
+        <div class="docs-version-banner" role="note">
+          You are reading documentation for <strong>{version}</strong>.
+          <a href={`${base}/docs/${docsVersions.latest}/`}>
+            Switch to latest ({docsVersions.latest}) →
+          </a>
+        </div>
+      )}
+
+      <article class="docs-prose">
+        <slot />
+      </article>
+
+      {(prev || next || githubUrl) && (
+        <footer class="docs-footer">
+          {githubUrl && (
+            <div class="docs-github-row">
+              <a href={githubUrl} target="_blank" rel="noreferrer">
+                View this Markdown page on GitHub ↗
+              </a>
+            </div>
+          )}
+          {(prev || next) && (
+            <nav class="docs-pager" aria-label="Page navigation">
+              {prev ? (
+                <a class="docs-pager-card" href={prev.href}>
+                  <span class="docs-pager-label">← Previous</span>
+                  <span class="docs-pager-title">{prev.entry.data.title}</span>
+                </a>
+              ) : (
+                <span />
+              )}
+              {next && (
+                <a class="docs-pager-card docs-pager-next" href={next.href}>
+                  <span class="docs-pager-label">Next →</span>
+                  <span class="docs-pager-title">{next.entry.data.title}</span>
+                </a>
+              )}
+            </nav>
+          )}
+        </footer>
+      )}
+    </main>
+
+    {tocHeadings.length > 0 && (
+      <aside class="docs-toc" aria-label="On this page">
+        <div class="docs-toc-title">On this page</div>
+        <ul>
+          {tocHeadings.map((h) => (
+            <li class:list={[`depth-${h.depth}`]}>
+              <a href={`#${h.slug}`}>{h.text}</a>
+            </li>
+          ))}
+        </ul>
+      </aside>
+    )}
+  </div>
+
+  <script is:inline define:vars={{ searchIndex }}>
+    const versionSelect = document.getElementById('docs-version-select');
+    if (versionSelect) {
+      versionSelect.addEventListener('change', (event) => {
+        const target = event.target;
+        if (target && target.value) {
+          window.location.href = target.value;
+        }
+      });
+    }
+
+    const input = document.getElementById('docs-search-input');
+    const results = document.getElementById('docs-search-results');
+    if (input && results) {
+      input.addEventListener('input', () => {
+        const q = input.value.trim().toLowerCase();
+        if (!q) {
+          results.hidden = true;
+          results.innerHTML = '';
+          return;
+        }
+        const matches = searchIndex
+          .filter(
+            (item) =>
+              item.title.toLowerCase().includes(q) ||
+              item.description.toLowerCase().includes(q) ||
+              item.section.toLowerCase().includes(q),
+          )
+          .slice(0, 8);
+        if (matches.length === 0) {
+          results.innerHTML = '<div class="docs-search-empty">No matching pages</div>';
+        } else {
+          results.innerHTML = matches
+            .map(
+              (m) =>
+                `<a class="docs-search-item" href="${m.href}"><strong>${m.title}</strong><span>${m.section}</span></a>`,
+            )
+            .join('');
+        }
+        results.hidden = false;
+      });
+    }
+  </script>
+</Layout>

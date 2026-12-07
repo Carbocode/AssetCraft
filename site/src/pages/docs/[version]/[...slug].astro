@@ -1,0 +1,41 @@
+---
+import { getCollection, render } from 'astro:content';
+import DocsLayout from '../../../layouts/DocsLayout.astro';
+import { groupDocsBySection, orderedDocsForVersion, parseDocEntry } from '../../../lib/docs';
+
+export async function getStaticPaths() {
+  const allDocs = await getCollection('docs');
+  const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+  return allDocs.map((entry) => {
+    const meta = parseDocEntry(entry, base);
+    return {
+      params: { version: meta.version, slug: meta.slug },
+      props: { entry, meta },
+    };
+  });
+}
+
+const { entry, meta } = Astro.props;
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const allDocs = await getCollection('docs');
+const sections = groupDocsBySection(allDocs, meta.version, base);
+const ordered = orderedDocsForVersion(allDocs, meta.version, base);
+const idx = ordered.findIndex((item) => item.href === meta.href);
+const prev = idx > 0 ? ordered[idx - 1] : null;
+const next = idx >= 0 && idx + 1 < ordered.length ? ordered[idx + 1] : null;
+const { Content, headings } = await render(entry);
+---
+
+<DocsLayout
+  title={entry.data.title}
+  description={entry.data.description}
+  version={meta.version}
+  sections={sections}
+  activeHref={meta.href}
+  headings={headings}
+  prev={prev}
+  next={next}
+  githubUrl={meta.githubUrl}
+>
+  <Content />
+</DocsLayout>

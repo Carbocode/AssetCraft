@@ -1,0 +1,50 @@
+---
+import { getCollection } from 'astro:content';
+import DocsLayout from '../../../layouts/DocsLayout.astro';
+import docsVersions from '../../../data/docs-versions.json';
+import { groupDocsBySection } from '../../../lib/docs';
+
+export async function getStaticPaths() {
+  return docsVersions.versions.map((version) => ({
+    params: { version },
+  }));
+}
+
+const { version } = Astro.params;
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const allDocs = await getCollection('docs');
+const sections = groupDocsBySection(allDocs, version, base);
+const activeHref = `${base}/docs/${version}/`;
+const githubIndex = `https://github.com/Carbocode/AssetCraft/blob/main/site/src/content/docs/${version}/README.md`;
+---
+
+<DocsLayout
+  title={`Documentation (${version})`}
+  description={`User guide for AssetCraft ${version} covering the Desktop GUI, CLI, and Craft-native MCP server.`}
+  version={version}
+  sections={sections}
+  activeHref={activeHref}
+  githubUrl={githubIndex}
+>
+  <h1>AssetCraft {version} Documentation</h1>
+  <p>
+    Complete usage guide for <strong>AssetCraft {version}</strong> covering the Desktop GUI,
+    command-line interface (<code>assetcraft-cli</code>), and Craft-native MCP server. Every page
+    is written in standard Markdown inside the repository so it can be read both here and directly
+    on GitHub.
+  </p>
+
+  {sections.map((section) => (
+    <section class="docs-index-section">
+      <h2>{section.name}</h2>
+      <div class="docs-index-grid">
+        {section.items.map((item) => (
+          <a class="docs-index-card" href={item.href}>
+            <h3>{item.entry.data.title}</h3>
+            <p>{item.entry.data.description}</p>
+          </a>
+        ))}
+      </div>
+    </section>
+  ))}
+</DocsLayout>
