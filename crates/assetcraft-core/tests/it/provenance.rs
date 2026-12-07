@@ -629,6 +629,18 @@ fn provenance_license_search_and_ipc(kind: LibraryKind) {
         .unwrap();
 
     let c2pa_moniker = asset_moniker(library_id, &c2pa_asset).unwrap();
+    println!("provenance ipc: calling assetcraft.library");
+    let lib_reply = client.call("assetcraft.library", json!({})).unwrap();
+    assert_eq!(lib_reply["open"], true);
+    println!("provenance ipc: calling asset.describe");
+    let base_desc = client
+        .call(
+            "asset.describe",
+            json!({ "asset": c2pa_moniker.to_string() }),
+        )
+        .unwrap();
+    assert_eq!(base_desc["name"], "editorial_c2pa.png");
+    println!("provenance ipc: calling assetcraft.asset.describe");
     let desc_c2pa = client
         .call(
             "assetcraft.asset.describe",
