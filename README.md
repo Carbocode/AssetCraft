@@ -62,7 +62,7 @@ Preview support depends on the encoding, linked resources, and content inside ea
 
 ## Screenshots
 
-These captures show AssetCraft v0.3.0 on Linux with the public demo library. Open an image for a larger view.
+These captures show AssetCraft v0.4.0 on Linux with the public demo library. Open an image for a larger view.
 
 | Creative library | Interactive 3D | Media and fonts |
 | --- | --- | --- |
