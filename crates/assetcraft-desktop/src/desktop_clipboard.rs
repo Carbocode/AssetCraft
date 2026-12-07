@@ -299,6 +299,7 @@ pub(crate) fn linked_clipboard_dir(catalog_path: &Path) -> PathBuf {
 // RFC 2483 `text/uri-list` and `x-special/gnome-copied-files` codecs
 // ---------------------------------------------------------------------------
 
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn encode_file_uri(path: &Path) -> Option<String> {
     let raw = path.to_str()?;
     let normalized = raw.replace('\\', "/");
@@ -322,6 +323,7 @@ pub(crate) fn encode_file_uri(path: &Path) -> Option<String> {
     Some(out)
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn decode_file_uri(uri: &str) -> Option<PathBuf> {
     let trimmed = uri.trim();
     let rest = trimmed
@@ -346,6 +348,7 @@ pub(crate) fn decode_file_uri(uri: &str) -> Option<PathBuf> {
     Some(PathBuf::from(decoded))
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn percent_decode(input: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(input.len());
     let mut i = 0;
@@ -366,6 +369,7 @@ fn percent_decode(input: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn hex_nibble(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
@@ -375,6 +379,7 @@ fn hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn format_uri_list(paths: &[PathBuf]) -> String {
     let mut out = String::new();
     for path in paths {
@@ -386,6 +391,7 @@ pub(crate) fn format_uri_list(paths: &[PathBuf]) -> String {
     out
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_uri_list(text: &str) -> Vec<PathBuf> {
     text.lines()
         .map(str::trim)
@@ -394,6 +400,7 @@ pub(crate) fn parse_uri_list(text: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn format_gnome_copied_files(paths: &[PathBuf], cut: bool) -> String {
     let mut out = String::from(if cut { "cut\n" } else { "copy\n" });
     for (idx, path) in paths.iter().enumerate() {
@@ -407,6 +414,7 @@ pub(crate) fn format_gnome_copied_files(paths: &[PathBuf], cut: bool) -> String 
     out
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_gnome_copied_files(text: &str) -> Option<(Vec<PathBuf>, bool)> {
     let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
     let mode = lines.next()?;
@@ -810,7 +818,7 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
         }
     };
     let mut out = Vec::with_capacity((clean.len() / 4) * 3);
-    for chunk in clean.chunks_exact(4) {
+    for chunk in clean.as_chunks::<4>().0 {
         let a = val(chunk[0])?;
         let b = val(chunk[1])?;
         out.push((a << 2) | (b >> 4));

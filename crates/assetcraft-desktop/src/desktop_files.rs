@@ -526,9 +526,9 @@ fn move_entry(
 use super::desktop_file_transfer_macos::{copy as copy_entry, move_item as move_entry};
 
 #[cfg(windows)]
-use super::desktop_trash_windows::{
-    copy as copy_entry, move_item as move_entry, rename as rename_entry,
-};
+pub(super) use super::desktop_trash_windows::rename as rename_entry;
+#[cfg(windows)]
+use super::desktop_trash_windows::{copy as copy_entry, move_item as move_entry};
 
 pub(super) const FILE_TRANSFER: bool = cfg!(any(target_os = "linux", target_os = "macos", windows));
 
@@ -541,7 +541,7 @@ pub(super) fn rename_entry(source: &Path, destination: &Path) -> io::Result<()> 
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn rename_entry(_source: &Path, _destination: &Path) -> io::Result<()> {
+pub(super) fn rename_entry(_source: &Path, _destination: &Path) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "Atomic rename is unavailable",
