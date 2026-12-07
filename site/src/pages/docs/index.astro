@@ -8,11 +8,18 @@ const target = `${base}/docs/${docsVersions.latest}/`;
 
 <Layout title={`AssetCraft Documentation (${docsVersions.latest})`}>
   <meta http-equiv="refresh" content={`0;url=${target}`} />
-  <main class="wrap" style="padding: 96px 24px; text-align: center;">
-    <h1>AssetCraft Documentation</h1>
-    <p style="color: var(--text-muted); margin-bottom: 24px;">
-      Redirecting to the latest documentation release (<strong>{docsVersions.latest}</strong>)…
-    </p>
-    <a class="btn btn-primary" href={target}>Open {docsVersions.latest} Documentation →</a>
+  <main class="frame">
+    <div class="redirect-panel">
+      <p class="hud-label text-faint" style="margin: 0;">
+        DOCS / {docsVersions.latest}
+      </p>
+      <h1>AssetCraft Documentation</h1>
+      <p>
+        Redirecting to the latest documentation release (<strong>{docsVersions.latest}</strong>)…
+      </p>
+      <a class="btn btn-primary" href={target}>
+        Open {docsVersions.latest} Documentation →
+      </a>
+    </div>
   </main>
 </Layout>

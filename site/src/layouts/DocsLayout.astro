@@ -50,133 +50,300 @@ const searchIndex = sections.flatMap((sec) =>
 
 <Layout title={`${title} — AssetCraft ${version} Docs`} description={description}>
   <header class="site-header">
-    <div class="wrap nav-bar">
-      <div class="docs-brand-group">
+    <div class="nav-bar">
+      <div class="nav-left">
         <a class="brand" href={`${base}/`}>
-          <img src={`${base}/assets/icon.png`} alt="AssetCraft icon" width="32" height="32" />
-          <span>AssetCraft</span>
+          <img src={`${base}/assets/icon.png`} alt="AssetCraft icon" width="24" height="24" />
+          <span>Asset<span class="brand-craft">Craft</span></span>
         </a>
-        <span class="docs-sep" aria-hidden="true">/</span>
-        <a class="docs-home-link" href={`${base}/docs/${version}/`}>Docs</a>
-        <label class="version-select-wrap" aria-label="Documentation version">
-          <select id="docs-version-select" class="version-select">
-            {docsVersions.versions.map((v) => (
-              <option value={`${base}/docs/${v}/`} selected={v === version}>
-                {v}{v === docsVersions.latest ? ' (latest)' : ''}
-              </option>
-            ))}
-          </select>
-        </label>
+        <div class="docs-header-meta">
+          <a class="docs-home-link hud-label" href={`${base}/docs/${version}/`}>Docs</a>
+          <span class="docs-sep" aria-hidden="true">/</span>
+          <label class="version-select-wrap" aria-label="Documentation version">
+            <select id="docs-version-select" class="version-select">
+              {docsVersions.versions.map((v) => (
+                <option value={`${base}/docs/${v}/`} selected={v === version}>
+                  {v}{v === docsVersions.latest ? ' · latest' : ''}
+                </option>
+              ))}
+            </select>
+            <span class="version-select-caret" aria-hidden="true">▾</span>
+          </label>
+        </div>
+        <nav class="nav-links nav-links-primary" aria-label="Primary">
+          <a class="hud-label" href={`${base}/`}>
+            <span class="nav-pill-label">Overview</span>
+          </a>
+          <a
+            class="hud-label"
+            href={`${base}/docs/${version}/`}
+            aria-current="page"
+          >
+            <span class="nav-pill-label">Documentation</span>
+          </a>
+          <a class="hud-label" href={`${base}/#download`}>
+            <span class="nav-pill-label">Download</span>
+          </a>
+        </nav>
       </div>
-      <nav class="nav-links" aria-label="Primary">
-        <a href={`${base}/`}>Home</a>
-        <a href={`${base}/docs/${version}/`}>Docs Index</a>
-        <a href={`${base}/#download`}>Download</a>
-        <a href={repoUrl} target="_blank" rel="noreferrer">GitHub ↗</a>
-      </nav>
+      <div class="nav-right">
+        <nav class="nav-links nav-links-primary" aria-label="External">
+          <a class="hud-label" href={repoUrl} target="_blank" rel="noreferrer">
+            <span class="nav-pill-label">GitHub ↗</span>
+          </a>
+        </nav>
+        <button
+          type="button"
+          class="nav-icon-btn invert-block"
+          data-theme-toggle
+          aria-label="Toggle color theme"
+          title="Toggle color theme"
+        >
+          <svg class="theme-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+          </svg>
+          <svg class="theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2" /><path d="M12 20v2" /><path d="m4.93 4.93 1.41 1.41" /><path d="m17.66 17.66 1.41 1.41" /><path d="M2 12h2" /><path d="M20 12h2" /><path d="m6.34 17.66-1.41 1.41" /><path d="m19.07 4.93-1.41 1.41" />
+          </svg>
+        </button>
+        <button
+          type="button"
+          class="nav-icon-btn nav-mobile-toggle invert-block"
+          data-mobile-menu-toggle
+          aria-controls="docs-mobile-drawer"
+          aria-expanded="false"
+          aria-label="Toggle navigation menu"
+        >
+          <svg class="menu-icon-open" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="4" x2="20" y1="7" y2="7" />
+            <line x1="4" x2="20" y1="12" y2="12" />
+            <line x1="4" x2="20" y1="17" y2="17" />
+          </svg>
+          <svg class="menu-icon-close" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18 6 6 18" />
+            <path d="m6 6 12 12" />
+          </svg>
+        </button>
+      </div>
     </div>
+    <nav id="docs-mobile-drawer" class="mobile-nav-drawer" aria-label="Mobile navigation" hidden>
+      <a class="mobile-nav-link hud-label invert-block" href={`${base}/`}>
+        <span>Home / Overview</span>
+        <span aria-hidden="true">→</span>
+      </a>
+      <a class="mobile-nav-link hud-label invert-block" href={`${base}/docs/${version}/`}>
+        <span>Docs Index ({version})</span>
+        <span aria-hidden="true">→</span>
+      </a>
+      <a class="mobile-nav-link hud-label invert-block" href={`${base}/#download`}>
+        <span>Download</span>
+        <span aria-hidden="true">→</span>
+      </a>
+      <a
+        class="mobile-nav-link hud-label invert-block"
+        href={repoUrl}
+        target="_blank"
+        rel="noreferrer"
+      >
+        <span>GitHub</span>
+        <span aria-hidden="true">↗</span>
+      </a>
+    </nav>
   </header>
 
-  <div class="wrap docs-shell">
-    <aside class="docs-sidebar" aria-label="Documentation navigation">
-      <div class="docs-search">
-        <input
-          id="docs-search-input"
-          type="search"
-          placeholder={`Search ${version} docs…`}
-          aria-label="Search documentation"
-          autocomplete="off"
-        />
-        <div id="docs-search-results" class="docs-search-results" hidden></div>
-      </div>
+  <div class="frame">
+    <span aria-hidden="true" class="tick tick-half tick-tl"></span>
+    <span aria-hidden="true" class="tick tick-half tick-tr"></span>
 
-      <nav class="docs-nav">
-        <a
-          class:list={['docs-nav-overview', { active: activeHref === `${base}/docs/${version}/` }]}
-          href={`${base}/docs/${version}/`}
-        >
-          Documentation Overview ({version})
-        </a>
-        {sections.map((section) => (
-          <div class="docs-nav-section">
-            <div class="docs-nav-heading">{section.name}</div>
-            <ul>
-              {section.items.map((item) => (
-                <li>
-                  <a
-                    class:list={['docs-nav-link', { active: activeHref === item.href }]}
-                    href={item.href}
-                  >
-                    {item.entry.data.title}
+    <div class="section-eyebrow">
+      <div class="section-eyebrow-inner">
+        <p class="hud-label text-muted" style="margin: 0;">
+          <span class="eyebrow-num">DOCS</span>
+          <span class="eyebrow-slash" aria-hidden="true">/</span>
+          {version}
+          <span class="eyebrow-slash" aria-hidden="true">/</span>
+          {title}
+        </p>
+        <p class="hud-label text-faint eyebrow-right" style="margin: 0;">
+          {isLatest ? 'Latest release · Markdown' : `Archived release · ${version}`}
+        </p>
+      </div>
+    </div>
+
+    <div class="docs-shell">
+      <aside class="docs-sidebar" aria-label="Documentation navigation">
+        <div class="docs-sidebar-sticky">
+          <div class="docs-search">
+            <input
+              id="docs-search-input"
+              type="search"
+              placeholder={`Search ${version} docs…`}
+              aria-label="Search documentation"
+              autocomplete="off"
+            />
+            <div id="docs-search-results" class="docs-search-results" hidden></div>
+          </div>
+
+          <button
+            type="button"
+            id="docs-nav-toggle"
+            class="docs-nav-mobile-toggle hud-label invert-block"
+            aria-expanded="false"
+            aria-controls="docs-nav-tree"
+          >
+            <span>Browse {version} sections</span>
+            <span class="docs-nav-toggle-caret" aria-hidden="true">▾</span>
+          </button>
+
+          <nav id="docs-nav-tree" class="docs-nav">
+            <a
+              class:list={[
+                'docs-nav-overview',
+                'hud-label',
+                { active: activeHref === `${base}/docs/${version}/` },
+              ]}
+              href={`${base}/docs/${version}/`}
+            >
+              Overview · {version}
+            </a>
+            {sections.map((section) => (
+              <div class="docs-nav-section">
+                <div class="docs-nav-heading hud-label">{section.name}</div>
+                <ul>
+                  {section.items.map((item) => (
+                    <li>
+                      <a
+                        class:list={['docs-nav-link', { active: activeHref === item.href }]}
+                        href={item.href}
+                      >
+                        {item.entry.data.title}
+                      </a>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ))}
+          </nav>
+        </div>
+      </aside>
+
+      <main class="docs-main">
+        {!isLatest && (
+          <div class="docs-version-banner" role="note">
+            You are reading documentation for <strong>{version}</strong>.
+            <a href={`${base}/docs/${docsVersions.latest}/`}>
+              Switch to latest ({docsVersions.latest}) →
+            </a>
+          </div>
+        )}
+
+        <article class="docs-prose">
+          <slot />
+        </article>
+
+        {(prev || next || githubUrl) && (
+          <footer class="docs-footer">
+            {githubUrl && (
+              <div class="docs-github-row">
+                <a class="hud-label" href={githubUrl} target="_blank" rel="noreferrer">
+                  View this Markdown page on GitHub ↗
+                </a>
+              </div>
+            )}
+            {(prev || next) && (
+              <nav class="docs-pager" aria-label="Page navigation">
+                {prev ? (
+                  <a class="docs-pager-card invert-block" href={prev.href}>
+                    <span class="docs-pager-label hud-label">← Previous</span>
+                    <span class="docs-pager-title">{prev.entry.data.title}</span>
                   </a>
+                ) : (
+                  <span class="docs-pager-empty" />
+                )}
+                {next ? (
+                  <a class="docs-pager-card docs-pager-next invert-block" href={next.href}>
+                    <span class="docs-pager-label hud-label">Next →</span>
+                    <span class="docs-pager-title">{next.entry.data.title}</span>
+                  </a>
+                ) : (
+                  <span class="docs-pager-empty" />
+                )}
+              </nav>
+            )}
+          </footer>
+        )}
+      </main>
+
+      {tocHeadings.length > 0 && (
+        <aside class="docs-toc" aria-label="On this page">
+          <div class="docs-toc-sticky">
+            <div class="docs-toc-title hud-label">On this page</div>
+            <ul>
+              {tocHeadings.map((h) => (
+                <li class:list={[`depth-${h.depth}`]}>
+                  <a href={`#${h.slug}`}>{h.text}</a>
                 </li>
               ))}
             </ul>
           </div>
-        ))}
-      </nav>
-    </aside>
-
-    <main class="docs-main">
-      {!isLatest && (
-        <div class="docs-version-banner" role="note">
-          You are reading documentation for <strong>{version}</strong>.
-          <a href={`${base}/docs/${docsVersions.latest}/`}>
-            Switch to latest ({docsVersions.latest}) →
-          </a>
-        </div>
+        </aside>
       )}
-
-      <article class="docs-prose">
-        <slot />
-      </article>
-
-      {(prev || next || githubUrl) && (
-        <footer class="docs-footer">
-          {githubUrl && (
-            <div class="docs-github-row">
-              <a href={githubUrl} target="_blank" rel="noreferrer">
-                View this Markdown page on GitHub ↗
-              </a>
-            </div>
-          )}
-          {(prev || next) && (
-            <nav class="docs-pager" aria-label="Page navigation">
-              {prev ? (
-                <a class="docs-pager-card" href={prev.href}>
-                  <span class="docs-pager-label">← Previous</span>
-                  <span class="docs-pager-title">{prev.entry.data.title}</span>
-                </a>
-              ) : (
-                <span />
-              )}
-              {next && (
-                <a class="docs-pager-card docs-pager-next" href={next.href}>
-                  <span class="docs-pager-label">Next →</span>
-                  <span class="docs-pager-title">{next.entry.data.title}</span>
-                </a>
-              )}
-            </nav>
-          )}
-        </footer>
-      )}
-    </main>
-
-    {tocHeadings.length > 0 && (
-      <aside class="docs-toc" aria-label="On this page">
-        <div class="docs-toc-title">On this page</div>
-        <ul>
-          {tocHeadings.map((h) => (
-            <li class:list={[`depth-${h.depth}`]}>
-              <a href={`#${h.slug}`}>{h.text}</a>
-            </li>
-          ))}
-        </ul>
-      </aside>
-    )}
+    </div>
   </div>
 
+  <footer class="site-footer">
+    <div class="frame">
+      <div class="footer-grid">
+        <div class="footer-col">
+          <a class="footer-brand" href={`${base}/`}>
+            <img src={`${base}/assets/icon.png`} alt="AssetCraft icon" width="26" height="26" />
+            <span>Asset<span class="brand-craft">Craft</span></span>
+          </a>
+          <p class="footer-tagline">
+            An independent open-source app built with Rust and the Craft Framework.
+          </p>
+          <p class="footer-meta hud-label">Docs {version} · Apache-2.0</p>
+        </div>
+        <nav class="footer-col" aria-label="Site">
+          <p class="hud-label text-faint" style="margin: 0;">AssetCraft</p>
+          <ul>
+            <li><a href={`${base}/`}>Overview</a></li>
+            <li><a href={`${base}/#features`}>Highlights</a></li>
+            <li><a href={`${base}/#gallery`}>Screenshots</a></li>
+            <li><a href={`${base}/#download`}>Download</a></li>
+          </ul>
+        </nav>
+        <nav class="footer-col" aria-label="Documentation">
+          <p class="hud-label text-faint" style="margin: 0;">Documentation</p>
+          <ul>
+            <li><a href={`${base}/docs/${version}/`}>Docs Index ({version})</a></li>
+            <li><a href={`${base}/docs/${docsVersions.latest}/`}>Latest ({docsVersions.latest})</a></li>
+          </ul>
+        </nav>
+        <nav class="footer-col" aria-label="Project">
+          <p class="hud-label text-faint" style="margin: 0;">Project</p>
+          <ul>
+            <li><a href={repoUrl} target="_blank" rel="noreferrer">GitHub ↗</a></li>
+            <li><a href={`${repoUrl}/releases`} target="_blank" rel="noreferrer">Releases ↗</a></li>
+            <li><a href={`${repoUrl}/blob/main/ATTRIBUTION.md`} target="_blank" rel="noreferrer">Attribution</a></li>
+            <li><a href={`${repoUrl}/blob/main/SECURITY.md`} target="_blank" rel="noreferrer">Security</a></li>
+          </ul>
+        </nav>
+      </div>
+    </div>
+  </footer>
+
   <script is:inline define:vars={{ searchIndex }}>
+    const navToggle = document.getElementById('docs-nav-toggle');
+    const navTree = document.getElementById('docs-nav-tree');
+    if (navToggle && navTree) {
+      navToggle.addEventListener('click', () => {
+        const isOpen = navTree.classList.toggle('is-open');
+        navToggle.setAttribute('aria-expanded', String(isOpen));
+      });
+    }
+
     const versionSelect = document.getElementById('docs-version-select');
     if (versionSelect) {
       versionSelect.addEventListener('change', (event) => {

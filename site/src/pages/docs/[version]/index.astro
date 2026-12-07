@@ -38,9 +38,14 @@ const githubIndex = `https://github.com/Carbocode/AssetCraft/blob/main/site/src/
     <section class="docs-index-section">
       <h2>{section.name}</h2>
       <div class="docs-index-grid">
-        {section.items.map((item) => (
+        {section.items.map((item, idx) => (
           <a class="docs-index-card" href={item.href}>
-            <h3>{item.entry.data.title}</h3>
+            <div class="docs-index-card-top">
+              <h3>{item.entry.data.title}</h3>
+              <span class="hud-label text-faint">
+                {String(idx + 1).padStart(2, '0')}
+              </span>
+            </div>
             <p>{item.entry.data.description}</p>
           </a>
         ))}
