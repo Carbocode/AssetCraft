@@ -1165,3 +1165,342 @@ fn video_seek_resumes_after_exhausting_its_packet_budget() {
     };
     assert!(image.to_rgba8()[0] > 150);
 }
+
+fn make_multipage_test_pdf(pages: &[(u32, u32, [f32; 3], &str)]) -> Vec<u8> {
+    // Object 1: Catalog
+    // Object 2: Pages
+    // Object 3: Font (/Helvetica)
+    // For each page i:
+    //   Page obj = 4 + i * 2
+    //   Content stream obj = 5 + i * 2
+    let mut objects = Vec::with_capacity(3 + pages.len() * 2);
+    let kids: Vec<String> = (0..pages.len())
+        .map(|i| format!("{} 0 R", 4 + i * 2))
+        .collect();
+    objects.push("<< /Type /Catalog /Pages 2 0 R >>".to_owned());
+    objects.push(format!(
+        "<< /Type /Pages /Kids [{}] /Count {} >>",
+        kids.join(" "),
+        pages.len()
+    ));
+    objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned());
+
+    for (i, &(width, height, [r, g, b], text)) in pages.iter().enumerate() {
+        let content_obj_num = 5 + i * 2;
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] \
+             /Resources << /Font << /F1 3 0 R >> >> /Contents {content_obj_num} 0 R >>"
+        ));
+        let content = format!(
+            "{r} {g} {b} rg 0 0 {width} {height} re f\n0 0 0 rg BT /F1 12 Tf 12 20 Td ({text}) Tj ET"
+        );
+        objects.push(format!(
+            "<< /Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        ));
+    }
+
+    let mut out = String::from("%PDF-1.4\n");
+    let mut offsets = Vec::with_capacity(objects.len());
+    for (index, object) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.push_str(&format!("{} 0 obj\n{object}\nendobj\n", index + 1));
+    }
+    let xref_offset = out.len();
+    out.push_str(&format!("xref\n0 {}\n", objects.len() + 1));
+    out.push_str("0000000000 65535 f \n");
+    for offset in offsets {
+        out.push_str(&format!("{offset:010} 00000 n \n"));
+    }
+    out.push_str(&format!(
+        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+        objects.len() + 1
+    ));
+    out.into_bytes()
+}
+
+#[test]
+fn multipage_pdf_reader_renders_searches_rotates_and_matches_across_linked_and_managed_libraries() {
+    use assetcraft::{Added, Appearance, LibraryKind};
+    use craft::browse::thumbs::ThumbError;
+    use craft::host::queue::Cancel;
+    use desktop_documents::{
+        PDF_MAX_RENDER_EDGE, PDF_MAX_RENDER_PIXELS, PDF_PAGE_CACHE_CAPACITY, PDF_ZOOM_MAX,
+        PDF_ZOOM_MIN, PdfDocument, PdfPageCache, PdfRenderKey, PdfRotation, PdfZoomMode,
+        bounded_pdf_render_scale, clamp_pdf_zoom, effective_pdf_zoom, pdf_zoom_step_in,
+        pdf_zoom_step_out,
+    };
+
+    let pdf_bytes = make_multipage_test_pdf(&[
+        (200, 120, [1.0, 0.0, 0.0], "Alpha invoice cover page"),
+        (120, 200, [0.0, 1.0, 0.0], "Second page alpha summary ALPHA"),
+        (160, 160, [0.0, 0.0, 1.0], "Final appendix closing notes"),
+    ]);
+
+    for kind in [LibraryKind::Linked, LibraryKind::Managed] {
+        let fixture = Fixture::new();
+        let catalog_path = if kind == LibraryKind::Managed {
+            let pkg = fixture.0.join("PdfReader.assetcraft");
+            fs::create_dir(&pkg).unwrap();
+            pkg.join(CATALOG)
+        } else {
+            fixture.0.join(CATALOG)
+        };
+        let source_pdf = fixture.0.join("brochure.pdf");
+        fs::write(&source_pdf, &pdf_bytes).unwrap();
+
+        let stored_path = block_on(async {
+            let mut catalog = Catalog::create_with_kind(
+                &catalog_path,
+                "PDF Reader Test",
+                &Appearance::default(),
+                kind,
+            )
+            .await
+            .unwrap();
+            let outcomes = catalog
+                .add(std::slice::from_ref(&source_pdf))
+                .await
+                .unwrap();
+            let path = match &outcomes[0] {
+                Added::Imported(asset) => {
+                    assert_eq!(asset.format, Format::Pdf);
+                    asset.path.clone()
+                }
+                other => panic!("expected imported PDF for {kind:?}, got {other:?}"),
+            };
+            catalog.close().await.unwrap();
+            path
+        });
+
+        let cancel = Cancel::new();
+        let doc = PdfDocument::open_path(&stored_path, &cancel).unwrap();
+        assert_eq!(doc.page_count(), 3);
+        assert_eq!(doc.page_size(0), Some((200.0, 120.0)));
+        assert_eq!(doc.page_size(1), Some((120.0, 200.0)));
+        assert_eq!(doc.page_size(2), Some((160.0, 160.0)));
+        assert_eq!(doc.page_size(3), None);
+
+        // Render page 1 (red, landscape) vs page 2 (green, portrait) vs page 3 (blue, square).
+        let page1 = doc.render_page(0, 1.0, PdfRotation::Deg0, &cancel).unwrap();
+        assert!(!page1.truncated);
+        let (w1, h1) = page1.image.dimensions();
+        assert!(w1 > h1);
+        let p1_rgba = page1.image.to_rgba8();
+        let p1_top_right = ((10 * w1 as usize) + (w1 as usize - 10)) * 4;
+        assert_eq!(&p1_rgba[p1_top_right..p1_top_right + 4], &[255, 0, 0, 255]);
+
+        let page2 = doc.render_page(1, 1.0, PdfRotation::Deg0, &cancel).unwrap();
+        let (w2, h2) = page2.image.dimensions();
+        assert!(h2 > w2);
+        let p2_rgba = page2.image.to_rgba8();
+        let p2_top_right = ((10 * w2 as usize) + (w2 as usize - 10)) * 4;
+        assert_eq!(&p2_rgba[p2_top_right..p2_top_right + 4], &[0, 255, 0, 255]);
+
+        let page3 = doc.render_page(2, 1.0, PdfRotation::Deg0, &cancel).unwrap();
+        let (w3, h3) = page3.image.dimensions();
+        assert_eq!(w3, h3);
+        let p3_rgba = page3.image.to_rgba8();
+        let p3_top_right = ((10 * w3 as usize) + (w3 as usize - 10)) * 4;
+        assert_eq!(&p3_rgba[p3_top_right..p3_top_right + 4], &[0, 0, 255, 255]);
+
+        // Verify 90° clockwise rotation swaps dimensions and 180°/270° work cleanly.
+        let page1_rot90 = doc
+            .render_page(0, 1.0, PdfRotation::Deg90, &cancel)
+            .unwrap();
+        assert_eq!(page1_rot90.image.dimensions(), (h1, w1));
+        let page1_rot180 = doc
+            .render_page(0, 1.0, PdfRotation::Deg180, &cancel)
+            .unwrap();
+        assert_eq!(page1_rot180.image.dimensions(), (w1, h1));
+        let page1_rot270 = doc
+            .render_page(0, 1.0, PdfRotation::Deg270, &cancel)
+            .unwrap();
+        assert_eq!(page1_rot270.image.dimensions(), (h1, w1));
+
+        // Out-of-range page index returns an error rather than panicking.
+        assert!(doc.render_page(3, 1.0, PdfRotation::Deg0, &cancel).is_err());
+        assert!(doc.extract_page_text(3, &cancel).is_err());
+
+        // Per-page text extraction (for Copy Page Text).
+        let text0 = doc.extract_page_text(0, &cancel).unwrap();
+        let text1 = doc.extract_page_text(1, &cancel).unwrap();
+        let text2 = doc.extract_page_text(2, &cancel).unwrap();
+        assert!(text0.contains("Alpha invoice cover page"), "got: {text0}");
+        assert!(text1.contains("Second page alpha summary"), "got: {text1}");
+        assert!(
+            text2.contains("Final appendix closing notes"),
+            "got: {text2}"
+        );
+
+        // Case-insensitive search across all pages:
+        // "alpha" appears once on page 0 and twice on page 1.
+        let matches = doc.search_text("AlPhA", &cancel).unwrap();
+        assert_eq!(matches.len(), 3, "matches: {matches:?}");
+        assert_eq!(matches[0].page_index, 0);
+        assert_eq!(matches[1].page_index, 1);
+        assert_eq!(matches[2].page_index, 1);
+
+        let page3_matches = doc.search_text("APPENDIX", &cancel).unwrap();
+        assert_eq!(page3_matches.len(), 1);
+        assert_eq!(page3_matches[0].page_index, 2);
+
+        assert!(doc.search_text("   ", &cancel).unwrap().is_empty());
+        assert!(
+            doc.search_text("nonexistent-term", &cancel)
+                .unwrap()
+                .is_empty()
+        );
+
+        // First-page thumbnail rendering still works identically.
+        let thumb = desktop_documents::render(
+            Format::Pdf,
+            fs::read(&stored_path).unwrap(),
+            Default::default(),
+            256,
+            &cancel,
+        );
+        assert!(thumb.image.is_ok());
+        assert!(
+            thumb
+                .properties
+                .iter()
+                .any(|(label, value)| *label == "Pages" && value == "3")
+        );
+    }
+
+    // Rotation cycle invariants
+    let mut rot = PdfRotation::Deg0;
+    assert_eq!(rot.degrees(), 0);
+    assert!(!rot.swaps_axes());
+    rot = rot.rotate_cw();
+    assert_eq!(rot, PdfRotation::Deg90);
+    assert_eq!(rot.degrees(), 90);
+    assert!(rot.swaps_axes());
+    rot = rot.rotate_cw();
+    assert_eq!(rot, PdfRotation::Deg180);
+    assert_eq!(rot.degrees(), 180);
+    assert!(!rot.swaps_axes());
+    rot = rot.rotate_cw();
+    assert_eq!(rot, PdfRotation::Deg270);
+    assert_eq!(rot.degrees(), 270);
+    assert!(rot.swaps_axes());
+    rot = rot.rotate_cw();
+    assert_eq!(rot, PdfRotation::Deg0);
+    assert_eq!(rot.rotate_ccw(), PdfRotation::Deg270);
+    assert_eq!(PdfRotation::Deg90.rotate_ccw(), PdfRotation::Deg0);
+
+    // Zoom clamping & step bounds (25%–400%)
+    assert_eq!(clamp_pdf_zoom(0.01), PDF_ZOOM_MIN);
+    assert_eq!(clamp_pdf_zoom(10.0), PDF_ZOOM_MAX);
+    assert_eq!(clamp_pdf_zoom(f32::NAN), 1.0);
+    assert_eq!(clamp_pdf_zoom(f32::INFINITY), 1.0);
+    assert_eq!(pdf_zoom_step_out(PDF_ZOOM_MIN), PDF_ZOOM_MIN);
+    assert_eq!(pdf_zoom_step_in(PDF_ZOOM_MAX), PDF_ZOOM_MAX);
+    assert!(pdf_zoom_step_in(1.0) > 1.0);
+    assert!(pdf_zoom_step_out(1.0) < 1.0);
+
+    // FitWidth / FitPage respect rotation and viewport bounds
+    let fit_w = effective_pdf_zoom(
+        PdfZoomMode::FitWidth,
+        (200.0, 400.0),
+        PdfRotation::Deg0,
+        (400.0, 300.0),
+    );
+    assert!((fit_w - 2.0).abs() < 0.01);
+    let fit_p = effective_pdf_zoom(
+        PdfZoomMode::FitPage,
+        (200.0, 400.0),
+        PdfRotation::Deg0,
+        (400.0, 300.0),
+    );
+    assert!((fit_p - 0.75).abs() < 0.01);
+    let fit_w_rot = effective_pdf_zoom(
+        PdfZoomMode::FitWidth,
+        (200.0, 400.0),
+        PdfRotation::Deg90,
+        (400.0, 300.0),
+    );
+    assert!((fit_w_rot - 1.0).abs() < 0.01);
+    assert_eq!(
+        effective_pdf_zoom(
+            PdfZoomMode::Custom(1.5),
+            (200.0, 400.0),
+            PdfRotation::Deg0,
+            (400.0, 300.0),
+        ),
+        1.5
+    );
+    assert_eq!(
+        effective_pdf_zoom(
+            PdfZoomMode::Custom(10.0),
+            (200.0, 400.0),
+            PdfRotation::Deg0,
+            (400.0, 300.0),
+        ),
+        PDF_ZOOM_MAX
+    );
+
+    // Pixel-dimension bounds cap huge pages safely
+    let (_, bw, bh) = bounded_pdf_render_scale(2000.0, 2000.0, 4.0).unwrap();
+    assert!(bw <= PDF_MAX_RENDER_EDGE);
+    assert!(bh <= PDF_MAX_RENDER_EDGE);
+    assert!(u64::from(bw) * u64::from(bh) <= PDF_MAX_RENDER_PIXELS);
+    assert!(bounded_pdf_render_scale(0.0, 100.0, 1.0).is_none());
+    assert!(bounded_pdf_render_scale(100.0, f32::NAN, 1.0).is_none());
+
+    // Bounded LRU cache eviction
+    let mut cache = PdfPageCache::new(PDF_PAGE_CACHE_CAPACITY);
+    for i in 0..PDF_PAGE_CACHE_CAPACITY {
+        cache.insert(
+            PdfRenderKey {
+                page_index: i,
+                scale_percent: 100,
+                rotation: PdfRotation::Deg0,
+            },
+            i,
+        );
+    }
+    // Touch page 0 so page 1 becomes the least recently used entry.
+    let key0 = PdfRenderKey {
+        page_index: 0,
+        scale_percent: 100,
+        rotation: PdfRotation::Deg0,
+    };
+    let key1 = PdfRenderKey {
+        page_index: 1,
+        scale_percent: 100,
+        rotation: PdfRotation::Deg0,
+    };
+    assert_eq!(cache.get(&key0), Some(&0));
+    cache.insert(
+        PdfRenderKey {
+            page_index: PDF_PAGE_CACHE_CAPACITY,
+            scale_percent: 100,
+            rotation: PdfRotation::Deg0,
+        },
+        PDF_PAGE_CACHE_CAPACITY,
+    );
+    assert_eq!(cache.get(&key0), Some(&0));
+    assert_eq!(cache.get(&key1), None);
+    assert!(cache.get_mut(&key0).is_some());
+    assert!(cache.get_any_for_page_mut(0).is_some());
+    cache.clear();
+    assert_eq!(cache.get(&key0), None);
+
+    // Corrupt, truncated, and missing PDF error handling
+    let cancel = Cancel::new();
+    assert!(matches!(
+        PdfDocument::open_bytes(b"%PDF-1.4\ntruncated".to_vec(), &cancel),
+        Err(ThumbError::Failed(_))
+    ));
+    assert!(matches!(
+        PdfDocument::open_bytes(b"not a pdf at all".to_vec(), &cancel),
+        Err(ThumbError::Failed(_))
+    ));
+    let missing_dir = Fixture::new();
+    assert!(matches!(
+        PdfDocument::open_path(&missing_dir.0.join("missing.pdf"), &cancel),
+        Err(ThumbError::Missing)
+    ));
+}

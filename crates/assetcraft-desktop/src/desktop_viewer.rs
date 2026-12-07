@@ -46,6 +46,10 @@ use uuid::Uuid;
 mod desktop_font_viewer;
 use desktop_font_viewer::FontViewer;
 
+#[path = "desktop_pdf_viewer.rs"]
+mod desktop_pdf_viewer;
+use desktop_pdf_viewer::PdfViewer;
+
 pub enum ViewerAction {
     Back,
     Previous,
@@ -250,6 +254,7 @@ pub struct Viewer {
     scene: SceneViewer,
     player: Player,
     font: FontViewer,
+    pdf: PdfViewer,
     queue: JobQueue<u64, Result<DetailImage, ThumbError>>,
     comment_queue: JobQueue<u64, Result<Vec<PointComment>, Error>>,
 }
@@ -263,6 +268,7 @@ impl Viewer {
             scene: SceneViewer::new(host, wake.clone()),
             player: Player::new(host, wake.clone()),
             font: FontViewer::new(host, wake.clone()),
+            pdf: PdfViewer::new(host, wake.clone()),
             queue: JobQueue::new(
                 host.jobs_shared().clone(),
                 wake.clone(),
@@ -338,6 +344,10 @@ impl Viewer {
             self.font.open(path, format);
             return;
         }
+        if format == Format::Pdf {
+            self.pdf.open(path);
+            return;
+        }
         self.queue
             .submit(generation, Priority::VISIBLE, move |cancel| {
                 let preview = decode_preview(&path, format, cancel)?;
@@ -393,6 +403,7 @@ impl Viewer {
         self.scene.close();
         self.player.close();
         self.font.close();
+        self.pdf.close();
         self.queue.reprioritize(|_, _| None);
         self.comment_queue.reprioritize(|_, _| None);
         self.working_bundle = None;
@@ -457,6 +468,7 @@ impl Viewer {
         let mut announcement = self.scene.receive();
         announcement = self.player.receive().or(announcement);
         announcement = self.font.receive().or(announcement);
+        announcement = self.pdf.receive().or(announcement);
         while let Some(finished) = self.queue.try_recv() {
             let Some(open) = self
                 .open
@@ -531,7 +543,15 @@ impl Viewer {
             if std::mem::take(&mut open.comments.placing) {
                 return None;
             }
+            if open.format == Some(Format::Pdf) && self.pdf.close_find_if_open() {
+                ctx.request_repaint();
+                return None;
+            }
             return Some(ViewerAction::Back);
+        }
+        if open.format == Some(Format::Pdf) {
+            self.pdf.keyboard(ui);
+            return None;
         }
         let slider_focused = [open.slider_id, open.transport_slider]
             .into_iter()
@@ -592,6 +612,7 @@ impl Viewer {
                         && !format.is_video()
                         && !format.is_audio()
                         && !format.is_font()
+                        && format != Format::Pdf
                 })
                 && crate::chrome_icon("note", tool_label)
                     .selected(open.comments.placing)
@@ -665,6 +686,10 @@ impl Viewer {
             }
             if format.is_font() {
                 self.font.show(ui);
+                return None;
+            }
+            if format == Format::Pdf {
+                self.pdf.show(ui);
                 return None;
             }
         }
@@ -812,13 +837,18 @@ impl Viewer {
                 ControlRow::new().show(ui, |ui, _| open.zoom_controls(ui, size));
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                let label = format.map_or("No preview", Format::name);
-                let metadata = size
-                    .filter(|_| format.is_some_and(|f| f.codec().is_some()))
-                    .map_or_else(
-                        || label.to_owned(),
-                        |size| format!("{label} · {} × {} px", size.width, size.height),
-                    );
+                let metadata = if format == Some(Format::Pdf)
+                    && let Some(summary) = self.pdf.status_summary()
+                {
+                    summary
+                } else {
+                    let label = format.map_or("No preview", Format::name);
+                    size.filter(|_| format.is_some_and(|f| f.codec().is_some()))
+                        .map_or_else(
+                            || label.to_owned(),
+                            |size| format!("{label} · {} × {} px", size.width, size.height),
+                        )
+                };
                 Text::new(metadata)
                     .role(TypeRole::Caption)
                     .shade(Shade::Muted)

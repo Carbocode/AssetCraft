@@ -18,7 +18,13 @@ AssetCraft ships dedicated, pure-Rust viewers powered by `storytold/craft-libs` 
 
 ## Vector, Print & Layered Design Files
 
-- **Formats:** SVG (sharp vector rendering with system fonts), PDF (first-page preview + native text extraction), EPS (embedded previews & ImageMagick RGB payloads), XCF (approximate visible-layer composite), PSD, PSB, ORA, KRA, Sketch embedded previews, Lottie / dotLottie first-frame vector shapes, After Effects metadata, and native Craft formats (`.pcraft`, `.vcraft`, `.dcraft`).
+- **Formats:** SVG (sharp vector rendering with system fonts), PDF (interactive multi-page reader + native text extraction), EPS (embedded previews & ImageMagick RGB payloads), XCF (approximate visible-layer composite), PSD, PSB, ORA, KRA, Sketch embedded previews, Lottie / dotLottie first-frame vector shapes, After Effects metadata, and native Craft formats (`.pcraft`, `.vcraft`, `.dcraft`).
+- **PDF Reader:** Pure-Rust multi-page PDF reader with identical support across Linked libraries, Managed libraries, and the File Browser:
+  - **Page navigation:** Previous/Next page buttons, `Page X / N` indicator, direct page jump input, and keyboard shortcuts (`PageUp`/`PageDown` and `Left`/`Right` arrows when not in a text input).
+  - **Zoom & rotation:** Fit-to-width, Fit-to-page, step zoom (`25%`–`400%`), and 90° clockwise/counter-clockwise page rotation.
+  - **In-document text search:** Press `Ctrl+F` (`Cmd+F` on macOS) or click the search button to open the compact Find bar for case-insensitive search across all pages, with match counts and Previous/Next match navigation that jumps directly to matching pages.
+  - **Copy page text:** Copy the extracted text of the current page to the clipboard with one click.
+  - **Responsive background rendering:** Pages render off the UI thread with bounded pixel limits and an LRU page cache while preserving first-page PDF thumbnails in the grid.
 
 ## Audio
 

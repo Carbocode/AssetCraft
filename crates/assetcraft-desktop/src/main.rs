@@ -5414,6 +5414,8 @@ impl Desktop {
                 "Open player"
             } else if row.asset.format.is_font() {
                 "Open font specimen"
+            } else if row.asset.format == Format::Pdf {
+                "Open PDF reader"
             } else {
                 "Open preview"
             };

@@ -1,7 +1,7 @@
 use assetcraft::Format;
 use craft::behavior::{
     PixelSize,
-    kurbo::{PathEl, Shape},
+    kurbo::{Affine, BezPath, PathEl, Shape},
 };
 use craft::browse::thumbs::ThumbError;
 use craft::font_catalog::{FontOutline, sfnt};
@@ -17,6 +17,15 @@ use std::{
 pub(crate) mod woff;
 
 pub const VIEWER_EDGE: u32 = 2048;
+pub const PDF_ZOOM_MIN: f32 = 0.25;
+pub const PDF_ZOOM_MAX: f32 = 4.0;
+pub const PDF_MAX_RENDER_EDGE: u32 = 4096;
+pub const PDF_MAX_RENDER_PIXELS: u64 = 16_000_000;
+pub const PDF_PAGE_CACHE_CAPACITY: usize = 6;
+const PDF_MAX_PAGE_TEXT_BYTES: usize = 512 << 10;
+const PDF_ZOOM_STEPS: &[f32] = &[
+    0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0,
+];
 const PREVIEW_BYTES: usize = 512 << 20;
 const RENDER_BUDGET: u64 = 256 << 20;
 
@@ -245,79 +254,663 @@ fn svg(bytes: &[u8], edge: u32, cancel: &Cancel) -> Result<StillPreview, ThumbEr
     Ok(preview)
 }
 
-fn pdf(bytes: Vec<u8>, edge: u32, cancel: &Cancel) -> Result<StillPreview, ThumbError> {
-    use craft::pdf::{self, interpret::InterpreterSettings, raster, syntax};
-    let options = pdf::OpenOptions {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PdfRotation {
+    #[default]
+    Deg0,
+    Deg90,
+    Deg180,
+    Deg270,
+}
+
+impl PdfRotation {
+    pub fn rotate_cw(self) -> Self {
+        match self {
+            Self::Deg0 => Self::Deg90,
+            Self::Deg90 => Self::Deg180,
+            Self::Deg180 => Self::Deg270,
+            Self::Deg270 => Self::Deg0,
+        }
+    }
+
+    pub fn rotate_ccw(self) -> Self {
+        match self {
+            Self::Deg0 => Self::Deg270,
+            Self::Deg90 => Self::Deg0,
+            Self::Deg180 => Self::Deg90,
+            Self::Deg270 => Self::Deg180,
+        }
+    }
+
+    pub fn degrees(self) -> u16 {
+        match self {
+            Self::Deg0 => 0,
+            Self::Deg90 => 90,
+            Self::Deg180 => 180,
+            Self::Deg270 => 270,
+        }
+    }
+
+    pub fn swaps_axes(self) -> bool {
+        matches!(self, Self::Deg90 | Self::Deg270)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PdfZoomMode {
+    FitWidth,
+    FitPage,
+    Custom(f32),
+}
+
+pub fn clamp_pdf_zoom(zoom: f32) -> f32 {
+    if !zoom.is_finite() {
+        return 1.0;
+    }
+    zoom.clamp(PDF_ZOOM_MIN, PDF_ZOOM_MAX)
+}
+
+pub fn pdf_zoom_step_in(current: f32) -> f32 {
+    let current = clamp_pdf_zoom(current);
+    PDF_ZOOM_STEPS
+        .iter()
+        .copied()
+        .find(|&step| step > current + 0.005)
+        .unwrap_or(PDF_ZOOM_MAX)
+}
+
+pub fn pdf_zoom_step_out(current: f32) -> f32 {
+    let current = clamp_pdf_zoom(current);
+    PDF_ZOOM_STEPS
+        .iter()
+        .rev()
+        .copied()
+        .find(|&step| step < current - 0.005)
+        .unwrap_or(PDF_ZOOM_MIN)
+}
+
+pub fn effective_pdf_zoom(
+    mode: PdfZoomMode,
+    page_size_pt: (f32, f32),
+    rotation: PdfRotation,
+    viewport_size: (f32, f32),
+) -> f32 {
+    match mode {
+        PdfZoomMode::Custom(zoom) => clamp_pdf_zoom(zoom),
+        PdfZoomMode::FitWidth | PdfZoomMode::FitPage => {
+            let (pw, ph) = if rotation.swaps_axes() {
+                (page_size_pt.1, page_size_pt.0)
+            } else {
+                page_size_pt
+            };
+            let (vw, vh) = viewport_size;
+            if !pw.is_finite()
+                || !ph.is_finite()
+                || !vw.is_finite()
+                || !vh.is_finite()
+                || pw <= 0.0
+                || ph <= 0.0
+                || vw <= 0.0
+                || vh <= 0.0
+            {
+                return 1.0;
+            }
+            let fit_w = vw / pw;
+            let raw = match mode {
+                PdfZoomMode::FitWidth => fit_w,
+                PdfZoomMode::FitPage => fit_w.min(vh / ph),
+                PdfZoomMode::Custom(zoom) => zoom,
+            };
+            clamp_pdf_zoom(raw)
+        }
+    }
+}
+
+pub fn bounded_pdf_render_scale(
+    page_width_pt: f32,
+    page_height_pt: f32,
+    desired_scale: f32,
+) -> Option<(f32, u32, u32)> {
+    if !page_width_pt.is_finite()
+        || !page_height_pt.is_finite()
+        || !desired_scale.is_finite()
+        || page_width_pt <= 0.0
+        || page_height_pt <= 0.0
+        || desired_scale <= 0.0
+    {
+        return None;
+    }
+    let max_dim = page_width_pt.max(page_height_pt);
+    let edge_cap = PDF_MAX_RENDER_EDGE as f32 / max_dim;
+    let area_pt = f64::from(page_width_pt) * f64::from(page_height_pt);
+    if !area_pt.is_finite() || area_pt <= 0.0 {
+        return None;
+    }
+    let pixel_cap = (PDF_MAX_RENDER_PIXELS as f64 / area_pt).sqrt() as f32;
+    let scale = desired_scale.min(edge_cap).min(pixel_cap);
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let width = (page_width_pt * scale)
+        .round()
+        .clamp(1.0, PDF_MAX_RENDER_EDGE as f32) as u32;
+    let height = (page_height_pt * scale)
+        .round()
+        .clamp(1.0, PDF_MAX_RENDER_EDGE as f32) as u32;
+    Some((scale, width, height))
+}
+
+pub fn rotate_rgba_image(image: Image, rotation: PdfRotation) -> Result<Image, ThumbError> {
+    if rotation == PdfRotation::Deg0 {
+        return Ok(image);
+    }
+    let (w, h) = image.dimensions();
+    let w_usize = w as usize;
+    let h_usize = h as usize;
+    let src = image.to_rgba8();
+    let pixel_count = w_usize
+        .checked_mul(h_usize)
+        .ok_or_else(|| failed("Rotated PDF image dimensions overflow"))?;
+    let byte_len = pixel_count
+        .checked_mul(4)
+        .ok_or_else(|| failed("Rotated PDF image buffer size overflow"))?;
+    if src.len() < byte_len {
+        return Err(failed("Unexpected RGBA buffer size for PDF rotation"));
+    }
+    let mut dst = vec![0u8; byte_len];
+    let (new_w, new_h) = match rotation {
+        PdfRotation::Deg0 => (w, h),
+        PdfRotation::Deg90 | PdfRotation::Deg270 => (h, w),
+        PdfRotation::Deg180 => (w, h),
+    };
+    let new_w_usize = new_w as usize;
+    for y in 0..h_usize {
+        for x in 0..w_usize {
+            let (dx, dy) = match rotation {
+                PdfRotation::Deg0 => (x, y),
+                PdfRotation::Deg90 => (h_usize - 1 - y, x),
+                PdfRotation::Deg180 => (w_usize - 1 - x, h_usize - 1 - y),
+                PdfRotation::Deg270 => (y, w_usize - 1 - x),
+            };
+            let src_idx = (y * w_usize + x) * 4;
+            let dst_idx = (dy * new_w_usize + dx) * 4;
+            dst[dst_idx..dst_idx + 4].copy_from_slice(&src[src_idx..src_idx + 4]);
+        }
+    }
+    rgba(new_w, new_h, dst)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PdfRenderKey {
+    pub page_index: usize,
+    pub scale_percent: u16,
+    pub rotation: PdfRotation,
+}
+
+pub struct PdfPageCache<T> {
+    capacity: usize,
+    entries: Vec<(PdfRenderKey, T)>,
+}
+
+impl<T> PdfPageCache<T> {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn get(&mut self, key: &PdfRenderKey) -> Option<&T> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        let last = self.entries.len() - 1;
+        if pos != last {
+            let item = self.entries.remove(pos);
+            self.entries.push(item);
+        }
+        self.entries.last().map(|(_, v)| v)
+    }
+
+    pub fn get_mut(&mut self, key: &PdfRenderKey) -> Option<&mut T> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        let last = self.entries.len() - 1;
+        if pos != last {
+            let item = self.entries.remove(pos);
+            self.entries.push(item);
+        }
+        self.entries.last_mut().map(|(_, v)| v)
+    }
+
+    pub fn get_any_for_page_mut(&mut self, page_index: usize) -> Option<(PdfRenderKey, &mut T)> {
+        let pos = self
+            .entries
+            .iter()
+            .rposition(|(k, _)| k.page_index == page_index)?;
+        let (key, value) = &mut self.entries[pos];
+        Some((*key, value))
+    }
+
+    pub fn insert(&mut self, key: PdfRenderKey, value: T) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
+            self.entries.remove(pos);
+        } else if self.entries.len() >= self.capacity {
+            self.entries.remove(0);
+        }
+        self.entries.push((key, value));
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PdfSearchMatch {
+    pub page_index: usize,
+}
+
+pub struct RenderedPdfPage {
+    pub image: Image,
+    pub truncated: bool,
+}
+
+pub struct PdfDocument {
+    pdf: craft::pdf::syntax::Pdf,
+    page_sizes: Vec<(f32, f32)>,
+}
+
+fn pdf_open_options() -> craft::pdf::OpenOptions {
+    craft::pdf::OpenOptions {
         max_input_bytes: PREVIEW_BYTES,
-        decode_limits: syntax::DecodeLimits::default()
+        decode_limits: craft::pdf::syntax::DecodeLimits::default()
             .with_max_decoded_stream(128 << 20)
             .with_max_decoded_image(256 << 20)
             .with_max_image_pixels(64_000_000),
+    }
+}
+
+fn render_pdf_page_with_scale(
+    page: &craft::pdf::syntax::page::Page<'_>,
+    scale: f32,
+    cancel: &Cancel,
+) -> Result<(Image, bool), ThumbError> {
+    use craft::pdf::{interpret::InterpreterSettings, raster};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
     };
-    let flag = cancel.clone();
-    let cancellation = syntax::Cancellation::new(move || flag.is_cancelled());
-    let document =
-        pdf::open_with_options_and_cancel(Arc::new(bytes), None, &options, &cancellation).map_err(
-            |error| {
-                if cancel.is_cancelled() {
-                    ThumbError::Cancelled
-                } else {
-                    failed(error)
+
+    let options = raster::Options {
+        scale: [scale; 2],
+        background: [255; 4],
+        max_coverage: Some(32 << 20),
+        ..Default::default()
+    };
+    let flag = Arc::new(AtomicBool::new(cancel.is_cancelled()));
+    let settings = InterpreterSettings {
+        preview: true,
+        cancelled: Some(Arc::clone(&flag)),
+        ..Default::default()
+    };
+    let rendered = std::thread::scope(|scope| {
+        // Craft's queue exposes a cancellation query, while the PDF rasterizer reads an atomic flag.
+        let (finished, monitor) = mpsc::channel::<()>();
+        scope.spawn(move || {
+            while !cancel.is_cancelled() {
+                match monitor.recv_timeout(std::time::Duration::from_millis(10)) {
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    _ => return,
                 }
-            },
-        )?;
-    let pages = document.pages();
-    let mut preview = StillPreview::new(Err(ThumbError::Unsupported));
-    preview.property("Pages", pages.len().to_string());
-    if let Some(page) = pages.first() {
+            }
+            flag.store(true, Ordering::Relaxed);
+        });
+        let result = raster::render(page, &raster::RenderCache::new(), &settings, &options);
+        drop(finished);
+        result
+    });
+    if cancel.is_cancelled() {
+        return Err(ThumbError::Cancelled);
+    }
+    let rendered = rendered.map_err(failed)?;
+    let truncated =
+        rendered.diagnostics.content_truncated || rendered.diagnostics.image_decode_failed;
+    let image = straight_rgba(rendered.width, rendered.height, rendered.bytes().to_vec())?;
+    Ok((image, truncated))
+}
+
+impl PdfDocument {
+    pub fn open_bytes(bytes: Vec<u8>, cancel: &Cancel) -> Result<Self, ThumbError> {
+        let options = pdf_open_options();
+        let flag = cancel.clone();
+        let cancellation = craft::pdf::syntax::Cancellation::new(move || flag.is_cancelled());
+        let pdf = craft::pdf::open_with_options_and_cancel(
+            Arc::new(bytes),
+            None,
+            &options,
+            &cancellation,
+        )
+        .map_err(|error| {
+            if cancel.is_cancelled() {
+                ThumbError::Cancelled
+            } else {
+                failed(error)
+            }
+        })?;
+        let page_sizes = pdf
+            .pages()
+            .iter()
+            .map(craft::pdf::syntax::page::Page::render_dimensions)
+            .collect();
+        Ok(Self { pdf, page_sizes })
+    }
+
+    pub fn open_path(path: &std::path::Path, cancel: &Cancel) -> Result<Self, ThumbError> {
+        let mut file = assetcraft::local_file::open_read(path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                ThumbError::Missing
+            } else {
+                failed(error)
+            }
+        })?;
+        let mut bytes = Vec::new();
+        file.by_ref()
+            .take(PREVIEW_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(failed)?;
+        if bytes.len() > PREVIEW_BYTES {
+            return Err(failed("PDF document exceeds the preview size limit"));
+        }
+        if cancel.is_cancelled() {
+            return Err(ThumbError::Cancelled);
+        }
+        Self::open_bytes(bytes, cancel)
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.page_sizes.len()
+    }
+
+    pub fn page_size(&self, page_index: usize) -> Option<(f32, f32)> {
+        self.page_sizes.get(page_index).copied()
+    }
+
+    pub fn render_page(
+        &self,
+        page_index: usize,
+        desired_scale: f32,
+        rotation: PdfRotation,
+        cancel: &Cancel,
+    ) -> Result<RenderedPdfPage, ThumbError> {
+        if cancel.is_cancelled() {
+            return Err(ThumbError::Cancelled);
+        }
+        let page = self
+            .pdf
+            .pages()
+            .get(page_index)
+            .ok_or_else(|| failed("PDF page index out of range"))?;
         let (width, height) = page.render_dimensions();
+        let (scale, _, _) = bounded_pdf_render_scale(width, height, desired_scale)
+            .ok_or(ThumbError::Unsupported)?;
+        let (image, truncated) = render_pdf_page_with_scale(page, scale, cancel)?;
+        let image = rotate_rgba_image(image, rotation)?;
+        Ok(RenderedPdfPage { image, truncated })
+    }
+
+    pub fn extract_page_text(
+        &self,
+        page_index: usize,
+        cancel: &Cancel,
+    ) -> Result<String, ThumbError> {
+        if cancel.is_cancelled() {
+            return Err(ThumbError::Cancelled);
+        }
+        let page = self
+            .pdf
+            .pages()
+            .get(page_index)
+            .ok_or_else(|| failed("PDF page index out of range"))?;
+        let cache = craft::pdf::interpret::InterpreterCache::new();
+        Ok(extract_single_pdf_page_text(
+            page,
+            &cache,
+            PDF_MAX_PAGE_TEXT_BYTES,
+        ))
+    }
+
+    pub fn search_text(
+        &self,
+        query: &str,
+        cancel: &Cancel,
+    ) -> Result<Vec<PdfSearchMatch>, ThumbError> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cache = craft::pdf::interpret::InterpreterCache::new();
+        let mut matches = Vec::new();
+        for (page_index, page) in self.pdf.pages().iter().enumerate() {
+            if cancel.is_cancelled() {
+                return Err(ThumbError::Cancelled);
+            }
+            let text = extract_single_pdf_page_text(page, &cache, PDF_MAX_PAGE_TEXT_BYTES);
+            if text.is_empty() {
+                continue;
+            }
+            let haystack = text.to_lowercase();
+            let mut offset = 0usize;
+            while let Some(found) = haystack[offset..].find(&needle) {
+                let abs_offset = offset + found;
+                matches.push(PdfSearchMatch { page_index });
+                offset = abs_offset + needle.len();
+            }
+        }
+        Ok(matches)
+    }
+}
+
+struct PdfTextDevice {
+    out: String,
+    max_bytes: usize,
+    last_baseline_y: Option<f64>,
+    last_x_end: Option<f64>,
+    marked_depth: usize,
+    actual_text_depth: Option<usize>,
+}
+
+impl PdfTextDevice {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            out: String::new(),
+            max_bytes,
+            last_baseline_y: None,
+            last_x_end: None,
+            marked_depth: 0,
+            actual_text_depth: None,
+        }
+    }
+
+    fn push_str_bounded(&mut self, text: &str) {
+        for ch in text.chars() {
+            if self.out.len() + ch.len_utf8() > self.max_bytes {
+                break;
+            }
+            self.out.push(ch);
+        }
+    }
+}
+
+impl craft::pdf::interpret::Device<'_> for PdfTextDevice {
+    fn set_soft_mask(&mut self, _: Option<craft::pdf::interpret::SoftMask<'_>>) {}
+    fn set_blend_mode(&mut self, _: craft::pdf::interpret::BlendMode) {}
+    fn draw_path(
+        &mut self,
+        _: &BezPath,
+        _: Affine,
+        _: &craft::pdf::interpret::Paint<'_>,
+        _: &craft::pdf::interpret::PathDrawMode,
+    ) {
+    }
+    fn push_clip_path(&mut self, _: &craft::pdf::interpret::ClipPath) {}
+    fn push_transparency_group(
+        &mut self,
+        _: f32,
+        _: Option<craft::pdf::interpret::SoftMask<'_>>,
+        _: craft::pdf::interpret::BlendMode,
+    ) {
+    }
+    fn draw_image(&mut self, _: craft::pdf::interpret::Image<'_, '_>, _: Affine) {}
+    fn pop_clip_path(&mut self) {}
+    fn pop_transparency_group(&mut self) {}
+
+    fn begin_marked_content(&mut self, _: &[u8], _: Option<i32>) {
+        self.marked_depth += 1;
+    }
+
+    fn actual_text(&mut self, text: &[u8]) {
+        if self.actual_text_depth.is_none() && self.out.len() < self.max_bytes {
+            let decoded = decode_pdf_actual_text(text);
+            let trimmed = decoded.trim();
+            if !trimmed.is_empty() {
+                if !self.out.is_empty() && !self.out.ends_with([' ', '\n']) {
+                    self.push_str_bounded(" ");
+                }
+                self.push_str_bounded(trimmed);
+            }
+            self.actual_text_depth = Some(self.marked_depth);
+        }
+    }
+
+    fn end_marked_content(&mut self) {
+        if self.actual_text_depth == Some(self.marked_depth) {
+            self.actual_text_depth = None;
+        }
+        self.marked_depth = self.marked_depth.saturating_sub(1);
+    }
+
+    fn draw_glyph(
+        &mut self,
+        glyph: &craft::pdf::interpret::font::Glyph<'_>,
+        transform: Affine,
+        glyph_transform: Affine,
+        _: &craft::pdf::interpret::Paint<'_>,
+        _: &craft::pdf::interpret::GlyphDrawMode,
+    ) {
+        use craft::pdf::interpret::{font::Glyph as PdfGlyph, hayro_cmap::BfString};
+        if self.actual_text_depth.is_some() || self.out.len() >= self.max_bytes {
+            return;
+        }
+        let Some(unicode) = glyph.as_unicode() else {
+            return;
+        };
+
+        let combined = transform * glyph_transform;
+        let origin = combined.translation();
+        let coeffs = combined.as_coeffs();
+        let font_scale = (coeffs[0].hypot(coeffs[1]))
+            .max(coeffs[2].hypot(coeffs[3]))
+            .max(1.0);
+        let y = origin.y;
+        let x = origin.x;
+
+        if let Some(prev_y) = self.last_baseline_y {
+            if (y - prev_y).abs() > (font_scale * 0.45).max(2.0) {
+                if !self.out.is_empty() && !self.out.ends_with('\n') {
+                    self.push_str_bounded("\n");
+                }
+                self.last_x_end = None;
+            } else if let Some(prev_x) = self.last_x_end
+                && (x - prev_x) > (font_scale * 0.22).max(1.5)
+                && !self.out.is_empty()
+                && !self.out.ends_with([' ', '\n'])
+            {
+                self.push_str_bounded(" ");
+            }
+        }
+        self.last_baseline_y = Some(y);
+        let advance = match glyph {
+            PdfGlyph::Outline(g) => g.advance_width().unwrap_or(0.5) as f64 * font_scale,
+            PdfGlyph::Type3(g) => g.advance_width().unwrap_or(0.5) as f64 * font_scale,
+        };
+        self.last_x_end = Some(x + advance.max(0.0));
+
+        match unicode {
+            BfString::Char(ch) => {
+                if !ch.is_control() || ch == '\t' || ch == '\n' {
+                    let mut buf = [0u8; 4];
+                    self.push_str_bounded(ch.encode_utf8(&mut buf));
+                }
+            }
+            BfString::String(s) => {
+                for ch in s.chars() {
+                    if !ch.is_control() || ch == '\t' || ch == '\n' {
+                        let mut buf = [0u8; 4];
+                        self.push_str_bounded(ch.encode_utf8(&mut buf));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn decode_pdf_actual_text(raw: &[u8]) -> String {
+    if raw.starts_with(&[0xfe, 0xff]) && raw.len() >= 4 {
+        let units: Vec<u16> = raw[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_be_bytes(c))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else if raw.starts_with(&[0xef, 0xbb, 0xbf]) {
+        String::from_utf8_lossy(&raw[3..]).into_owned()
+    } else {
+        raw.iter().map(|&b| b as char).collect()
+    }
+}
+
+fn extract_single_pdf_page_text<'a>(
+    page: &'a craft::pdf::syntax::page::Page<'a>,
+    cache: &craft::pdf::interpret::InterpreterCache<'a>,
+    max_bytes: usize,
+) -> String {
+    use craft::pdf::interpret::{
+        Context as PdfContext, InterpreterSettings, RectExt, TransformExt,
+    };
+    let mut context = PdfContext::new(
+        page.initial_transform(true).to_kurbo(),
+        page.crop_box().to_kurbo(),
+        cache,
+        page.xref(),
+        InterpreterSettings::default(),
+    );
+    let mut device = PdfTextDevice::new(max_bytes);
+    if craft::pdf::interpret_page(page, &mut context, &mut device).is_ok() {
+        device.out.trim().to_owned()
+    } else {
+        String::new()
+    }
+}
+
+fn pdf(bytes: Vec<u8>, edge: u32, cancel: &Cancel) -> Result<StillPreview, ThumbError> {
+    let document = PdfDocument::open_bytes(bytes, cancel)?;
+    let mut preview = StillPreview::new(Err(ThumbError::Unsupported));
+    preview.property("Pages", document.page_count().to_string());
+    if let Some((width, height)) = document.page_size(0) {
         preview.property("First page size", format!("{width:.2} × {height:.2} pt"));
         let max_dim = width.max(height);
         if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
             return Ok(preview);
         }
         let scale = (edge as f32 / max_dim).min(2.0);
-        let options = raster::Options {
-            scale: [scale; 2],
-            background: [255; 4],
-            max_coverage: Some(32 << 20),
-            ..Default::default()
-        };
-        use std::sync::{
-            atomic::{AtomicBool, Ordering},
-            mpsc,
-        };
-        let flag = Arc::new(AtomicBool::new(cancel.is_cancelled()));
-        let settings = InterpreterSettings {
-            preview: true,
-            cancelled: Some(Arc::clone(&flag)),
-            ..Default::default()
-        };
-        let rendered = std::thread::scope(|scope| {
-            // Craft's queue exposes a cancellation query, while the PDF rasterizer reads an atomic flag.
-            let (finished, monitor) = mpsc::channel::<()>();
-            scope.spawn(move || {
-                while !cancel.is_cancelled() {
-                    match monitor.recv_timeout(std::time::Duration::from_millis(10)) {
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
-                        _ => return,
+        if let Some(page) = document.pdf.pages().first() {
+            preview.image =
+                render_pdf_page_with_scale(page, scale, cancel).map(|(image, truncated)| {
+                    if truncated {
+                        preview.property("Preview", "Some PDF content was omitted");
                     }
-                }
-                flag.store(true, Ordering::Relaxed);
-            });
-            let result = raster::render(page, &raster::RenderCache::new(), &settings, &options);
-            drop(finished);
-            result
-        });
-        if cancel.is_cancelled() {
-            return Err(ThumbError::Cancelled);
+                    image
+                });
         }
-        preview.image = rendered.map_err(failed).and_then(|rendered| {
-            if rendered.diagnostics.content_truncated || rendered.diagnostics.image_decode_failed {
-                preview.property("Preview", "Some PDF content was omitted");
-            }
-            straight_rgba(rendered.width, rendered.height, rendered.bytes().to_vec())
-        });
     }
     Ok(preview)
 }
