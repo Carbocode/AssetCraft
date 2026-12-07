@@ -342,6 +342,14 @@ impl AssetCraftTools {
     }
 
     pub(super) fn resolve_read_file_path(&self, raw: &str, field: &str) -> Result<PathBuf, String> {
+        let target = self.resolve_read_path(raw, field)?;
+        if !target.is_file() {
+            return Err(format!("{field} must point to a regular file"));
+        }
+        Ok(target)
+    }
+
+    pub(super) fn resolve_read_path(&self, raw: &str, field: &str) -> Result<PathBuf, String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err(format!("{field} must not be empty"));
@@ -353,10 +361,74 @@ impl AssetCraftTools {
                 "Access denied: {field} is outside the authorized --automation-read-root boundaries."
             ));
         }
-        if !target.is_file() {
-            return Err(format!("{field} must point to a regular file"));
+        if !target.is_file() && !target.is_dir() {
+            return Err(format!("{field} must point to a file or directory"));
         }
         Ok(target)
+    }
+
+    pub(super) fn resolve_write_dir_path(&self, raw: &str, field: &str) -> Result<PathBuf, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(format!("{field} must not be empty"));
+        }
+        if self.config.write_roots.is_empty() {
+            return Err(format!(
+                "Write denied: {field} is outside the authorized --automation-write-root boundaries."
+            ));
+        }
+        let input = Path::new(trimmed);
+        for comp in input.components() {
+            if matches!(comp, std::path::Component::ParentDir) {
+                return Err(format!(
+                    "{field} must not contain parent directory segments"
+                ));
+            }
+        }
+        let resolved = if input.exists() {
+            let sym = std::fs::symlink_metadata(input)
+                .map_err(|err| format!("{field} is not accessible: {err}"))?;
+            if sym.file_type().is_symlink() {
+                return Err(format!("{field} must not be a symlink"));
+            }
+            if !sym.is_dir() {
+                return Err(format!("{field} must point to a directory"));
+            }
+            std::fs::canonicalize(input)
+                .map_err(|err| format!("{field} is not accessible: {err}"))?
+        } else {
+            let mut missing_tail = Vec::new();
+            let mut cur = input;
+            while !cur.exists() {
+                let name = cur
+                    .file_name()
+                    .ok_or_else(|| format!("{field} has no existing parent directory"))?;
+                missing_tail.push(name.to_os_string());
+                cur = cur
+                    .parent()
+                    .ok_or_else(|| format!("{field} has no existing parent directory"))?;
+            }
+            let sym = std::fs::symlink_metadata(cur)
+                .map_err(|err| format!("{field} parent is not accessible: {err}"))?;
+            if sym.file_type().is_symlink() {
+                return Err(format!("{field} parent must not be a symlink"));
+            }
+            if !sym.is_dir() {
+                return Err(format!("{field} parent must be a directory"));
+            }
+            let mut base = std::fs::canonicalize(cur)
+                .map_err(|err| format!("{field} parent is not accessible: {err}"))?;
+            for seg in missing_tail.into_iter().rev() {
+                base.push(seg);
+            }
+            base
+        };
+        if Self::best_matching_root(&resolved, &self.config.write_roots).is_none() {
+            return Err(format!(
+                "Write denied: {field} is outside the authorized --automation-write-root boundaries."
+            ));
+        }
+        Ok(resolved)
     }
 
     pub(super) fn semantic_engine(
@@ -409,6 +481,7 @@ impl AssetCraftTools {
             // Opt-in non-destructive write tools (`--allow-write`)
             "set_asset_tags" => self.tool_set_asset_tags(args),
             "set_asset_metadata" => self.tool_set_asset_metadata(args),
+            "set_asset_license" => self.tool_set_asset_license(args),
             "set_asset_categories" => self.tool_set_asset_categories(args),
             "set_asset_trashed" => self.tool_set_asset_trashed(args),
             "create_category" => self.tool_create_category(args),
@@ -421,6 +494,7 @@ impl AssetCraftTools {
             "move_point_comment" => self.tool_move_point_comment(args),
             "delete_point_comment" => self.tool_delete_point_comment(args),
             "import_assets" => self.tool_import_assets(args),
+            "import_eagle" => self.tool_import_eagle(args),
             "index_library" => self.tool_index_library(args),
             "run_ocr" => self.tool_run_ocr(args),
             "merge_duplicates" => self.tool_merge_duplicates(args),
@@ -606,6 +680,14 @@ pub(super) fn asset_summary_json(
         .unwrap_or_default();
     let width = details.and_then(|d| d.meta.as_ref().and_then(|m| m.width));
     let height = details.and_then(|d| d.meta.as_ref().and_then(|m| m.height));
+    let provenance = details
+        .and_then(|d| d.provenance.as_ref())
+        .filter(|p| !p.is_empty())
+        .map(asset_provenance_json);
+    let license = details
+        .map(|d| &d.license)
+        .filter(|l| !l.is_empty())
+        .map(asset_license_json);
     json!({
         "id": asset.id.to_string(),
         "display_name": asset.display_name,
@@ -619,6 +701,40 @@ pub(super) fn asset_summary_json(
         "colors": colors,
         "width": width,
         "height": height,
+        "provenance": provenance,
+        "license": license,
+    })
+}
+
+pub(super) fn asset_provenance_json(prov: &assetcraft::AssetProvenance) -> Value {
+    json!({
+        "has_c2pa": prov.has_c2pa,
+        "c2pa_status": prov.c2pa_status.as_str(),
+        "c2pa_generator": prov.c2pa_generator,
+        "c2pa_signer": prov.c2pa_signer,
+        "c2pa_title": prov.c2pa_title,
+        "c2pa_assertions_json": prov.c2pa_assertions_json,
+        "is_ai_generated": prov.is_ai_generated,
+        "ai_generator": prov.ai_generator,
+        "ai_model": prov.ai_model,
+        "ai_prompt": prov.ai_prompt,
+        "ai_negative_prompt": prov.ai_negative_prompt,
+        "ai_seed": prov.ai_seed,
+        "ai_steps": prov.ai_steps,
+        "ai_cfg_scale": prov.ai_cfg_scale,
+        "ai_sampler": prov.ai_sampler,
+        "extracted_at_unix_ms": prov.extracted_at_unix_ms,
+    })
+}
+
+pub(super) fn asset_license_json(lic: &assetcraft::AssetLicense) -> Value {
+    json!({
+        "license_id": lic.license_id,
+        "license_url": lic.license_url,
+        "author_credit": lic.author_credit,
+        "rights_notes": lic.rights_notes,
+        "commercial_use": lic.commercial_use,
+        "updated_at_unix_ms": lic.updated_at_unix_ms,
     })
 }
 

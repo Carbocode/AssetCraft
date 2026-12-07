@@ -4,10 +4,11 @@ mod mcp;
 
 use assetcraft::{
     Added, Catalog, ComputeDevicePreference, DEFAULT_BACKGROUND_PDF_MAX_PAGES,
-    DEFAULT_EG2_SOFT_TOKENS, EmbeddingModality, LocalSemanticEngine, OcrsEngine,
-    PaletteExportFormat, SearchMode, SemanticEngine, SemanticModelProfile, SmartFolderRules,
-    decode_external_image_rgb8, download_ocrs_models, download_semantic_models, format_palette,
-    import_semantic_models_from_dir, ocrs_model_status, semantic_model_status,
+    DEFAULT_EG2_SOFT_TOKENS, EagleImportOptions, EmbeddingModality, LicenseUpdate,
+    LocalSemanticEngine, OcrsEngine, PaletteExportFormat, SearchMode, SemanticEngine,
+    SemanticModelProfile, SmartFolderRules, decode_external_image_rgb8, download_ocrs_models,
+    download_semantic_models, format_palette, import_semantic_models_from_dir, ocrs_model_status,
+    semantic_model_status,
 };
 use futures_executor::block_on;
 use std::error::Error;
@@ -19,6 +20,7 @@ use uuid::Uuid;
 
 const USAGE: &str = "assetcraft-cli create <catalog> <name>\n\
                      assetcraft-cli add <catalog> <file>...\n\
+                     assetcraft-cli import-eagle <catalog> <source> [--extract-dir <dir>] [--skip-trashed] [--no-smart-folders]\n\
                      assetcraft-cli find <catalog> <query> [--mode hybrid|keyword|semantic] [--model standard|max] [--device auto|gpu|cpu]\n\
                      assetcraft-cli reconcile <catalog>\n\
                      assetcraft-cli index <catalog> [limit]\n\
@@ -27,6 +29,8 @@ const USAGE: &str = "assetcraft-cli create <catalog> <name>\n\
                      assetcraft-cli similar <catalog> <asset-id | image-path> [--model standard|max] [--device auto|gpu|cpu] [--limit <n>]\n\
                      assetcraft-cli suggest-tags <catalog> <asset-id> [--model standard|max] [--device auto|gpu|cpu] [--library-only] [--limit <n>]\n\
                      assetcraft-cli colors <catalog> <asset-id> [--format table|gpl|css|tailwind|json] [--output <file>]\n\
+                     assetcraft-cli provenance <catalog> <asset-id>\n\
+                     assetcraft-cli set-license <catalog> <asset-id> [--license <id>] [--author <text>] [--url <url>] [--notes <text>] [--commercial true|false|clear]\n\
                      assetcraft-cli mcp [--catalog <path>] [--allow-write] [--automation-read-root <dir>]... [--automation-write-root <dir>]...\n\
                      assetcraft-cli duplicates <catalog> [max-hamming]\n\
                      assetcraft-cli smart-folders <catalog>\n\
@@ -96,6 +100,59 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
             if rejected {
                 return Ok(ExitCode::FAILURE);
             }
+        }
+        [command, path, source, rest @ ..] if command == "import-eagle" => {
+            let mut options = EagleImportOptions::default();
+            let mut idx = 0usize;
+            while idx < rest.len() {
+                match text_arg(&rest[idx])? {
+                    "--extract-dir" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --extract-dir"))?;
+                        options.extract_dir = Some(PathBuf::from(raw));
+                    }
+                    "--skip-trashed" => {
+                        options.skip_trashed = true;
+                    }
+                    "--no-smart-folders" => {
+                        options.skip_smart_folders = true;
+                    }
+                    other => {
+                        return Err(io::Error::other(format!(
+                            "unknown import-eagle flag: {other}"
+                        ))
+                        .into());
+                    }
+                }
+                idx += 1;
+            }
+            let mut catalog = Catalog::open(Path::new(path)).await?;
+            let imported = catalog.import_eagle(Path::new(source), &options).await;
+            let closed = catalog.close().await;
+            let report = imported?;
+            closed?;
+            for warning in &report.warnings {
+                eprintln!("assetcraft: warning: {warning}");
+            }
+            for rejected in &report.rejected {
+                eprintln!(
+                    "assetcraft: rejected {:?}: {}",
+                    rejected.path, rejected.reason
+                );
+            }
+            println!(
+                "imported_eagle\timported\t{}\tskipped_existing\t{}\ttrashed\t{}\tcategories\t{}\tsmart_folders\t{}\tcomments\t{}\twarnings\t{}\trejected\t{}",
+                report.imported,
+                report.skipped_existing,
+                report.trashed,
+                report.categories_created,
+                report.smart_folders_created,
+                report.comments_imported,
+                report.warnings.len(),
+                report.rejected.len(),
+            );
         }
         [command, path] if command == "compact-managed" => {
             let mut catalog = Catalog::open(Path::new(path)).await?;
@@ -713,6 +770,112 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
             deleted?;
             closed?;
             println!("deleted\t{id}");
+        }
+        [command, path, asset] if command == "provenance" => {
+            let asset_id = Uuid::parse_str(text_arg(asset)?)?;
+            let mut catalog = Catalog::open_read_only(Path::new(path)).await?;
+            let exists = catalog.asset(asset_id).await;
+            let prov = if exists.as_ref().is_ok_and(Option::is_some) {
+                catalog.asset_provenance(asset_id).await
+            } else {
+                Ok(None)
+            };
+            let lic = if exists.as_ref().is_ok_and(Option::is_some) {
+                catalog.asset_license(asset_id).await
+            } else {
+                Ok(assetcraft::AssetLicense::default())
+            };
+            let closed = catalog.close().await;
+            let exists = exists?;
+            let prov = prov?;
+            let lic = lic?;
+            closed?;
+            if exists.is_none() {
+                return Err(io::Error::other(format!("Asset `{asset_id}` not found")).into());
+            }
+            let payload = serde_json::json!({
+                "asset_id": asset_id.to_string(),
+                "provenance": prov,
+                "license": if lic.is_empty() { serde_json::Value::Null } else { serde_json::to_value(&lic)? },
+            });
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+        }
+        [command, path, asset, rest @ ..] if command == "set-license" => {
+            let asset_id = Uuid::parse_str(text_arg(asset)?)?;
+            let mut update = LicenseUpdate::default();
+            let mut idx = 0usize;
+            while idx < rest.len() {
+                match text_arg(&rest[idx])? {
+                    "--license" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --license"))?;
+                        update.license_id = Some(text_arg(raw)?.to_owned());
+                    }
+                    "--author" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --author"))?;
+                        update.author_credit = Some(text_arg(raw)?.to_owned());
+                    }
+                    "--url" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --url"))?;
+                        update.license_url = Some(text_arg(raw)?.to_owned());
+                    }
+                    "--notes" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --notes"))?;
+                        update.rights_notes = Some(text_arg(raw)?.to_owned());
+                    }
+                    "--commercial" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --commercial"))?;
+                        let val = match text_arg(raw)?.trim().to_ascii_lowercase().as_str() {
+                            "true" | "yes" | "1" => Some(true),
+                            "false" | "no" | "0" => Some(false),
+                            "clear" | "unspecified" | "none" => None,
+                            _ => {
+                                return Err(io::Error::other(
+                                    "expected --commercial true|false|clear",
+                                )
+                                .into());
+                            }
+                        };
+                        update.commercial_use = Some(val);
+                    }
+                    other => {
+                        return Err(
+                            io::Error::other(format!("unknown set-license flag: {other}")).into(),
+                        );
+                    }
+                }
+                idx += 1;
+            }
+            if update.is_empty() {
+                return Err(io::Error::other(
+                    "provide at least one of --license, --author, --url, --notes, or --commercial",
+                )
+                .into());
+            }
+            let mut catalog = Catalog::open(Path::new(path)).await?;
+            let saved = catalog.update_asset_license(asset_id, &update).await;
+            let closed = catalog.close().await;
+            let saved = saved?;
+            closed?;
+            let payload = serde_json::json!({
+                "asset_id": asset_id.to_string(),
+                "license": saved,
+            });
+            println!("{}", serde_json::to_string_pretty(&payload)?);
         }
         [command, path, asset] if command == "comments" => {
             let asset = Uuid::parse_str(text_arg(asset)?)?;

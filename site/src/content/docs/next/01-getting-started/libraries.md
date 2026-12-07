@@ -25,6 +25,16 @@ Use the **Library** menu in the left sidebar to:
 - **Create Linked library…** — choose a destination `.sqlite` catalog file. Originals stay untouched wherever they live on disk.
 - **Create Managed library…** — choose a destination folder for a `.assetcraft` package (Library Format 2). Imported files are hashed and stored once in `content/sha256/<shard>/<sha256>` along with any compound dependencies (e.g., glTF buffers, OBJ/MTL textures, USD/SVG/MaterialX references).
 - **Import existing library…** — register an existing `.sqlite` catalog or `.assetcraft` package in the sidebar's recent-libraries list.
+- **Import from Eagle…** — non-destructively import an Eagle `.library` folder or `.eaglepack` archive (Eagle 1.x–4.x) into the currently open **Linked** or **Managed** library.
+
+## Importing from Eagle (1.x–4.x `.library` & `.eaglepack`)
+
+AssetCraft includes a pure-Rust, non-destructive importer for **Eagle 1.x through 4.x** libraries and `.eaglepack` archives that works identically on **Linked** and **Managed** libraries:
+
+- **What is preserved:** Original media files, nested folder hierarchies (mapped to Categories), tags and tag groups, star ratings, annotations/notes, source URLs, point comments, Trash state, and compatible Smart Folders.
+- **Linked libraries:** Importing an Eagle `.library` references the original files in place without copying them. Importing a `.eaglepack` archive prompts for an extraction folder where originals are unpacked safely before being linked.
+- **Managed libraries:** Originals from either `.library` or `.eaglepack` are hashed and copied directly into the Managed package's content-addressed `content/sha256/` store.
+- **Non-destructive:** Your source `.library` folder or `.eaglepack` archive is never modified or deleted. You can also run imports from the CLI (`assetcraft-cli import-eagle`) or MCP (`import_eagle`).
 
 ## Converting Linked → Managed
 
@@ -44,7 +54,7 @@ Over time, emptying Trash or migrating legacy Managed layouts can leave unrefere
 
 ## Safe Schema Upgrades
 
-AssetCraft v0.4.0 uses **SQLite schema version 26** (with automatic migrations from v6 through v25). When opening an older catalog in the Desktop app, AssetCraft always prompts with three explicit choices:
+AssetCraft (`next` / `main`) uses **SQLite schema version 27** (with automatic migrations from v6 through v26). When opening an older catalog in the Desktop app, AssetCraft always prompts with three explicit choices:
 
 - **Upgrade a copy** — creates a separate upgraded copy next to the original so older AssetCraft releases can still open the original catalog.
 - **Upgrade original** — upgrades the catalog in place inside a serialized transaction.

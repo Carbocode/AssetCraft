@@ -109,6 +109,9 @@ fn ipc_asset_provider_roundtrip(kind: LibraryKind) {
     let _rt_cleanup = DirCleanup(rt_dir.clone());
     let runtime = RuntimeDir::at(rt_dir).unwrap();
 
+    let _ipc_guard = crate::common::IPC_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let server = AssetCraftIpcServer::start(Some(runtime.clone())).unwrap();
     server.set_active_library(library_id, "IPC Suite Test".to_owned(), kind, catalog_path);
 

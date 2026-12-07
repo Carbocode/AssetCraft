@@ -12,7 +12,10 @@ impl Operation {
             | Self::InspectFile(..)
             | Self::PrepareManagedPreview(_, true)
             | Self::EditDisk(..)
-            | Self::BatchDiskEdit(..) => true,
+            | Self::BatchDiskEdit(..)
+            | Self::ExportLibraryAssetsToFolder { .. }
+            | Self::SaveClipboardImageToFolder { .. }
+            | Self::RunFileHistory { .. } => true,
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::EmptySystemTrash | Self::RestoreTrash(_) => true,
             _ => false,
@@ -21,7 +24,12 @@ impl Operation {
 
     pub(super) fn record_file_job(&self) -> bool {
         match self {
-            Self::MoveInto(..) | Self::EditDisk(..) | Self::BatchDiskEdit(..) => true,
+            Self::MoveInto(..)
+            | Self::EditDisk(..)
+            | Self::BatchDiskEdit(..)
+            | Self::ExportLibraryAssetsToFolder { .. }
+            | Self::SaveClipboardImageToFolder { .. }
+            | Self::RunFileHistory { .. } => true,
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             Self::EmptySystemTrash | Self::RestoreTrash(_) => true,
             _ => false,
@@ -31,7 +39,11 @@ impl Operation {
     pub(super) fn background_catalog(&self) -> Option<&PathBuf> {
         match self {
             Self::Add(import, _) => Some(&import.catalog),
-            Self::ConvertLibrary(path, ..)
+            Self::ImportClipboardImage { catalog, .. }
+            | Self::CopyLibraryAssetsToClipboard { catalog, .. }
+            | Self::ExportLibraryAssetsToFolder { catalog, .. } => Some(catalog),
+            Self::ImportEagle(path, ..)
+            | Self::ConvertLibrary(path, ..)
             | Self::ApplyRelink(path, ..)
             | Self::OpenManagedAsset(path, ..)
             | Self::EmptyTrash(path, ..) => Some(path),
@@ -46,6 +58,12 @@ impl Operation {
         }
         match self {
             Self::Add(import, _) => paths.extend(import.paths.iter().cloned()),
+            Self::ImportEagle(_, source, options, _) => {
+                paths.push(source.clone());
+                if let Some(dir) = &options.extract_dir {
+                    paths.push(dir.clone());
+                }
+            }
             Self::ConvertLibrary(_, location, _) => paths.push(location.clone()),
             Self::ApplyRelink(_, plan, _) => paths.push(plan.destination().to_path_buf()),
             _ => {}
@@ -88,6 +106,13 @@ impl Operation {
                     push_edit(target, edit, &mut paths);
                 }
             }
+            Self::SaveClipboardImageToFolder { folder, .. } => paths.push(folder.clone()),
+            Self::ExportLibraryAssetsToFolder { destination, .. } => {
+                paths.push(destination.clone());
+            }
+            Self::RunFileHistory { entry, .. } => {
+                paths.extend(entry.affected_paths());
+            }
             _ => {}
         }
         paths
@@ -99,6 +124,7 @@ impl Operation {
             Self::Create(..) => Some("Could not create library"),
             Self::ConvertLibrary(..) => Some("Could not convert library"),
             Self::EmptyTrash(..) => Some("Could not empty trash"),
+            Self::ImportEagle(..) => Some("Could not import from Eagle"),
             Self::CheckRelink(..) | Self::ApplyRelink(..) => Some("Could not relink folder"),
             _ => None,
         }
@@ -137,11 +163,15 @@ impl Operation {
             Self::MoveInto(sources, target, current) => {
                 let mut moved = 0;
                 let mut failures = Vec::new();
+                let mut undo_ops = Vec::new();
                 for source in sources {
                     match edit_disk(FileEdit::Move(source.clone()), &target) {
-                        Ok((_, warning)) => {
+                        Ok((_, warning, undo_op)) => {
                             moved += 1;
                             failures.extend(warning);
+                            if let Some(op) = undo_op {
+                                undo_ops.push(op);
+                            }
                         }
                         Err(error) => {
                             failures.push(format!("{}: {error}", source.display()));
@@ -151,24 +181,47 @@ impl Operation {
                         }
                     }
                 }
+                let undo_entry = (!undo_ops.is_empty()).then(|| desktop_undo::FileUndoEntry {
+                    label: if undo_ops.len() == 1 {
+                        "Move item".to_owned()
+                    } else {
+                        format!("Move {} items", undo_ops.len())
+                    },
+                    ops: undo_ops,
+                });
                 Ok(Update::FilesMoved(
                     moved,
                     Directory::read(current),
                     failures,
+                    undo_entry,
                 ))
             }
             Self::EditDisk(category, edit) => {
-                let (moved, warning) = edit_disk(edit, &category)?;
+                let label = match &edit {
+                    FileEdit::NewFolder(_) => "New folder",
+                    FileEdit::Rename(..) => "Rename",
+                    FileEdit::Move(_) => "Move item",
+                    FileEdit::Trash(_) => "Move to system trash",
+                    FileEdit::Copy(_) => "Copy item",
+                    FileEdit::Extract(_) => "Extract archive",
+                };
+                let (moved, warning, undo_op) = edit_disk(edit, &category)?;
+                let undo_entry = undo_op.map(|op| desktop_undo::FileUndoEntry {
+                    label: label.to_owned(),
+                    ops: vec![op],
+                });
                 Ok(Update::DiskEdited(
                     moved,
                     Directory::read(category),
                     warning,
+                    undo_entry,
                 ))
             }
             Self::BatchDiskEdit(target, current, edits, summary) => {
                 let mut succeeded = 0;
                 let mut any_moved = false;
                 let mut failures = Vec::new();
+                let mut undo_ops = Vec::new();
                 for edit in edits {
                     let label = match &edit {
                         FileEdit::Copy(path)
@@ -179,10 +232,13 @@ impl Operation {
                         FileEdit::NewFolder(name) => name.clone(),
                     };
                     match edit_disk(edit, &target) {
-                        Ok((moved, warning)) => {
+                        Ok((moved, warning, undo_op)) => {
                             failures.extend(warning);
                             succeeded += 1;
                             any_moved |= moved;
+                            if let Some(op) = undo_op {
+                                undo_ops.push(op);
+                            }
                         }
                         Err(error) => {
                             failures.push(format!("{label}: {error}"));
@@ -192,12 +248,179 @@ impl Operation {
                         }
                     }
                 }
+                let undo_entry = (!undo_ops.is_empty()).then(|| desktop_undo::FileUndoEntry {
+                    label: summary.to_owned(),
+                    ops: undo_ops,
+                });
                 Ok(Update::DiskBatchEdited {
                     summary,
                     succeeded,
                     moved: any_moved,
                     directory: Directory::read(current),
                     failures,
+                    undo_entry,
+                })
+            }
+            Self::CopyLibraryAssetsToClipboard {
+                catalog: catalog_path,
+                library_kind,
+                assets,
+                cut_from_category,
+            } => {
+                let mut os_paths = Vec::new();
+                let mut staged_managed = None;
+                if library_kind == LibraryKind::Managed {
+                    let stage = tempfile::Builder::new()
+                        .prefix("assetcraft-clip-")
+                        .tempdir()?;
+                    let mut catalog = Catalog::open(&catalog_path).await?;
+                    for (idx, item) in assets.iter().enumerate() {
+                        let slot = stage.path().join(format!("{idx}"));
+                        if let Some(materialized) =
+                            catalog.materialize_managed_asset(item.id, &slot).await?
+                        {
+                            os_paths.push(materialized);
+                        } else if item.path.exists() {
+                            os_paths.push(item.path.clone());
+                        }
+                    }
+                    catalog.close().await?;
+                    if !os_paths.is_empty() {
+                        staged_managed = Some(stage);
+                    }
+                } else {
+                    for item in &assets {
+                        if item.path.exists() {
+                            os_paths.push(item.path.clone());
+                        }
+                    }
+                }
+                Ok(Update::LibraryAssetsCopiedToClipboard {
+                    catalog: catalog_path,
+                    library_kind,
+                    assets,
+                    cut_from_category,
+                    os_paths,
+                    staged_managed,
+                })
+            }
+            Self::ExportLibraryAssetsToFolder {
+                catalog: catalog_path,
+                assets,
+                destination,
+                current_dir,
+            } => {
+                let mut copied = 0u64;
+                let mut failures = Vec::new();
+                let mut catalog = Catalog::open(&catalog_path).await?;
+                let is_managed = catalog.library().kind == LibraryKind::Managed;
+                for item in assets {
+                    let res: std::io::Result<()> = if is_managed {
+                        let stage = tempfile::Builder::new()
+                            .prefix("assetcraft-paste-")
+                            .tempdir()?;
+                        match catalog
+                            .materialize_managed_asset(item.id, &stage.path().join("asset"))
+                            .await
+                        {
+                            Ok(Some(materialized)) => {
+                                desktop_files::copy_into_folder(&materialized, &destination)
+                                    .map(|_| ())
+                            }
+                            Ok(None) => desktop_files::copy_into_folder(&item.path, &destination)
+                                .map(|_| ()),
+                            Err(err) => Err(std::io::Error::other(err.to_string())),
+                        }
+                    } else {
+                        desktop_files::copy_into_folder(&item.path, &destination).map(|_| ())
+                    };
+                    match res {
+                        Ok(()) => copied += 1,
+                        Err(err) => failures.push(format!("{}: {err}", item.display_name)),
+                    }
+                }
+                catalog.close().await?;
+                Ok(Update::LibraryAssetsExportedToFolder {
+                    copied,
+                    directory: Directory::read(current_dir),
+                    failures,
+                })
+            }
+            Self::SaveClipboardImageToFolder {
+                folder,
+                current_dir,
+                png_bytes,
+            } => {
+                let saved = desktop_clipboard::write_clipboard_png_unique(&folder, &png_bytes)?;
+                Ok(Update::ClipboardImageSavedToFolder {
+                    path: saved,
+                    directory: Directory::read(current_dir),
+                })
+            }
+            Self::ImportClipboardImage {
+                catalog: catalog_path,
+                library_kind,
+                png_bytes,
+                browse,
+            } => {
+                let (_temp_guard, image_path) = if library_kind == LibraryKind::Managed {
+                    let temp = tempfile::Builder::new()
+                        .prefix("assetcraft-clip-import-")
+                        .tempdir()?;
+                    let path =
+                        desktop_clipboard::write_clipboard_png_unique(temp.path(), &png_bytes)?;
+                    (Some(temp), path)
+                } else {
+                    let dir = desktop_clipboard::linked_clipboard_dir(&catalog_path);
+                    let path = desktop_clipboard::write_clipboard_png_unique(&dir, &png_bytes)?;
+                    (None, path)
+                };
+                let mut catalog = Catalog::open(&catalog_path).await?;
+                let (outcomes, originals) = catalog
+                    .add_to_category_tracking_originals(&[image_path], browse.category())
+                    .await?;
+                for outcome in &outcomes {
+                    if let Added::Imported(asset) = outcome {
+                        let _ = catalog.index_asset(asset.id).await;
+                    }
+                }
+                let warnings = originals.into_warnings();
+                let rows = refresh(&mut catalog, &browse).await;
+                catalog.close().await?;
+                // `_temp_guard` drops here automatically after Managed ingestion completes.
+                Ok(Update::Added(outcomes, rows, warnings))
+            }
+            Self::ApplyLibrarySteps {
+                catalog: catalog_path,
+                steps,
+                browse,
+                semantic_ctx,
+                label,
+                history_entry,
+                is_undo,
+            } => {
+                let mut catalog = Catalog::open(&catalog_path).await?;
+                desktop_undo::apply_library_steps(&mut catalog, &steps).await?;
+                let result = refresh_with_mode(&mut catalog, &browse, semantic_ctx).await;
+                catalog.close().await?;
+                Ok(Update::LibraryStepsApplied {
+                    label,
+                    history_entry,
+                    is_undo,
+                    result,
+                })
+            }
+            Self::RunFileHistory {
+                entry,
+                is_undo,
+                current_dir,
+            } => {
+                let result = desktop_undo::apply_file_history(&entry, is_undo);
+                Ok(Update::FileHistoryApplied {
+                    entry,
+                    is_undo,
+                    result,
+                    directory: Directory::read(current_dir),
                 })
             }
             Self::InspectFile(path, index) => {
@@ -360,6 +583,14 @@ impl Operation {
                 let rows = refresh(&mut catalog, &import.browse).await;
                 catalog.close().await?;
                 Ok(Update::Added(outcomes, rows, warnings))
+            }
+            Self::ImportEagle(catalog_path, source, options, browse) => {
+                let mut catalog = Catalog::open(&catalog_path).await?;
+                let report = catalog.import_eagle(&source, &options).await?;
+                let categories = catalog.categories().await;
+                let rows = refresh(&mut catalog, &browse).await;
+                catalog.close().await?;
+                Ok(Update::EagleImported(report, categories, rows))
             }
             Self::CheckRelink(path, source, destination) => {
                 let mut catalog = Catalog::open(&path).await?;
@@ -677,6 +908,13 @@ impl Operation {
                 catalog.close().await?;
                 Ok(Update::Edited("Asset details saved", result))
             }
+            Self::UpdateLicense(path, assets, update, browse, semantic_ctx) => {
+                let mut catalog = Catalog::open(&path).await?;
+                catalog.update_assets_license(&assets, &update).await?;
+                let result = refresh_with_mode(&mut catalog, &browse, semantic_ctx).await;
+                catalog.close().await?;
+                Ok(Update::Edited("Asset license saved", result))
+            }
             Self::DeleteCategory(path, id, mut browse) => {
                 let mut catalog = Catalog::open(&path).await?;
                 catalog.delete_category(id).await?;
@@ -703,7 +941,11 @@ impl Operation {
                     .await?;
                 let organization = catalog.organization().await?;
                 catalog.close().await?;
-                Ok(Update::SmartFolderSaved(folder, organization, None))
+                Ok(Update::SmartFolderSaved(
+                    Box::new(folder),
+                    organization,
+                    None,
+                ))
             }
             Self::UpdateSmartFolder(path, id, name, appearance, rules, browse) => {
                 let mut catalog = Catalog::open(&path).await?;
@@ -722,12 +964,12 @@ impl Operation {
                 };
                 catalog.close().await?;
                 Ok(Update::SmartFolderSaved(
-                    assetcraft::SmartFolder {
+                    Box::new(assetcraft::SmartFolder {
                         id,
                         name,
                         appearance,
                         rules,
-                    },
+                    }),
                     organization,
                     view_update,
                 ))

@@ -92,6 +92,9 @@ pub(super) fn read_only_tools() -> Vec<Value> {
                     "is_animated": { "type": "boolean", "description": "Filter by animated images/media." },
                     "is_hdr": { "type": "boolean", "description": "Filter by HDR assets." },
                     "has_text": { "type": "boolean", "description": "Filter by assets with extracted native or OCR text." },
+                    "has_c2pa": { "type": "boolean", "description": "Filter by assets containing C2PA Content Credentials." },
+                    "is_ai_generated": { "type": "boolean", "description": "Filter by assets detected as AI-generated (via C2PA or embedded generator metadata)." },
+                    "license": string("Filter by license ID (e.g. CC0-1.0, MIT, 'any', or 'none')."),
                     "formats": {
                         "type": "array",
                         "items": { "type": "string" },
@@ -132,7 +135,7 @@ pub(super) fn read_only_tools() -> Vec<Value> {
         tool(
             "get_asset",
             "Get Asset Details",
-            "Return full metadata, EXIF, dominant palette, tags, categories, notes, source URL, native/OCR text, and point comments for one asset.",
+            "Return full metadata, EXIF, provenance (C2PA / AI generation), license/rights, dominant palette, tags, categories, notes, source URL, native/OCR text, and point comments for one asset.",
             object(
                 json!({
                     "catalog": cat.clone(),
@@ -250,6 +253,28 @@ pub(super) fn write_tools() -> Vec<Value> {
                     "rating": { "type": "integer", "description": "Star rating from 0 to 5." },
                     "favorite": { "type": "boolean", "description": "Favorite flag." },
                     "source_url": string("Source URL.")
+                }),
+                &[],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "set_asset_license",
+            "Update Asset License & Rights",
+            "Update per-asset license ID, author/credit, license URL, commercial use flag, or rights notes on one or multiple assets (non-destructive).",
+            object(
+                json!({
+                    "catalog": cat.clone(),
+                    "asset_id": string("Single asset UUID."),
+                    "asset_ids": asset_ids_prop(),
+                    "license_id": string("License identifier (e.g. CC0-1.0, CC-BY-4.0, MIT, Apache-2.0, Commercial, Proprietary, or empty/Unspecified to clear)."),
+                    "license_url": string("URL to the license text or attribution source."),
+                    "author_credit": string("Author or creator attribution string."),
+                    "rights_notes": string("Additional licensing or rights notes."),
+                    "commercial_use": {
+                        "type": ["boolean", "null"],
+                        "description": "true if commercial use is permitted, false if restricted, or null to clear."
+                    }
                 }),
                 &[],
             ),
@@ -457,6 +482,28 @@ pub(super) fn write_tools() -> Vec<Value> {
                     "category_id": string("Optional category UUID to assign imported assets to.")
                 }),
                 &["paths"],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "import_eagle",
+            "Import Eagle Library or Pack",
+            "Non-destructively import an Eagle .library directory or .eaglepack archive (Eagle 1.x–4.x) from inside --automation-read-root into the catalog, preserving nested folders, tags, tag groups, ratings, notes, source URLs, point comments, Trash state, and compatible Smart Folders. Works on both Linked and Managed libraries.",
+            object(
+                json!({
+                    "catalog": cat.clone(),
+                    "source": string("Path to an Eagle .library directory or .eaglepack file inside --automation-read-root."),
+                    "extract_dir": string("Optional directory inside --automation-write-root where .eaglepack originals are extracted before linking (required when importing .eaglepack into a Linked library)."),
+                    "skip_trashed": {
+                        "type": "boolean",
+                        "description": "Skip Eagle items marked as deleted/trashed instead of importing them into Trash (default: false)."
+                    },
+                    "no_smart_folders": {
+                        "type": "boolean",
+                        "description": "Skip importing Eagle smart folders (default: false)."
+                    }
+                }),
+                &["source"],
             ),
             Effect::Edits,
         ),

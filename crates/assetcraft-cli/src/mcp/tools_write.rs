@@ -5,8 +5,8 @@ use super::{
 };
 use assetcraft::{
     Added, Appearance, CategoryAppearance, DEFAULT_BACKGROUND_PDF_MAX_PAGES,
-    DEFAULT_EG2_SOFT_TOKENS, MetadataEdit, SemanticEngine, SmartFolderRules, ocrs_model_status,
-    semantic_model_status,
+    DEFAULT_EG2_SOFT_TOKENS, EagleImportOptions, MetadataEdit, SemanticEngine, SmartFolderRules,
+    ocrs_model_status, semantic_model_status,
 };
 use futures_executor::block_on;
 use serde_json::{Value, json};
@@ -188,6 +188,70 @@ impl AssetCraftTools {
                             "rating": details.map(|d| d.rating).unwrap_or(0),
                             "notes": details.map(|d| d.notes.as_str()).unwrap_or(""),
                             "source_url": details.map(|d| d.source_url.as_str()).unwrap_or(""),
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "updated": updated }))
+            }
+        })
+    }
+
+    pub(super) fn tool_set_asset_license(&self, args: &Value) -> Result<Value, String> {
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), true)?;
+        let asset_ids = parse_target_asset_ids(args)?;
+        let mut update = assetcraft::LicenseUpdate::default();
+        if let Some(v) = arg_str(args, "license_id") {
+            update.license_id = Some(v.to_owned());
+        }
+        if let Some(v) = arg_str(args, "license_url") {
+            update.license_url = Some(v.to_owned());
+        }
+        if let Some(v) = arg_str(args, "author_credit") {
+            update.author_credit = Some(v.to_owned());
+        }
+        if let Some(v) = arg_str(args, "rights_notes") {
+            update.rights_notes = Some(v.to_owned());
+        }
+        if let Some(val) = args.get("commercial_use") {
+            if val.is_null() {
+                update.commercial_use = Some(None);
+            } else if let Some(b) = val.as_bool() {
+                update.commercial_use = Some(Some(b));
+            } else {
+                return Err("commercial_use must be a boolean or null".to_owned());
+            }
+        }
+        if update.is_empty() {
+            return Err(
+                "Provide at least one of 'license_id', 'license_url', 'author_credit', 'rights_notes', or 'commercial_use'."
+                    .to_owned(),
+            );
+        }
+        block_on(catalog_ref.ensure_assets_exist(&asset_ids))?;
+
+        block_on(async move {
+            let mut catalog = catalog_ref.open().await?;
+            let saved = catalog
+                .update_assets_license(&asset_ids, &update)
+                .await
+                .map_err(|e| e.to_string());
+            let closed = catalog.close().await.map_err(|e| e.to_string());
+            let saved = saved?;
+            closed?;
+
+            if saved.len() == 1 {
+                let (id, lic) = &saved[0];
+                Ok(json!({
+                    "asset_id": id.to_string(),
+                    "license": super::asset_license_json(lic),
+                }))
+            } else {
+                let updated: Vec<Value> = saved
+                    .iter()
+                    .map(|(id, lic)| {
+                        json!({
+                            "asset_id": id.to_string(),
+                            "license": super::asset_license_json(lic),
                         })
                     })
                     .collect();
@@ -667,6 +731,67 @@ impl AssetCraftTools {
                 "existing": existing,
                 "rejected": rejected,
                 "warnings": warnings,
+            }))
+        })
+    }
+
+    pub(super) fn tool_import_eagle(&self, args: &Value) -> Result<Value, String> {
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), true)?;
+        let raw_source = arg_str(args, "source").ok_or_else(|| "missing `source`".to_owned())?;
+        let source = self.resolve_read_path(raw_source, "source")?;
+        let extract_dir = match arg_str(args, "extract_dir")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw_dir) => Some(self.resolve_write_dir_path(raw_dir, "extract_dir")?),
+            None => None,
+        };
+        let skip_trashed = args
+            .get("skip_trashed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let skip_smart_folders = args
+            .get("no_smart_folders")
+            .or_else(|| args.get("skip_smart_folders"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let options = EagleImportOptions {
+            extract_dir,
+            skip_trashed,
+            skip_smart_folders,
+        };
+
+        block_on(async move {
+            let mut catalog = catalog_ref.open().await?;
+            let imported = catalog
+                .import_eagle(&source, &options)
+                .await
+                .map_err(|e| e.to_string());
+            let closed = catalog.close().await.map_err(|e| e.to_string());
+            let report = imported?;
+            closed?;
+
+            let rejected: Vec<Value> = report
+                .rejected
+                .iter()
+                .map(|r| {
+                    json!({
+                        "path": r.path.display().to_string(),
+                        "reason": r.reason,
+                    })
+                })
+                .collect();
+
+            Ok(json!({
+                "source_version": report.source_version,
+                "imported": report.imported,
+                "skipped_existing": report.skipped_existing,
+                "trashed": report.trashed,
+                "categories_created": report.categories_created,
+                "smart_folders_created": report.smart_folders_created,
+                "comments_imported": report.comments_imported,
+                "warnings": report.warnings,
+                "rejected": rejected,
             }))
         })
     }

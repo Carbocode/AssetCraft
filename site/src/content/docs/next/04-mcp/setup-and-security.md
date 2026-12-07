@@ -27,7 +27,7 @@ assetcraft-cli mcp \
 AssetCraft's MCP server is **safe by default**:
 
 1. **Read-only by default:** Without `--allow-write`, only the 10 `Effect::ReadOnly` inspection/search tools are registered.
-2. **Non-destructive opt-in writes:** With `--allow-write`, 18 `Effect::Edits` tools are enabled. **No permanent delete or purge tool is ever exposed via MCP** (trashing is strictly reversible via `set_asset_trashed`).
+2. **Non-destructive opt-in writes:** With `--allow-write`, 20 `Effect::Edits` tools are enabled. **No permanent delete or purge tool is ever exposed via MCP** (trashing is strictly reversible via `set_asset_trashed`).
 3. **Zero unconsented network downloads:** `run_ocr` and `embed_library` only run if models are already installed locally; MCP tools never initiate network downloads.
 4. **Pinned catalog & root/symlink containment:**
    - `--catalog <path>` pins the default library (accepting either a `.sqlite` file or a Managed `.assetcraft` folder).

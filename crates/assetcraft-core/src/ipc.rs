@@ -194,6 +194,75 @@ impl CatalogAssetProvider {
             None => Ok((record.path.clone(), None)),
         }
     }
+    /// Extended `asset.describe` payload including provenance (C2PA / AI generation) and
+    /// per-asset license metadata (exposed over `assetcraft.asset.describe`, since
+    /// `craft::ipc::asset::Described` has a fixed upstream schema).
+    pub fn describe_extended(&self, asset: &Moniker) -> Result<Value, LinkError> {
+        let (active, asset_id) = self.parse_asset_id(asset)?;
+        block_on(async move {
+            let mut catalog = Catalog::open_read_only(&active.catalog_path)
+                .await
+                .map_err(LinkError::io)?;
+            let found = catalog.asset(asset_id).await.map_err(LinkError::io);
+            let (meta, provenance, license) = if found.as_ref().is_ok_and(Option::is_some) {
+                let meta = catalog.asset_meta(asset_id).await.map_err(LinkError::io);
+                let provenance = catalog
+                    .asset_provenance(asset_id)
+                    .await
+                    .map_err(LinkError::io);
+                let license = catalog.asset_license(asset_id).await.map_err(LinkError::io);
+                (meta, provenance, license)
+            } else {
+                (Ok(None), Ok(None), Ok(crate::AssetLicense::default()))
+            };
+            let _ = catalog.close().await;
+
+            let Some((record, state)) = found? else {
+                return Err(LinkError::Unknown(format!("asset `{asset_id}` not found")));
+            };
+            if state.trashed {
+                return Err(LinkError::Unknown(format!("asset `{asset_id}` is trashed")));
+            }
+            let meta = meta?;
+            let provenance = provenance?;
+            let license = license?;
+            let fp = fingerprint_if_present(&record.path)?;
+            let epoch = self
+                .tracked
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&(active.library_id, asset_id))
+                .map_or(active.epoch, |t| t.last_epoch.max(active.epoch));
+            let base = Described {
+                asset: asset.clone(),
+                name: record.display_name,
+                kind: format_to_asset_kind(record.format),
+                epoch,
+                w: meta.as_ref().and_then(|m| m.width).map(u64::from),
+                h: meta.as_ref().and_then(|m| m.height).map(u64::from),
+                hash: fp.as_ref().map(|f| f.hash.clone()),
+                thumb_path: None,
+                modified_ms: fp.map(|f| f.mtime_ms),
+            };
+            let mut val = serde_json::to_value(base)
+                .map_err(|e| LinkError::Io(format!("failed to serialize describe payload: {e}")))?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "provenance".to_owned(),
+                    serde_json::to_value(provenance).unwrap_or(Value::Null),
+                );
+                obj.insert(
+                    "license".to_owned(),
+                    if license.is_empty() {
+                        Value::Null
+                    } else {
+                        serde_json::to_value(license).unwrap_or(Value::Null)
+                    },
+                );
+            }
+            Ok(val)
+        })
+    }
 }
 
 impl Assets for CatalogAssetProvider {
@@ -441,10 +510,11 @@ impl Assets for CatalogAssetProvider {
 
 struct HubControlSink {
     active: Arc<RwLock<Option<ActiveIpcCatalog>>>,
+    provider: Arc<CatalogAssetProvider>,
 }
 
 impl ControlSink for HubControlSink {
-    fn submit(&self, method: String, _params: Value) -> Option<std::sync::mpsc::Receiver<Value>> {
+    fn submit(&self, method: String, params: Value) -> Option<std::sync::mpsc::Receiver<Value>> {
         let (tx, rx) = std::sync::mpsc::channel();
         let reply = match method.as_str() {
             "assetcraft.library" => {
@@ -462,6 +532,40 @@ impl ControlSink for HubControlSink {
                     }),
                     None => json!({ "open": false }),
                 }
+            }
+            "assetcraft.asset.describe" => {
+                let provider = Arc::clone(&self.provider);
+                let raw_moniker = params
+                    .get("asset")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let spawned = std::thread::Builder::new()
+                    .name("assetcraft-ipc-describe".to_owned())
+                    .spawn(move || {
+                        let reply = match raw_moniker
+                            .as_deref()
+                            .ok_or_else(|| {
+                                LinkError::BadParams("missing `asset` moniker".to_owned())
+                            })
+                            .and_then(|m| {
+                                Moniker::parse(m).map_err(|e| {
+                                    LinkError::BadParams(format!("invalid moniker: {e}"))
+                                })
+                            })
+                            .and_then(|moniker| provider.describe_extended(&moniker))
+                        {
+                            Ok(described) => described,
+                            Err(err) => json!({
+                                "ok": false,
+                                "error": {
+                                    "code": "asset_describe_error",
+                                    "message": err.to_string()
+                                }
+                            }),
+                        };
+                        let _ = tx.send(reply);
+                    });
+                return spawned.ok().map(|_| rx);
             }
             _ => json!({
                 "ok": false,
@@ -511,6 +615,7 @@ impl Frames for HubFrames {
 pub struct AssetCraftIpcServer {
     active: Arc<RwLock<Option<ActiveIpcCatalog>>>,
     epoch_counter: Arc<AtomicU64>,
+    provider: Arc<CatalogAssetProvider>,
     server: Option<Server>,
 }
 
@@ -526,6 +631,7 @@ impl AssetCraftIpcServer {
         ));
         let sink = Arc::new(HubControlSink {
             active: Arc::clone(&active),
+            provider: Arc::clone(&provider),
         });
         let config = ServerConfig {
             app: APP_ID.to_owned(),
@@ -537,16 +643,23 @@ impl AssetCraftIpcServer {
             activate: Arc::new(HubActivate),
             frames: Arc::new(HubFrames),
         };
+        let provider_for_assets = Arc::clone(&provider);
         let extensions = Extensions {
-            assets: Some(provider),
+            assets: Some(provider_for_assets),
             caps: vec!["hub".to_owned()],
         };
         let server = Server::start_with(config, extensions)?;
         Ok(Self {
             active,
             epoch_counter,
+            provider,
             server: Some(server),
         })
+    }
+
+    /// Directly evaluate the extended `assetcraft.asset.describe` payload for an asset moniker.
+    pub fn describe_asset_extended(&self, asset: &Moniker) -> Result<Value, LinkError> {
+        self.provider.describe_extended(asset)
     }
 
     pub fn record(&self) -> Option<&InstanceRecord> {

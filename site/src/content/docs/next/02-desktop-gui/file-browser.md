@@ -23,10 +23,25 @@ Right-click any file, folder, or empty space — or open **File actions** in the
 
 - **Add to active library:** Catalog selected files directly into the currently open Linked or Managed library.
 - **Create folder / Rename:** Atomic rename is used on Linux and macOS; conflict-safe renaming never overwrites an existing sibling silently.
-- **Copy, Cut & Paste:** Safe disk transfers with progress tracking and cross-filesystem rollback protection.
+- **Copy, Cut & Paste (Cross-Workspace & OS Clipboard):** Copy or cut files and folders to the native OS clipboard so you can paste them into another folder, into your OS file manager, or directly into an open AssetCraft **Linked** or **Managed** library. You can also paste files or images copied from external apps (or copied from an AssetCraft Library) into the current folder. Safe disk transfers include progress tracking and cross-filesystem rollback protection.
+- **Undo & Redo (`Ctrl/Cmd+Z`, `Ctrl/Cmd+Shift+Z` / `Ctrl+Y`):** The File Browser maintains a dedicated Undo/Redo stack covering **Rename**, **Move**, **Create folder** (only removes empty folders), and **Move to System Trash** (restores from Trash on Linux and Windows).
 - **Open with default app / Reveal:** Launch unsupported or external formats with the OS default application (via `gio` on Linux, Launch Services on macOS, Shell on Windows).
 - **Move to System Trash & Restore:** Native Trash integration on Linux (`gio` / FreeDesktop Trash), macOS (`NSFileManager`), and Windows (Shell COM). Open **System Trash** in the sidebar to inspect, restore, or empty trashed items.
 - **Extract here (Linux):** Sandboxed archive extraction via Bubblewrap (`bwrap`) with `tar`, `unzip`, or `7z`.
+
+## Unified Keyboard Shortcuts
+
+When no modal or text input is focused, the File Browser shares unified shortcuts with the Library workspace:
+
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl/Cmd + A` | Select all visible items in the current folder |
+| `Ctrl/Cmd + C` | Copy selected files/folders to the OS clipboard |
+| `Ctrl/Cmd + X` | Cut selected files/folders for moving |
+| `Ctrl/Cmd + V` | Paste files or clipboard images into the current folder |
+| `Ctrl/Cmd + Z` | Undo the last File Browser action |
+| `Ctrl/Cmd + Shift + Z` / `Ctrl + Y` | Redo the last undone File Browser action |
+| `Delete` | Move selected items to System Trash |
 
 ## Directory Watching & Safety
 

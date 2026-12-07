@@ -234,15 +234,35 @@ impl Edit {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))] transfer: Option<
             &super::FileTransfer,
         >,
-    ) -> io::Result<(bool, Option<String>)> {
+    ) -> io::Result<(
+        bool,
+        Option<String>,
+        Option<crate::desktop_undo::FileUndoOp>,
+    )> {
         match self {
-            Self::NewFolder(name) => fs::create_dir(child(folder, &name)?).map(|()| (false, None)),
+            Self::NewFolder(name) => {
+                let path = child(folder, &name)?;
+                fs::create_dir(&path)?;
+                Ok((
+                    false,
+                    None,
+                    Some(crate::desktop_undo::FileUndoOp::CreateDir { path }),
+                ))
+            }
             Self::Rename(source, name) => {
                 let destination = child(folder, &name)?;
                 if source != destination {
                     rename_entry(&source, &destination)?;
+                    return Ok((
+                        false,
+                        None,
+                        Some(crate::desktop_undo::FileUndoOp::Rename {
+                            from: source,
+                            to: destination,
+                        }),
+                    ));
                 }
-                Ok((false, None))
+                Ok((false, None, None))
             }
             Self::Copy(source) | Self::Move(source) if source.parent() == Some(folder) => {
                 Err(io::Error::new(
@@ -253,7 +273,7 @@ impl Edit {
             Self::Copy(source) => {
                 let destination = paste_destination(folder, &source)?;
                 copy_entry(&source, &destination, progress)?;
-                Ok((false, None))
+                Ok((false, None, None))
             }
             Self::Move(source) => {
                 let destination = paste_destination(folder, &source)?;
@@ -269,15 +289,28 @@ impl Edit {
                     }
                     message
                 });
-                Ok((true, warning))
+                Ok((
+                    true,
+                    warning,
+                    Some(crate::desktop_undo::FileUndoOp::Move {
+                        from: source,
+                        to: destination,
+                    }),
+                ))
             }
             Self::Trash(source) => {
                 move_to_system_trash(&source)?;
-                Ok((false, None))
+                Ok((
+                    false,
+                    None,
+                    Some(crate::desktop_undo::FileUndoOp::Trash {
+                        original_path: source,
+                    }),
+                ))
             }
             Self::Extract(archive) => {
                 extract_archive(&archive, folder)?;
-                Ok((false, None))
+                Ok((false, None, None))
             }
         }
     }
@@ -493,9 +526,9 @@ fn move_entry(
 use super::desktop_file_transfer_macos::{copy as copy_entry, move_item as move_entry};
 
 #[cfg(windows)]
-use super::desktop_trash_windows::{
-    copy as copy_entry, move_item as move_entry, rename as rename_entry,
-};
+pub(super) use super::desktop_trash_windows::rename as rename_entry;
+#[cfg(windows)]
+use super::desktop_trash_windows::{copy as copy_entry, move_item as move_entry};
 
 pub(super) const FILE_TRANSFER: bool = cfg!(any(target_os = "linux", target_os = "macos", windows));
 
@@ -508,7 +541,7 @@ pub(super) fn rename_entry(source: &Path, destination: &Path) -> io::Result<()> 
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn rename_entry(_source: &Path, _destination: &Path) -> io::Result<()> {
+pub(super) fn rename_entry(_source: &Path, _destination: &Path) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "Atomic rename is unavailable",
@@ -517,6 +550,26 @@ fn rename_entry(_source: &Path, _destination: &Path) -> io::Result<()> {
 
 pub(super) fn copy_package_entry(source: &Path, destination: &Path) -> io::Result<()> {
     copy_entry(source, destination, &|_| Ok(()))
+}
+
+pub(super) fn copy_into_folder(source: &Path, folder: &Path) -> io::Result<PathBuf> {
+    let destination = paste_destination(folder, source)?;
+    copy_entry(source, &destination, &|_| Ok(()))?;
+    Ok(destination)
+}
+
+pub(super) fn move_without_overwrite(source: &Path, destination: &Path) -> io::Result<()> {
+    if destination.symlink_metadata().is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "Cannot move because an item already exists at {}",
+                destination.display()
+            ),
+        ));
+    }
+    let _ = move_entry(source, destination, &|_| Ok(()))?;
+    Ok(())
 }
 
 pub(super) fn publish_library_folder(source: &Path, destination: &Path) -> io::Result<()> {
