@@ -615,6 +615,7 @@ impl Frames for HubFrames {
 pub struct AssetCraftIpcServer {
     active: Arc<RwLock<Option<ActiveIpcCatalog>>>,
     epoch_counter: Arc<AtomicU64>,
+    provider: Arc<CatalogAssetProvider>,
     server: Option<Server>,
 }
 
@@ -642,16 +643,23 @@ impl AssetCraftIpcServer {
             activate: Arc::new(HubActivate),
             frames: Arc::new(HubFrames),
         };
+        let provider_for_assets = Arc::clone(&provider);
         let extensions = Extensions {
-            assets: Some(provider),
+            assets: Some(provider_for_assets),
             caps: vec!["hub".to_owned()],
         };
         let server = Server::start_with(config, extensions)?;
         Ok(Self {
             active,
             epoch_counter,
+            provider,
             server: Some(server),
         })
+    }
+
+    /// Directly evaluate the extended `assetcraft.asset.describe` payload for an asset moniker.
+    pub fn describe_asset_extended(&self, asset: &Moniker) -> Result<Value, LinkError> {
+        self.provider.describe_extended(asset)
     }
 
     pub fn record(&self) -> Option<&InstanceRecord> {

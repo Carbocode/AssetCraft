@@ -80,7 +80,7 @@ pub(super) struct FileBrowser {
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     trash_restore_draft: Option<crate::desktop_trash::RestoreItem>,
     #[cfg(target_os = "macos")]
-    trash_access_intro_open: bool,
+    pub(super) trash_access_intro_open: bool,
     pub(super) directory: Option<Directory>,
     pub(super) directory_address: String,
     pub(super) editing_directory_address: bool,

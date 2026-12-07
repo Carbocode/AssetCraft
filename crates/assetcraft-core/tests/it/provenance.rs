@@ -640,6 +640,10 @@ fn provenance_license_search_and_ipc(kind: LibraryKind) {
         )
         .unwrap();
     assert_eq!(base_desc["name"], "editorial_c2pa.png");
+    println!("provenance ipc: calling direct describe_asset_extended");
+    let direct_desc = server.describe_asset_extended(&c2pa_moniker).unwrap();
+    let direct_len = serde_json::to_vec(&direct_desc).unwrap().len();
+    println!("provenance ipc: direct describe_asset_extended ok ({direct_len} bytes)");
     println!("provenance ipc: calling assetcraft.asset.describe");
     let desc_c2pa = client
         .call(
