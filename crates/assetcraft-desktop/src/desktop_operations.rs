@@ -106,6 +106,13 @@ impl Operation {
                     push_edit(target, edit, &mut paths);
                 }
             }
+            Self::SaveClipboardImageToFolder { folder, .. } => paths.push(folder.clone()),
+            Self::ExportLibraryAssetsToFolder { destination, .. } => {
+                paths.push(destination.clone());
+            }
+            Self::RunFileHistory { entry, .. } => {
+                paths.extend(entry.affected_paths());
+            }
             _ => {}
         }
         paths

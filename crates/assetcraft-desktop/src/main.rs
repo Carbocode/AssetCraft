@@ -6437,7 +6437,7 @@ impl Desktop {
                 rows.push(("Claim generator", prov.c2pa_generator.clone()));
             }
             if !prov.c2pa_signer.is_empty() {
-                rows.push(("Signer", prov.c2pa_signer.clone()));
+                rows.push(("Claimed signer", prov.c2pa_signer.clone()));
             }
             if !prov.c2pa_title.is_empty() {
                 rows.push(("Credential title", prov.c2pa_title.clone()));
@@ -10456,6 +10456,10 @@ mod clipboard_shortcuts_undo_tests {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
             desktop.recovery_notice = None;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            desktop.files.trash_access_intro_open = false;
         }
         desktop
     }

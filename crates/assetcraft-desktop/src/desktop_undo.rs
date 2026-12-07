@@ -164,6 +164,23 @@ pub(crate) struct FileUndoEntry {
     pub(crate) ops: Vec<FileUndoOp>,
 }
 
+impl FileUndoEntry {
+    pub(crate) fn affected_paths(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        for op in &self.ops {
+            match op {
+                FileUndoOp::Rename { from, to } | FileUndoOp::Move { from, to } => {
+                    paths.push(from.clone());
+                    paths.push(to.clone());
+                }
+                FileUndoOp::CreateDir { path } => paths.push(path.clone()),
+                FileUndoOp::Trash { original_path } => paths.push(original_path.clone()),
+            }
+        }
+        paths
+    }
+}
+
 pub(crate) type FileUndoStack = UndoStack<FileUndoEntry>;
 
 /// Executes a `FileUndoEntry` in undo or redo direction with strict conflict

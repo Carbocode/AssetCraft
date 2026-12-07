@@ -314,6 +314,7 @@ impl Catalog {
         library_dir: &Path,
         options: &EagleImportOptions,
     ) -> Result<EagleImportReport, Error> {
+        let canon_library_dir = fs::canonicalize(library_dir)?;
         let root_meta_path = library_dir.join("metadata.json");
         let images_dir = library_dir.join("images");
         if !root_meta_path.is_file() && !images_dir.is_dir() {
@@ -321,6 +322,25 @@ impl Catalog {
                 "{} does not look like an Eagle .library directory (missing metadata.json and images/)",
                 library_dir.display()
             )));
+        }
+
+        if root_meta_path.symlink_metadata().is_ok() {
+            let canon_root_meta = fs::canonicalize(&root_meta_path)?;
+            if !canon_root_meta.starts_with(&canon_library_dir) {
+                return Err(Error::EagleImport(format!(
+                    "Refusing to read root metadata.json escaping Eagle library root: {}",
+                    root_meta_path.display()
+                )));
+            }
+        }
+        if images_dir.symlink_metadata().is_ok() {
+            let canon_images = fs::canonicalize(&images_dir)?;
+            if !canon_images.starts_with(&canon_library_dir) {
+                return Err(Error::EagleImport(format!(
+                    "Refusing to scan images directory escaping Eagle library root: {}",
+                    images_dir.display()
+                )));
+            }
         }
 
         let mut report = EagleImportReport::default();
@@ -398,13 +418,25 @@ impl Catalog {
 
         for info_dir in info_dirs {
             let item_meta_path = info_dir.join("metadata.json");
-            let item_meta = if item_meta_path.is_file() {
-                match read_json_file::<EagleItemMetadata>(&item_meta_path) {
-                    Ok(parsed) => parsed,
-                    Err(err) => {
+            let item_meta = if item_meta_path.symlink_metadata().is_ok() {
+                match fs::canonicalize(&item_meta_path) {
+                    Ok(canon) if canon.starts_with(&canon_library_dir) && canon.is_file() => {
+                        match read_json_file::<EagleItemMetadata>(&canon) {
+                            Ok(parsed) => parsed,
+                            Err(err) => {
+                                report.rejected.push(EagleRejectedItem {
+                                    path: item_meta_path,
+                                    reason: format!("Malformed item metadata.json: {err}"),
+                                });
+                                continue;
+                            }
+                        }
+                    }
+                    _ => {
                         report.rejected.push(EagleRejectedItem {
                             path: item_meta_path,
-                            reason: format!("Malformed item metadata.json: {err}"),
+                            reason: "Rejected item metadata.json escaping Eagle library root"
+                                .to_owned(),
                         });
                         continue;
                     }
@@ -723,14 +755,15 @@ impl Catalog {
             let dest_dir = extract_base.join(&safe_item_dir);
             ensure_safe_dir(&dest_dir, &extract_base)?;
             let dest_path = dest_dir.join(&safe_file_name);
-            if dest_path.exists() {
-                let sym = fs::symlink_metadata(&dest_path)?;
+            if let Ok(sym) = fs::symlink_metadata(&dest_path) {
                 if sym.file_type().is_symlink() || sym.is_dir() {
                     return Err(Error::EagleImport(format!(
                         "Refusing to overwrite non-regular path {}",
                         dest_path.display()
                     )));
                 }
+                // Remove prior regular file before atomic create_new below.
+                fs::remove_file(&dest_path)?;
             }
 
             let extracted_bytes = extract_zip_entry_to_file(
@@ -1917,7 +1950,10 @@ fn extract_zip_entry_to_file<R: Read + Seek>(
         return Err(Error::EagleImport("Missing .eaglepack entry".to_owned()));
     };
 
-    let mut out = File::create(dest_path)?;
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest_path)?;
     let mut buf = [0u8; 64 * 1024];
     let mut written: u64 = 0;
 

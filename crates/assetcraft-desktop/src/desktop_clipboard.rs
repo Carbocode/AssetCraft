@@ -714,6 +714,7 @@ fn write_os_files(paths: &[PathBuf], _cut: bool) -> bool {
         return false;
     }
     const SCRIPT: &str = r#"
+[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName System.Windows.Forms
 $lines = [Console]::In.ReadToEnd() -split "`r?`n" | Where-Object { $_.Length -gt 0 }
 $col = New-Object System.Collections.Specialized.StringCollection
@@ -744,6 +745,7 @@ fn read_os_clipboard() -> Option<OsClipboardContent> {
     use std::process::{Command, Stdio};
 
     const SCRIPT: &str = r#"
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 if ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) {

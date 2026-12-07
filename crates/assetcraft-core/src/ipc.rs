@@ -534,24 +534,38 @@ impl ControlSink for HubControlSink {
                 }
             }
             "assetcraft.asset.describe" => {
-                let raw_moniker = params.get("asset").and_then(Value::as_str);
-                match raw_moniker
-                    .ok_or_else(|| LinkError::BadParams("missing `asset` moniker".to_owned()))
-                    .and_then(|m| {
-                        Moniker::parse(m)
-                            .map_err(|e| LinkError::BadParams(format!("invalid moniker: {e}")))
-                    })
-                    .and_then(|moniker| self.provider.describe_extended(&moniker))
-                {
-                    Ok(described) => described,
-                    Err(err) => json!({
-                        "ok": false,
-                        "error": {
-                            "code": "asset_describe_error",
-                            "message": err.to_string()
-                        }
-                    }),
-                }
+                let provider = Arc::clone(&self.provider);
+                let raw_moniker = params
+                    .get("asset")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let spawned = std::thread::Builder::new()
+                    .name("assetcraft-ipc-describe".to_owned())
+                    .spawn(move || {
+                        let reply = match raw_moniker
+                            .as_deref()
+                            .ok_or_else(|| {
+                                LinkError::BadParams("missing `asset` moniker".to_owned())
+                            })
+                            .and_then(|m| {
+                                Moniker::parse(m).map_err(|e| {
+                                    LinkError::BadParams(format!("invalid moniker: {e}"))
+                                })
+                            })
+                            .and_then(|moniker| provider.describe_extended(&moniker))
+                        {
+                            Ok(described) => described,
+                            Err(err) => json!({
+                                "ok": false,
+                                "error": {
+                                    "code": "asset_describe_error",
+                                    "message": err.to_string()
+                                }
+                            }),
+                        };
+                        let _ = tx.send(reply);
+                    });
+                return spawned.ok().map(|_| rx);
             }
             _ => json!({
                 "ok": false,

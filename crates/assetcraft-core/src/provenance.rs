@@ -1061,7 +1061,7 @@ fn inspect_c2pa_value_rec(val: &Value, depth: usize, state: &mut C2paScanState) 
                 }
             }
             if state.signer.is_empty() {
-                for key in ["issuer", "common_name", "signer", "author"] {
+                for key in ["issuer", "common_name", "signer"] {
                     if let Some(Value::String(s)) = map.get(key)
                         && !s.trim().is_empty()
                     {
