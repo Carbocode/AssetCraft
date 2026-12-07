@@ -41,7 +41,7 @@ Whenever you open a **Linked** or **Managed** library in AssetCraft Desktop, it 
   ```
 - **Supported IPC Operations:**
   - `assetcraft.library` — reports the active library's UUID, name, kind (`linked` or `managed`), and catalog path.
-  - `asset.describe` — returns asset metadata, format, dimensions, and resolved file details for a moniker.
+  - `assetcraft.asset.describe` (and `asset.describe`) — returns asset metadata, format, dimensions, resolved file details, extracted C2PA/AI `provenance`, and per-asset `license` / rights metadata for a moniker.
   - `link.resolve` & `link.refresh` — resolves Linked originals directly or materializes pinned Managed asset bundles safely for peer Craft apps.
 
 Closing a library clears its active IPC publication immediately, and shutting down AssetCraft cleans up its local socket and registration cleanly.

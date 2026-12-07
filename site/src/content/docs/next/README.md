@@ -25,4 +25,4 @@ Welcome to the user guide for **AssetCraft (`main` / unreleased)** (also availab
 ## MCP Server
 
 - [MCP Setup, Transports & Security Boundaries](./04-mcp/setup-and-security.md)
-- [MCP Tools Reference (28 Tools)](./04-mcp/tools-reference.md)
+- [MCP Tools Reference (30 Tools)](./04-mcp/tools-reference.md)

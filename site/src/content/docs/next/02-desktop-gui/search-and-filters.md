@@ -12,7 +12,7 @@ AssetCraft keeps the top search bar focused on plain-text or natural-language qu
 
 ## Full-Text & Hybrid Search
 
-- **Keyword mode (SQLite FTS5):** Searches across filenames, tags (expanding aliases and child tags), notes, source URLs, EXIF metadata, native SVG/PDF text, and extracted OCR text using `unicode61 remove_diacritics 2`.
+- **Keyword mode (SQLite FTS5):** Searches across filenames, tags (expanding aliases and child tags), notes, source URLs, EXIF metadata, C2PA/AI provenance (generator, model, prompt), license/author attribution, native SVG/PDF text, and extracted OCR text using `unicode61 remove_diacritics 2`.
 - **Hybrid & Semantic modes:** When local semantic models are installed, switch the search mode in **Filters** between **Hybrid** (Reciprocal Rank Fusion combining FTS5 + visual + text + audio embeddings), **Keyword**, and **Semantic**.
 
 ## The Filters Menu
@@ -25,10 +25,14 @@ Open **Filters** in the top bar to combine any of the following criteria (active
 - **Orientation ▸:** `Landscape`, `Portrait`, or `Square`.
 - **Rating ▸:** Minimum star rating (`1★+` through `5★`).
 - **Properties ▸:** `Transparent` (real alpha channel), `Animated`, `HDR`, and `Has text` (native or OCR text).
+- **Provenance ▸:** Filter by `Has C2PA` (embedded C2PA Content Credentials) or `AI-generated` (detected via C2PA or generator metadata).
+- **License ▸:** Filter by a specific license ID (e.g., `CC0-1.0`, `MIT`, `Commercial`), `Any license`, or `No license`.
+
+Structured search tokens are also supported in the search bar and CLI (`has:c2pa`, `-has:c2pa`, `is:ai`, `-is:ai`, `license:<id>`, `license:any`, `license:none`).
 
 ## Smart Folders
 
-**Smart Folders** are dynamic collections backed by saved `SmartFolderRules` that update automatically as your library changes:
+**Smart Folders** are dynamic collections backed by saved `SmartFolderRules` (including provenance rules `has_c2pa`, `is_ai_generated`, and `license`) that update automatically as your library changes:
 
 - Click **+** next to **Smart Folders** in the sidebar to build a rule set from scratch, or choose **Save as smart folder…** directly from your currently active **Filters** and search query.
 - Right-click any Smart Folder to edit its name, icon, color, or rules, or delete the Smart Folder definition (assets are never deleted).

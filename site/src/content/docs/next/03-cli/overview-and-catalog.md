@@ -14,7 +14,7 @@ Run `assetcraft-cli --help` at any time to print the complete usage summary.
 
 ## Read-Only vs Write Behavior
 
-- Read-only commands (`find`, `comments`, `colors`, `duplicates`, `smart-folders`, `similar`, `suggest-tags`) never mutate your catalog on disk; for older schema versions, they migrate a temporary in-memory snapshot.
+- Read-only commands (`find`, `comments`, `colors`, `provenance`, `duplicates`, `smart-folders`, `similar`, `suggest-tags`) never mutate your catalog on disk; for older schema versions, they migrate a temporary in-memory snapshot.
 - Write commands open the catalog with serialized SQLite locking and close connections cleanly before exiting.
 
 ## Creating a Library (`create`)
@@ -43,9 +43,24 @@ assetcraft-cli add ./studio.sqlite ./logo.png ./hero.jpg ./model.glb
 - Reports each file individually as `added`, `existing`, or rejected on `stderr` while retaining all successful imports.
 - Exits with a non-zero code if any file in the batch was rejected.
 
+## Importing from Eagle (`import-eagle`)
+
+Non-destructively import an Eagle 1.x–4.x `.library` folder or `.eaglepack` archive into a Linked or Managed catalog, preserving nested folders, tags, tag groups, ratings, notes, source URLs, point comments, Trash state, and compatible Smart Folders:
+
+```sh
+assetcraft-cli import-eagle ./studio.sqlite /path/to/MyAssets.library
+assetcraft-cli import-eagle ./studio.sqlite /path/to/Pack.eaglepack --extract-dir ./extracted-pack
+assetcraft-cli import-eagle ./Studio.assetcraft/catalog.sqlite /path/to/Pack.eaglepack --skip-trashed --no-smart-folders
+```
+
+**Options:**
+- `--extract-dir <dir>` — destination folder where `.eaglepack` originals are unpacked before linking (required when importing `.eaglepack` into a **Linked** library; Managed libraries ingest directly into `content/sha256/`).
+- `--skip-trashed` — skip Eagle items marked as deleted/trashed instead of importing them into AssetCraft's reversible Trash.
+- `--no-smart-folders` — skip importing Eagle smart folders.
+
 ## Indexing Metadata (`index`)
 
-Extract EXIF/IPTC/XMP metadata, image dimensions, alpha/HDR/animation flags, 64-bit dHash, OkLab dominant color palettes, and native SVG/PDF text:
+Extract EXIF/IPTC/XMP metadata, C2PA Content Credentials & AI generation provenance, image dimensions, alpha/HDR/animation flags, 64-bit dHash, OkLab dominant color palettes, and native SVG/PDF text:
 
 ```sh
 assetcraft-cli index ./studio.sqlite

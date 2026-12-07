@@ -1,12 +1,12 @@
 ---
-title: CLI Palettes, Point Comments & Maintenance
-description: Export OkLab color palettes in 4 formats, manage pinned point comments from scripts, and compact Managed libraries.
+title: CLI Palettes, Provenance, Comments & Maintenance
+description: Export OkLab color palettes, inspect C2PA/AI provenance, manage per-asset licenses and point comments from scripts, and compact Managed libraries.
 section: CLI
 order: 11
 version: next
 ---
 
-# CLI Palettes, Point Comments & Maintenance
+# CLI Palettes, Provenance, Comments & Maintenance
 
 ## Palette Inspection & Export (`colors`)
 
@@ -28,6 +28,32 @@ assetcraft-cli colors ./studio.sqlite <asset-uuid> --format json --output swatch
 - `json` — Craft Swatches JSON v1.
 
 When `--output <file>` is supplied, AssetCraft writes the output atomically.
+
+## Provenance & Per-Asset Licensing (`provenance`, `set-license`)
+
+Inspect extracted C2PA Content Credentials, AI generation metadata (generator, model, prompt, seed, steps, CFG, sampler), and stored license/rights fields for an asset (strictly read-only):
+
+```sh
+assetcraft-cli provenance ./studio.sqlite <asset-uuid>
+```
+
+Update per-asset license and rights metadata on Linked or Managed libraries:
+
+```sh
+assetcraft-cli set-license ./studio.sqlite <asset-uuid> \
+  --license "CC-BY-4.0" \
+  --author "Jane Doe" \
+  --url "https://creativecommons.org/licenses/by/4.0/" \
+  --notes "Attribution required in credits" \
+  --commercial true
+```
+
+**Options for `set-license`:**
+- `--license <id>` — license identifier (e.g., `CC0-1.0`, `CC-BY-4.0`, `MIT`, `Apache-2.0`, `Commercial`, `Proprietary`, or empty to clear).
+- `--author <text>` — author or creator attribution string.
+- `--url <url>` — URL to the license text or attribution source.
+- `--notes <text>` — usage restrictions or rights notes.
+- `--commercial true|false|clear` — set or clear the commercial-use flag.
 
 ## Point Comments
 
