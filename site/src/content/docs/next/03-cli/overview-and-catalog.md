@@ -14,7 +14,7 @@ Run `assetcraft-cli --help` at any time to print the complete usage summary.
 
 ## Read-Only vs Write Behavior
 
-- Read-only commands (`find`, `comments`, `colors`, `provenance`, `duplicates`, `smart-folders`, `similar`, `suggest-tags`) never mutate your catalog on disk; for older schema versions, they migrate a temporary in-memory snapshot.
+- Read-only commands (`find`, `comments`, `colors`, `provenance`, `duplicates`, `smart-folders`, `similar`, `suggest-tags`, `watch-list`) never mutate your catalog on disk; for older schema versions, they migrate a temporary in-memory snapshot.
 - Write commands open the catalog with serialized SQLite locking and close connections cleanly before exiting.
 
 ## Creating a Library (`create`)
@@ -89,3 +89,18 @@ assetcraft-cli find ./studio.sqlite "blue neon sign" --mode semantic --model max
 - `--mode hybrid|keyword|semantic` — search strategy (default: `keyword` unless semantic models are selected).
 - `--model standard|max` — `SigLIP 2 Base INT8` (`standard`) or `EmbeddingGemma 2 FP16` (`max`).
 - `--device auto|gpu|cpu` — compute backend preference (Vulkan on Linux/Windows, Metal on macOS, or CPU).
+
+## Watched Folders (`watch-list`, `watch-add`, `watch-remove`, `watch-scan`)
+
+Manage auto-import watched folders on both Linked and Managed libraries from the terminal:
+
+```sh
+assetcraft-cli watch-add ./studio.sqlite ~/Downloads/refs --recursive
+assetcraft-cli watch-add ./studio.sqlite ~/Downloads/icons --category <category-uuid>
+assetcraft-cli watch-list ./studio.sqlite
+assetcraft-cli watch-scan ./studio.sqlite
+assetcraft-cli watch-remove ./studio.sqlite <watch-id>
+```
+
+- `watch-add` rejects watching inside a Managed `.assetcraft` library package to prevent self-watching loops.
+- `watch-scan` non-destructively scans all enabled watched folders, skips already-cataloged files and SHA-256 duplicates, imports new supported files into each folder's configured category, and indexes them.

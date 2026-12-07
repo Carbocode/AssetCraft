@@ -10,12 +10,19 @@ version: next
 
 Once a Linked or Managed library is open, the sidebar displays its standard views (**All assets**, **Random**, **Recently added**, **Favorites**, **Untagged**, **All Tags**, **Trash**), followed by **Smart Folders** and **Categories**.
 
-## Importing Files
+## Importing Files & Watched Folders
 
 - Click **Add files** in the toolbar, drag and drop files directly from your OS file manager into the window, use **Add to active library** from the File Browser, or press **`Ctrl/Cmd + V`** to paste files or raw images directly from the OS clipboard (including screenshots or files copied from the File Browser).
 - Use **Import from Eagle…** in the Library menu to non-destructively import an Eagle 1.x–4.x `.library` folder or `.eaglepack` archive.
-- If a category is currently selected, newly imported assets are automatically assigned to that category.
+- Open **Watched Folders…** from the library menu to register local directories for automatic background import (with optional target category, recursive subfolder scanning, enable/disable toggle, and **Scan now**). While the library is open, AssetCraft monitors enabled watched folders in the background with debouncing and automatically imports and indexes newly completed files without blocking the UI.
+- If a category is currently selected during manual import, newly imported assets are automatically assigned to that category.
 - Every imported asset is immediately queued for background metadata, C2PA/AI provenance, OkLab color palette, dHash, and native SVG/PDF text extraction.
+
+## Drag-Out & Exporting Assets
+
+- Drag selected items from the **Library grid** onto any **Category** to organize them, or onto any folder in the **Places** / **File system** sidebar to copy/export them to disk. Both Linked and Managed libraries are supported (Managed assets are safely materialized via a desktop-owned temporary staging directory that is automatically cleaned up on library switch and exit).
+- Drag selected items from the **File Browser grid** onto folders to move/copy them, or onto the **Library** section in the sidebar to import them.
+- **Platform capability note (external OS drag-out):** Native OS-level outbound drag-and-drop to external applications (Finder, Explorer, Nautilus, PhotoCraft, Blender) is not yet exposed by `craft::ui::runtime::drag` (`craft-libs` currently provides in-process/cross-viewport drag and inbound OS file drops only, and AssetCraft keeps zero `unsafe` UI platform bindings). Use drag-to-Places/File system, **Reveal in File Manager**, or **Open** for external app handoff until `craft-libs` exposes a safe outbound OS drag API.
 
 ## Layouts & Category Trees
 

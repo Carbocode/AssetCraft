@@ -40,7 +40,11 @@ const USAGE: &str = "assetcraft-cli create <catalog> <name>\n\
                      assetcraft-cli comment-edit <catalog> <asset-id> <comment-id> <text>\n\
                      assetcraft-cli comment-move <catalog> <asset-id> <comment-id> <relative-x> <relative-y>\n\
                      assetcraft-cli comment-delete <catalog> <asset-id> <comment-id>\n\
-                     assetcraft-cli comments <catalog> <asset-id>";
+                     assetcraft-cli comments <catalog> <asset-id>\n\
+                     assetcraft-cli watch-list <catalog>\n\
+                     assetcraft-cli watch-add <catalog> <folder> [--category <uuid>] [--recursive]\n\
+                     assetcraft-cli watch-remove <catalog> <watch-id>\n\
+                     assetcraft-cli watch-scan <catalog>";
 
 fn text_arg(argument: &OsStr) -> Result<&str, io::Error> {
     argument
@@ -884,6 +888,101 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
                 println!(
                     "{}\t{}\t{}\t{:?}",
                     comment.id, comment.point[0], comment.point[1], comment.body
+                );
+            }
+        }
+        [command, path] if command == "watch-list" => {
+            let mut catalog = Catalog::open_read_only(Path::new(path)).await?;
+            let watches = catalog.list_watch_folders().await;
+            let closed = catalog.close().await;
+            let watches = watches?;
+            closed?;
+            for watch in watches {
+                let category = watch
+                    .category_id
+                    .map_or_else(|| "-".to_owned(), |id| id.to_string());
+                let last_scan = watch
+                    .last_scan_unix_ms
+                    .map_or_else(|| "-".to_owned(), |ts| ts.to_string());
+                println!(
+                    "{}\t{:?}\t{}\t{}\t{}\t{}",
+                    watch.id,
+                    watch.folder_path,
+                    category,
+                    watch.recursive,
+                    watch.enabled,
+                    last_scan
+                );
+            }
+        }
+        [command, path, folder, rest @ ..] if command == "watch-add" => {
+            let mut category_id: Option<Uuid> = None;
+            let mut recursive = false;
+            let mut idx = 0usize;
+            while idx < rest.len() {
+                match text_arg(&rest[idx])? {
+                    "--category" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --category"))?;
+                        category_id = Some(Uuid::parse_str(text_arg(raw)?)?);
+                    }
+                    "--recursive" => {
+                        recursive = true;
+                    }
+                    other => {
+                        return Err(
+                            io::Error::other(format!("unknown watch-add flag: {other}")).into()
+                        );
+                    }
+                }
+                idx += 1;
+            }
+            let mut catalog = Catalog::open(Path::new(path)).await?;
+            let added = catalog
+                .add_watch_folder(Path::new(folder), category_id, recursive)
+                .await;
+            let closed = catalog.close().await;
+            let watch = added?;
+            closed?;
+            println!(
+                "watch-added\t{}\t{:?}\t{}",
+                watch.id, watch.folder_path, watch.recursive
+            );
+        }
+        [command, path, watch_id] if command == "watch-remove" => {
+            let watch_id = Uuid::parse_str(text_arg(watch_id)?)?;
+            let mut catalog = Catalog::open(Path::new(path)).await?;
+            let removed = catalog.remove_watch_folder(watch_id).await;
+            let closed = catalog.close().await;
+            let removed = removed?;
+            closed?;
+            if !removed {
+                return Err(
+                    io::Error::other(format!("watch folder `{watch_id}` not found")).into(),
+                );
+            }
+            println!("watch-removed\t{watch_id}");
+        }
+        [command, path] if command == "watch-scan" => {
+            let mut catalog = Catalog::open(Path::new(path)).await?;
+            let summaries = catalog.scan_enabled_watch_folders().await;
+            let closed = catalog.close().await;
+            let summaries = summaries?;
+            closed?;
+            for summary in summaries {
+                for err in &summary.errors {
+                    eprintln!("assetcraft: {err}");
+                }
+                println!(
+                    "watch-scanned\t{}\t{:?}\tdiscovered={}\timported={}\tskipped={}\tindexed={}",
+                    summary.watch_id,
+                    summary.folder_path,
+                    summary.discovered,
+                    summary.imported,
+                    summary.skipped,
+                    summary.indexed
                 );
             }
         }

@@ -10,3 +10,4 @@ mod phase4_suite;
 mod property_oracles;
 mod provenance;
 mod relink;
+mod watch_folders;

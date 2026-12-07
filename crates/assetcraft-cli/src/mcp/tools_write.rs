@@ -1,7 +1,7 @@
 use super::{
     AssetCraftTools, MAX_IMPORT_BATCH, arg_str, arg_string_vec, parse_device_opt,
     parse_optional_positive_usize, parse_optional_uuid, parse_profile_opt, parse_required_uuid,
-    parse_target_asset_ids,
+    parse_target_asset_ids, watch_folder_json,
 };
 use assetcraft::{
     Added, Appearance, CategoryAppearance, DEFAULT_BACKGROUND_PDF_MAX_PAGES,
@@ -1003,6 +1003,119 @@ impl AssetCraftTools {
                     "remaining": remaining,
                 }))
             }
+        })
+    }
+
+    pub(super) fn tool_add_watch_folder(&self, args: &Value) -> Result<Value, String> {
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), true)?;
+        let raw_folder = arg_str(args, "folder_path").ok_or("missing `folder_path`")?;
+        let folder_path = self.resolve_read_dir_path(raw_folder, "folder_path")?;
+        let category_id = parse_optional_uuid(args, "category_id")?;
+        let recursive = args
+            .get("recursive")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        block_on(async move {
+            let mut catalog = catalog_ref.open().await?;
+            let added = catalog
+                .add_watch_folder(&folder_path, category_id, recursive)
+                .await
+                .map_err(|e| e.to_string());
+            let closed = catalog.close().await.map_err(|e| e.to_string());
+            let watch = added?;
+            closed?;
+            Ok(json!({ "watch_folder": watch_folder_json(&watch) }))
+        })
+    }
+
+    pub(super) fn tool_remove_watch_folder(&self, args: &Value) -> Result<Value, String> {
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), true)?;
+        let watch_id = parse_required_uuid(args, "watch_id")?;
+
+        block_on(async move {
+            let mut catalog = catalog_ref.open().await?;
+            let removed = catalog
+                .remove_watch_folder(watch_id)
+                .await
+                .map_err(|e| e.to_string());
+            let closed = catalog.close().await.map_err(|e| e.to_string());
+            let removed = removed?;
+            closed?;
+            if !removed {
+                return Err(format!("Watched folder `{watch_id}` not found"));
+            }
+            Ok(json!({
+                "removed": true,
+                "watch_id": watch_id.to_string(),
+            }))
+        })
+    }
+
+    pub(super) fn tool_scan_watch_folders(&self, args: &Value) -> Result<Value, String> {
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), true)?;
+        let target_id = parse_optional_uuid(args, "watch_id")?;
+
+        block_on(async {
+            let mut catalog = catalog_ref.open().await?;
+            let watches = catalog
+                .list_watch_folders()
+                .await
+                .map_err(|e| e.to_string());
+            let watches = match watches {
+                Ok(w) => w,
+                Err(err) => {
+                    let _ = catalog.close().await;
+                    return Err(err);
+                }
+            };
+
+            let selected: Vec<_> = match target_id {
+                Some(id) => {
+                    let found = watches.into_iter().find(|w| w.id == id);
+                    match found {
+                        Some(w) => vec![w],
+                        None => {
+                            let _ = catalog.close().await;
+                            return Err(format!("Watched folder `{id}` not found"));
+                        }
+                    }
+                }
+                None => watches.into_iter().filter(|w| w.enabled).collect(),
+            };
+
+            for watch in &selected {
+                if let Err(err) = self.ensure_read_dir_allowed(&watch.folder_path, "folder_path") {
+                    let _ = catalog.close().await;
+                    return Err(err);
+                }
+            }
+
+            let mut results = Vec::with_capacity(selected.len());
+            for watch in selected {
+                match catalog.scan_watch_folder(watch.id).await {
+                    Ok(summary) => results.push(json!({
+                        "watch_id": summary.watch_id.to_string(),
+                        "folder_path": summary.folder_path.display().to_string(),
+                        "discovered": summary.discovered,
+                        "imported": summary.imported,
+                        "skipped": summary.skipped,
+                        "indexed": summary.indexed,
+                        "errors": summary.errors,
+                    })),
+                    Err(err) => results.push(json!({
+                        "watch_id": watch.id.to_string(),
+                        "folder_path": watch.folder_path.display().to_string(),
+                        "discovered": 0,
+                        "imported": 0,
+                        "skipped": 0,
+                        "indexed": 0,
+                        "errors": [err.to_string()],
+                    })),
+                }
+            }
+            catalog.close().await.map_err(|e| e.to_string())?;
+            Ok(json!({ "scans": results }))
         })
     }
 }

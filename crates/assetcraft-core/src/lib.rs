@@ -21,6 +21,7 @@ mod relink;
 pub mod search;
 pub mod semantic;
 pub mod semantic_gpu;
+mod watch_folders;
 pub use eagle_import::{EagleImportOptions, EagleImportReport, EagleRejectedItem};
 pub use formats::Format;
 pub use indexer::{AssetMeta, AssetText, ExtractedIndex};
@@ -70,6 +71,7 @@ pub use semantic::{
 pub use semantic_gpu::{
     BurnSemanticEngine, LocalSemanticEngine, probe_compute_devices, select_compute_device,
 };
+pub use watch_folders::{WatchFolder, WatchScanSummary};
 
 use chrono::Utc;
 use craft::atomic::{AtomicFs, RealFs};
@@ -110,9 +112,11 @@ const CURSOR_INDEX_VERSION: u32 = 24;
 const FORCED_OCR_VERSION: u32 = 25;
 const STAGE_REVISION_VERSION: u32 = 26;
 const PROVENANCE_LICENSE_VERSION: u32 = 27;
-const SCHEMA_VERSION: u32 = PROVENANCE_LICENSE_VERSION;
+const WATCH_FOLDERS_VERSION: u32 = 28;
+const SCHEMA_VERSION: u32 = WATCH_FOLDERS_VERSION;
 const LIBRARY_FORMAT_VERSION: u32 = 1;
 const CONTENT_LIBRARY_FORMAT: u32 = 2;
+const WATCH_FOLDERS_SCHEMA: &str = include_str!("../migrations/schema_28.sql");
 const PROVENANCE_LICENSE_SCHEMA: &str = include_str!("../migrations/schema_27.sql");
 const STAGE_REVISION_SCHEMA: &str = include_str!("../migrations/schema_26.sql");
 const FORCED_OCR_SCHEMA: &str = include_str!("../migrations/schema_25.sql");
@@ -161,6 +165,7 @@ pub enum Error {
     FileChanged,
     Relink(String),
     EagleImport(String),
+    WatchFolder(String),
 }
 
 impl Error {
@@ -209,6 +214,7 @@ impl fmt::Display for Error {
             Self::FileChanged => out.write_str("The original changed while it was being read"),
             Self::Relink(message) => out.write_str(message),
             Self::EagleImport(message) => out.write_str(message),
+            Self::WatchFolder(message) => out.write_str(message),
         }
     }
 }
@@ -2186,6 +2192,7 @@ async fn apply_migrations(db: &mut SqliteConnection, from_version: u32) -> Resul
         (FORCED_OCR_VERSION, FORCED_OCR_SCHEMA, false),
         (STAGE_REVISION_VERSION, STAGE_REVISION_SCHEMA, false),
         (PROVENANCE_LICENSE_VERSION, PROVENANCE_LICENSE_SCHEMA, false),
+        (WATCH_FOLDERS_VERSION, WATCH_FOLDERS_SCHEMA, false),
     ];
     for &(target_version, sql, check_foreign_keys) in MIGRATIONS {
         if from_version < target_version {

@@ -9,6 +9,7 @@ mod desktop_comments;
 mod desktop_dialogs;
 mod desktop_directory_watch;
 mod desktop_documents;
+mod desktop_drag_out;
 mod desktop_extra;
 mod desktop_file_browser;
 #[cfg(target_os = "linux")]
@@ -38,11 +39,12 @@ mod desktop_trash_windows;
 mod desktop_undo;
 mod desktop_video;
 mod desktop_viewer;
+mod desktop_watch_folders;
 
 use assetcraft::{
     Added, Appearance, Asset, AssetState, AssetView, Catalog, Category, EmptyTrash, Error, Format,
     Library, LibraryKind, ManagedAssetFile, ManagedDependent, MetadataEdit, Organization,
-    RelinkPlan,
+    RelinkPlan, WatchFolder,
 };
 use craft::behavior::{
     ColumnKey, ColumnWidth, DisplayOrder, EditPolicy, Flow, IconId, ItemSource, SizeHint, keyed,
@@ -141,6 +143,7 @@ enum Pick {
     RelinkFolder(PathBuf),
     SearchByImage,
     ImportSemanticModels,
+    WatchFolder,
     ExportPalette {
         content: String,
         format_label: &'static str,
@@ -272,6 +275,12 @@ enum Operation {
     ),
     SaveNote(PathBuf, Uuid, String),
     EditComment(PathBuf, Uuid, CommentEdit),
+    ListWatchFolders(PathBuf),
+    AddWatchFolder(PathBuf, PathBuf, Option<Uuid>, bool),
+    RemoveWatchFolder(PathBuf, Uuid),
+    SetWatchFolderEnabled(PathBuf, Uuid, bool),
+    ScanWatchFolder(PathBuf, Option<Uuid>),
+    ExportAssetsToFolder(PathBuf, LibraryKind, Vec<Uuid>, PathBuf),
 }
 
 enum AssetEdit {
@@ -740,6 +749,13 @@ fn library_dropdown(
                     .ran
                 {
                     action = Some(LibraryMenuAction::FindDuplicates);
+                }
+                if MenuItem::new(Word::plain("Watched Folders…"))
+                    .icon(IconSpec::svg(IconId::new("folder_open")))
+                    .show(ui)
+                    .ran
+                {
+                    action = Some(LibraryMenuAction::WatchFolders);
                 }
                 Menu::submenu_row(ui, Word::plain("Edit"), |ui, _| {
                     if let Some(appearance) = appearance_menu(ui, appearance) {
@@ -1237,11 +1253,13 @@ enum LibraryMenuAction {
     SetSemanticPerf(SemanticPerfProfile),
     UnloadSemanticModels,
     FindDuplicates,
+    WatchFolders,
 }
 
 struct OpenLibrary {
     path: PathBuf,
     library: Library,
+    watch_folders: Vec<WatchFolder>,
 }
 
 struct RelinkReview {
@@ -1395,6 +1413,9 @@ enum Update {
     TagsUpdated(Organization, &'static str),
     NoteSaved(PathBuf, Uuid, String, Result<(), Error>),
     CommentChanged(Uuid, Option<i64>, Result<CommentChange, Error>),
+    WatchFolders(PathBuf, Vec<WatchFolder>, Option<String>),
+    WatchScanned(PathBuf, Vec<WatchFolder>, usize, usize, Vec<String>),
+    ExportedAssets(usize, PathBuf),
 }
 
 #[derive(Default)]
@@ -2152,6 +2173,9 @@ struct Desktop {
     record_file_job: bool,
     file_transfer: Option<Arc<FileTransfer>>,
     directory_watch: desktop_directory_watch::DirectoryWatch,
+    watch_runtime: desktop_watch_folders::LibraryWatchRuntime,
+    watch_folders_dialog: Option<desktop_watch_folders::WatchFoldersDialogState>,
+    drag_out_staging: desktop_drag_out::OutboundDragStaging,
     refreshing_directory: bool,
     library_lifecycle: Option<PathBuf>,
     library: Option<OpenLibrary>,
@@ -2333,6 +2357,9 @@ impl Desktop {
             record_file_job: false,
             file_transfer: None,
             directory_watch: desktop_directory_watch::DirectoryWatch::default(),
+            watch_runtime: desktop_watch_folders::LibraryWatchRuntime::default(),
+            watch_folders_dialog: None,
+            drag_out_staging: desktop_drag_out::OutboundDragStaging::default(),
             refreshing_directory: false,
             library_lifecycle: None,
             library: None,
@@ -2958,6 +2985,9 @@ impl Desktop {
 
     fn reset_library_state(&mut self) {
         self.background_jobs.stop_all();
+        self.watch_runtime.clear();
+        self.watch_folders_dialog = None;
+        self.drag_out_staging.clear();
         self.library_needs_reload = false;
         self.selection = Selection::default();
         self.library_draft = None;
@@ -3014,6 +3044,7 @@ impl Desktop {
             || self.smart_folder_draft.is_some()
             || self.delete_smart_folder.is_some()
             || self.duplicates.is_some()
+            || self.watch_folders_dialog.is_some()
             || self.ocr_download_dialog.is_some()
             || self.semantic_download_dialog.is_some()
             || self.delete_library.is_some()
@@ -3337,6 +3368,13 @@ impl Desktop {
                         && let Some(dialog) = self.semantic_download_dialog.as_mut()
                     {
                         dialog.start_offline_import(dir);
+                    }
+                }
+                Pick::WatchFolder => {
+                    if let Some(dir) = picked.first_path()
+                        && let Some(dialog) = self.watch_folders_dialog.as_mut()
+                    {
+                        dialog.draft_folder = Some(dir);
                     }
                 }
             },
@@ -4256,6 +4294,68 @@ impl Desktop {
                     self.submit(
                         Operation::FindDuplicates(catalog, kind),
                         Word::plain("Scanning duplicates…"),
+                    );
+                }
+            }
+            Ok(Update::WatchFolders(path, watches, notice)) => {
+                if let Some(library) = self.library.as_mut()
+                    && library.path == path
+                {
+                    library.watch_folders = watches.clone();
+                }
+                if let Some(dialog) = self.watch_folders_dialog.as_mut()
+                    && dialog.catalog_path == path
+                {
+                    dialog.watches = watches;
+                    dialog.loading = false;
+                    if let Some(msg) = notice.clone() {
+                        dialog.status = Some(msg);
+                    }
+                }
+                if let Some(msg) = notice {
+                    self.set_status(Tone::Good, msg, Vec::new());
+                }
+            }
+            Ok(Update::WatchScanned(path, watches, imported, indexed, errors)) => {
+                if let Some(library) = self.library.as_mut()
+                    && library.path == path
+                {
+                    library.watch_folders = watches.clone();
+                    if imported > 0 {
+                        self.pending_background_refresh = true;
+                    }
+                }
+                let summary = if imported > 0 {
+                    format!("Imported {imported} new asset(s) ({indexed} indexed)")
+                } else {
+                    "Watched folders are up to date".to_owned()
+                };
+                if let Some(dialog) = self.watch_folders_dialog.as_mut()
+                    && dialog.catalog_path == path
+                {
+                    dialog.watches = watches;
+                    dialog.loading = false;
+                    dialog.status = Some(summary.clone());
+                }
+                let tone = if errors.is_empty() {
+                    Tone::Good
+                } else {
+                    Tone::Warn
+                };
+                self.set_status(tone, summary, errors);
+            }
+            Ok(Update::ExportedAssets(copied, dest_dir)) => {
+                if copied > 0 {
+                    self.set_status(
+                        Tone::Good,
+                        format!("Copied {copied} asset(s) to {}", dest_dir.display()),
+                        Vec::new(),
+                    );
+                } else {
+                    self.set_status(
+                        Tone::Warn,
+                        "No available assets could be copied".to_owned(),
+                        Vec::new(),
                     );
                 }
             }
@@ -7312,6 +7412,19 @@ impl Desktop {
                     );
                 }
             }
+            LibraryMenuAction::WatchFolders => {
+                if let Some(library) = self.active_sidebar_library() {
+                    let path = library.path.clone();
+                    let name = library.library.name.clone();
+                    self.watch_folders_dialog = Some(
+                        desktop_watch_folders::WatchFoldersDialogState::new(path.clone(), name),
+                    );
+                    self.submit(
+                        Operation::ListWatchFolders(path),
+                        Word::plain("Loading watched folders…"),
+                    );
+                }
+            }
         }
     }
 
@@ -7365,6 +7478,7 @@ impl Desktop {
         let mut reindex: Option<(PathBuf, String)> = None;
         let mut run_ocr: Option<(PathBuf, String)> = None;
         let mut find_duplicates: Option<(PathBuf, String)> = None;
+        let mut watch_folders: Option<(PathBuf, String)> = None;
         if let Some(request) = menu {
             self.library_menu_target = Some(request.key);
         }
@@ -7424,6 +7538,19 @@ impl Desktop {
                         .map_or_else(|| "Library".to_owned(), |entry| entry.name.clone());
                     find_duplicates = Some((path.clone(), name));
                 }
+                if MenuItem::new(Word::plain("Watched Folders…"))
+                    .icon(IconSpec::svg(IconId::new("folder_open")))
+                    .enabled(self.catalog_idle())
+                    .show(ui)
+                    .ran
+                {
+                    let name = self
+                        .recents
+                        .iter()
+                        .find(|entry| entry.path() == path)
+                        .map_or_else(|| "Library".to_owned(), |entry| entry.name.clone());
+                    watch_folders = Some((path.clone(), name));
+                }
                 if self
                     .recents
                     .iter()
@@ -7463,6 +7590,8 @@ impl Desktop {
                 || reveal.is_some()
                 || open.is_some()
                 || reindex.is_some()
+                || find_duplicates.is_some()
+                || watch_folders.is_some()
                 || convert.is_some()
                 || remove.is_some()
                 || delete.is_some()
@@ -7504,6 +7633,15 @@ impl Desktop {
             self.submit(
                 Operation::FindDuplicates(path, kind),
                 Word::plain("Scanning duplicates…"),
+            );
+        } else if let Some((path, name)) = watch_folders {
+            self.watch_folders_dialog = Some(desktop_watch_folders::WatchFoldersDialogState::new(
+                path.clone(),
+                name,
+            ));
+            self.submit(
+                Operation::ListWatchFolders(path),
+                Word::plain("Loading watched folders…"),
             );
         } else if let Some(path) = convert {
             self.trash_conversion_originals = false;
@@ -9845,6 +9983,50 @@ impl ShellApp for Desktop {
         {
             ctx.request_repaint_after(delay);
         }
+        {
+            let wake_watch = ctx.clone();
+            let active_catalog = self.library.as_ref().map(|lib| lib.path.as_path());
+            let active_watches = self
+                .library
+                .as_ref()
+                .map(|lib| lib.watch_folders.as_slice())
+                .unwrap_or(&[]);
+            self.watch_runtime
+                .sync(active_catalog, active_watches, move || {
+                    wake_watch.request_repaint();
+                });
+            let wake_scan = ctx.clone();
+            if let Some(event) = self
+                .watch_runtime
+                .poll(self.catalog_idle(), move || wake_scan.request_repaint())
+            {
+                if let Some(library) = self.library.as_mut()
+                    && library.path == event.catalog_path
+                {
+                    library.watch_folders = event.watches.clone();
+                    if event.imported > 0 {
+                        self.pending_background_refresh = true;
+                        self.set_status(
+                            Tone::Good,
+                            format!(
+                                "Auto-imported {} new asset(s) ({} indexed)",
+                                event.imported, event.indexed
+                            ),
+                            event.errors,
+                        );
+                    }
+                }
+                if let Some(dialog) = self.watch_folders_dialog.as_mut()
+                    && dialog.catalog_path == event.catalog_path
+                {
+                    dialog.watches = event.watches;
+                    dialog.loading = false;
+                }
+            }
+            if let Some(delay) = self.watch_runtime.next_wake() {
+                ctx.request_repaint_after(delay);
+            }
+        }
         if let Some(message) = self.viewer.receive() {
             self.announcement = Some(message.english.to_owned());
         }
@@ -9886,10 +10068,12 @@ impl ShellApp for Desktop {
 
     fn close_requested(&mut self) -> CloseDecision {
         self.background_jobs.stop_all();
+        self.watch_runtime.clear();
         if self.viewer.saving_comment()
             || self.catalog_job.is_some()
             || self.work.is_some()
             || self.file_transfer.is_some()
+            || self.watch_runtime.is_scanning()
         {
             self.closing = true;
             return CloseDecision::Hold;
@@ -9992,6 +10176,7 @@ impl ShellApp for Desktop {
         self.smart_folder_dialog(ui);
         self.smart_folder_delete_dialog(ui);
         self.duplicates_dialog(ui);
+        self.watch_folders_dialog(ui);
         self.ocr_download_dialog(ui);
         self.semantic_model_dialog(ui);
         self.library_delete_dialog(ui);

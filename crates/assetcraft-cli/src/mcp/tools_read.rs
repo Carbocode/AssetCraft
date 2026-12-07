@@ -2,7 +2,7 @@ use super::{
     AssetCraftTools, DEFAULT_SEARCH_LIMIT, DEFAULT_SIMILAR_LIMIT, DEFAULT_SUGGEST_LIMIT,
     MAX_SEARCH_LIMIT, MAX_SIMILAR_LIMIT, MAX_SUGGEST_LIMIT, arg_str, arg_string_vec, arg_usize,
     asset_meta_json, asset_summary_json, library_kind_str, parse_device_opt, parse_profile_opt,
-    parse_required_uuid, search_mode_str,
+    parse_required_uuid, search_mode_str, watch_folder_json,
 };
 use assetcraft::search::DEFAULT_COLOR_TOLERANCE;
 use assetcraft::{
@@ -676,6 +676,22 @@ impl AssetCraftTools {
                 "model_id": model_id,
                 "suggestions": items,
             }))
+        })
+    }
+
+    pub(super) fn tool_list_watch_folders(&self, args: &Value) -> Result<Value, String> {
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), false)?;
+        block_on(async move {
+            let mut catalog = catalog_ref.open_read_only().await?;
+            let watches = catalog
+                .list_watch_folders()
+                .await
+                .map_err(|e| e.to_string());
+            let closed = catalog.close().await.map_err(|e| e.to_string());
+            let watches = watches?;
+            closed?;
+            let items: Vec<Value> = watches.iter().map(watch_folder_json).collect();
+            Ok(json!({ "watch_folders": items }))
         })
     }
 }

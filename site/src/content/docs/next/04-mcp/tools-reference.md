@@ -1,18 +1,18 @@
 ---
-title: MCP Tools Reference (30 Tools)
-description: Complete parameter and behavior reference for all 10 read-only and 20 opt-in non-destructive write tools in assetcraft-cli mcp.
+title: MCP Tools Reference (34 Tools)
+description: Complete parameter and behavior reference for all 11 read-only and 23 opt-in non-destructive write tools in assetcraft-cli mcp.
 section: MCP Server
 order: 13
 version: next
 ---
 
-# MCP Tools Reference (30 Tools)
+# MCP Tools Reference (34 Tools)
 
 All tools accept an optional `catalog` parameter (absolute path to a Linked `.sqlite` catalog or Managed `.assetcraft` folder). When the server is launched with `--catalog <path>`, `catalog` can be omitted on every call.
 
 ---
 
-## Read-Only Tools (10 — Always Enabled, `Effect::ReadOnly`)
+## Read-Only Tools (11 — Always Enabled, `Effect::ReadOnly`)
 
 | Tool | Required args | Description & key optional parameters |
 | --- | --- | --- |
@@ -26,10 +26,11 @@ All tools accept an optional `catalog` parameter (absolute path to a Linked `.sq
 | `export_palette` | `asset_id`, `format` | Formats the asset's extracted palette as `gpl`, `css`, `tailwind`, or `json`. |
 | `find_duplicates` | *(none)* | Returns exact SHA-256 and perceptual 64-bit dHash duplicate groups. Optional: `max_hamming` (default `6`). |
 | `suggest_tags` | `asset_id` | Suggests zero-shot tags using installed local semantic models. Optional: `model`, `device`, `library_only` (default `false`), `limit` (default `8`, max `32`). |
+| `list_watch_folders` | *(none)* | Lists all configured watched auto-import folders (`id`, `folder_path`, `category_id`, `recursive`, `enabled`, `created_at_unix_ms`, `last_scan_unix_ms`). |
 
 ---
 
-## Opt-In Non-Destructive Write Tools (20 — Requires `--allow-write`, `Effect::Edits`)
+## Opt-In Non-Destructive Write Tools (23 — Requires `--allow-write`, `Effect::Edits`)
 
 Bulk asset tools accept either a single `asset_id` or an `asset_ids` array (up to 500 UUIDs).
 
@@ -72,3 +73,11 @@ Bulk asset tools accept either a single `asset_id` or an `asset_ids` array (up t
 | `index_library` | *(none)* | Reconciles file changes and extracts EXIF, dimensions, OkLab palettes, dHash, and native SVG/PDF text. Optional `limit`. |
 | `run_ocr` | *(none)* | Runs local CPU OCR on one `asset_id` or pending assets (`limit` default `20`, `max_pages` default `20`, `force` default `false`). Requires OCR models already installed; never downloads over the network. |
 | `embed_library` | *(none)* | Computes and stores local multimodal semantic embeddings for one `asset_id` or pending assets (`limit` default `20`, max `200`, `model` `standard` \| `max`, `device` `auto` \| `gpu` \| `cpu`). Uses already-installed models only; never downloads over the network. |
+
+### Watched Folders (Auto-Import)
+
+| Tool | Required args | Description & optional parameters |
+| --- | --- | --- |
+| `add_watch_folder` | `folder_path` | Registers an existing directory inside `--automation-read-root` (canonicalized & symlink-checked) as a watched folder. Optional `category_id` and `recursive` (`bool`, default `false`). Rejects watching inside a Managed library package. |
+| `remove_watch_folder` | `watch_id` | Removes a watched folder configuration by UUID without deleting any files or cataloged assets. |
+| `scan_watch_folders` | *(none)* | Scans all enabled watched folders (or one specific `watch_id`) within `--automation-read-root`, importing newly discovered supported files and running metadata indexing. |
