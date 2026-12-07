@@ -61,8 +61,65 @@ const repoUrl = 'https://github.com/Carbocode/AssetCraft';
             <path d="M12 2v2" /><path d="M12 20v2" /><path d="m4.93 4.93 1.41 1.41" /><path d="m17.66 17.66 1.41 1.41" /><path d="M2 12h2" /><path d="M20 12h2" /><path d="m6.34 17.66-1.41 1.41" /><path d="m19.07 4.93-1.41 1.41" />
           </svg>
         </button>
+        <button
+          type="button"
+          class="nav-icon-btn nav-mobile-toggle invert-block"
+          data-mobile-menu-toggle
+          aria-controls="site-mobile-drawer"
+          aria-expanded="false"
+          aria-label="Toggle navigation menu"
+        >
+          <svg class="menu-icon-open" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="4" x2="20" y1="7" y2="7" />
+            <line x1="4" x2="20" y1="12" y2="12" />
+            <line x1="4" x2="20" y1="17" y2="17" />
+          </svg>
+          <svg class="menu-icon-close" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18 6 6 18" />
+            <path d="m6 6 12 12" />
+          </svg>
+        </button>
       </div>
     </div>
+    <nav id="site-mobile-drawer" class="mobile-nav-drawer" aria-label="Mobile navigation" hidden>
+      <a class="mobile-nav-link hud-label invert-block" href="#assetcraft">
+        <span>01 / Overview</span>
+        <span aria-hidden="true">→</span>
+      </a>
+      <a class="mobile-nav-link hud-label invert-block" href="#features">
+        <span>02 / Highlights</span>
+        <span aria-hidden="true">→</span>
+      </a>
+      <a class="mobile-nav-link hud-label invert-block" href="#gallery">
+        <span>03 / Screenshots</span>
+        <span aria-hidden="true">→</span>
+      </a>
+      <a class="mobile-nav-link hud-label invert-block" href="#formats">
+        <span>04 / Formats</span>
+        <span aria-hidden="true">→</span>
+      </a>
+      <a class="mobile-nav-link hud-label invert-block" href="#cli">
+        <span>05 / CLI &amp; MCP</span>
+        <span aria-hidden="true">→</span>
+      </a>
+      <a class="mobile-nav-link hud-label invert-block" href="#download">
+        <span>06 / Download {release.tag}</span>
+        <span aria-hidden="true">→</span>
+      </a>
+      <a class="mobile-nav-link hud-label invert-block" href={`${base}/docs/${release.tag}/`}>
+        <span>Docs {release.tag}</span>
+        <span aria-hidden="true">→</span>
+      </a>
+      <a
+        class="mobile-nav-link hud-label invert-block"
+        href={repoUrl}
+        target="_blank"
+        rel="noreferrer"
+      >
+        <span>GitHub</span>
+        <span aria-hidden="true">↗</span>
+      </a>
+    </nav>
   </header>
 
   <main id="main">

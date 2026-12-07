@@ -92,6 +92,49 @@ const socialPreview = `https://carbocode.github.io${base}/assets/assetcraft-soci
               syncButtons();
             }
           });
+
+        // Mobile navigation drawer
+        document.addEventListener('click', (event) => {
+          const target = event.target;
+          if (!target || !target.closest) return;
+
+          const menuBtn = target.closest('[data-mobile-menu-toggle]');
+          if (menuBtn) {
+            const drawerId = menuBtn.getAttribute('aria-controls');
+            const drawer = drawerId ? document.getElementById(drawerId) : null;
+            if (!drawer) return;
+            const willOpen = drawer.hidden;
+            drawer.hidden = !willOpen;
+            menuBtn.setAttribute('aria-expanded', String(willOpen));
+            menuBtn.dataset.open = String(willOpen);
+            return;
+          }
+
+          const drawerLink = target.closest('.mobile-nav-drawer a');
+          if (drawerLink) {
+            const drawer = drawerLink.closest('.mobile-nav-drawer');
+            if (drawer) {
+              drawer.hidden = true;
+              const btn = document.querySelector(`[aria-controls="${drawer.id}"]`);
+              if (btn) {
+                btn.setAttribute('aria-expanded', 'false');
+                btn.dataset.open = 'false';
+              }
+            }
+          }
+        });
+
+        document.addEventListener('keydown', (event) => {
+          if (event.key !== 'Escape') return;
+          document.querySelectorAll('.mobile-nav-drawer:not([hidden])').forEach((drawer) => {
+            drawer.hidden = true;
+            const btn = document.querySelector(`[aria-controls="${drawer.id}"]`);
+            if (btn) {
+              btn.setAttribute('aria-expanded', 'false');
+              btn.dataset.open = 'false';
+            }
+          });
+        });
       })();
     </script>
   </body>
