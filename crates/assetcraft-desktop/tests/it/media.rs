@@ -1504,3 +1504,623 @@ fn multipage_pdf_reader_renders_searches_rotates_and_matches_across_linked_and_m
         Err(ThumbError::Missing)
     ));
 }
+
+#[test]
+fn pbr_glb_renders_diffuse_normal_metallic_roughness_emissive_alpha_and_modes() {
+    use craft::host::queue::Cancel;
+    use craft::mesh::{self, AlphaMode, Corner, Limits, Material, Mesh, Part, TextureRef};
+    use desktop_scene_render::{Orbit, Projection, Quality, Scene, Shading, Studio};
+
+    let encode_png = |w: u32, h: u32, rgba: Vec<u8>| -> Vec<u8> {
+        let img = Image::from_u8(w, h, ChannelLayout::Rgba, rgba).unwrap();
+        image_codecs::encode(&img, image_codecs::Format::Png, &EncodeOptions::default()).unwrap()
+    };
+    let make_quad = |material: Material, images: Vec<mesh::Image>| -> Vec<u8> {
+        let m = Mesh {
+            name: "quad".into(),
+            positions: vec![
+                [-1.0, -1.0, 0.0],
+                [1.0, -1.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [-1.0, 1.0, 0.0],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            uv_sets: vec![vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]],
+            parts: vec![Part {
+                material: Some(0),
+                corners: vec![
+                    Corner::all(0),
+                    Corner::all(1),
+                    Corner::all(2),
+                    Corner::all(0),
+                    Corner::all(2),
+                    Corner::all(3),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        m.validate().unwrap();
+        let mut scene = mesh::Scene::from_meshes(vec![m], vec![material]);
+        scene.images = images;
+        mesh::gltf::write_glb(&scene, &Limits::default()).unwrap()
+    };
+
+    let fixture = Fixture::new();
+    let cancel = Cancel::new();
+    let front = Orbit {
+        projection: Projection::Orthographic,
+        azimuth: 0.0,
+        elevation: 0.0,
+        grid: false,
+        show_environment: false,
+        studio: Studio {
+            background: [12, 14, 18],
+            grid: [40, 44, 52],
+            axis: [80, 88, 96],
+        },
+        ..Default::default()
+    };
+
+    // 1. Diffuse/albedo split texture (red left, green right) + shading modes + thumbnail.
+    let mut split_rgba = Vec::with_capacity(8 * 8 * 4);
+    for _y in 0..8 {
+        for x in 0..8 {
+            if x < 4 {
+                split_rgba.extend_from_slice(&[235, 30, 30, 255]);
+            } else {
+                split_rgba.extend_from_slice(&[30, 225, 40, 255]);
+            }
+        }
+    }
+    let albedo_png = encode_png(8, 8, split_rgba);
+    let textured_glb = make_quad(
+        Material {
+            name: "albedo".into(),
+            base_color: [1.0; 4],
+            metallic: 0.0,
+            roughness: 0.6,
+            base_color_texture: Some(TextureRef {
+                image: 0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        vec![mesh::Image {
+            name: "albedo".into(),
+            mime_type: Some("image/png".into()),
+            data: Some(albedo_png),
+            ..Default::default()
+        }],
+    );
+    let flat_glb = make_quad(Material::plain("flat", [0.8, 0.8, 0.8, 1.0]), Vec::new());
+    fixture.write("textured.glb", &textured_glb);
+    fixture.write("flat.glb", &flat_glb);
+
+    let textured_scene =
+        Scene::open(&fixture.0.join("textured.glb"), Format::Glb, &cancel).unwrap();
+    let flat_scene = Scene::open(&fixture.0.join("flat.glb"), Format::Glb, &cancel).unwrap();
+    let pbr_img = textured_scene
+        .render(front, None, 96, Quality::Interactive, &cancel)
+        .unwrap()
+        .to_rgba8();
+    let flat_img = flat_scene
+        .render(front, None, 96, Quality::Interactive, &cancel)
+        .unwrap()
+        .to_rgba8();
+    let base_img = textured_scene
+        .render(
+            Orbit {
+                shading: Shading::BaseColor,
+                ..front
+            },
+            None,
+            96,
+            Quality::Interactive,
+            &cancel,
+        )
+        .unwrap()
+        .to_rgba8();
+    let normals_img = textured_scene
+        .render(
+            Orbit {
+                shading: Shading::Normals,
+                ..front
+            },
+            None,
+            96,
+            Quality::Interactive,
+            &cancel,
+        )
+        .unwrap()
+        .to_rgba8();
+    let wire_img = textured_scene
+        .render(
+            Orbit {
+                shading: Shading::Wireframe,
+                ..front
+            },
+            None,
+            96,
+            Quality::Interactive,
+            &cancel,
+        )
+        .unwrap()
+        .to_rgba8();
+    assert_ne!(pbr_img, flat_img);
+    assert_ne!(pbr_img, base_img);
+    assert_ne!(pbr_img, normals_img);
+    assert_ne!(pbr_img, wire_img);
+    // Left side of quad is red-dominant, right side is green-dominant.
+    let left_px = &pbr_img[(48 * 96 + 34) * 4..(48 * 96 + 34) * 4 + 4];
+    let right_px = &pbr_img[(48 * 96 + 62) * 4..(48 * 96 + 62) * 4 + 4];
+    assert!(
+        left_px[0] > left_px[1] + 40,
+        "left pixel should be red: {left_px:?}"
+    );
+    assert!(
+        right_px[1] > right_px[0] + 40,
+        "right pixel should be green: {right_px:?}"
+    );
+
+    // Grid thumbnail also renders textured diffuse colors.
+    let thumb = desktop_models::render(
+        &fixture.0.join("textured.glb"),
+        Format::Glb,
+        &textured_glb,
+        96,
+        &cancel,
+    )
+    .image
+    .unwrap()
+    .to_rgba8();
+    let has_red = thumb
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|p| p[3] == 255 && p[0] > p[1] + 40);
+    let has_green = thumb
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|p| p[3] == 255 && p[1] > p[0] + 40);
+    assert!(
+        has_red && has_green,
+        "3D thumbnail should reflect diffuse texture"
+    );
+
+    // 2. Normal map perturbation visibly alters Normals and PBR output.
+    let tilted_normal_png = encode_png(4, 4, [245, 128, 160, 255].repeat(16));
+    let normal_glb = make_quad(
+        Material {
+            name: "normal_mapped".into(),
+            base_color: [0.8, 0.8, 0.8, 1.0],
+            metallic: 0.0,
+            roughness: 0.5,
+            normal_texture: Some(TextureRef {
+                image: 0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        vec![mesh::Image {
+            name: "normal".into(),
+            mime_type: Some("image/png".into()),
+            data: Some(tilted_normal_png),
+            ..Default::default()
+        }],
+    );
+    fixture.write("normal.glb", &normal_glb);
+    let normal_scene = Scene::open(&fixture.0.join("normal.glb"), Format::Glb, &cancel).unwrap();
+    let flat_normals = flat_scene
+        .render(
+            Orbit {
+                shading: Shading::Normals,
+                ..front
+            },
+            None,
+            96,
+            Quality::Interactive,
+            &cancel,
+        )
+        .unwrap()
+        .to_rgba8();
+    let mapped_normals = normal_scene
+        .render(
+            Orbit {
+                shading: Shading::Normals,
+                ..front
+            },
+            None,
+            96,
+            Quality::Interactive,
+            &cancel,
+        )
+        .unwrap()
+        .to_rgba8();
+    assert_ne!(flat_normals, mapped_normals);
+
+    // 3. Packed metallic-roughness map (green = roughness, blue = metallic).
+    let smooth_metal_png = encode_png(4, 4, [0, 25, 255, 255].repeat(16));
+    let rough_dielectric_png = encode_png(4, 4, [0, 240, 0, 255].repeat(16));
+    let metal_glb = make_quad(
+        Material {
+            name: "metal".into(),
+            base_color: [0.95, 0.8, 0.35, 1.0],
+            metallic: 1.0,
+            roughness: 1.0,
+            metallic_roughness_texture: Some(TextureRef {
+                image: 0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        vec![mesh::Image {
+            name: "mr".into(),
+            mime_type: Some("image/png".into()),
+            data: Some(smooth_metal_png),
+            ..Default::default()
+        }],
+    );
+    let dielectric_glb = make_quad(
+        Material {
+            name: "dielectric".into(),
+            base_color: [0.95, 0.8, 0.35, 1.0],
+            metallic: 1.0,
+            roughness: 1.0,
+            metallic_roughness_texture: Some(TextureRef {
+                image: 0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        vec![mesh::Image {
+            name: "mr".into(),
+            mime_type: Some("image/png".into()),
+            data: Some(rough_dielectric_png),
+            ..Default::default()
+        }],
+    );
+    fixture.write("metal.glb", &metal_glb);
+    fixture.write("dielectric.glb", &dielectric_glb);
+    let metal_img = Scene::open(&fixture.0.join("metal.glb"), Format::Glb, &cancel)
+        .unwrap()
+        .render(front, None, 96, Quality::Interactive, &cancel)
+        .unwrap()
+        .to_rgba8();
+    let dielectric_img = Scene::open(&fixture.0.join("dielectric.glb"), Format::Glb, &cancel)
+        .unwrap()
+        .render(front, None, 96, Quality::Interactive, &cancel)
+        .unwrap()
+        .to_rgba8();
+    assert_ne!(metal_img, dielectric_img);
+
+    // 4. Emissive texture glows brightly even when key light is off.
+    let emissive_png = encode_png(4, 4, [0, 240, 255, 255].repeat(16));
+    let emissive_glb = make_quad(
+        Material {
+            name: "emissive".into(),
+            base_color: [0.0, 0.0, 0.0, 1.0],
+            metallic: 0.0,
+            roughness: 1.0,
+            emissive: [1.0, 1.0, 1.0],
+            emissive_texture: Some(TextureRef {
+                image: 0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        vec![mesh::Image {
+            name: "emissive".into(),
+            mime_type: Some("image/png".into()),
+            data: Some(emissive_png),
+            ..Default::default()
+        }],
+    );
+    fixture.write("emissive.glb", &emissive_glb);
+    let em_img = Scene::open(&fixture.0.join("emissive.glb"), Format::Glb, &cancel)
+        .unwrap()
+        .render(
+            Orbit {
+                light_strength: 0.0,
+                ..front
+            },
+            None,
+            96,
+            Quality::Interactive,
+            &cancel,
+        )
+        .unwrap()
+        .to_rgba8();
+    let center = &em_img[(48 * 96 + 48) * 4..(48 * 96 + 48) * 4 + 4];
+    assert!(
+        center[1] > 150 && center[2] > 150,
+        "emissive center should glow cyan: {center:?}"
+    );
+
+    // 5. Alpha MASK cutoff discards transparent half of quad.
+    let mut mask_rgba = Vec::with_capacity(8 * 8 * 4);
+    for _y in 0..8 {
+        for x in 0..8 {
+            if x < 4 {
+                mask_rgba.extend_from_slice(&[240, 200, 30, 255]);
+            } else {
+                mask_rgba.extend_from_slice(&[240, 200, 30, 0]);
+            }
+        }
+    }
+    let mask_glb = make_quad(
+        Material {
+            name: "masked".into(),
+            base_color: [1.0; 4],
+            alpha_mode: AlphaMode::Mask(0.5),
+            base_color_texture: Some(TextureRef {
+                image: 0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        vec![mesh::Image {
+            name: "mask".into(),
+            mime_type: Some("image/png".into()),
+            data: Some(encode_png(8, 8, mask_rgba)),
+            ..Default::default()
+        }],
+    );
+    fixture.write("mask.glb", &mask_glb);
+    let mask_img = Scene::open(&fixture.0.join("mask.glb"), Format::Glb, &cancel)
+        .unwrap()
+        .render(front, None, 96, Quality::Interactive, &cancel)
+        .unwrap()
+        .to_rgba8();
+    let mask_left = &mask_img[(48 * 96 + 34) * 4..(48 * 96 + 34) * 4 + 4];
+    let mask_right = &mask_img[(48 * 96 + 62) * 4..(48 * 96 + 62) * 4 + 4];
+    assert_ne!(mask_left, &[12, 14, 18, 255], "opaque half should be drawn");
+    assert_eq!(
+        mask_right,
+        &[12, 14, 18, 255],
+        "masked half should show background"
+    );
+
+    // 6. Alpha BLEND composites translucent front quad over opaque back quad.
+    let blend_mesh = Mesh {
+        name: "stacked".into(),
+        positions: vec![
+            // Back red quad at z = -0.5
+            [-1.0, -1.0, -0.5],
+            [1.0, -1.0, -0.5],
+            [1.0, 1.0, -0.5],
+            [-1.0, 1.0, -0.5],
+            // Front translucent blue quad at z = +0.5
+            [-1.0, -1.0, 0.5],
+            [1.0, -1.0, 0.5],
+            [1.0, 1.0, 0.5],
+            [-1.0, 1.0, 0.5],
+        ],
+        normals: vec![[0.0, 0.0, 1.0]; 8],
+        parts: vec![
+            Part {
+                material: Some(0),
+                corners: vec![
+                    Corner::at(0),
+                    Corner::at(1),
+                    Corner::at(2),
+                    Corner::at(0),
+                    Corner::at(2),
+                    Corner::at(3),
+                ],
+                ..Default::default()
+            },
+            Part {
+                material: Some(1),
+                corners: vec![
+                    Corner::at(4),
+                    Corner::at(5),
+                    Corner::at(6),
+                    Corner::at(4),
+                    Corner::at(6),
+                    Corner::at(7),
+                ],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    blend_mesh.validate().unwrap();
+    let blend_scene = mesh::Scene::from_meshes(
+        vec![blend_mesh],
+        vec![
+            Material {
+                name: "back".into(),
+                base_color: [1.0, 0.0, 0.0, 1.0],
+                unlit: true,
+                ..Default::default()
+            },
+            Material {
+                name: "front".into(),
+                base_color: [0.0, 0.0, 1.0, 0.5],
+                alpha_mode: AlphaMode::Blend,
+                unlit: true,
+                ..Default::default()
+            },
+        ],
+    );
+    let blend_glb = mesh::gltf::write_glb(&blend_scene, &Limits::default()).unwrap();
+    fixture.write("blend.glb", &blend_glb);
+    let blend_img = Scene::open(&fixture.0.join("blend.glb"), Format::Glb, &cancel)
+        .unwrap()
+        .render(front, None, 96, Quality::Interactive, &cancel)
+        .unwrap()
+        .to_rgba8();
+    let blend_center = &blend_img[(48 * 96 + 48) * 4..(48 * 96 + 48) * 4 + 4];
+    assert!(
+        blend_center[0] > 60 && blend_center[2] > 60,
+        "alpha blend should mix red back and blue front: {blend_center:?}"
+    );
+}
+
+#[test]
+fn pbr_obj_mtl_loads_local_maps_rejects_traversal_and_handles_corrupt_and_managed() {
+    use craft::host::queue::Cancel;
+    use desktop_scene_render::{Orbit, Projection, Quality, Scene, Shading, Studio};
+
+    let fixture = Fixture::new();
+    let cancel = Cancel::new();
+    fs::create_dir(fixture.0.join("sub")).unwrap();
+
+    let red_img = Image::from_u8(4, 4, ChannelLayout::Rgba, [240, 20, 20, 255].repeat(16)).unwrap();
+    let red_png = image_codecs::encode(
+        &red_img,
+        image_codecs::Format::Png,
+        &EncodeOptions::default(),
+    )
+    .unwrap();
+    let green_img =
+        Image::from_u8(4, 4, ChannelLayout::Rgba, [20, 235, 30, 255].repeat(16)).unwrap();
+    let green_png = image_codecs::encode(
+        &green_img,
+        image_codecs::Format::Png,
+        &EncodeOptions::default(),
+    )
+    .unwrap();
+    let normal_img =
+        Image::from_u8(4, 4, ChannelLayout::Rgba, [245, 128, 160, 255].repeat(16)).unwrap();
+    let normal_png = image_codecs::encode(
+        &normal_img,
+        image_codecs::Format::Png,
+        &EncodeOptions::default(),
+    )
+    .unwrap();
+    let rough_img =
+        Image::from_u8(4, 4, ChannelLayout::Rgba, [30, 30, 30, 255].repeat(16)).unwrap();
+    let rough_png = image_codecs::encode(
+        &rough_img,
+        image_codecs::Format::Png,
+        &EncodeOptions::default(),
+    )
+    .unwrap();
+
+    fixture.write("outside.png", &red_png);
+    fixture.write("sub/albedo.png", &green_png);
+    fixture.write("sub/normal.png", &normal_png);
+    fixture.write("sub/rough.png", &rough_png);
+    fixture.write("sub/corrupt.png", b"not-a-valid-png-payload");
+
+    let obj = b"mtllib mat.mtl\n\
+        v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\n\
+        vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\n\
+        vn 0 0 1\n\
+        usemtl card\n\
+        f 1/1/1 2/2/1 3/3/1\n\
+        f 1/1/1 3/3/1 4/4/1\n";
+    let mtl_local = b"newmtl card\nKd 1 1 1\nPr 0.9\nPm 0.2\nmap_Kd albedo.png\nnorm normal.png\nmap_Pr rough.png\n";
+    let mtl_traversal = b"newmtl card\nKd 1 1 1\nmap_Kd ../outside.png\n";
+    let mtl_corrupt = b"newmtl card\nKd 1 1 1\nmap_Kd corrupt.png\n";
+    let mtl_missing = b"newmtl card\nKd 1 1 1\nmap_Kd does-not-exist.png\n";
+
+    let front = Orbit {
+        projection: Projection::Orthographic,
+        shading: Shading::BaseColor,
+        azimuth: 0.0,
+        elevation: 0.0,
+        grid: false,
+        show_environment: false,
+        studio: Studio {
+            background: [12, 14, 18],
+            grid: [40, 44, 52],
+            axis: [80, 88, 96],
+        },
+        ..Default::default()
+    };
+
+    // Valid local companion textures load and render green.
+    fixture.write("sub/card.obj", obj);
+    fixture.write("sub/mat.mtl", mtl_local);
+    let local_img = Scene::open(&fixture.0.join("sub/card.obj"), Format::Obj, &cancel)
+        .unwrap()
+        .render(front, None, 96, Quality::Interactive, &cancel)
+        .unwrap()
+        .to_rgba8();
+    let local_center = &local_img[(48 * 96 + 48) * 4..(48 * 96 + 48) * 4 + 4];
+    assert!(
+        local_center[1] > local_center[0] + 60,
+        "local OBJ/MTL albedo should render green: {local_center:?}"
+    );
+
+    // Path traversal `../outside.png` is strictly rejected (never loads red outside.png).
+    fixture.write("sub/mat.mtl", mtl_traversal);
+    let traversal_img = Scene::open(&fixture.0.join("sub/card.obj"), Format::Obj, &cancel)
+        .unwrap()
+        .render(front, None, 96, Quality::Interactive, &cancel)
+        .unwrap()
+        .to_rgba8();
+    let traversal_center = &traversal_img[(48 * 96 + 48) * 4..(48 * 96 + 48) * 4 + 4];
+    assert!(
+        traversal_center[0].abs_diff(traversal_center[1]) < 10,
+        "blocked traversal texture must fall back to neutral Kd, not red outside.png: {traversal_center:?}"
+    );
+
+    // Corrupt and missing textures fall back gracefully without failing the scene.
+    fixture.write("sub/mat.mtl", mtl_corrupt);
+    let corrupt_img = Scene::open(&fixture.0.join("sub/card.obj"), Format::Obj, &cancel)
+        .unwrap()
+        .render(front, None, 96, Quality::Interactive, &cancel)
+        .unwrap()
+        .to_rgba8();
+    fixture.write("sub/mat.mtl", mtl_missing);
+    let missing_img = Scene::open(&fixture.0.join("sub/card.obj"), Format::Obj, &cancel)
+        .unwrap()
+        .render(front, None, 96, Quality::Interactive, &cancel)
+        .unwrap()
+        .to_rgba8();
+    assert_eq!(corrupt_img, missing_img);
+    assert_eq!(traversal_img, missing_img);
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("../outside.png", fixture.0.join("sub/escape.png")).unwrap();
+        fixture.write("sub/mat.mtl", b"newmtl card\nKd 1 1 1\nmap_Kd escape.png\n");
+        let symlink_img = Scene::open(&fixture.0.join("sub/card.obj"), Format::Obj, &cancel)
+            .unwrap()
+            .render(front, None, 96, Quality::Interactive, &cancel)
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(symlink_img, missing_img);
+    }
+
+    // Managed library parity: materialized compound folder preserves external OBJ/MTL textures.
+    fixture.write("sub/mat.mtl", mtl_local);
+    let managed_package = fixture.0.join("ManagedPbr.assetcraft");
+    fs::create_dir(&managed_package).unwrap();
+    let managed_catalog = managed_package.join(CATALOG);
+    let managed_img = block_on(async {
+        let mut catalog = Catalog::create_with_kind(
+            &managed_catalog,
+            "Managed PBR",
+            &assetcraft::Appearance::default(),
+            assetcraft::LibraryKind::Managed,
+        )
+        .await
+        .unwrap();
+        catalog
+            .add(&[fixture.0.join("sub/card.obj")])
+            .await
+            .unwrap();
+        let assets = catalog.find("card.obj").await.unwrap();
+        assert_eq!(assets.len(), 1);
+        let preview_dir = fixture.0.join("managed-preview");
+        let preview = catalog
+            .materialize_managed_preview(assets[0].id, &preview_dir)
+            .await
+            .unwrap()
+            .expect("compound OBJ should materialize a preview folder");
+        let rendered = Scene::open(&preview, Format::Obj, &cancel)
+            .unwrap()
+            .render(front, None, 96, Quality::Interactive, &cancel)
+            .unwrap()
+            .to_rgba8();
+        catalog.close().await.unwrap();
+        rendered
+    });
+    assert_eq!(managed_img, local_img);
+}

@@ -44,7 +44,8 @@ AssetCraft ships dedicated, pure-Rust viewers powered by `storytold/craft-libs` 
 
 ## 3D, CAD, Textures & Materials
 
-- **3D Meshes:** GLB, glTF, OBJ, STL, PLY, 3MF, FBX, COLLADA (`.dae`), Alembic (`.abc`), and local static USD meshes.
-  - Interactive orbit, pan, and zoom; perspective vs orthographic projection; grid & wireframe toggles; adjustable key light; and **HDR/EXR IBL lighting & backdrop** using any 2:1 panorama from your library.
+- **3D Meshes:** GLB, glTF, OBJ/MTL, STL, PLY, 3MF, FBX, COLLADA (`.dae`), Alembic (`.abc`), and local static USD meshes.
+  - **Full PBR Material Shading:** Pure-Rust GGX/Cook-Torrance PBR rendering supporting diffuse/albedo textures (embedded or local companion files strictly contained inside the model folder), tangent-space normal maps, metallic/roughness and specular maps, ambient occlusion, emissive color & maps, and alpha transparency (`OPAQUE`, `MASK` cutoff, and depth-sorted `BLEND`). Grid thumbnails also render textured diffuse & emissive materials.
+  - **Controls:** Interactive orbit, pan, and zoom; **Shading** selector (`PBR` default, `Base Color`, `Normals`, `Wireframe`); perspective vs orthographic projection; floor grid toggle; adjustable key light; and **HDR/EXR IBL lighting & backdrop** (diffuse irradiance + roughness-aware specular reflections) using any 2:1 panorama from your library.
 - **CAD:** Visible model-space linework for DXF and supported DWG files.
 - **Textures & Materials:** DDS, KTX, KTX2, and Basis Universal previews with dimensions & mip-level inspection; GIMP palette swatches (`.gpl`); MaterialX (`.mtlx`) graph inspection.

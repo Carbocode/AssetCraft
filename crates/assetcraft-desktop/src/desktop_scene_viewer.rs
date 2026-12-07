@@ -21,7 +21,9 @@ use craft::ui::runtime::env::Env;
 use craft::ui::runtime::focus;
 use craft::ui::value_drag::Slider;
 
-use crate::desktop_scene_render::{Environment, Orbit, Projection, Quality, Scene, Studio};
+use crate::desktop_scene_render::{
+    Environment, Orbit, Projection, Quality, Scene, Shading, Studio,
+};
 
 enum Update {
     Model(Result<Arc<Scene>, ThumbError>, Vec<Asset>),
@@ -44,6 +46,7 @@ pub struct SceneViewer {
     pixels: Option<ColorImage>,
     view: Orbit,
     projection_control: Option<Id>,
+    shading_control: Option<Id>,
     dirty: bool,
     edge: u32,
     quality: Quality,
@@ -77,6 +80,7 @@ impl SceneViewer {
             pixels: None,
             view: Orbit::default(),
             projection_control: None,
+            shading_control: None,
             dirty: false,
             edge: 0,
             quality: Quality::Interactive,
@@ -132,9 +136,11 @@ impl SceneViewer {
         self.pixels = None;
         self.view = Orbit {
             projection: self.view.projection,
+            shading: self.view.shading,
             ..Orbit::default()
         };
         self.projection_control = None;
+        self.shading_control = None;
         self.dirty = false;
         self.edge = 0;
         self.quality = Quality::Interactive;
@@ -146,6 +152,7 @@ impl SceneViewer {
     pub fn projection_focused(&self, ctx: &Context) -> bool {
         self.projection_control
             .is_some_and(|id| focus::has(ctx, id))
+            || self.shading_control.is_some_and(|id| focus::has(ctx, id))
     }
 
     pub fn receive(&mut self) -> Option<Word> {
@@ -313,6 +320,7 @@ impl SceneViewer {
             physical_edge.ceil().clamp(240.0, 2048.0) as u32
         };
         if (self.view.projection != original.projection
+            || self.view.shading != original.shading
             || self.view.studio != original.studio
             || (quality == Quality::Interactive && self.quality == Quality::Settled))
             && let Some(key) = self.frame_job.take()
@@ -374,8 +382,22 @@ impl SceneViewer {
             .sizing(Sizing::Content)
             .show(ui);
             self.projection_control = Some(projection.response.id);
+            let shading_options = [
+                Entry::new(Shading::Pbr, Word::plain("PBR")),
+                Entry::new(Shading::BaseColor, Word::plain("Base Color")),
+                Entry::new(Shading::Normals, Word::plain("Normals")),
+                Entry::new(Shading::Wireframe, Word::plain("Wireframe")),
+            ];
+            let shading = Segmented::new(
+                Word::plain("Shading"),
+                Bind::bound(&mut self.view.shading),
+                &shading_options,
+            )
+            .size(ControlSize::Sm)
+            .sizing(Sizing::Content)
+            .show(ui);
+            self.shading_control = Some(shading.response.id);
             checkbox(ui, "Grid", &mut self.view.grid);
-            checkbox(ui, "Wireframe", &mut self.view.wire);
             let camera = button(ui, "Camera");
             let _ = Menu::new(Word::plain("Camera"))
                 .opened_by(&camera, Trigger::Click)
