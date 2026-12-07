@@ -62,7 +62,7 @@ Preview support depends on the encoding, linked resources, and content inside ea
 
 ## Screenshots
 
-These captures show AssetCraft v0.3.0 on Linux with the public demo library. Open an image for a larger view.
+These captures show AssetCraft v0.4.0 on Linux with the public demo library. Open an image for a larger view.
 
 | Creative library | Interactive 3D | Media and fonts |
 | --- | --- | --- |
@@ -137,9 +137,15 @@ cargo test --locked --workspace
 
 ### Releases
 
-Run **Release** from GitHub Actions to build archives for all three platforms without publishing. Pushing a version tag that matches `Cargo.toml`, such as `v0.4.0`, runs the same builds and publishes a stable GitHub release after all builds pass. Each release includes the three archives, a PNG icon, a 1280 × 640 social preview stamped with the release tag, four promotional images, an archive of the individual preview captures, and `SHA256SUMS`.
+Before tagging a new release (`vX.Y.Z`), bump `Cargo.toml` and run the local release-asset script to regenerate the gallery captures, branding preview, and Astro GitHub Pages website (`site/`):
 
-To render the images locally with ImageMagick, Fontconfig, and Open Sans, run `bash .github/scripts/render-branding.sh v0.4.0 target/branding`. To display the social preview on repository links, upload the generated PNG under **Settings → Social preview** on GitHub.
+```sh
+bash scripts/generate-release-assets.sh v0.4.0
+```
+
+Commit the updated `docs/screenshots/`, `site/public/assets/`, and `site/src/data/release.json` to `main` (pushing `site/` automatically deploys GitHub Pages via `.github/workflows/pages.yml`). To display the social preview on repository links, upload `target/branding/assetcraft-social-preview.png` under **Settings → Social preview** on GitHub.
+
+Run **Release** from GitHub Actions to build archives for all three platforms without publishing. Pushing a version tag that matches `Cargo.toml`, such as `v0.4.0`, runs the same platform builds and publishes a stable GitHub release with the three archives and `SHA256SUMS` after all builds pass.
 
 ## License
 

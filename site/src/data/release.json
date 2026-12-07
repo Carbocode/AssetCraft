@@ -1,0 +1,11 @@
+{
+  "version": "0.4.0",
+  "tag": "v0.4.0",
+  "releaseUrl": "https://github.com/Carbocode/AssetCraft/releases/tag/v0.4.0",
+  "downloads": {
+    "linux": "https://github.com/Carbocode/AssetCraft/releases/download/v0.4.0/assetcraft-linux-x86_64.tar.gz",
+    "macos": "https://github.com/Carbocode/AssetCraft/releases/download/v0.4.0/assetcraft-macos-aarch64.tar.gz",
+    "windows": "https://github.com/Carbocode/AssetCraft/releases/download/v0.4.0/assetcraft-windows-x86_64.zip",
+    "checksums": "https://github.com/Carbocode/AssetCraft/releases/download/v0.4.0/SHA256SUMS"
+  }
+}

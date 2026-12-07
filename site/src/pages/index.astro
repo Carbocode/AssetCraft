@@ -1,0 +1,327 @@
+---
+import Layout from '../layouts/Layout.astro';
+import release from '../data/release.json';
+
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const repoUrl = 'https://github.com/Carbocode/AssetCraft';
+---
+
+<Layout>
+  <header class="site-header">
+    <div class="wrap nav-bar">
+      <a class="brand" href={`${base}/`}>
+        <img src={`${base}/assets/icon.png`} alt="AssetCraft icon" width="32" height="32" />
+        <span>AssetCraft</span>
+        <span class="pill">{release.tag}</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#features">Features</a>
+        <a href="#gallery">Gallery</a>
+        <a href="#formats">Formats</a>
+        <a href="#cli">CLI &amp; MCP</a>
+        <a href="#download">Download</a>
+        <a href={repoUrl} target="_blank" rel="noreferrer">GitHub ↗</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="wrap">
+        <div class="hero-badges">
+          <span class="pill">100% Pure Rust</span>
+          <span class="pill">Craft Framework</span>
+          <span class="pill">Linux · macOS · Windows</span>
+          <span class="pill">Apache-2.0</span>
+        </div>
+        <h1>A local library for creative references.</h1>
+        <p class="hero-sub">
+          Browse, organize, search, and preview creative files where they already live — or in a
+          portable deduplicated package. Local OCR, Vulkan &amp; Metal GPU semantic search, Craft
+          Link IPC, and a 26-tool MCP server built in.
+        </p>
+        <div class="cta-row">
+          <a class="btn btn-primary" href="#download">Download {release.tag}</a>
+          <a class="btn btn-secondary" href={repoUrl} target="_blank" rel="noreferrer">
+            View on GitHub
+          </a>
+        </div>
+        <div class="hero-media">
+          <img
+            src={`${base}/assets/assetcraft-promo.png`}
+            alt={`AssetCraft ${release.tag} workspace with creative library grid and interactive 3D model viewer`}
+            width="1600"
+            height="1000"
+          />
+        </div>
+      </div>
+    </section>
+
+    <section id="features">
+      <div class="wrap">
+        <div class="section-head">
+          <h2>Built for real creative pipelines</h2>
+          <p>
+            Every workflow is offline-first, fast, and strictly equal across Linked libraries,
+            Managed packages, and all three desktop operating systems.
+          </p>
+        </div>
+
+        <div class="grid-2">
+          <article class="card">
+            <span class="card-kicker">Workflows</span>
+            <h3>Linked, Managed &amp; File Browser</h3>
+            <p>
+              Explore folders on disk without importing, keep originals untouched in a
+              <strong>Linked</strong> library, or store SHA-256 verified, deduplicated copies in a
+              portable <strong>Managed</strong> <code>.assetcraft</code> package. Convert Linked
+              to Managed anytime.
+            </p>
+          </article>
+
+          <article class="card">
+            <span class="card-kicker">Local AI &amp; OCR</span>
+            <h3>CPU + Vulkan/Metal Semantic Search</h3>
+            <p>
+              Pure-Rust <code>ocrs</code> + <code>rten</code> OCR for images and scanned PDFs, plus
+              on-device <strong>SigLIP 2</strong> &amp; <strong>EmbeddingGemma 2</strong> via
+              <code>burn</code>/<code>wgpu</code> (Vulkan on Linux &amp; Windows, Metal on macOS)
+              across images, video keyframes, chunked text, and optional audio.
+            </p>
+          </article>
+
+          <article class="card">
+            <span class="card-kicker">Organization</span>
+            <h3>Smart Folders, OkLab Palettes &amp; Deduplication</h3>
+            <p>
+              SQLite FTS5 search, dynamic Smart Folders, hierarchical colored/aliased tags, exact
+              (SHA-256) and perceptual (64-bit dHash) duplicate merge, and deterministic OkLab
+              palettes exported to <code>.gpl</code>, CSS, Tailwind v4, or Craft Swatches JSON.
+            </p>
+          </article>
+
+          <article class="card">
+            <span class="card-kicker">Craft Suite &amp; Automation</span>
+            <h3>Craft Link IPC &amp; 26-Tool MCP Server</h3>
+            <p>
+              Built directly on <code>storytold/craft-libs</code> with zero external FFmpeg or
+              WebView runtimes. Exposes active libraries via <code>craft::ipc</code> monikers and
+              ships a Craft-native MCP server (10 read-only + 16 opt-in non-destructive write tools).
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="gallery">
+      <div class="wrap">
+        <div class="section-head">
+          <h2>See AssetCraft {release.tag} in action</h2>
+          <p>Real captures from the {release.tag} Linux release build on the public demo library.</p>
+        </div>
+
+        <div class="grid-3">
+          <a
+            class="gallery-card"
+            href={`${base}/assets/assetcraft-library.png`}
+            target="_blank"
+            rel="noreferrer"
+          >
+            <img
+              src={`${base}/assets/assetcraft-library.png`}
+              alt="AssetCraft creative library grid"
+              loading="lazy"
+            />
+            <div class="gallery-meta">
+              <h3>Creative library</h3>
+              <p>Justified, Grid, and List layouts with Smart Folders, color filters, and fast previews.</p>
+            </div>
+          </a>
+
+          <a
+            class="gallery-card"
+            href={`${base}/assets/assetcraft-3d.png`}
+            target="_blank"
+            rel="noreferrer"
+          >
+            <img
+              src={`${base}/assets/assetcraft-3d.png`}
+              alt="AssetCraft interactive 3D model viewer"
+              loading="lazy"
+            />
+            <div class="gallery-meta">
+              <h3>Interactive 3D &amp; CAD</h3>
+              <p>Orbit, pan, wireframe, orthographic/perspective camera, and HDR/EXR environment lighting.</p>
+            </div>
+          </a>
+
+          <a
+            class="gallery-card"
+            href={`${base}/assets/assetcraft-media-and-fonts.png`}
+            target="_blank"
+            rel="noreferrer"
+          >
+            <img
+              src={`${base}/assets/assetcraft-media-and-fonts.png`}
+              alt="AssetCraft video player, audio waveform, and font specimen viewer"
+              loading="lazy"
+            />
+            <div class="gallery-meta">
+              <h3>Media &amp; fonts</h3>
+              <p>Pure-Rust video &amp; audio playback, waveform scrubbing, and live variable-axis font specimens.</p>
+            </div>
+          </a>
+        </div>
+      </div>
+    </section>
+
+    <section id="formats">
+      <div class="wrap">
+        <div class="section-head">
+          <h2>Broad format coverage, true cross-platform parity</h2>
+          <p>
+            Pure-Rust decoders mean Linux, macOS, and Windows get the same format coverage and GPU
+            acceleration — no OS-only gaps.
+          </p>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Category</th>
+                <th>Supported formats &amp; viewers</th>
+                <th>Linux</th>
+                <th>macOS</th>
+                <th>Windows</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Raster &amp; RAW</strong></td>
+                <td>PNG, JPEG, WebP, GIF, TIFF, BMP, ICO, TGA, QOI, AVIF, HEIF, JPEG XL, Cineon, Camera RAW</td>
+                <td class="ok">✓</td>
+                <td class="ok">✓</td>
+                <td class="ok">✓</td>
+              </tr>
+              <tr>
+                <td><strong>Vector, Print &amp; Layered</strong></td>
+                <td>SVG, PDF, EPS, PSD, PSB, XCF, ORA, KRA, Sketch, Lottie, native Craft formats</td>
+                <td class="ok">✓</td>
+                <td class="ok">✓</td>
+                <td class="ok">✓</td>
+              </tr>
+              <tr>
+                <td><strong>3D, CAD &amp; Textures</strong></td>
+                <td>GLB/glTF, OBJ, STL, PLY, 3MF, FBX, COLLADA, Alembic, USD, DXF/DWG, DDS, KTX/KTX2, BasisU, HDR/EXR, MaterialX</td>
+                <td class="ok">✓</td>
+                <td class="ok">✓</td>
+                <td class="ok">✓</td>
+              </tr>
+              <tr>
+                <td><strong>Video &amp; Audio</strong></td>
+                <td>MP4, MOV, WebM, MKV, AVI, MXF, MPEG-TS (H.264, HEVC, AV1, VP8/9, ProRes, DNx) · WAV, AIFF, FLAC, MP3, M4A, Ogg/Opus</td>
+                <td class="ok">✓</td>
+                <td class="ok">✓</td>
+                <td class="ok">✓</td>
+              </tr>
+              <tr>
+                <td><strong>Fonts</strong></td>
+                <td>TTF, OTF, TTC, WOFF, WOFF2 with live editable specimens, glyphs, and variable axes</td>
+                <td class="ok">✓</td>
+                <td class="ok">✓</td>
+                <td class="ok">✓</td>
+              </tr>
+              <tr>
+                <td><strong>OCR, Semantic GPU &amp; MCP</strong></td>
+                <td><code>ocrs</code>+<code>rten</code> OCR · SigLIP 2 &amp; EmbeddingGemma 2 (Vulkan / Metal / CPU) · 26-tool MCP &amp; Craft IPC</td>
+                <td class="ok">✓</td>
+                <td class="ok">✓</td>
+                <td class="ok">✓</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="cli">
+      <div class="wrap">
+        <div class="section-head">
+          <h2>Shared CLI &amp; Craft-native MCP server</h2>
+          <p>
+            Desktop and CLI share the exact same portable SQLite catalog (<code>assetcraft-core</code>)
+            with <code>#![forbid(unsafe_code)]</code>.
+          </p>
+        </div>
+
+        <pre><code>assetcraft-cli create ./catalog.sqlite "My library"
+assetcraft-cli add ./catalog.sqlite /path/to/logo.png /path/to/photo.jpg
+assetcraft-cli index ./catalog.sqlite
+assetcraft-cli find ./catalog.sqlite "sunset architecture" --mode hybrid
+assetcraft-cli ocr ./catalog.sqlite --download-models
+assetcraft-cli embed ./catalog.sqlite --model standard --device auto --download-models
+assetcraft-cli colors ./catalog.sqlite &lt;asset-id&gt; --format tailwind --output palette.css
+assetcraft-cli mcp --catalog ./catalog.sqlite</code></pre>
+      </div>
+    </section>
+
+    <section id="download">
+      <div class="wrap">
+        <div class="section-head">
+          <h2>Download AssetCraft {release.tag}</h2>
+          <p>
+            Portable unsigned release archives containing <code>assetcraft-desktop</code>,
+            <code>assetcraft-cli</code>, and license notices. Verify downloads with
+            <a href={release.downloads.checksums}>SHA256SUMS</a>.
+          </p>
+        </div>
+
+        <div class="grid-3">
+          <div class="download-card">
+            <div>
+              <h3>Linux x86_64</h3>
+              <p>Portable <code>.tar.gz</code> archive for x64 Linux desktops.</p>
+            </div>
+            <a class="btn btn-primary" href={release.downloads.linux}>Download Linux</a>
+          </div>
+
+          <div class="download-card">
+            <div>
+              <h3>macOS Apple Silicon</h3>
+              <p>Native ARM64 <code>.tar.gz</code> archive for M-series Macs.</p>
+            </div>
+            <a class="btn btn-primary" href={release.downloads.macos}>Download macOS</a>
+          </div>
+
+          <div class="download-card">
+            <div>
+              <h3>Windows x86_64</h3>
+              <p>Portable <code>.zip</code> archive with statically linked CRT.</p>
+            </div>
+            <a class="btn btn-primary" href={release.downloads.windows}>Download Windows</a>
+          </div>
+        </div>
+
+        <p style="margin-top: 20px; color: var(--text-muted); font-size: 0.92rem;">
+          Looking for full release notes or older builds? Visit the
+          <a href={release.releaseUrl} target="_blank" rel="noreferrer">
+            GitHub Release {release.tag} page ↗
+          </a>.
+        </p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <div>AssetCraft {release.tag} · Apache-2.0 License · Built with Rust &amp; the Craft Framework</div>
+      <div class="footer-links">
+        <a href={repoUrl} target="_blank" rel="noreferrer">GitHub</a>
+        <a href={release.releaseUrl} target="_blank" rel="noreferrer">Releases</a>
+        <a href={`${repoUrl}/blob/main/ATTRIBUTION.md`} target="_blank" rel="noreferrer">Attribution</a>
+        <a href={`${repoUrl}/blob/main/SECURITY.md`} target="_blank" rel="noreferrer">Security</a>
+      </div>
+    </div>
+  </footer>
+</Layout>

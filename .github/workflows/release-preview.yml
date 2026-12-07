@@ -6,8 +6,6 @@ on:
   pull_request:
     paths:
       - ".github/workflows/release-preview.yml"
-      - ".github/scripts/render-branding.sh"
-      - ".github/scripts/gallery/**"
       - "assets/icon.png"
       - "packaging/**"
   workflow_dispatch:
@@ -168,74 +166,27 @@ jobs:
           path: installers/
           if-no-files-found: error
 
-  render-branding:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install branding tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends imagemagick fontconfig fonts-open-sans
-      - name: Render branding for the workspace version
-        env:
-          REF_TYPE: ${{ github.ref_type }}
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          version=$(awk -F '"' '/^version = / { print $2; exit }' Cargo.toml)
-          tag="v$version"
-          if [[ "$REF_TYPE" == tag && "$REF_NAME" != "$tag" ]]; then
-            echo "Tag $REF_NAME must match the AssetCraft version $tag" >&2
-            exit 1
-          fi
-          bash .github/scripts/render-branding.sh "$tag" release-branding
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: assetcraft-branding
-          path: release-branding/
-          if-no-files-found: error
-
-  capture-gallery:
-    needs: preview-build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 12
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: assetcraft-preview-ubuntu-24.04
-          path: release-linux
-      - name: Install gallery capture tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            at-spi2-core dbus-x11 ffmpeg fontconfig fonts-open-sans imagemagick \
-            libasound2t64 libglib2.0-bin libpipewire-0.3-0t64 librsvg2-bin libvulkan1 libxkbcommon-x11-0 \
-            mesa-vulkan-drivers python3-pil python3-pyatspi xauth xdotool xvfb
-      - name: Capture the Linux release package and compose the gallery
-        run: |
-          set -euo pipefail
-          mkdir linux-package
-          tar -xzf release-linux/assetcraft-linux-x86_64.tar.gz -C linux-package
-          version=$(awk -F '"' '/^version = / { print $2; exit }' Cargo.toml)
-          bash .github/scripts/gallery/session.sh linux-package "v$version" release-gallery
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: assetcraft-gallery
-          path: release-gallery/
-          if-no-files-found: error
-
   publish-release:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [preview-build, render-branding, capture-gallery]
+    needs: [preview-build]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify tag matches Cargo.toml version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version=$(awk -F '"' '/^version = / { print $2; exit }' Cargo.toml)
+          expected="v$version"
+          if [[ "$TAG" != "$expected" ]]; then
+            echo "Tag $TAG must match the AssetCraft version $expected" >&2
+            exit 1
+          fi
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: assetcraft-preview-*
