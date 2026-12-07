@@ -604,6 +604,9 @@ fn provenance_license_search_and_ipc(kind: LibraryKind) {
     let _rt_cleanup = DirCleanup(rt_dir.clone());
     let runtime = RuntimeDir::at(rt_dir).unwrap();
 
+    let _ipc_guard = crate::common::IPC_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let server = AssetCraftIpcServer::start(Some(runtime.clone())).unwrap();
     server.set_active_library(
         library_id,
@@ -650,6 +653,7 @@ fn provenance_license_search_and_ipc(kind: LibraryKind) {
     assert_eq!(desc_ai["provenance"]["ai_model"], "dreamshaper_xl");
     assert_eq!(desc_ai["license"]["license_id"], "CC0-1.0");
 
+    drop(client);
     server.shutdown().unwrap();
 }
 

@@ -30,6 +30,12 @@ pub const JPEG: &[u8] = &[
 
 pub const CATALOG: &str = "catalog.sqlite";
 
+/// Serializes Craft Link IPC server tests within the integration test binary.
+/// On Windows, `craft-ipc` names its pipe per `(app, pid)` with first-instance
+/// exclusivity, so two concurrent IPC servers in the same test process collide
+/// with `ERROR_ACCESS_DENIED (os error 5)`.
+pub static IPC_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub struct Fixture(pub PathBuf);
 
 impl Fixture {
