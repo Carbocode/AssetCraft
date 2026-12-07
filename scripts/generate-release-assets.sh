@@ -133,15 +133,29 @@ if versions_file.is_file():
     prev_latest = versions_data.get("latest", "")
     versions_list = list(versions_data.get("versions", []))
     target_dir = docs_root / tag
-    if not target_dir.exists() and prev_latest and (docs_root / prev_latest).is_dir():
-        shutil.copytree(docs_root / prev_latest, target_dir)
+    source_dir = docs_root / "next" if (docs_root / "next").is_dir() else (docs_root / prev_latest if prev_latest else None)
+    if not target_dir.exists() and source_dir is not None and source_dir.is_dir():
+        shutil.copytree(source_dir, target_dir)
         for md in target_dir.rglob("*.md"):
             content = md.read_text(encoding="utf-8")
-            content = re.sub(r"^version:\s*v[0-9]+\.[0-9]+\.[0-9]+$", f"version: {tag}", content, flags=re.M)
-            content = content.replace(prev_latest, tag)
+            content = re.sub(
+                r"^version:\s*(?:next|v[0-9]+\.[0-9]+\.[0-9]+)$",
+                f"version: {tag}",
+                content,
+                flags=re.M,
+            )
+            if source_dir.name == "next":
+                content = content.replace("AssetCraft Next (Unreleased / main) Documentation", f"AssetCraft {tag} Documentation")
+                content = content.replace("**AssetCraft (`main` / unreleased)**", f"**AssetCraft {tag}**")
+                content = content.replace("/docs/next/", f"/docs/{tag}/")
+            elif prev_latest:
+                content = content.replace(prev_latest, tag)
             md.write_text(content, encoding="utf-8")
     if tag not in versions_list:
-        versions_list.insert(0, tag)
+        if "next" in versions_list:
+            versions_list.insert(versions_list.index("next") + 1, tag)
+        else:
+            versions_list.insert(0, tag)
     versions_data["latest"] = tag
     versions_data["versions"] = versions_list
     versions_file.write_text(json.dumps(versions_data, indent=2) + "\n", encoding="utf-8")

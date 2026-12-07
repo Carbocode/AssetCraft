@@ -63,7 +63,7 @@ Preview support depends on the encoding, linked resources, and content inside ea
 
 ## Documentation
 
-Full versioned user documentation (Desktop GUI, CLI, and MCP Server) is maintained in Markdown under [`site/src/content/docs/`](site/src/content/docs/README.md) so it is readable both directly on GitHub and rendered with search and version switching on the **[AssetCraft Documentation Website](https://carbocode.github.io/AssetCraft/docs/v0.4.0/)**.
+Full versioned user documentation (Desktop GUI, CLI, and MCP Server) is maintained in Markdown under [`site/src/content/docs/`](site/src/content/docs/README.md) so it is readable both directly on GitHub and rendered with search and version switching on the **[AssetCraft Documentation Website](https://carbocode.github.io/AssetCraft/docs/v0.4.0/)** (unreleased `main` docs live under [`next`](site/src/content/docs/next/README.md)).
 
 ### Current Documentation (`v0.4.0`)
 

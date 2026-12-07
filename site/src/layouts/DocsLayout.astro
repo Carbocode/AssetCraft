@@ -36,6 +36,7 @@ const {
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 const repoUrl = 'https://github.com/Carbocode/AssetCraft';
 const isLatest = version === docsVersions.latest;
+const isNext = version === 'next';
 const tocHeadings = headings.filter((h) => h.depth >= 2 && h.depth <= 3);
 
 const searchIndex = sections.flatMap((sec) =>
@@ -63,7 +64,7 @@ const searchIndex = sections.flatMap((sec) =>
             <select id="docs-version-select" class="version-select">
               {docsVersions.versions.map((v) => (
                 <option value={`${base}/docs/${v}/`} selected={v === version}>
-                  {v}{v === docsVersions.latest ? ' · latest' : ''}
+                  {v === 'next' ? 'next · unreleased' : `${v}${v === docsVersions.latest ? ' · latest' : ''}`}
                 </option>
               ))}
             </select>
@@ -166,7 +167,11 @@ const searchIndex = sections.flatMap((sec) =>
           {title}
         </p>
         <p class="hud-label text-faint eyebrow-right" style="margin: 0;">
-          {isLatest ? 'Latest release · Markdown' : `Archived release · ${version}`}
+          {isLatest
+            ? 'Latest release · Markdown'
+            : isNext
+              ? 'Unreleased (main) · Markdown'
+              : `Archived release · ${version}`}
         </p>
       </div>
     </div>
@@ -231,9 +236,17 @@ const searchIndex = sections.flatMap((sec) =>
       <main class="docs-main">
         {!isLatest && (
           <div class="docs-version-banner" role="note">
-            You are reading documentation for <strong>{version}</strong>.
+            {isNext ? (
+              <>
+                You are reading the <strong>unreleased</strong> documentation for <code>main</code>.
+              </>
+            ) : (
+              <>
+                You are reading archived documentation for <strong>{version}</strong>.
+              </>
+            )}
             <a href={`${base}/docs/${docsVersions.latest}/`}>
-              Switch to latest ({docsVersions.latest}) →
+              Switch to latest stable ({docsVersions.latest}) →
             </a>
           </div>
         )}
