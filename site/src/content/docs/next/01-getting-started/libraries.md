@@ -63,7 +63,7 @@ Both **Linked** and **Managed** libraries can watch one or more local directorie
 
 ## Safe Schema Upgrades
 
-AssetCraft (`next` / `main`) uses **SQLite schema version 28** (with automatic migrations from v6 through v27). When opening an older catalog in the Desktop app, AssetCraft always prompts with three explicit choices:
+AssetCraft (`next` / `main`) uses **SQLite schema version 29** (with automatic migrations from v6 through v28). When opening an older catalog in the Desktop app, AssetCraft always prompts with three explicit choices:
 
 - **Upgrade a copy** — creates a separate upgraded copy next to the original so older AssetCraft releases can still open the original catalog.
 - **Upgrade original** — upgrades the catalog in place inside a serialized transaction.
