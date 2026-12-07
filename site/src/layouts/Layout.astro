@@ -1,0 +1,39 @@
+---
+import '../styles/global.css';
+import release from '../data/release.json';
+
+interface Props {
+  title?: string;
+  description?: string;
+}
+
+const {
+  title = `AssetCraft ${release.tag} — A local library for creative references`,
+  description = 'Browse, organize, search, and preview creative assets in 100% pure Rust with Linked & Managed libraries, local OCR, multimodal CPU/GPU semantic search, Craft Link IPC, and MCP.',
+} = Astro.props;
+
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const socialPreview = `https://carbocode.github.io${base}/assets/assetcraft-social-preview.png`;
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <link rel="icon" type="image/png" href={`${base}/assets/icon.png`} />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:image" content={socialPreview} />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content={title} />
+    <meta name="twitter:description" content={description} />
+    <meta name="twitter:image" content={socialPreview} />
+  </head>
+  <body>
+    <slot />
+  </body>
+</html>
