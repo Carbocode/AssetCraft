@@ -8,71 +8,199 @@ const repoUrl = 'https://github.com/Carbocode/AssetCraft';
 
 <Layout>
   <header class="site-header">
-    <div class="wrap nav-bar">
-      <a class="brand" href={`${base}/`}>
-        <img src={`${base}/assets/icon.png`} alt="AssetCraft icon" width="32" height="32" />
-        <span>AssetCraft</span>
-        <span class="pill">{release.tag}</span>
-      </a>
-      <nav class="nav-links" aria-label="Primary">
-        <a href="#features">Features</a>
-        <a href="#gallery">Gallery</a>
-        <a href="#formats">Formats</a>
-        <a href={`${base}/docs/${release.tag}/`}>Docs</a>
-        <a href="#download">Download</a>
-        <a href={repoUrl} target="_blank" rel="noreferrer">GitHub ↗</a>
-      </nav>
+    <div class="nav-bar">
+      <div class="nav-left">
+        <a class="brand" href={`${base}/`}>
+          <img src={`${base}/assets/icon.png`} alt="AssetCraft icon" width="24" height="24" />
+          <span>Asset<span class="brand-craft">Craft</span></span>
+        </a>
+        <nav class="nav-links nav-links-primary" aria-label="Primary">
+          <a class="hud-label" href="#assetcraft" aria-current="page">
+            <span class="nav-pill-label">Overview</span>
+          </a>
+          <a class="hud-label" href="#features">
+            <span class="nav-pill-label">Highlights</span>
+          </a>
+          <a class="hud-label" href="#gallery">
+            <span class="nav-pill-label">Screenshots</span>
+          </a>
+          <a class="hud-label" href="#formats">
+            <span class="nav-pill-label">Formats</span>
+          </a>
+          <a class="hud-label" href="#cli">
+            <span class="nav-pill-label">CLI &amp; MCP</span>
+          </a>
+          <span class="nav-divider">
+            <a class="hud-label" href={`${base}/docs/${release.tag}/`}>
+              <span class="nav-pill-label">Docs {release.tag}</span>
+            </a>
+          </span>
+        </nav>
+      </div>
+      <div class="nav-right">
+        <nav class="nav-links nav-links-primary" aria-label="Actions">
+          <a class="hud-label" href="#download">
+            <span class="nav-pill-label">Download</span>
+          </a>
+          <a class="hud-label" href={repoUrl} target="_blank" rel="noreferrer">
+            <span class="nav-pill-label">GitHub ↗</span>
+          </a>
+        </nav>
+        <button
+          type="button"
+          class="nav-icon-btn invert-block"
+          data-theme-toggle
+          aria-label="Toggle color theme"
+          title="Toggle color theme"
+        >
+          <svg class="theme-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+          </svg>
+          <svg class="theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2" /><path d="M12 20v2" /><path d="m4.93 4.93 1.41 1.41" /><path d="m17.66 17.66 1.41 1.41" /><path d="M2 12h2" /><path d="M20 12h2" /><path d="m6.34 17.66-1.41 1.41" /><path d="m19.07 4.93-1.41 1.41" />
+          </svg>
+        </button>
+      </div>
     </div>
   </header>
 
-  <main>
-    <section class="hero">
-      <div class="wrap">
-        <div class="hero-badges">
-          <span class="pill">100% Pure Rust</span>
-          <span class="pill">Craft Framework</span>
-          <span class="pill">Linux · macOS · Windows</span>
-          <span class="pill">Apache-2.0</span>
+  <main id="main">
+    <!-- 01 / Hero -->
+    <section id="assetcraft" class="craft-section">
+      <div class="frame">
+        <span aria-hidden="true" class="tick tick-half tick-tl"></span>
+        <span aria-hidden="true" class="tick tick-half tick-tr"></span>
+
+        <div class="section-eyebrow">
+          <div class="section-eyebrow-inner">
+            <p class="hud-label text-muted" style="margin: 0;">
+              <span class="eyebrow-num">01</span>
+              <span class="eyebrow-slash" aria-hidden="true">/</span>
+              AssetCraft
+            </p>
+            <p class="hud-label text-faint eyebrow-right" style="margin: 0;">
+              Creative reference library · {release.tag}
+            </p>
+          </div>
         </div>
-        <h1>A local library for creative references.</h1>
-        <p class="hero-sub">
-          Browse, organize, search, and preview creative files where they already live — or in a
-          portable deduplicated package. Local OCR, Vulkan &amp; Metal GPU semantic search, Craft
-          Link IPC, and a 26-tool MCP server built in.
-        </p>
-        <div class="cta-row">
-          <a class="btn btn-primary" href="#download">Download {release.tag}</a>
-          <a class="btn btn-secondary" href={`${base}/docs/${release.tag}/`}>
-            Read Documentation
-          </a>
-          <a class="btn btn-secondary" href={repoUrl} target="_blank" rel="noreferrer">
-            View on GitHub
-          </a>
+
+        <div class="hero-body">
+          <div class="hero-app-identity">
+            <img
+              src={`${base}/assets/icon.png`}
+              alt="AssetCraft magpie icon"
+              width="104"
+              height="104"
+              loading="eager"
+              class="hero-app-icon"
+            />
+            <span class="hero-app-badge-row">
+              <span class="hud-label app-version-chip">{release.tag}</span>
+              <span class="hero-app-name">
+                Asset<span class="text-app-ink">Craft</span>
+              </span>
+            </span>
+          </div>
+
+          <h1>
+            A local library for creative <span class="text-app-ink">references</span>.
+          </h1>
+
+          <p class="hero-sub">
+            Browse, organize, search, and preview creative files where they already live — or in a
+            portable deduplicated package. Local OCR, Vulkan &amp; Metal GPU semantic search, Craft
+            Link IPC, and a 26-tool MCP server built in.
+          </p>
+
+          <div class="cta-row">
+            <a class="btn btn-primary" href="#download">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="7 10 12 15 17 10" />
+                <line x1="12" x2="12" y1="15" y2="3" />
+              </svg>
+              Download {release.tag}
+            </a>
+            <a class="btn btn-secondary invert-block" href={`${base}/docs/${release.tag}/`}>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20" />
+              </svg>
+              Documentation
+            </a>
+            <a
+              class="btn btn-secondary invert-block"
+              href={repoUrl}
+              target="_blank"
+              rel="noreferrer"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4" />
+                <path d="M9 18c-4.51 2-5-2-7-2" />
+              </svg>
+              View on GitHub
+            </a>
+          </div>
+
+          <p class="hero-meta-line hud-label">
+            100% Pure Rust · Craft Framework · Linux · macOS · Windows · Apache-2.0
+          </p>
         </div>
-        <div class="hero-media">
-          <img
-            src={`${base}/assets/assetcraft-promo.png`}
-            alt={`AssetCraft ${release.tag} workspace with creative library grid and interactive 3D model viewer`}
-            width="1600"
-            height="1000"
-          />
-        </div>
+
+        <figure class="hero-showcase">
+          <div class="showcase-bar">
+            <figcaption class="hud-label text-faint">
+              Creative library grid &amp; interactive 3D model viewer — AssetCraft {release.tag}
+            </figcaption>
+            <p class="hud-label text-faint" style="margin: 0;">Screenshot</p>
+          </div>
+          <div class="showcase-media">
+            <img
+              src={`${base}/assets/assetcraft-promo.png`}
+              alt={`AssetCraft ${release.tag} workspace with creative library grid and interactive 3D model viewer`}
+              width="1600"
+              height="1000"
+            />
+          </div>
+        </figure>
       </div>
     </section>
 
-    <section id="features">
-      <div class="wrap">
-        <div class="section-head">
-          <h2>Built for real creative pipelines</h2>
+    <!-- 02 / Highlights -->
+    <section id="features" class="craft-section">
+      <div class="frame">
+        <span aria-hidden="true" class="tick tick-half tick-tl"></span>
+        <span aria-hidden="true" class="tick tick-half tick-tr"></span>
+
+        <div class="section-eyebrow">
+          <div class="section-eyebrow-inner">
+            <p class="hud-label text-muted" style="margin: 0;">
+              <span class="eyebrow-num">02</span>
+              <span class="eyebrow-slash" aria-hidden="true">/</span>
+              Highlights
+            </p>
+            <p class="hud-label text-faint eyebrow-right" style="margin: 0;">
+              Offline-first · Pure Rust
+            </p>
+          </div>
+        </div>
+
+        <div class="section-intro">
+          <h2>
+            Built for real creative <span class="text-app-ink">pipelines</span>.
+          </h2>
           <p>
             Every workflow is offline-first, fast, and strictly equal across Linked libraries,
             Managed packages, and all three desktop operating systems.
           </p>
         </div>
 
-        <div class="grid-2">
-          <article class="card">
-            <span class="card-kicker">Workflows</span>
+        <ol class="hairline-grid-2">
+          <li class="feature-cell">
+            <div class="feature-cell-top">
+              <span class="hud-label text-app-ink">Workflows</span>
+              <span class="hud-label text-faint">01</span>
+            </div>
             <h3>Linked, Managed &amp; File Browser</h3>
             <p>
               Explore folders on disk without importing, keep originals untouched in a
@@ -80,10 +208,13 @@ const repoUrl = 'https://github.com/Carbocode/AssetCraft';
               portable <strong>Managed</strong> <code>.assetcraft</code> package. Convert Linked
               to Managed anytime.
             </p>
-          </article>
+          </li>
 
-          <article class="card">
-            <span class="card-kicker">Local AI &amp; OCR</span>
+          <li class="feature-cell">
+            <div class="feature-cell-top">
+              <span class="hud-label text-app-ink">Local AI &amp; OCR</span>
+              <span class="hud-label text-faint">02</span>
+            </div>
             <h3>CPU + Vulkan/Metal Semantic Search</h3>
             <p>
               Pure-Rust <code>ocrs</code> + <code>rten</code> OCR for images and scanned PDFs, plus
@@ -91,97 +222,158 @@ const repoUrl = 'https://github.com/Carbocode/AssetCraft';
               <code>burn</code>/<code>wgpu</code> (Vulkan on Linux &amp; Windows, Metal on macOS)
               across images, video keyframes, chunked text, and optional audio.
             </p>
-          </article>
+          </li>
 
-          <article class="card">
-            <span class="card-kicker">Organization</span>
+          <li class="feature-cell">
+            <div class="feature-cell-top">
+              <span class="hud-label text-app-ink">Organization</span>
+              <span class="hud-label text-faint">03</span>
+            </div>
             <h3>Smart Folders, OkLab Palettes &amp; Deduplication</h3>
             <p>
               SQLite FTS5 search, dynamic Smart Folders, hierarchical colored/aliased tags, exact
               (SHA-256) and perceptual (64-bit dHash) duplicate merge, and deterministic OkLab
               palettes exported to <code>.gpl</code>, CSS, Tailwind v4, or Craft Swatches JSON.
             </p>
-          </article>
+          </li>
 
-          <article class="card">
-            <span class="card-kicker">Craft Suite &amp; Automation</span>
+          <li class="feature-cell">
+            <div class="feature-cell-top">
+              <span class="hud-label text-app-ink">Craft Suite &amp; Automation</span>
+              <span class="hud-label text-faint">04</span>
+            </div>
             <h3>Craft Link IPC &amp; 26-Tool MCP Server</h3>
             <p>
               Built directly on <code>storytold/craft-libs</code> with zero external FFmpeg or
               WebView runtimes. Exposes active libraries via <code>craft::ipc</code> monikers and
               ships a Craft-native MCP server (10 read-only + 16 opt-in non-destructive write tools).
             </p>
-          </article>
+          </li>
+        </ol>
+      </div>
+    </section>
+
+    <!-- 03 / Screenshots -->
+    <section id="gallery" class="craft-section">
+      <div class="frame">
+        <span aria-hidden="true" class="tick tick-half tick-tl"></span>
+        <span aria-hidden="true" class="tick tick-half tick-tr"></span>
+
+        <div class="section-eyebrow">
+          <div class="section-eyebrow-inner">
+            <p class="hud-label text-muted" style="margin: 0;">
+              <span class="eyebrow-num">03</span>
+              <span class="eyebrow-slash" aria-hidden="true">/</span>
+              Screenshots
+            </p>
+            <p class="hud-label text-faint eyebrow-right" style="margin: 0;">
+              Captured in AssetCraft {release.tag}
+            </p>
+          </div>
+        </div>
+
+        <div class="gallery-grid">
+          <figure class="gallery-figure gallery-figure-featured">
+            <a
+              class="gallery-link"
+              href={`${base}/assets/assetcraft-library.png`}
+              target="_blank"
+              rel="noreferrer"
+            >
+              <img
+                src={`${base}/assets/assetcraft-library.png`}
+                alt="AssetCraft creative library grid"
+                loading="lazy"
+              />
+              <span class="gallery-fullsize-tag hud-label">Full size ↗</span>
+            </a>
+            <figcaption class="gallery-caption">
+              <span class="gallery-caption-text">
+                <span class="gallery-caption-title hud-label">Creative library</span>
+                <span class="gallery-caption-desc">
+                  Justified, Grid, and List layouts with Smart Folders, color filters, and fast previews.
+                </span>
+              </span>
+              <span class="hud-label text-faint">01</span>
+            </figcaption>
+          </figure>
+
+          <figure class="gallery-figure">
+            <a
+              class="gallery-link"
+              href={`${base}/assets/assetcraft-3d.png`}
+              target="_blank"
+              rel="noreferrer"
+            >
+              <img
+                src={`${base}/assets/assetcraft-3d.png`}
+                alt="AssetCraft interactive 3D model viewer"
+                loading="lazy"
+              />
+              <span class="gallery-fullsize-tag hud-label">Full size ↗</span>
+            </a>
+            <figcaption class="gallery-caption">
+              <span class="gallery-caption-text">
+                <span class="gallery-caption-title hud-label">Interactive 3D &amp; CAD</span>
+                <span class="gallery-caption-desc">
+                  Orbit, pan, wireframe, orthographic/perspective camera, and HDR/EXR environment lighting.
+                </span>
+              </span>
+              <span class="hud-label text-faint">02</span>
+            </figcaption>
+          </figure>
+
+          <figure class="gallery-figure">
+            <a
+              class="gallery-link"
+              href={`${base}/assets/assetcraft-media-and-fonts.png`}
+              target="_blank"
+              rel="noreferrer"
+            >
+              <img
+                src={`${base}/assets/assetcraft-media-and-fonts.png`}
+                alt="AssetCraft video player, audio waveform, and font specimen viewer"
+                loading="lazy"
+              />
+              <span class="gallery-fullsize-tag hud-label">Full size ↗</span>
+            </a>
+            <figcaption class="gallery-caption">
+              <span class="gallery-caption-text">
+                <span class="gallery-caption-title hud-label">Media &amp; fonts</span>
+                <span class="gallery-caption-desc">
+                  Pure-Rust video &amp; audio playback, waveform scrubbing, and live variable-axis font specimens.
+                </span>
+              </span>
+              <span class="hud-label text-faint">03</span>
+            </figcaption>
+          </figure>
         </div>
       </div>
     </section>
 
-    <section id="gallery">
-      <div class="wrap">
-        <div class="section-head">
-          <h2>See AssetCraft {release.tag} in action</h2>
-          <p>Real captures from the {release.tag} Linux release build on the public demo library.</p>
+    <!-- 04 / Formats -->
+    <section id="formats" class="craft-section">
+      <div class="frame">
+        <span aria-hidden="true" class="tick tick-half tick-tl"></span>
+        <span aria-hidden="true" class="tick tick-half tick-tr"></span>
+
+        <div class="section-eyebrow">
+          <div class="section-eyebrow-inner">
+            <p class="hud-label text-muted" style="margin: 0;">
+              <span class="eyebrow-num">04</span>
+              <span class="eyebrow-slash" aria-hidden="true">/</span>
+              Formats
+            </p>
+            <p class="hud-label text-faint eyebrow-right" style="margin: 0;">
+              Linux · macOS · Windows parity
+            </p>
+          </div>
         </div>
 
-        <div class="grid-3">
-          <a
-            class="gallery-card"
-            href={`${base}/assets/assetcraft-library.png`}
-            target="_blank"
-            rel="noreferrer"
-          >
-            <img
-              src={`${base}/assets/assetcraft-library.png`}
-              alt="AssetCraft creative library grid"
-              loading="lazy"
-            />
-            <div class="gallery-meta">
-              <h3>Creative library</h3>
-              <p>Justified, Grid, and List layouts with Smart Folders, color filters, and fast previews.</p>
-            </div>
-          </a>
-
-          <a
-            class="gallery-card"
-            href={`${base}/assets/assetcraft-3d.png`}
-            target="_blank"
-            rel="noreferrer"
-          >
-            <img
-              src={`${base}/assets/assetcraft-3d.png`}
-              alt="AssetCraft interactive 3D model viewer"
-              loading="lazy"
-            />
-            <div class="gallery-meta">
-              <h3>Interactive 3D &amp; CAD</h3>
-              <p>Orbit, pan, wireframe, orthographic/perspective camera, and HDR/EXR environment lighting.</p>
-            </div>
-          </a>
-
-          <a
-            class="gallery-card"
-            href={`${base}/assets/assetcraft-media-and-fonts.png`}
-            target="_blank"
-            rel="noreferrer"
-          >
-            <img
-              src={`${base}/assets/assetcraft-media-and-fonts.png`}
-              alt="AssetCraft video player, audio waveform, and font specimen viewer"
-              loading="lazy"
-            />
-            <div class="gallery-meta">
-              <h3>Media &amp; fonts</h3>
-              <p>Pure-Rust video &amp; audio playback, waveform scrubbing, and live variable-axis font specimens.</p>
-            </div>
-          </a>
-        </div>
-      </div>
-    </section>
-
-    <section id="formats">
-      <div class="wrap">
-        <div class="section-head">
-          <h2>Broad format coverage, true cross-platform parity</h2>
+        <div class="section-intro">
+          <h2>
+            Broad format coverage, true <span class="text-app-ink">cross-platform</span> parity.
+          </h2>
           <p>
             Pure-Rust decoders mean Linux, macOS, and Windows get the same format coverage and GPU
             acceleration — no OS-only gaps.
@@ -194,9 +386,9 @@ const repoUrl = 'https://github.com/Carbocode/AssetCraft';
               <tr>
                 <th>Category</th>
                 <th>Supported formats &amp; viewers</th>
-                <th>Linux</th>
-                <th>macOS</th>
-                <th>Windows</th>
+                <th class="col-os">Linux</th>
+                <th class="col-os">macOS</th>
+                <th class="col-os">Windows</th>
               </tr>
             </thead>
             <tbody>
@@ -248,17 +440,41 @@ const repoUrl = 'https://github.com/Carbocode/AssetCraft';
       </div>
     </section>
 
-    <section id="cli">
-      <div class="wrap">
-        <div class="section-head">
-          <h2>Shared CLI &amp; Craft-native MCP server</h2>
+    <!-- 05 / CLI & MCP -->
+    <section id="cli" class="craft-section">
+      <div class="frame">
+        <span aria-hidden="true" class="tick tick-half tick-tl"></span>
+        <span aria-hidden="true" class="tick tick-half tick-tr"></span>
+
+        <div class="section-eyebrow">
+          <div class="section-eyebrow-inner">
+            <p class="hud-label text-muted" style="margin: 0;">
+              <span class="eyebrow-num">05</span>
+              <span class="eyebrow-slash" aria-hidden="true">/</span>
+              CLI &amp; MCP
+            </p>
+            <p class="hud-label text-faint eyebrow-right" style="margin: 0;">
+              Shared SQLite catalog · assetcraft-core
+            </p>
+          </div>
+        </div>
+
+        <div class="section-intro">
+          <h2>
+            Shared CLI &amp; Craft-native <span class="text-app-ink">MCP server</span>.
+          </h2>
           <p>
             Desktop and CLI share the exact same portable SQLite catalog (<code>assetcraft-core</code>)
             with <code>#![forbid(unsafe_code)]</code>.
           </p>
         </div>
 
-        <pre><code>assetcraft-cli create ./catalog.sqlite "My library"
+        <div class="code-panel">
+          <div class="code-panel-bar">
+            <span class="hud-label text-muted">assetcraft-cli · Quick start</span>
+            <span class="hud-label text-faint">Shell</span>
+          </div>
+          <pre><code>assetcraft-cli create ./catalog.sqlite "My library"
 assetcraft-cli add ./catalog.sqlite /path/to/logo.png /path/to/photo.jpg
 assetcraft-cli index ./catalog.sqlite
 assetcraft-cli find ./catalog.sqlite "sunset architecture" --mode hybrid
@@ -266,65 +482,231 @@ assetcraft-cli ocr ./catalog.sqlite --download-models
 assetcraft-cli embed ./catalog.sqlite --model standard --device auto --download-models
 assetcraft-cli colors ./catalog.sqlite &lt;asset-id&gt; --format tailwind --output palette.css
 assetcraft-cli mcp --catalog ./catalog.sqlite</code></pre>
+        </div>
       </div>
     </section>
 
-    <section id="download">
-      <div class="wrap">
-        <div class="section-head">
-          <h2>Download AssetCraft {release.tag}</h2>
+    <!-- 06 / Download -->
+    <section id="download" class="craft-section">
+      <div class="frame">
+        <span aria-hidden="true" class="tick tick-half tick-tl"></span>
+        <span aria-hidden="true" class="tick tick-half tick-tr"></span>
+
+        <div class="section-eyebrow">
+          <div class="section-eyebrow-inner">
+            <p class="hud-label text-muted" style="margin: 0;">
+              <span class="eyebrow-num">06</span>
+              <span class="eyebrow-slash" aria-hidden="true">/</span>
+              Get AssetCraft
+            </p>
+            <p class="hud-label text-faint eyebrow-right" style="margin: 0;">
+              Free · Open source · Apache-2.0
+            </p>
+          </div>
+        </div>
+
+        <div class="download-summary-grid">
+          <div class="download-summary-main">
+            <p class="hud-label text-app-ink" style="margin: 0;">
+              Standalone releases · {release.tag}
+            </p>
+            <h2>
+              Download <span class="text-app-ink">AssetCraft</span> {release.tag}.
+            </h2>
+            <p>
+              Portable unsigned release archives containing <code>assetcraft-desktop</code>,
+              <code>assetcraft-cli</code>, and license notices. Verify every archive with
+              <a href={release.downloads.checksums}>SHA256SUMS</a>.
+            </p>
+            <ul class="download-highlights">
+              <li class="hud-label">Desktop + CLI bundled</li>
+              <li class="hud-label">Zero cloud dependencies</li>
+              <li class="hud-label">SHA-256 verified</li>
+            </ul>
+          </div>
+
+          <div class="download-summary-aside">
+            <p class="hud-label text-faint" style="margin: 0;">
+              AssetCraft · {release.tag}
+            </p>
+            <div class="download-aside-links">
+              <a
+                class="btn btn-primary btn-full"
+                href={release.releaseUrl}
+                target="_blank"
+                rel="noreferrer"
+              >
+                GitHub Release {release.tag} ↗
+              </a>
+              <a class="download-text-link" href={release.downloads.checksums}>
+                Download SHA256SUMS checksums
+              </a>
+              <a class="download-text-link" href={`${base}/docs/${release.tag}/`}>
+                Read {release.tag} installation &amp; user guide
+              </a>
+            </div>
+          </div>
+        </div>
+
+        <div class="hairline-grid-3">
+          <article class="platform-card">
+            <div class="platform-card-head">
+              <span class="hud-label text-muted">Platform</span>
+              <span class="hud-label text-faint">01</span>
+            </div>
+            <div class="platform-card-body">
+              <div class="platform-title-row">
+                <span class="platform-icon-box" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="3" y="4" width="18" height="14" rx="1" />
+                    <path d="M8 20h8" />
+                    <path d="M12 18v2" />
+                  </svg>
+                </span>
+                <h3>Linux x86_64</h3>
+              </div>
+              <p class="platform-format">Portable <code>.tar.gz</code> archive</p>
+              <p class="platform-desc">
+                For x64 Linux desktops with Vulkan GPU acceleration and bundled CLI.
+              </p>
+              <a class="btn btn-secondary invert-block btn-full" href={release.downloads.linux}>
+                Download Linux
+              </a>
+            </div>
+          </article>
+
+          <article class="platform-card">
+            <div class="platform-card-head">
+              <span class="hud-label text-muted">Platform</span>
+              <span class="hud-label text-faint">02</span>
+            </div>
+            <div class="platform-card-body">
+              <div class="platform-title-row">
+                <span class="platform-icon-box" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="4" y="3" width="16" height="14" rx="1" />
+                    <path d="M2 20h20" />
+                  </svg>
+                </span>
+                <h3>macOS Apple Silicon</h3>
+              </div>
+              <p class="platform-format">Native ARM64 <code>.tar.gz</code> archive</p>
+              <p class="platform-desc">
+                For M-series Macs with Metal GPU acceleration and bundled CLI.
+              </p>
+              <a class="btn btn-secondary invert-block btn-full" href={release.downloads.macos}>
+                Download macOS
+              </a>
+            </div>
+          </article>
+
+          <article class="platform-card">
+            <div class="platform-card-head">
+              <span class="hud-label text-muted">Platform</span>
+              <span class="hud-label text-faint">03</span>
+            </div>
+            <div class="platform-card-body">
+              <div class="platform-title-row">
+                <span class="platform-icon-box" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="3" y="3" width="8" height="8" />
+                    <rect x="13" y="3" width="8" height="8" />
+                    <rect x="3" y="13" width="8" height="8" />
+                    <rect x="13" y="13" width="8" height="8" />
+                  </svg>
+                </span>
+                <h3>Windows x86_64</h3>
+              </div>
+              <p class="platform-format">Portable <code>.zip</code> archive</p>
+              <p class="platform-desc">
+                Statically linked CRT build with Vulkan GPU acceleration and bundled CLI.
+              </p>
+              <a class="btn btn-secondary invert-block btn-full" href={release.downloads.windows}>
+                Download Windows
+              </a>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Closing Band -->
+    <section class="craft-section">
+      <div class="frame">
+        <span aria-hidden="true" class="tick tick-half tick-tl"></span>
+        <span aria-hidden="true" class="tick tick-half tick-tr"></span>
+
+        <div class="closing-cta">
+          <p class="hud-label text-faint" style="margin: 0;">Open source · Apache-2.0</p>
+          <h2>
+            Explore <span class="text-app-ink">AssetCraft</span> {release.tag}.
+          </h2>
           <p>
-            Portable unsigned release archives containing <code>assetcraft-desktop</code>,
-            <code>assetcraft-cli</code>, and license notices. Verify downloads with
-            <a href={release.downloads.checksums}>SHA256SUMS</a>.
+            An independent open-source app built with Rust and the Craft Framework. Read the
+            complete versioned guide or inspect the source on GitHub.
           </p>
-        </div>
-
-        <div class="grid-3">
-          <div class="download-card">
-            <div>
-              <h3>Linux x86_64</h3>
-              <p>Portable <code>.tar.gz</code> archive for x64 Linux desktops.</p>
-            </div>
-            <a class="btn btn-primary" href={release.downloads.linux}>Download Linux</a>
-          </div>
-
-          <div class="download-card">
-            <div>
-              <h3>macOS Apple Silicon</h3>
-              <p>Native ARM64 <code>.tar.gz</code> archive for M-series Macs.</p>
-            </div>
-            <a class="btn btn-primary" href={release.downloads.macos}>Download macOS</a>
-          </div>
-
-          <div class="download-card">
-            <div>
-              <h3>Windows x86_64</h3>
-              <p>Portable <code>.zip</code> archive with statically linked CRT.</p>
-            </div>
-            <a class="btn btn-primary" href={release.downloads.windows}>Download Windows</a>
+          <div class="cta-row">
+            <a class="btn btn-primary" href={`${base}/docs/${release.tag}/`}>
+              Read {release.tag} Docs
+            </a>
+            <a
+              class="btn btn-secondary invert-block"
+              href={repoUrl}
+              target="_blank"
+              rel="noreferrer"
+            >
+              Browse Source ↗
+            </a>
           </div>
         </div>
-
-        <p style="margin-top: 20px; color: var(--text-muted); font-size: 0.92rem;">
-          Looking for full release notes or older builds? Visit the
-          <a href={release.releaseUrl} target="_blank" rel="noreferrer">
-            GitHub Release {release.tag} page ↗
-          </a>.
-        </p>
       </div>
     </section>
   </main>
 
   <footer class="site-footer">
-    <div class="wrap footer-inner">
-      <div>AssetCraft {release.tag} · Apache-2.0 License · Built with Rust &amp; the Craft Framework</div>
-      <div class="footer-links">
-        <a href={`${base}/docs/${release.tag}/`}>Docs</a>
-        <a href={repoUrl} target="_blank" rel="noreferrer">GitHub</a>
-        <a href={release.releaseUrl} target="_blank" rel="noreferrer">Releases</a>
-        <a href={`${repoUrl}/blob/main/ATTRIBUTION.md`} target="_blank" rel="noreferrer">Attribution</a>
-        <a href={`${repoUrl}/blob/main/SECURITY.md`} target="_blank" rel="noreferrer">Security</a>
+    <div class="frame">
+      <div class="footer-grid">
+        <div class="footer-col">
+          <a class="footer-brand" href={`${base}/`}>
+            <img src={`${base}/assets/icon.png`} alt="AssetCraft icon" width="26" height="26" />
+            <span>Asset<span class="brand-craft">Craft</span></span>
+          </a>
+          <p class="footer-tagline">
+            An independent open-source app built with Rust and the Craft Framework.
+          </p>
+          <p class="footer-meta hud-label">
+            AssetCraft {release.tag} · Apache-2.0 License
+          </p>
+        </div>
+
+        <nav class="footer-col" aria-label="Sections">
+          <p class="hud-label text-faint" style="margin: 0;">Overview</p>
+          <ul>
+            <li><a href="#features">Highlights</a></li>
+            <li><a href="#gallery">Screenshots</a></li>
+            <li><a href="#formats">Formats</a></li>
+            <li><a href="#cli">CLI &amp; MCP</a></li>
+            <li><a href="#download">Download</a></li>
+          </ul>
+        </nav>
+
+        <nav class="footer-col" aria-label="Documentation">
+          <p class="hud-label text-faint" style="margin: 0;">Documentation</p>
+          <ul>
+            <li><a href={`${base}/docs/${release.tag}/`}>Docs Index ({release.tag})</a></li>
+            <li><a href={`${base}/docs/`}>Latest Version</a></li>
+          </ul>
+        </nav>
+
+        <nav class="footer-col" aria-label="Project">
+          <p class="hud-label text-faint" style="margin: 0;">Project</p>
+          <ul>
+            <li><a href={repoUrl} target="_blank" rel="noreferrer">GitHub ↗</a></li>
+            <li><a href={release.releaseUrl} target="_blank" rel="noreferrer">Releases ↗</a></li>
+            <li><a href={`${repoUrl}/blob/main/ATTRIBUTION.md`} target="_blank" rel="noreferrer">Attribution</a></li>
+            <li><a href={`${repoUrl}/blob/main/SECURITY.md`} target="_blank" rel="noreferrer">Security</a></li>
+          </ul>
+        </nav>
       </div>
     </div>
   </footer>

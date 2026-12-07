@@ -21,9 +21,17 @@ const socialPreview = `https://carbocode.github.io${base}/assets/assetcraft-soci
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#f2f1ee" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#121316" media="(prefers-color-scheme: dark)" />
     <title>{title}</title>
     <meta name="description" content={description} />
     <link rel="icon" type="image/png" href={`${base}/assets/icon.png`} />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..700&family=Geist+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600;700&display=swap"
+    />
     <meta property="og:type" content="website" />
     <meta property="og:title" content={title} />
     <meta property="og:description" content={description} />
@@ -32,8 +40,59 @@ const socialPreview = `https://carbocode.github.io${base}/assets/assetcraft-soci
     <meta name="twitter:title" content={title} />
     <meta name="twitter:description" content={description} />
     <meta name="twitter:image" content={socialPreview} />
+    <script is:inline>
+      (() => {
+        try {
+          const saved = localStorage.getItem('assetcraft-theme');
+          if (saved === 'light' || saved === 'dark') {
+            document.documentElement.dataset.theme = saved;
+          }
+        } catch {}
+      })();
+    </script>
   </head>
-  <body>
+  <body class="app-assetcraft">
     <slot />
+    <script is:inline>
+      (() => {
+        const getEffectiveTheme = () => {
+          const attr = document.documentElement.dataset.theme;
+          if (attr === 'light' || attr === 'dark') return attr;
+          return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+        };
+
+        const syncButtons = () => {
+          const theme = getEffectiveTheme();
+          document.querySelectorAll('[data-theme-toggle]').forEach((btn) => {
+            const next = theme === 'dark' ? 'light' : 'dark';
+            btn.setAttribute('aria-label', `Switch to ${next} theme`);
+            btn.setAttribute('title', `Switch to ${next} theme`);
+            btn.dataset.currentTheme = theme;
+          });
+        };
+
+        syncButtons();
+
+        document.addEventListener('click', (event) => {
+          const target = event.target;
+          const btn = target && target.closest ? target.closest('[data-theme-toggle]') : null;
+          if (!btn) return;
+          const next = getEffectiveTheme() === 'dark' ? 'light' : 'dark';
+          document.documentElement.dataset.theme = next;
+          try {
+            localStorage.setItem('assetcraft-theme', next);
+          } catch {}
+          syncButtons();
+        });
+
+        window
+          .matchMedia('(prefers-color-scheme: dark)')
+          .addEventListener('change', () => {
+            if (!document.documentElement.dataset.theme) {
+              syncButtons();
+            }
+          });
+      })();
+    </script>
   </body>
 </html>
