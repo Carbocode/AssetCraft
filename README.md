@@ -18,6 +18,7 @@
 
 <p align="center">
   <a href="#features">Features</a> ·
+  <a href="#documentation">Documentation</a> ·
   <a href="#screenshots">Screenshots</a> ·
   <a href="#get-started">Get started</a> ·
   <a href="#cli--mcp">CLI &amp; MCP</a> ·
@@ -59,6 +60,30 @@
 | Animation and design projects | First-frame previews of supported Lottie and dotLottie vector shapes, embedded Sketch previews, and metadata for After Effects projects. |
 
 Preview support depends on the encoding, linked resources, and content inside each file. The current preview covers a subset of Lottie shapes, EPS payloads, and USD geometry. After Effects composition playback and full MaterialX shader rendering are outside the current preview coverage.
+
+## Documentation
+
+Full versioned user documentation (Desktop GUI, CLI, and MCP Server) is maintained in Markdown under [`site/src/content/docs/`](site/src/content/docs/README.md) so it is readable both directly on GitHub and rendered with search and version switching on the **[AssetCraft Documentation Website](https://carbocode.github.io/AssetCraft/docs/v0.4.0/)**.
+
+### Current Documentation (`v0.4.0`)
+
+- **Getting Started:**
+  - [Installation & First Launch](site/src/content/docs/v0.4.0/01-getting-started/installation.md)
+  - [Libraries: Linked, Managed & File Browser](site/src/content/docs/v0.4.0/01-getting-started/libraries.md)
+- **Desktop GUI:**
+  - [File Browser Workspace](site/src/content/docs/v0.4.0/02-desktop-gui/file-browser.md)
+  - [Organization & Browsing](site/src/content/docs/v0.4.0/02-desktop-gui/organization.md)
+  - [Search, Filters, Smart Folders & Duplicates](site/src/content/docs/v0.4.0/02-desktop-gui/search-and-filters.md)
+  - [Viewers & Supported Formats](site/src/content/docs/v0.4.0/02-desktop-gui/viewers-and-formats.md)
+  - [Local OCR & Multimodal Semantic AI](site/src/content/docs/v0.4.0/02-desktop-gui/ocr-and-semantic-ai.md)
+  - [Color Palettes & Craft Link IPC](site/src/content/docs/v0.4.0/02-desktop-gui/palettes-and-ipc.md)
+- **CLI (`assetcraft-cli`):**
+  - [CLI Overview & Catalog Management](site/src/content/docs/v0.4.0/03-cli/overview-and-catalog.md)
+  - [CLI Search, OCR & Semantic AI](site/src/content/docs/v0.4.0/03-cli/search-and-ai.md)
+  - [CLI Palettes, Point Comments & Maintenance](site/src/content/docs/v0.4.0/03-cli/palettes-comments-maintenance.md)
+- **MCP Server (`assetcraft-cli mcp`):**
+  - [MCP Setup, Transports & Security Boundaries](site/src/content/docs/v0.4.0/04-mcp/setup-and-security.md)
+  - [MCP Tools Reference (28 Tools)](site/src/content/docs/v0.4.0/04-mcp/tools-reference.md)
 
 ## Screenshots
 
