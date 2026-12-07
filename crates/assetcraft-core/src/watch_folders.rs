@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct WatchFolder {
     pub id: Uuid,
     pub folder_path: PathBuf,
@@ -19,7 +18,6 @@ pub struct WatchFolder {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct WatchScanSummary {
     pub watch_id: Uuid,
     pub folder_path: PathBuf,
