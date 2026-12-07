@@ -325,12 +325,19 @@ impl Catalog {
         }
 
         if root_meta_path.symlink_metadata().is_ok() {
-            let canon_root_meta = fs::canonicalize(&root_meta_path)?;
-            if !canon_root_meta.starts_with(&canon_library_dir) {
-                return Err(Error::EagleImport(format!(
-                    "Refusing to read root metadata.json escaping Eagle library root: {}",
-                    root_meta_path.display()
-                )));
+            match fs::canonicalize(&root_meta_path) {
+                Ok(canon_root_meta) => {
+                    if !canon_root_meta.starts_with(&canon_library_dir) {
+                        return Err(Error::EagleImport(format!(
+                            "Refusing to read root metadata.json escaping Eagle library root: {}",
+                            root_meta_path.display()
+                        )));
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    // Dangling symlink: fall through to missing-metadata warning and item scan.
+                }
+                Err(err) => return Err(err.into()),
             }
         }
         if images_dir.symlink_metadata().is_ok() {
@@ -755,15 +762,13 @@ impl Catalog {
             let dest_dir = extract_base.join(&safe_item_dir);
             ensure_safe_dir(&dest_dir, &extract_base)?;
             let dest_path = dest_dir.join(&safe_file_name);
-            if let Ok(sym) = fs::symlink_metadata(&dest_path) {
-                if sym.file_type().is_symlink() || sym.is_dir() {
-                    return Err(Error::EagleImport(format!(
-                        "Refusing to overwrite non-regular path {}",
-                        dest_path.display()
-                    )));
-                }
-                // Remove prior regular file before atomic create_new below.
-                fs::remove_file(&dest_path)?;
+            if let Ok(sym) = fs::symlink_metadata(&dest_path)
+                && (sym.file_type().is_symlink() || sym.is_dir())
+            {
+                return Err(Error::EagleImport(format!(
+                    "Refusing to overwrite non-regular path {}",
+                    dest_path.display()
+                )));
             }
 
             let extracted_bytes = extract_zip_entry_to_file(
@@ -1950,16 +1955,23 @@ fn extract_zip_entry_to_file<R: Read + Seek>(
         return Err(Error::EagleImport("Missing .eaglepack entry".to_owned()));
     };
 
+    let parent = dest_path.parent().ok_or_else(|| {
+        Error::EagleImport(format!(
+            "Extraction path has no parent directory: {}",
+            dest_path.display()
+        ))
+    })?;
+    let tmp_path = parent.join(format!(".assetcraft-extract-{}.tmp", Uuid::new_v4()));
     let mut out = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(dest_path)?;
+        .open(&tmp_path)?;
     let mut buf = [0u8; 64 * 1024];
     let mut written: u64 = 0;
 
     loop {
         let n = reader.read(&mut buf).map_err(|err| {
-            let _ = fs::remove_file(dest_path);
+            let _ = fs::remove_file(&tmp_path);
             Error::EagleImport(format!("Failed while extracting .eaglepack entry: {err}"))
         })?;
         if n == 0 {
@@ -1969,7 +1981,7 @@ fn extract_zip_entry_to_file<R: Read + Seek>(
             .checked_add(n as u64)
             .filter(|&w| w <= MAX_EAGLEPACK_ENTRY_BYTES)
             .ok_or_else(|| {
-                let _ = fs::remove_file(dest_path);
+                let _ = fs::remove_file(&tmp_path);
                 Error::EagleImport(format!(
                     "Extracted entry exceeds maximum size of {MAX_EAGLEPACK_ENTRY_BYTES} bytes"
                 ))
@@ -1978,16 +1990,33 @@ fn extract_zip_entry_to_file<R: Read + Seek>(
             .checked_add(n as u64)
             .filter(|&sum| sum <= MAX_EAGLEPACK_TOTAL_BYTES)
             .ok_or_else(|| {
-                let _ = fs::remove_file(dest_path);
+                let _ = fs::remove_file(&tmp_path);
                 Error::EagleImport(format!(
                     "Total extracted bytes exceed maximum limit of {MAX_EAGLEPACK_TOTAL_BYTES} bytes"
                 ))
             })?;
         out.write_all(&buf[..n]).map_err(|err| {
-            let _ = fs::remove_file(dest_path);
+            let _ = fs::remove_file(&tmp_path);
             Error::Io(err)
         })?;
     }
-    out.flush()?;
+    out.flush().map_err(|err| {
+        let _ = fs::remove_file(&tmp_path);
+        Error::Io(err)
+    })?;
+    drop(out);
+    if let Ok(sym) = fs::symlink_metadata(dest_path)
+        && (sym.file_type().is_symlink() || sym.is_dir())
+    {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(Error::EagleImport(format!(
+            "Refusing to overwrite non-regular path {}",
+            dest_path.display()
+        )));
+    }
+    if let Err(err) = fs::rename(&tmp_path, dest_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(Error::Io(err));
+    }
     Ok(written)
 }

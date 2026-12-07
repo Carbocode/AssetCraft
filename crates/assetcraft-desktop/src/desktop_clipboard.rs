@@ -714,9 +714,9 @@ fn write_os_files(paths: &[PathBuf], _cut: bool) -> bool {
         return false;
     }
     const SCRIPT: &str = r#"
-[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName System.Windows.Forms
-$lines = [Console]::In.ReadToEnd() -split "`r?`n" | Where-Object { $_.Length -gt 0 }
+$sr = [System.IO.StreamReader]::new([Console]::OpenStandardInput(), [System.Text.UTF8Encoding]::new($false))
+$lines = $sr.ReadToEnd() -split "`r?`n" | Where-Object { $_.Length -gt 0 }
 $col = New-Object System.Collections.Specialized.StringCollection
 foreach ($l in $lines) { [void]$col.Add($l) }
 if ($col.Count -gt 0) { [System.Windows.Forms.Clipboard]::SetFileDropList($col) }
@@ -745,23 +745,24 @@ fn read_os_clipboard() -> Option<OsClipboardContent> {
     use std::process::{Command, Stdio};
 
     const SCRIPT: &str = r#"
-[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+$sw = [System.IO.StreamWriter]::new([Console]::OpenStandardOutput(), [System.Text.UTF8Encoding]::new($false))
 if ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) {
-    Write-Output "FILES"
+    $sw.WriteLine("FILES")
     foreach ($f in [System.Windows.Forms.Clipboard]::GetFileDropList()) {
-        Write-Output $f
+        $sw.WriteLine($f)
     }
 } elseif ([System.Windows.Forms.Clipboard]::ContainsImage()) {
     $img = [System.Windows.Forms.Clipboard]::GetImage()
     if ($null -ne $img) {
         $ms = New-Object System.IO.MemoryStream
         $img.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
-        Write-Output "PNG"
-        Write-Output ([Convert]::ToBase64String($ms.ToArray()))
+        $sw.WriteLine("PNG")
+        $sw.WriteLine([Convert]::ToBase64String($ms.ToArray()))
     }
 }
+$sw.Flush()
 "#;
     let output = Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", SCRIPT])

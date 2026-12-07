@@ -1162,7 +1162,7 @@ impl Desktop {
         if !self.file_manager_idle() {
             return;
         }
-        let Some(entry) = self.file_undo.pop_undo() else {
+        let Some(entry) = self.file_undo.peek_undo().cloned() else {
             return;
         };
         let current_dir = self
@@ -1171,21 +1171,28 @@ impl Desktop {
             .as_ref()
             .map(|dir| dir.path.clone())
             .unwrap_or_else(desktop_files::home);
-        self.submit(
-            Operation::RunFileHistory {
-                entry,
-                is_undo: true,
-                current_dir,
-            },
-            Word::plain("Undoing file action…"),
-        );
+        let operation = Operation::RunFileHistory {
+            entry,
+            is_undo: true,
+            current_dir,
+        };
+        if let Some(reason) = self.file_mutation_conflict(&operation) {
+            self.set_status(
+                Tone::Bad,
+                "Action blocked to protect library data".to_owned(),
+                vec![reason],
+            );
+            return;
+        }
+        let _ = self.file_undo.pop_undo();
+        self.submit(operation, Word::plain("Undoing file action…"));
     }
 
     pub(super) fn redo_file_manager(&mut self) {
         if !self.file_manager_idle() {
             return;
         }
-        let Some(entry) = self.file_undo.pop_redo() else {
+        let Some(entry) = self.file_undo.peek_redo().cloned() else {
             return;
         };
         let current_dir = self
@@ -1194,14 +1201,21 @@ impl Desktop {
             .as_ref()
             .map(|dir| dir.path.clone())
             .unwrap_or_else(desktop_files::home);
-        self.submit(
-            Operation::RunFileHistory {
-                entry,
-                is_undo: false,
-                current_dir,
-            },
-            Word::plain("Redoing file action…"),
-        );
+        let operation = Operation::RunFileHistory {
+            entry,
+            is_undo: false,
+            current_dir,
+        };
+        if let Some(reason) = self.file_mutation_conflict(&operation) {
+            self.set_status(
+                Tone::Bad,
+                "Action blocked to protect library data".to_owned(),
+                vec![reason],
+            );
+            return;
+        }
+        let _ = self.file_undo.pop_redo();
+        self.submit(operation, Word::plain("Redoing file action…"));
     }
 
     fn file_sort_controls(&mut self, ui: &mut Ui) {
