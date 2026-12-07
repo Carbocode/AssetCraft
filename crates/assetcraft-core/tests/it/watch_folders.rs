@@ -160,3 +160,63 @@ fn managed_library_rejects_self_watching_loops_and_skips_package_during_ancestor
         catalog.close().await.unwrap();
     });
 }
+
+#[cfg(unix)]
+#[test]
+fn watch_folder_scan_rejects_escaping_symlinks_for_linked_and_managed() {
+    use crate::common::{CATALOG, Fixture};
+    use std::os::unix::fs::symlink;
+
+    for kind in [LibraryKind::Linked, LibraryKind::Managed] {
+        for recursive in [false, true] {
+            let fixture = Fixture::new();
+            let outside_dir = fixture.0.join("outside");
+            let inbox = fixture.0.join("inbox");
+            let sub = inbox.join("sub");
+            fs::create_dir_all(&outside_dir).unwrap();
+            fs::create_dir_all(&sub).unwrap();
+
+            let secret = outside_dir.join("secret.png");
+            fs::write(&secret, PNG).unwrap();
+            let legit = inbox.join("legit.png");
+            fs::write(&legit, PNG).unwrap();
+
+            // Direct escaping file symlink + nested escaping file & dir symlinks.
+            symlink(&secret, inbox.join("escape_direct.png")).unwrap();
+            symlink(&secret, sub.join("escape_nested.png")).unwrap();
+            symlink(&outside_dir, sub.join("escape_dir")).unwrap();
+
+            let catalog_path = if kind == LibraryKind::Managed {
+                let pkg = fixture.0.join("SymlinkWatch.assetcraft");
+                fs::create_dir_all(&pkg).unwrap();
+                pkg.join(CATALOG)
+            } else {
+                fixture.0.join(CATALOG)
+            };
+
+            block_on(async {
+                let mut catalog = Catalog::create_with_kind(
+                    &catalog_path,
+                    "Symlink Watch",
+                    &Appearance::default(),
+                    kind,
+                )
+                .await
+                .unwrap();
+                let watch = catalog
+                    .add_watch_folder(&inbox, None, recursive)
+                    .await
+                    .unwrap();
+                let summary = catalog.scan_watch_folder(watch.id).await.unwrap();
+                assert_eq!(
+                    summary.imported, 1,
+                    "only legit.png should be imported (kind={kind:?}, recursive={recursive})"
+                );
+                let assets = catalog.find("").await.unwrap();
+                assert_eq!(assets.len(), 1);
+                assert_eq!(assets[0].display_name, "legit.png");
+                catalog.close().await.unwrap();
+            });
+        }
+    }
+}

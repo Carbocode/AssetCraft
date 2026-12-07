@@ -108,6 +108,7 @@ pub(super) struct PdfViewer {
     rotation: PdfRotation,
     cache: PdfPageCache<CachedPdfPage>,
     active_render: Option<PdfRenderKey>,
+    failed_render_key: Option<PdfRenderKey>,
     render_error: Option<String>,
     find_open: bool,
     focus_find: bool,
@@ -156,6 +157,7 @@ impl PdfViewer {
             rotation: PdfRotation::Deg0,
             cache: PdfPageCache::new(PDF_PAGE_CACHE_CAPACITY),
             active_render: None,
+            failed_render_key: None,
             render_error: None,
             find_open: false,
             focus_find: false,
@@ -196,6 +198,7 @@ impl PdfViewer {
         self.rotation = PdfRotation::Deg0;
         self.cache.clear();
         self.active_render = None;
+        self.failed_render_key = None;
         self.render_error = None;
         self.find_open = false;
         self.focus_find = false;
@@ -215,7 +218,7 @@ impl PdfViewer {
     pub(super) fn receive(&mut self) -> Option<Word> {
         let mut announcement = self.pending_announcement.take();
         while let Some(job) = self.jobs.try_recv() {
-            if job.key != self.doc_key {
+            if (job.key & !(1u64 << 63)) != self.doc_key {
                 continue;
             }
             match job.result {
@@ -258,12 +261,14 @@ impl PdfViewer {
                     }
                     match result {
                         Ok(rendered) => {
+                            self.failed_render_key = None;
                             self.render_error = None;
                             self.cache
                                 .insert(key, CachedPdfPage::from_rendered(*rendered));
                         }
                         Err(ThumbError::Cancelled) => {}
                         Err(error) => {
+                            self.failed_render_key = Some(key);
                             self.render_error = Some(match error {
                                 ThumbError::Failed(detail) => detail,
                                 ThumbError::Unsupported => {
@@ -518,11 +523,14 @@ impl PdfViewer {
         }
         self.copying_page = Some(page_index);
         let doc = Arc::clone(doc);
-        let doc_key = self.doc_key;
-        self.jobs.submit(doc_key, Priority::VISIBLE, move |cancel| {
-            let result = doc.extract_page_text(page_index, cancel);
-            PdfJob::ExtractedText { page_index, result }
-        });
+        // Use a distinct queue key from page rendering so Copy Text never cancels
+        // an in-flight page render on the same JobQueue.
+        let copy_key = self.doc_key | (1u64 << 63);
+        self.jobs
+            .submit(copy_key, Priority::VISIBLE, move |cancel| {
+                let result = doc.extract_page_text(page_index, cancel);
+                PdfJob::ExtractedText { page_index, result }
+            });
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui) {
@@ -909,7 +917,7 @@ impl PdfViewer {
 
         let real = !craft::ui::runtime::measure::active(ui.ctx());
         let has_exact = self.cache.get(&target_key).is_some();
-        if real && !has_exact {
+        if real && !has_exact && self.failed_render_key != Some(target_key) {
             self.request_render(doc, target_key);
         }
 

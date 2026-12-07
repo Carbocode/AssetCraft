@@ -9,6 +9,7 @@
 //! temporary directory with automatic cleanup.
 
 use assetcraft::{Catalog, LibraryKind};
+#[cfg(test)]
 use futures_executor::block_on;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -138,7 +139,7 @@ fn unique_destination_path(dest_dir: &Path, file_name: &str) -> PathBuf {
 
 /// Non-destructively copy/export selected Library assets (Linked or Managed) into a destination folder
 /// (e.g. when dragging Library assets onto a File Browser folder).
-pub(super) fn export_library_assets_to_folder(
+pub(super) async fn export_library_assets_to_folder(
     catalog_path: &Path,
     kind: LibraryKind,
     asset_ids: &[Uuid],
@@ -155,7 +156,7 @@ pub(super) fn export_library_assets_to_folder(
     }
 
     let mut staging = OutboundDragStaging::default();
-    let exported = block_on(async {
+    let exported = async {
         let mut catalog = Catalog::open_read_only(catalog_path)
             .await
             .map_err(|err| err.to_string())?;
@@ -196,7 +197,8 @@ pub(super) fn export_library_assets_to_folder(
         }
         catalog.close().await.map_err(|err| err.to_string())?;
         Ok::<usize, String>(copied)
-    });
+    }
+    .await;
     staging.clear();
     exported
 }
@@ -268,9 +270,13 @@ mod tests {
 
             let export_dir = root.path().join("exported");
             fs::create_dir_all(&export_dir).unwrap();
-            let copied =
-                export_library_assets_to_folder(&catalog_path, kind, &[asset_id], &export_dir)
-                    .unwrap();
+            let copied = block_on(export_library_assets_to_folder(
+                &catalog_path,
+                kind,
+                &[asset_id],
+                &export_dir,
+            ))
+            .unwrap();
             assert_eq!(copied, 1);
             assert_eq!(fs::read(export_dir.join("sample.png")).unwrap(), PNG);
         }

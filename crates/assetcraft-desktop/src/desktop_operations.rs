@@ -1129,6 +1129,7 @@ impl Operation {
                     &asset_ids,
                     &destination_dir,
                 )
+                .await
                 .map_err(std::io::Error::other)?;
                 Ok(Update::ExportedAssets(copied, destination_dir))
             }

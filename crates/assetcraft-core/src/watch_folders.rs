@@ -94,9 +94,10 @@ fn collect_watch_candidates(
     let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
     let mut files: Vec<PathBuf> = Vec::new();
 
-    if let Ok(canon_root) = fs::canonicalize(root) {
-        visited_dirs.insert(canon_root);
-    }
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return files;
+    };
+    visited_dirs.insert(canon_root.clone());
 
     while let Some(dir) = stack.pop() {
         let entries = match fs::read_dir(&dir) {
@@ -121,6 +122,11 @@ fn collect_watch_candidates(
             let Ok(canon) = fs::canonicalize(&path) else {
                 continue;
             };
+            // Never follow symlinks escaping the watched folder root (also enforces
+            // MCP `--automation-read-root` containment for every descendant).
+            if !canon.starts_with(&canon_root) {
+                continue;
+            }
             if is_inside_managed_root(&canon, managed_canon) {
                 continue;
             }

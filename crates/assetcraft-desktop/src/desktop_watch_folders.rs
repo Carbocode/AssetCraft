@@ -62,12 +62,16 @@ pub(super) struct LibraryWatchRuntime {
 }
 
 impl LibraryWatchRuntime {
-    pub(super) fn clear(&mut self) {
+    pub(super) fn stop_watchers(&mut self) {
         self.cancel.store(true, Ordering::Release);
         self.active = None;
         self.watchers.clear();
         self.dirty = Arc::default();
         self.last_event = None;
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.stop_watchers();
         self.scan_rx = None;
     }
 

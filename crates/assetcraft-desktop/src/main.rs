@@ -10099,7 +10099,17 @@ impl ShellApp for Desktop {
                 if let Some(library) = self.library.as_mut()
                     && library.path == event.catalog_path
                 {
-                    library.watch_folders = event.watches.clone();
+                    // Merge scan timestamps into the live watch list without clobbering
+                    // watches added or removed while the background scan was running.
+                    for updated in &event.watches {
+                        if let Some(existing) = library
+                            .watch_folders
+                            .iter_mut()
+                            .find(|w| w.id == updated.id)
+                        {
+                            existing.last_scan_unix_ms = updated.last_scan_unix_ms;
+                        }
+                    }
                     if event.imported > 0 {
                         self.pending_background_refresh = true;
                         self.set_status(
@@ -10115,7 +10125,13 @@ impl ShellApp for Desktop {
                 if let Some(dialog) = self.watch_folders_dialog.as_mut()
                     && dialog.catalog_path == event.catalog_path
                 {
-                    dialog.watches = event.watches;
+                    for updated in &event.watches {
+                        if let Some(existing) =
+                            dialog.watches.iter_mut().find(|w| w.id == updated.id)
+                        {
+                            existing.last_scan_unix_ms = updated.last_scan_unix_ms;
+                        }
+                    }
                     dialog.loading = false;
                 }
             }
@@ -10164,7 +10180,7 @@ impl ShellApp for Desktop {
 
     fn close_requested(&mut self) -> CloseDecision {
         self.background_jobs.stop_all();
-        self.watch_runtime.clear();
+        self.watch_runtime.stop_watchers();
         if self.viewer.saving_comment()
             || self.catalog_job.is_some()
             || self.work.is_some()
