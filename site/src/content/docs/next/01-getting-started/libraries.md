@@ -52,9 +52,18 @@ If a folder referenced by a Linked library is moved to another path or drive, As
 
 Over time, emptying Trash or migrating legacy Managed layouts can leave unreferenced content blobs. Run **Compact library** (or `assetcraft-cli compact-managed <catalog>`) to safely remove unreferenced `content/sha256` blobs and reclaim disk space without touching verified copies.
 
+## Watched Folders (Auto-Import)
+
+Both **Linked** and **Managed** libraries can watch one or more local directories for newly created creative files:
+
+- Configure watched folders from the library menu (**Watched Folders…**), the CLI (`watch-add`, `watch-list`, `watch-scan`, `watch-remove`), or MCP (`list_watch_folders`, `add_watch_folder`, `remove_watch_folder`, `scan_watch_folders`).
+- Each watched folder supports an optional **target category**, an optional **recursive** flag, and an **enabled/disabled** toggle.
+- Scans are non-destructive and idempotent: already-cataloged files and exact SHA-256 duplicates are skipped, and newly imported assets are automatically indexed.
+- To prevent self-watching loops, AssetCraft rejects watching any directory inside a Managed `.assetcraft` package itself and skips the package root during recursive scans.
+
 ## Safe Schema Upgrades
 
-AssetCraft (`next` / `main`) uses **SQLite schema version 27** (with automatic migrations from v6 through v26). When opening an older catalog in the Desktop app, AssetCraft always prompts with three explicit choices:
+AssetCraft (`next` / `main`) uses **SQLite schema version 29** (with automatic migrations from v6 through v28). When opening an older catalog in the Desktop app, AssetCraft always prompts with three explicit choices:
 
 - **Upgrade a copy** — creates a separate upgraded copy next to the original so older AssetCraft releases can still open the original catalog.
 - **Upgrade original** — upgrades the catalog in place inside a serialized transaction.

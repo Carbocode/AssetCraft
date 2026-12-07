@@ -14,22 +14,28 @@ AssetCraft ships dedicated, pure-Rust viewers powered by `storytold/craft-libs` 
 
 - **Formats:** PNG, JPEG, WebP, GIF, TIFF, BMP, ICO, TGA, QOI, AVIF, HEIF, JPEG XL, Cineon, JPEG-LS variants, and Camera RAW (depends on file/decoder preview payload).
 - **Controls:** Smooth zoom and pan, fit-to-window vs actual size, and pinned **point comments**.
-- **Animations:** GIF and animated WebP support play/pause, timeline seeking, looping, and frame-by-frame stepping.
+- **Animations:** GIF and animated WebP support play/pause, timeline seeking, looping, frame-by-frame stepping, and bounded **animated grid hover previews** directly in the Library and File Browser grids.
 
 ## Vector, Print & Layered Design Files
 
-- **Formats:** SVG (sharp vector rendering with system fonts), PDF (first-page preview + native text extraction), EPS (embedded previews & ImageMagick RGB payloads), XCF (approximate visible-layer composite), PSD, PSB, ORA, KRA, Sketch embedded previews, Lottie / dotLottie first-frame vector shapes, After Effects metadata, and native Craft formats (`.pcraft`, `.vcraft`, `.dcraft`).
+- **Formats:** SVG (sharp vector rendering with system fonts), PDF (interactive multi-page reader + native text extraction), EPS (embedded previews & ImageMagick RGB payloads), XCF (approximate visible-layer composite), PSD, PSB, ORA, KRA, Sketch embedded previews, Lottie / dotLottie first-frame vector shapes, After Effects metadata, and native Craft formats (`.pcraft`, `.vcraft`, `.dcraft`).
+- **PDF Reader:** Pure-Rust multi-page PDF reader with identical support across Linked libraries, Managed libraries, and the File Browser:
+  - **Page navigation:** Previous/Next page buttons, `Page X / N` indicator, direct page jump input, and keyboard shortcuts (`PageUp`/`PageDown` and `Left`/`Right` arrows when not in a text input).
+  - **Zoom & rotation:** Fit-to-width, Fit-to-page, step zoom (`25%`–`400%`), and 90° clockwise/counter-clockwise page rotation.
+  - **In-document text search:** Press `Ctrl+F` (`Cmd+F` on macOS) or click the search button to open the compact Find bar for case-insensitive search across all pages, with match counts and Previous/Next match navigation that jumps directly to matching pages.
+  - **Copy page text:** Copy the extracted text of the current page to the clipboard with one click.
+  - **Responsive background rendering:** Pages render off the UI thread with bounded pixel limits and an LRU page cache while preserving first-page PDF thumbnails in the grid.
 
 ## Audio
 
 - **Formats:** WAV, AIFF, FLAC, MP3, M4A (AAC / ALAC), and Ogg (Opus / Vorbis).
-- **Controls:** Themed waveform visualization, fixed playback bar, play/pause, scrubbing, looping, mute, and volume control via **CPAL** (PipeWire/ALSA on Linux, CoreAudio on macOS, WASAPI on Windows). Large PCM WAV files stream via range reads.
+- **Controls:** Themed waveform visualization, fixed playback bar, play/pause, scrubbing, looping, mute, volume control via **CPAL** (PipeWire/ALSA on Linux, CoreAudio on macOS, WASAPI on Windows), and **timed comments** with clickable timeline markers (`MM:SS` / `HH:MM:SS`). Large PCM WAV files stream via range reads.
 
 ## Video
 
 - **Containers:** MP4, QuickTime (`.mov`), WebM, Matroska (`.mkv`), AVI, MXF, and MPEG transport streams.
 - **Codecs:** H.264, HEVC, AV1, VP8, VP9, ProRes, DNx, Motion JPEG, and MPEG-2 (pure Rust, zero external FFmpeg).
-- **Controls:** Play/pause, seeking, looping, frame stepping, and synchronized native audio output via CPAL (packet range reads for MP4/QuickTime; Matroska/WebM audio playback up to 128 MiB).
+- **Controls:** Play/pause, seeking, looping, frame stepping, synchronized native audio output via CPAL (packet range reads for MP4/QuickTime; Matroska/WebM audio playback up to 128 MiB), **timed comments** with clickable timeline markers (`MM:SS` / `HH:MM:SS`), and bounded **grid hover previews** (toggleable in the Library actions menu).
 
 ## Fonts
 
@@ -38,7 +44,8 @@ AssetCraft ships dedicated, pure-Rust viewers powered by `storytold/craft-libs` 
 
 ## 3D, CAD, Textures & Materials
 
-- **3D Meshes:** GLB, glTF, OBJ, STL, PLY, 3MF, FBX, COLLADA (`.dae`), Alembic (`.abc`), and local static USD meshes.
-  - Interactive orbit, pan, and zoom; perspective vs orthographic projection; grid & wireframe toggles; adjustable key light; and **HDR/EXR IBL lighting & backdrop** using any 2:1 panorama from your library.
+- **3D Meshes:** GLB, glTF, OBJ/MTL, STL, PLY, 3MF, FBX, COLLADA (`.dae`), Alembic (`.abc`), and local static USD meshes.
+  - **Full PBR Material Shading:** Pure-Rust GGX/Cook-Torrance PBR rendering supporting diffuse/albedo textures (embedded or local companion files strictly contained inside the model folder), tangent-space normal maps, metallic/roughness and specular maps, ambient occlusion, emissive color & maps, and alpha transparency (`OPAQUE`, `MASK` cutoff, and depth-sorted `BLEND`). Grid thumbnails also render textured diffuse & emissive materials.
+  - **Controls:** Interactive orbit, pan, and zoom; **Shading** selector (`PBR` default, `Base Color`, `Normals`, `Wireframe`); perspective vs orthographic projection; floor grid toggle; adjustable key light; and **HDR/EXR IBL lighting & backdrop** (diffuse irradiance + roughness-aware specular reflections) using any 2:1 panorama from your library.
 - **CAD:** Visible model-space linework for DXF and supported DWG files.
 - **Textures & Materials:** DDS, KTX, KTX2, and Basis Universal previews with dimensions & mip-level inspection; GIMP palette swatches (`.gpl`); MaterialX (`.mtlx`) graph inspection.

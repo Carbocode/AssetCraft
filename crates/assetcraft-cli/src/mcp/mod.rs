@@ -5,7 +5,7 @@ mod tools_write;
 use assetcraft::{
     Asset, AssetDetails, AssetMeta, AssetState, Catalog, CatalogFilePin, CatalogRootPin,
     ComputeDevicePreference, LibraryKind, LocalSemanticEngine, OcrsEngine, SearchMode,
-    SemanticModelProfile,
+    SemanticModelProfile, WatchFolder,
 };
 use craft::mcp_server::{Incoming, Info, Options, Server, Tools, read_message, text_result};
 use serde_json::{Value, json};
@@ -431,6 +431,32 @@ impl AssetCraftTools {
         Ok(resolved)
     }
 
+    pub(super) fn resolve_read_dir_path(&self, raw: &str, field: &str) -> Result<PathBuf, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(format!("{field} must not be empty"));
+        }
+        self.ensure_read_dir_allowed(Path::new(trimmed), field)
+    }
+
+    pub(super) fn ensure_read_dir_allowed(
+        &self,
+        raw: &Path,
+        field: &str,
+    ) -> Result<PathBuf, String> {
+        let target = std::fs::canonicalize(raw)
+            .map_err(|err| format!("{field} is not accessible: {err}"))?;
+        if Self::best_matching_root(&target, &self.config.read_roots).is_none() {
+            return Err(format!(
+                "Access denied: {field} is outside the authorized --automation-read-root boundaries."
+            ));
+        }
+        if !target.is_dir() {
+            return Err(format!("{field} must point to an existing directory"));
+        }
+        Ok(target)
+    }
+
     pub(super) fn semantic_engine(
         &mut self,
         profile: SemanticModelProfile,
@@ -478,6 +504,7 @@ impl AssetCraftTools {
             "export_palette" => self.tool_export_palette(args),
             "find_duplicates" => self.tool_find_duplicates(args),
             "suggest_tags" => self.tool_suggest_tags(args),
+            "list_watch_folders" => self.tool_list_watch_folders(args),
             // Opt-in non-destructive write tools (`--allow-write`)
             "set_asset_tags" => self.tool_set_asset_tags(args),
             "set_asset_metadata" => self.tool_set_asset_metadata(args),
@@ -499,6 +526,9 @@ impl AssetCraftTools {
             "run_ocr" => self.tool_run_ocr(args),
             "merge_duplicates" => self.tool_merge_duplicates(args),
             "embed_library" => self.tool_embed_library(args),
+            "add_watch_folder" => self.tool_add_watch_folder(args),
+            "remove_watch_folder" => self.tool_remove_watch_folder(args),
+            "scan_watch_folders" => self.tool_scan_watch_folders(args),
             other => Err(format!("unknown tool `{other}`")),
         }
     }
@@ -761,5 +791,17 @@ pub(super) fn asset_meta_json(meta: &AssetMeta) -> Value {
         "avg_cct": meta.avg_cct,
         "phash": meta.phash.map(|h| format!("{h:016x}")),
         "indexed_at_unix_ms": meta.indexed_at_unix_ms,
+    })
+}
+
+pub(super) fn watch_folder_json(watch: &WatchFolder) -> Value {
+    json!({
+        "id": watch.id.to_string(),
+        "folder_path": watch.folder_path.display().to_string(),
+        "category_id": watch.category_id.map(|id| id.to_string()),
+        "recursive": watch.recursive,
+        "enabled": watch.enabled,
+        "created_at_unix_ms": watch.created_at_unix_ms,
+        "last_scan_unix_ms": watch.last_scan_unix_ms,
     })
 }

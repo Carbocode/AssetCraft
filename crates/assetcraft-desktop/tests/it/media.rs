@@ -1165,3 +1165,962 @@ fn video_seek_resumes_after_exhausting_its_packet_budget() {
     };
     assert!(image.to_rgba8()[0] > 150);
 }
+
+fn make_multipage_test_pdf(pages: &[(u32, u32, [f32; 3], &str)]) -> Vec<u8> {
+    // Object 1: Catalog
+    // Object 2: Pages
+    // Object 3: Font (/Helvetica)
+    // For each page i:
+    //   Page obj = 4 + i * 2
+    //   Content stream obj = 5 + i * 2
+    let mut objects = Vec::with_capacity(3 + pages.len() * 2);
+    let kids: Vec<String> = (0..pages.len())
+        .map(|i| format!("{} 0 R", 4 + i * 2))
+        .collect();
+    objects.push("<< /Type /Catalog /Pages 2 0 R >>".to_owned());
+    objects.push(format!(
+        "<< /Type /Pages /Kids [{}] /Count {} >>",
+        kids.join(" "),
+        pages.len()
+    ));
+    objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned());
+
+    for (i, &(width, height, [r, g, b], text)) in pages.iter().enumerate() {
+        let content_obj_num = 5 + i * 2;
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] \
+             /Resources << /Font << /F1 3 0 R >> >> /Contents {content_obj_num} 0 R >>"
+        ));
+        let content = format!(
+            "{r} {g} {b} rg 0 0 {width} {height} re f\n0 0 0 rg BT /F1 12 Tf 12 20 Td ({text}) Tj ET"
+        );
+        objects.push(format!(
+            "<< /Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        ));
+    }
+
+    let mut out = String::from("%PDF-1.4\n");
+    let mut offsets = Vec::with_capacity(objects.len());
+    for (index, object) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.push_str(&format!("{} 0 obj\n{object}\nendobj\n", index + 1));
+    }
+    let xref_offset = out.len();
+    out.push_str(&format!("xref\n0 {}\n", objects.len() + 1));
+    out.push_str("0000000000 65535 f \n");
+    for offset in offsets {
+        out.push_str(&format!("{offset:010} 00000 n \n"));
+    }
+    out.push_str(&format!(
+        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+        objects.len() + 1
+    ));
+    out.into_bytes()
+}
+
+#[test]
+fn multipage_pdf_reader_renders_searches_rotates_and_matches_across_linked_and_managed_libraries() {
+    use assetcraft::{Added, Appearance, LibraryKind};
+    use craft::browse::thumbs::ThumbError;
+    use craft::host::queue::Cancel;
+    use desktop_documents::{
+        PDF_MAX_RENDER_EDGE, PDF_MAX_RENDER_PIXELS, PDF_PAGE_CACHE_CAPACITY, PDF_ZOOM_MAX,
+        PDF_ZOOM_MIN, PdfDocument, PdfPageCache, PdfRenderKey, PdfRotation, PdfZoomMode,
+        bounded_pdf_render_scale, clamp_pdf_zoom, effective_pdf_zoom, pdf_zoom_step_in,
+        pdf_zoom_step_out,
+    };
+
+    let pdf_bytes = make_multipage_test_pdf(&[
+        (200, 120, [1.0, 0.0, 0.0], "Alpha invoice cover page"),
+        (120, 200, [0.0, 1.0, 0.0], "Second page alpha summary ALPHA"),
+        (160, 160, [0.0, 0.0, 1.0], "Final appendix closing notes"),
+    ]);
+
+    for kind in [LibraryKind::Linked, LibraryKind::Managed] {
+        let fixture = Fixture::new();
+        let catalog_path = if kind == LibraryKind::Managed {
+            let pkg = fixture.0.join("PdfReader.assetcraft");
+            fs::create_dir(&pkg).unwrap();
+            pkg.join(CATALOG)
+        } else {
+            fixture.0.join(CATALOG)
+        };
+        let source_pdf = fixture.0.join("brochure.pdf");
+        fs::write(&source_pdf, &pdf_bytes).unwrap();
+
+        let stored_path = block_on(async {
+            let mut catalog = Catalog::create_with_kind(
+                &catalog_path,
+                "PDF Reader Test",
+                &Appearance::default(),
+                kind,
+            )
+            .await
+            .unwrap();
+            let outcomes = catalog
+                .add(std::slice::from_ref(&source_pdf))
+                .await
+                .unwrap();
+            let path = match &outcomes[0] {
+                Added::Imported(asset) => {
+                    assert_eq!(asset.format, Format::Pdf);
+                    asset.path.clone()
+                }
+                other => panic!("expected imported PDF for {kind:?}, got {other:?}"),
+            };
+            catalog.close().await.unwrap();
+            path
+        });
+
+        let cancel = Cancel::new();
+        let doc = PdfDocument::open_path(&stored_path, &cancel).unwrap();
+        assert_eq!(doc.page_count(), 3);
+        assert_eq!(doc.page_size(0), Some((200.0, 120.0)));
+        assert_eq!(doc.page_size(1), Some((120.0, 200.0)));
+        assert_eq!(doc.page_size(2), Some((160.0, 160.0)));
+        assert_eq!(doc.page_size(3), None);
+
+        // Render page 1 (red, landscape) vs page 2 (green, portrait) vs page 3 (blue, square).
+        let page1 = doc.render_page(0, 1.0, PdfRotation::Deg0, &cancel).unwrap();
+        assert!(!page1.truncated);
+        let (w1, h1) = page1.image.dimensions();
+        assert!(w1 > h1);
+        let p1_rgba = page1.image.to_rgba8();
+        let p1_top_right = ((10 * w1 as usize) + (w1 as usize - 10)) * 4;
+        assert_eq!(&p1_rgba[p1_top_right..p1_top_right + 4], &[255, 0, 0, 255]);
+
+        let page2 = doc.render_page(1, 1.0, PdfRotation::Deg0, &cancel).unwrap();
+        let (w2, h2) = page2.image.dimensions();
+        assert!(h2 > w2);
+        let p2_rgba = page2.image.to_rgba8();
+        let p2_top_right = ((10 * w2 as usize) + (w2 as usize - 10)) * 4;
+        assert_eq!(&p2_rgba[p2_top_right..p2_top_right + 4], &[0, 255, 0, 255]);
+
+        let page3 = doc.render_page(2, 1.0, PdfRotation::Deg0, &cancel).unwrap();
+        let (w3, h3) = page3.image.dimensions();
+        assert_eq!(w3, h3);
+        let p3_rgba = page3.image.to_rgba8();
+        let p3_top_right = ((10 * w3 as usize) + (w3 as usize - 10)) * 4;
+        assert_eq!(&p3_rgba[p3_top_right..p3_top_right + 4], &[0, 0, 255, 255]);
+
+        // Verify 90° clockwise rotation swaps dimensions and 180°/270° work cleanly.
+        let page1_rot90 = doc
+            .render_page(0, 1.0, PdfRotation::Deg90, &cancel)
+            .unwrap();
+        assert_eq!(page1_rot90.image.dimensions(), (h1, w1));
+        let page1_rot180 = doc
+            .render_page(0, 1.0, PdfRotation::Deg180, &cancel)
+            .unwrap();
+        assert_eq!(page1_rot180.image.dimensions(), (w1, h1));
+        let page1_rot270 = doc
+            .render_page(0, 1.0, PdfRotation::Deg270, &cancel)
+            .unwrap();
+        assert_eq!(page1_rot270.image.dimensions(), (h1, w1));
+
+        // Out-of-range page index returns an error rather than panicking.
+        assert!(doc.render_page(3, 1.0, PdfRotation::Deg0, &cancel).is_err());
+        assert!(doc.extract_page_text(3, &cancel).is_err());
+
+        // Per-page text extraction (for Copy Page Text).
+        let text0 = doc.extract_page_text(0, &cancel).unwrap();
+        let text1 = doc.extract_page_text(1, &cancel).unwrap();
+        let text2 = doc.extract_page_text(2, &cancel).unwrap();
+        assert!(text0.contains("Alpha invoice cover page"), "got: {text0}");
+        assert!(text1.contains("Second page alpha summary"), "got: {text1}");
+        assert!(
+            text2.contains("Final appendix closing notes"),
+            "got: {text2}"
+        );
+
+        // Case-insensitive search across all pages:
+        // "alpha" appears once on page 0 and twice on page 1.
+        let matches = doc.search_text("AlPhA", &cancel).unwrap();
+        assert_eq!(matches.len(), 3, "matches: {matches:?}");
+        assert_eq!(matches[0].page_index, 0);
+        assert_eq!(matches[1].page_index, 1);
+        assert_eq!(matches[2].page_index, 1);
+
+        let page3_matches = doc.search_text("APPENDIX", &cancel).unwrap();
+        assert_eq!(page3_matches.len(), 1);
+        assert_eq!(page3_matches[0].page_index, 2);
+
+        assert!(doc.search_text("   ", &cancel).unwrap().is_empty());
+        assert!(
+            doc.search_text("nonexistent-term", &cancel)
+                .unwrap()
+                .is_empty()
+        );
+
+        // First-page thumbnail rendering still works identically.
+        let thumb = desktop_documents::render(
+            Format::Pdf,
+            fs::read(&stored_path).unwrap(),
+            Default::default(),
+            256,
+            &cancel,
+        );
+        assert!(thumb.image.is_ok());
+        assert!(
+            thumb
+                .properties
+                .iter()
+                .any(|(label, value)| *label == "Pages" && value == "3")
+        );
+    }
+
+    // Rotation cycle invariants
+    let mut rot = PdfRotation::Deg0;
+    assert_eq!(rot.degrees(), 0);
+    assert!(!rot.swaps_axes());
+    rot = rot.rotate_cw();
+    assert_eq!(rot, PdfRotation::Deg90);
+    assert_eq!(rot.degrees(), 90);
+    assert!(rot.swaps_axes());
+    rot = rot.rotate_cw();
+    assert_eq!(rot, PdfRotation::Deg180);
+    assert_eq!(rot.degrees(), 180);
+    assert!(!rot.swaps_axes());
+    rot = rot.rotate_cw();
+    assert_eq!(rot, PdfRotation::Deg270);
+    assert_eq!(rot.degrees(), 270);
+    assert!(rot.swaps_axes());
+    rot = rot.rotate_cw();
+    assert_eq!(rot, PdfRotation::Deg0);
+    assert_eq!(rot.rotate_ccw(), PdfRotation::Deg270);
+    assert_eq!(PdfRotation::Deg90.rotate_ccw(), PdfRotation::Deg0);
+
+    // Zoom clamping & step bounds (25%–400%)
+    assert_eq!(clamp_pdf_zoom(0.01), PDF_ZOOM_MIN);
+    assert_eq!(clamp_pdf_zoom(10.0), PDF_ZOOM_MAX);
+    assert_eq!(clamp_pdf_zoom(f32::NAN), 1.0);
+    assert_eq!(clamp_pdf_zoom(f32::INFINITY), 1.0);
+    assert_eq!(pdf_zoom_step_out(PDF_ZOOM_MIN), PDF_ZOOM_MIN);
+    assert_eq!(pdf_zoom_step_in(PDF_ZOOM_MAX), PDF_ZOOM_MAX);
+    assert!(pdf_zoom_step_in(1.0) > 1.0);
+    assert!(pdf_zoom_step_out(1.0) < 1.0);
+
+    // FitWidth / FitPage respect rotation and viewport bounds
+    let fit_w = effective_pdf_zoom(
+        PdfZoomMode::FitWidth,
+        (200.0, 400.0),
+        PdfRotation::Deg0,
+        (400.0, 300.0),
+    );
+    assert!((fit_w - 2.0).abs() < 0.01);
+    let fit_p = effective_pdf_zoom(
+        PdfZoomMode::FitPage,
+        (200.0, 400.0),
+        PdfRotation::Deg0,
+        (400.0, 300.0),
+    );
+    assert!((fit_p - 0.75).abs() < 0.01);
+    let fit_w_rot = effective_pdf_zoom(
+        PdfZoomMode::FitWidth,
+        (200.0, 400.0),
+        PdfRotation::Deg90,
+        (400.0, 300.0),
+    );
+    assert!((fit_w_rot - 1.0).abs() < 0.01);
+    assert_eq!(
+        effective_pdf_zoom(
+            PdfZoomMode::Custom(1.5),
+            (200.0, 400.0),
+            PdfRotation::Deg0,
+            (400.0, 300.0),
+        ),
+        1.5
+    );
+    assert_eq!(
+        effective_pdf_zoom(
+            PdfZoomMode::Custom(10.0),
+            (200.0, 400.0),
+            PdfRotation::Deg0,
+            (400.0, 300.0),
+        ),
+        PDF_ZOOM_MAX
+    );
+
+    // Pixel-dimension bounds cap huge pages safely
+    let (_, bw, bh) = bounded_pdf_render_scale(2000.0, 2000.0, 4.0).unwrap();
+    assert!(bw <= PDF_MAX_RENDER_EDGE);
+    assert!(bh <= PDF_MAX_RENDER_EDGE);
+    assert!(u64::from(bw) * u64::from(bh) <= PDF_MAX_RENDER_PIXELS);
+    assert!(bounded_pdf_render_scale(0.0, 100.0, 1.0).is_none());
+    assert!(bounded_pdf_render_scale(100.0, f32::NAN, 1.0).is_none());
+
+    // Bounded LRU cache eviction
+    let mut cache = PdfPageCache::new(PDF_PAGE_CACHE_CAPACITY);
+    for i in 0..PDF_PAGE_CACHE_CAPACITY {
+        cache.insert(
+            PdfRenderKey {
+                page_index: i,
+                scale_percent: 100,
+                rotation: PdfRotation::Deg0,
+            },
+            i,
+        );
+    }
+    // Touch page 0 so page 1 becomes the least recently used entry.
+    let key0 = PdfRenderKey {
+        page_index: 0,
+        scale_percent: 100,
+        rotation: PdfRotation::Deg0,
+    };
+    let key1 = PdfRenderKey {
+        page_index: 1,
+        scale_percent: 100,
+        rotation: PdfRotation::Deg0,
+    };
+    assert_eq!(cache.get(&key0), Some(&0));
+    cache.insert(
+        PdfRenderKey {
+            page_index: PDF_PAGE_CACHE_CAPACITY,
+            scale_percent: 100,
+            rotation: PdfRotation::Deg0,
+        },
+        PDF_PAGE_CACHE_CAPACITY,
+    );
+    assert_eq!(cache.get(&key0), Some(&0));
+    assert_eq!(cache.get(&key1), None);
+    assert!(cache.get_mut(&key0).is_some());
+    assert!(cache.get_any_for_page_mut(0).is_some());
+    cache.clear();
+    assert_eq!(cache.get(&key0), None);
+
+    // Corrupt, truncated, and missing PDF error handling
+    let cancel = Cancel::new();
+    assert!(matches!(
+        PdfDocument::open_bytes(b"%PDF-1.4\ntruncated".to_vec(), &cancel),
+        Err(ThumbError::Failed(_))
+    ));
+    assert!(matches!(
+        PdfDocument::open_bytes(b"not a pdf at all".to_vec(), &cancel),
+        Err(ThumbError::Failed(_))
+    ));
+    let missing_dir = Fixture::new();
+    assert!(matches!(
+        PdfDocument::open_path(&missing_dir.0.join("missing.pdf"), &cancel),
+        Err(ThumbError::Missing)
+    ));
+}
+
+#[test]
+fn pbr_glb_renders_diffuse_normal_metallic_roughness_emissive_alpha_and_modes() {
+    use craft::host::queue::Cancel;
+    use craft::mesh::{self, AlphaMode, Corner, Limits, Material, Mesh, Part, TextureRef};
+    use desktop_scene_render::{Orbit, Projection, Quality, Scene, Shading, Studio};
+
+    let encode_png = |w: u32, h: u32, rgba: Vec<u8>| -> Vec<u8> {
+        let img = Image::from_u8(w, h, ChannelLayout::Rgba, rgba).unwrap();
+        image_codecs::encode(&img, image_codecs::Format::Png, &EncodeOptions::default()).unwrap()
+    };
+    let make_quad = |material: Material, images: Vec<mesh::Image>| -> Vec<u8> {
+        let m = Mesh {
+            name: "quad".into(),
+            positions: vec![
+                [-1.0, -1.0, 0.0],
+                [1.0, -1.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [-1.0, 1.0, 0.0],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            uv_sets: vec![vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]],
+            parts: vec![Part {
+                material: Some(0),
+                corners: vec![
+                    Corner::all(0),
+                    Corner::all(1),
+                    Corner::all(2),
+                    Corner::all(0),
+                    Corner::all(2),
+                    Corner::all(3),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        m.validate().unwrap();
+        let mut scene = mesh::Scene::from_meshes(vec![m], vec![material]);
+        scene.images = images;
+        mesh::gltf::write_glb(&scene, &Limits::default()).unwrap()
+    };
+
+    let fixture = Fixture::new();
+    let cancel = Cancel::new();
+    let front = Orbit {
+        projection: Projection::Orthographic,
+        azimuth: 0.0,
+        elevation: 0.0,
+        grid: false,
+        show_environment: false,
+        studio: Studio {
+            background: [12, 14, 18],
+            grid: [40, 44, 52],
+            axis: [80, 88, 96],
+        },
+        ..Default::default()
+    };
+
+    // 1. Diffuse/albedo split texture (red left, green right) + shading modes + thumbnail.
+    let mut split_rgba = Vec::with_capacity(8 * 8 * 4);
+    for _y in 0..8 {
+        for x in 0..8 {
+            if x < 4 {
+                split_rgba.extend_from_slice(&[235, 30, 30, 255]);
+            } else {
+                split_rgba.extend_from_slice(&[30, 225, 40, 255]);
+            }
+        }
+    }
+    let albedo_png = encode_png(8, 8, split_rgba);
+    let textured_glb = make_quad(
+        Material {
+            name: "albedo".into(),
+            base_color: [1.0; 4],
+            metallic: 0.0,
+            roughness: 0.6,
+            base_color_texture: Some(TextureRef {
+                image: 0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        vec![mesh::Image {
+            name: "albedo".into(),
+            mime_type: Some("image/png".into()),
+            data: Some(albedo_png),
+            ..Default::default()
+        }],
+    );
+    let flat_glb = make_quad(Material::plain("flat", [0.8, 0.8, 0.8, 1.0]), Vec::new());
+    fixture.write("textured.glb", &textured_glb);
+    fixture.write("flat.glb", &flat_glb);
+
+    let textured_scene =
+        Scene::open(&fixture.0.join("textured.glb"), Format::Glb, &cancel).unwrap();
+    let flat_scene = Scene::open(&fixture.0.join("flat.glb"), Format::Glb, &cancel).unwrap();
+    let pbr_img = textured_scene
+        .render(front, None, 96, Quality::Interactive, &cancel)
+        .unwrap()
+        .to_rgba8();
+    let flat_img = flat_scene
+        .render(front, None, 96, Quality::Interactive, &cancel)
+        .unwrap()
+        .to_rgba8();
+    let base_img = textured_scene
+        .render(
+            Orbit {
+                shading: Shading::BaseColor,
+                ..front
+            },
+            None,
+            96,
+            Quality::Interactive,
+            &cancel,
+        )
+        .unwrap()
+        .to_rgba8();
+    let normals_img = textured_scene
+        .render(
+            Orbit {
+                shading: Shading::Normals,
+                ..front
+            },
+            None,
+            96,
+            Quality::Interactive,
+            &cancel,
+        )
+        .unwrap()
+        .to_rgba8();
+    let wire_img = textured_scene
+        .render(
+            Orbit {
+                shading: Shading::Wireframe,
+                ..front
+            },
+            None,
+            96,
+            Quality::Interactive,
+            &cancel,
+        )
+        .unwrap()
+        .to_rgba8();
+    assert_ne!(pbr_img, flat_img);
+    assert_ne!(pbr_img, base_img);
+    assert_ne!(pbr_img, normals_img);
+    assert_ne!(pbr_img, wire_img);
+    // Left side of quad is red-dominant, right side is green-dominant.
+    let left_px = &pbr_img[(48 * 96 + 34) * 4..(48 * 96 + 34) * 4 + 4];
+    let right_px = &pbr_img[(48 * 96 + 62) * 4..(48 * 96 + 62) * 4 + 4];
+    assert!(
+        left_px[0] > left_px[1] + 40,
+        "left pixel should be red: {left_px:?}"
+    );
+    assert!(
+        right_px[1] > right_px[0] + 40,
+        "right pixel should be green: {right_px:?}"
+    );
+
+    // Grid thumbnail also renders textured diffuse colors.
+    let thumb = desktop_models::render(
+        &fixture.0.join("textured.glb"),
+        Format::Glb,
+        &textured_glb,
+        96,
+        &cancel,
+    )
+    .image
+    .unwrap()
+    .to_rgba8();
+    let has_red = thumb
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|p| p[3] == 255 && p[0] > p[1] + 40);
+    let has_green = thumb
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|p| p[3] == 255 && p[1] > p[0] + 40);
+    assert!(
+        has_red && has_green,
+        "3D thumbnail should reflect diffuse texture"
+    );
+
+    // 2. Normal map perturbation visibly alters Normals and PBR output.
+    let tilted_normal_png = encode_png(4, 4, [245, 128, 160, 255].repeat(16));
+    let normal_glb = make_quad(
+        Material {
+            name: "normal_mapped".into(),
+            base_color: [0.8, 0.8, 0.8, 1.0],
+            metallic: 0.0,
+            roughness: 0.5,
+            normal_texture: Some(TextureRef {
+                image: 0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        vec![mesh::Image {
+            name: "normal".into(),
+            mime_type: Some("image/png".into()),
+            data: Some(tilted_normal_png),
+            ..Default::default()
+        }],
+    );
+    fixture.write("normal.glb", &normal_glb);
+    let normal_scene = Scene::open(&fixture.0.join("normal.glb"), Format::Glb, &cancel).unwrap();
+    let flat_normals = flat_scene
+        .render(
+            Orbit {
+                shading: Shading::Normals,
+                ..front
+            },
+            None,
+            96,
+            Quality::Interactive,
+            &cancel,
+        )
+        .unwrap()
+        .to_rgba8();
+    let mapped_normals = normal_scene
+        .render(
+            Orbit {
+                shading: Shading::Normals,
+                ..front
+            },
+            None,
+            96,
+            Quality::Interactive,
+            &cancel,
+        )
+        .unwrap()
+        .to_rgba8();
+    assert_ne!(flat_normals, mapped_normals);
+
+    // 3. Packed metallic-roughness map (green = roughness, blue = metallic).
+    let smooth_metal_png = encode_png(4, 4, [0, 25, 255, 255].repeat(16));
+    let rough_dielectric_png = encode_png(4, 4, [0, 240, 0, 255].repeat(16));
+    let metal_glb = make_quad(
+        Material {
+            name: "metal".into(),
+            base_color: [0.95, 0.8, 0.35, 1.0],
+            metallic: 1.0,
+            roughness: 1.0,
+            metallic_roughness_texture: Some(TextureRef {
+                image: 0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        vec![mesh::Image {
+            name: "mr".into(),
+            mime_type: Some("image/png".into()),
+            data: Some(smooth_metal_png),
+            ..Default::default()
+        }],
+    );
+    let dielectric_glb = make_quad(
+        Material {
+            name: "dielectric".into(),
+            base_color: [0.95, 0.8, 0.35, 1.0],
+            metallic: 1.0,
+            roughness: 1.0,
+            metallic_roughness_texture: Some(TextureRef {
+                image: 0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        vec![mesh::Image {
+            name: "mr".into(),
+            mime_type: Some("image/png".into()),
+            data: Some(rough_dielectric_png),
+            ..Default::default()
+        }],
+    );
+    fixture.write("metal.glb", &metal_glb);
+    fixture.write("dielectric.glb", &dielectric_glb);
+    let metal_img = Scene::open(&fixture.0.join("metal.glb"), Format::Glb, &cancel)
+        .unwrap()
+        .render(front, None, 96, Quality::Interactive, &cancel)
+        .unwrap()
+        .to_rgba8();
+    let dielectric_img = Scene::open(&fixture.0.join("dielectric.glb"), Format::Glb, &cancel)
+        .unwrap()
+        .render(front, None, 96, Quality::Interactive, &cancel)
+        .unwrap()
+        .to_rgba8();
+    assert_ne!(metal_img, dielectric_img);
+
+    // 4. Emissive texture glows brightly even when key light is off.
+    let emissive_png = encode_png(4, 4, [0, 240, 255, 255].repeat(16));
+    let emissive_glb = make_quad(
+        Material {
+            name: "emissive".into(),
+            base_color: [0.0, 0.0, 0.0, 1.0],
+            metallic: 0.0,
+            roughness: 1.0,
+            emissive: [1.0, 1.0, 1.0],
+            emissive_texture: Some(TextureRef {
+                image: 0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        vec![mesh::Image {
+            name: "emissive".into(),
+            mime_type: Some("image/png".into()),
+            data: Some(emissive_png),
+            ..Default::default()
+        }],
+    );
+    fixture.write("emissive.glb", &emissive_glb);
+    let em_img = Scene::open(&fixture.0.join("emissive.glb"), Format::Glb, &cancel)
+        .unwrap()
+        .render(
+            Orbit {
+                light_strength: 0.0,
+                ..front
+            },
+            None,
+            96,
+            Quality::Interactive,
+            &cancel,
+        )
+        .unwrap()
+        .to_rgba8();
+    let center = &em_img[(48 * 96 + 48) * 4..(48 * 96 + 48) * 4 + 4];
+    assert!(
+        center[1] > 150 && center[2] > 150,
+        "emissive center should glow cyan: {center:?}"
+    );
+
+    // 5. Alpha MASK cutoff discards transparent half of quad.
+    let mut mask_rgba = Vec::with_capacity(8 * 8 * 4);
+    for _y in 0..8 {
+        for x in 0..8 {
+            if x < 4 {
+                mask_rgba.extend_from_slice(&[240, 200, 30, 255]);
+            } else {
+                mask_rgba.extend_from_slice(&[240, 200, 30, 0]);
+            }
+        }
+    }
+    let mask_glb = make_quad(
+        Material {
+            name: "masked".into(),
+            base_color: [1.0; 4],
+            alpha_mode: AlphaMode::Mask(0.5),
+            base_color_texture: Some(TextureRef {
+                image: 0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        vec![mesh::Image {
+            name: "mask".into(),
+            mime_type: Some("image/png".into()),
+            data: Some(encode_png(8, 8, mask_rgba)),
+            ..Default::default()
+        }],
+    );
+    fixture.write("mask.glb", &mask_glb);
+    let mask_img = Scene::open(&fixture.0.join("mask.glb"), Format::Glb, &cancel)
+        .unwrap()
+        .render(front, None, 96, Quality::Interactive, &cancel)
+        .unwrap()
+        .to_rgba8();
+    let mask_left = &mask_img[(48 * 96 + 34) * 4..(48 * 96 + 34) * 4 + 4];
+    let mask_right = &mask_img[(48 * 96 + 62) * 4..(48 * 96 + 62) * 4 + 4];
+    assert_ne!(mask_left, &[12, 14, 18, 255], "opaque half should be drawn");
+    assert_eq!(
+        mask_right,
+        &[12, 14, 18, 255],
+        "masked half should show background"
+    );
+
+    // 6. Alpha BLEND composites translucent front quad over opaque back quad.
+    let blend_mesh = Mesh {
+        name: "stacked".into(),
+        positions: vec![
+            // Back red quad at z = -0.5
+            [-1.0, -1.0, -0.5],
+            [1.0, -1.0, -0.5],
+            [1.0, 1.0, -0.5],
+            [-1.0, 1.0, -0.5],
+            // Front translucent blue quad at z = +0.5
+            [-1.0, -1.0, 0.5],
+            [1.0, -1.0, 0.5],
+            [1.0, 1.0, 0.5],
+            [-1.0, 1.0, 0.5],
+        ],
+        normals: vec![[0.0, 0.0, 1.0]; 8],
+        parts: vec![
+            Part {
+                material: Some(0),
+                corners: vec![
+                    Corner::at(0),
+                    Corner::at(1),
+                    Corner::at(2),
+                    Corner::at(0),
+                    Corner::at(2),
+                    Corner::at(3),
+                ],
+                ..Default::default()
+            },
+            Part {
+                material: Some(1),
+                corners: vec![
+                    Corner::at(4),
+                    Corner::at(5),
+                    Corner::at(6),
+                    Corner::at(4),
+                    Corner::at(6),
+                    Corner::at(7),
+                ],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    blend_mesh.validate().unwrap();
+    let blend_scene = mesh::Scene::from_meshes(
+        vec![blend_mesh],
+        vec![
+            Material {
+                name: "back".into(),
+                base_color: [1.0, 0.0, 0.0, 1.0],
+                unlit: true,
+                ..Default::default()
+            },
+            Material {
+                name: "front".into(),
+                base_color: [0.0, 0.0, 1.0, 0.5],
+                alpha_mode: AlphaMode::Blend,
+                unlit: true,
+                ..Default::default()
+            },
+        ],
+    );
+    let blend_glb = mesh::gltf::write_glb(&blend_scene, &Limits::default()).unwrap();
+    fixture.write("blend.glb", &blend_glb);
+    let blend_img = Scene::open(&fixture.0.join("blend.glb"), Format::Glb, &cancel)
+        .unwrap()
+        .render(front, None, 96, Quality::Interactive, &cancel)
+        .unwrap()
+        .to_rgba8();
+    let blend_center = &blend_img[(48 * 96 + 48) * 4..(48 * 96 + 48) * 4 + 4];
+    assert!(
+        blend_center[0] > 60 && blend_center[2] > 60,
+        "alpha blend should mix red back and blue front: {blend_center:?}"
+    );
+}
+
+#[test]
+fn pbr_obj_mtl_loads_local_maps_rejects_traversal_and_handles_corrupt_and_managed() {
+    use craft::host::queue::Cancel;
+    use desktop_scene_render::{Orbit, Projection, Quality, Scene, Shading, Studio};
+
+    let fixture = Fixture::new();
+    let cancel = Cancel::new();
+    fs::create_dir(fixture.0.join("sub")).unwrap();
+
+    let red_img = Image::from_u8(4, 4, ChannelLayout::Rgba, [240, 20, 20, 255].repeat(16)).unwrap();
+    let red_png = image_codecs::encode(
+        &red_img,
+        image_codecs::Format::Png,
+        &EncodeOptions::default(),
+    )
+    .unwrap();
+    let green_img =
+        Image::from_u8(4, 4, ChannelLayout::Rgba, [20, 235, 30, 255].repeat(16)).unwrap();
+    let green_png = image_codecs::encode(
+        &green_img,
+        image_codecs::Format::Png,
+        &EncodeOptions::default(),
+    )
+    .unwrap();
+    let normal_img =
+        Image::from_u8(4, 4, ChannelLayout::Rgba, [245, 128, 160, 255].repeat(16)).unwrap();
+    let normal_png = image_codecs::encode(
+        &normal_img,
+        image_codecs::Format::Png,
+        &EncodeOptions::default(),
+    )
+    .unwrap();
+    let rough_img =
+        Image::from_u8(4, 4, ChannelLayout::Rgba, [30, 30, 30, 255].repeat(16)).unwrap();
+    let rough_png = image_codecs::encode(
+        &rough_img,
+        image_codecs::Format::Png,
+        &EncodeOptions::default(),
+    )
+    .unwrap();
+
+    fixture.write("outside.png", &red_png);
+    fixture.write("sub/albedo.png", &green_png);
+    fixture.write("sub/normal.png", &normal_png);
+    fixture.write("sub/rough.png", &rough_png);
+    fixture.write("sub/corrupt.png", b"not-a-valid-png-payload");
+
+    let obj = b"mtllib mat.mtl\n\
+        v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\n\
+        vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\n\
+        vn 0 0 1\n\
+        usemtl card\n\
+        f 1/1/1 2/2/1 3/3/1\n\
+        f 1/1/1 3/3/1 4/4/1\n";
+    let mtl_local = b"newmtl card\nKd 1 1 1\nPr 0.9\nPm 0.2\nmap_Kd albedo.png\nnorm normal.png\nmap_Pr rough.png\n";
+    let mtl_traversal = b"newmtl card\nKd 1 1 1\nmap_Kd ../outside.png\n";
+    let mtl_corrupt = b"newmtl card\nKd 1 1 1\nmap_Kd corrupt.png\n";
+    let mtl_missing = b"newmtl card\nKd 1 1 1\nmap_Kd does-not-exist.png\n";
+
+    let front = Orbit {
+        projection: Projection::Orthographic,
+        shading: Shading::BaseColor,
+        azimuth: 0.0,
+        elevation: 0.0,
+        grid: false,
+        show_environment: false,
+        studio: Studio {
+            background: [12, 14, 18],
+            grid: [40, 44, 52],
+            axis: [80, 88, 96],
+        },
+        ..Default::default()
+    };
+
+    // Valid local companion textures load and render green.
+    fixture.write("sub/card.obj", obj);
+    fixture.write("sub/mat.mtl", mtl_local);
+    let local_img = Scene::open(&fixture.0.join("sub/card.obj"), Format::Obj, &cancel)
+        .unwrap()
+        .render(front, None, 96, Quality::Interactive, &cancel)
+        .unwrap()
+        .to_rgba8();
+    let local_center = &local_img[(48 * 96 + 48) * 4..(48 * 96 + 48) * 4 + 4];
+    assert!(
+        local_center[1] > local_center[0] + 60,
+        "local OBJ/MTL albedo should render green: {local_center:?}"
+    );
+
+    // Path traversal `../outside.png` is strictly rejected (never loads red outside.png).
+    fixture.write("sub/mat.mtl", mtl_traversal);
+    let traversal_img = Scene::open(&fixture.0.join("sub/card.obj"), Format::Obj, &cancel)
+        .unwrap()
+        .render(front, None, 96, Quality::Interactive, &cancel)
+        .unwrap()
+        .to_rgba8();
+    let traversal_center = &traversal_img[(48 * 96 + 48) * 4..(48 * 96 + 48) * 4 + 4];
+    assert!(
+        traversal_center[0].abs_diff(traversal_center[1]) < 10,
+        "blocked traversal texture must fall back to neutral Kd, not red outside.png: {traversal_center:?}"
+    );
+
+    // Corrupt and missing textures fall back gracefully without failing the scene.
+    fixture.write("sub/mat.mtl", mtl_corrupt);
+    let corrupt_img = Scene::open(&fixture.0.join("sub/card.obj"), Format::Obj, &cancel)
+        .unwrap()
+        .render(front, None, 96, Quality::Interactive, &cancel)
+        .unwrap()
+        .to_rgba8();
+    fixture.write("sub/mat.mtl", mtl_missing);
+    let missing_img = Scene::open(&fixture.0.join("sub/card.obj"), Format::Obj, &cancel)
+        .unwrap()
+        .render(front, None, 96, Quality::Interactive, &cancel)
+        .unwrap()
+        .to_rgba8();
+    assert_eq!(corrupt_img, missing_img);
+    assert_eq!(traversal_img, missing_img);
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("../outside.png", fixture.0.join("sub/escape.png")).unwrap();
+        fixture.write("sub/mat.mtl", b"newmtl card\nKd 1 1 1\nmap_Kd escape.png\n");
+        let symlink_img = Scene::open(&fixture.0.join("sub/card.obj"), Format::Obj, &cancel)
+            .unwrap()
+            .render(front, None, 96, Quality::Interactive, &cancel)
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(symlink_img, missing_img);
+    }
+
+    // Managed library parity: materialized compound folder preserves external OBJ/MTL textures.
+    fixture.write("sub/mat.mtl", mtl_local);
+    let managed_package = fixture.0.join("ManagedPbr.assetcraft");
+    fs::create_dir(&managed_package).unwrap();
+    let managed_catalog = managed_package.join(CATALOG);
+    let managed_img = block_on(async {
+        let mut catalog = Catalog::create_with_kind(
+            &managed_catalog,
+            "Managed PBR",
+            &assetcraft::Appearance::default(),
+            assetcraft::LibraryKind::Managed,
+        )
+        .await
+        .unwrap();
+        catalog
+            .add(&[fixture.0.join("sub/card.obj")])
+            .await
+            .unwrap();
+        let assets = catalog.find("card.obj").await.unwrap();
+        assert_eq!(assets.len(), 1);
+        let preview_dir = fixture.0.join("managed-preview");
+        let preview = catalog
+            .materialize_managed_preview(assets[0].id, &preview_dir)
+            .await
+            .unwrap()
+            .expect("compound OBJ should materialize a preview folder");
+        let rendered = Scene::open(&preview, Format::Obj, &cancel)
+            .unwrap()
+            .render(front, None, 96, Quality::Interactive, &cancel)
+            .unwrap()
+            .to_rgba8();
+        catalog.close().await.unwrap();
+        rendered
+    });
+    assert_eq!(managed_img, local_img);
+}

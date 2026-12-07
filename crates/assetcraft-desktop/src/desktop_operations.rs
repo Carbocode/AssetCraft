@@ -489,10 +489,15 @@ impl Operation {
                 let rows = lookup(&mut catalog, &Browse::default()).await?;
                 let categories = catalog.categories().await?;
                 let organization = catalog.organization().await?;
+                let watch_folders = catalog.list_watch_folders().await?;
                 catalog.close().await?;
                 let recents = desktop_recents::remember(&path, &library);
                 Ok(Update::Opened(
-                    OpenLibrary { path, library },
+                    OpenLibrary {
+                        path,
+                        library,
+                        watch_folders,
+                    },
                     rows,
                     categories,
                     organization,
@@ -538,7 +543,11 @@ impl Operation {
                 });
                 let recents = desktop_recents::replace(&source, &path, &library);
                 Ok(Update::Opened(
-                    OpenLibrary { path, library },
+                    OpenLibrary {
+                        path,
+                        library,
+                        watch_folders: Vec::new(),
+                    },
                     rows,
                     categories,
                     organization,
@@ -554,7 +563,11 @@ impl Operation {
                 catalog.close().await?;
                 let recents = desktop_recents::remember(&path, &library);
                 Ok(Update::Opened(
-                    OpenLibrary { path, library },
+                    OpenLibrary {
+                        path,
+                        library,
+                        watch_folders: Vec::new(),
+                    },
                     Vec::new(),
                     Vec::new(),
                     Organization::default(),
@@ -884,6 +897,11 @@ impl Operation {
                         CommentEdit::Add(point, body) => CommentChange::Upsert(
                             catalog.add_point_comment(asset, point, &body).await?,
                         ),
+                        CommentEdit::AddTimed(timestamp_ms, body) => CommentChange::Upsert(
+                            catalog
+                                .add_timed_comment(asset, timestamp_ms, &body)
+                                .await?,
+                        ),
                         CommentEdit::Text(id, body) => CommentChange::Upsert(
                             catalog.edit_point_comment(asset, id, &body).await?,
                         ),
@@ -1023,6 +1041,97 @@ impl Operation {
                     trash_others,
                     result,
                 ))
+            }
+            Self::ListWatchFolders(path) => {
+                let mut catalog = Catalog::open(&path).await?;
+                let watches = catalog.list_watch_folders().await?;
+                catalog.close().await?;
+                Ok(Update::WatchFolders(path, watches, None))
+            }
+            Self::AddWatchFolder(path, folder, category_id, recursive) => {
+                let mut catalog = Catalog::open(&path).await?;
+                let added = catalog
+                    .add_watch_folder(&folder, category_id, recursive)
+                    .await;
+                let watches = if added.is_ok() {
+                    catalog.list_watch_folders().await
+                } else {
+                    Ok(Vec::new())
+                };
+                let closed = catalog.close().await;
+                let added = added?;
+                let watches = watches?;
+                closed?;
+                Ok(Update::WatchFolders(
+                    path,
+                    watches,
+                    Some(format!("Watching {}", added.folder_path.display())),
+                ))
+            }
+            Self::RemoveWatchFolder(path, watch_id) => {
+                let mut catalog = Catalog::open(&path).await?;
+                let removed = catalog.remove_watch_folder(watch_id).await;
+                let watches = if removed.is_ok() {
+                    catalog.list_watch_folders().await
+                } else {
+                    Ok(Vec::new())
+                };
+                let closed = catalog.close().await;
+                let _ = removed?;
+                let watches = watches?;
+                closed?;
+                Ok(Update::WatchFolders(
+                    path,
+                    watches,
+                    Some("Removed watched folder".to_owned()),
+                ))
+            }
+            Self::SetWatchFolderEnabled(path, watch_id, enabled) => {
+                let mut catalog = Catalog::open(&path).await?;
+                let updated = catalog.set_watch_folder_enabled(watch_id, enabled).await;
+                let watches = if updated.is_ok() {
+                    catalog.list_watch_folders().await
+                } else {
+                    Ok(Vec::new())
+                };
+                let closed = catalog.close().await;
+                let _ = updated?;
+                let watches = watches?;
+                closed?;
+                Ok(Update::WatchFolders(path, watches, None))
+            }
+            Self::ScanWatchFolder(path, watch_id) => {
+                let mut catalog = Catalog::open(&path).await?;
+                let summaries = match watch_id {
+                    Some(id) => catalog.scan_watch_folder(id).await.map(|s| vec![s]),
+                    None => catalog.scan_enabled_watch_folders().await,
+                };
+                let watches = if summaries.is_ok() {
+                    catalog.list_watch_folders().await
+                } else {
+                    Ok(Vec::new())
+                };
+                let closed = catalog.close().await;
+                let summaries = summaries?;
+                let watches = watches?;
+                closed?;
+                let imported: usize = summaries.iter().map(|s| s.imported).sum();
+                let indexed: usize = summaries.iter().map(|s| s.indexed).sum();
+                let errors: Vec<String> = summaries.into_iter().flat_map(|s| s.errors).collect();
+                Ok(Update::WatchScanned(
+                    path, watches, imported, indexed, errors,
+                ))
+            }
+            Self::ExportAssetsToFolder(catalog_path, kind, asset_ids, destination_dir) => {
+                let copied = desktop_drag_out::export_library_assets_to_folder(
+                    &catalog_path,
+                    kind,
+                    &asset_ids,
+                    &destination_dir,
+                )
+                .await
+                .map_err(std::io::Error::other)?;
+                Ok(Update::ExportedAssets(copied, destination_dir))
             }
             Self::Edit(path, id, edit, browse, semantic_ctx) => {
                 let mut catalog = Catalog::open(&path).await?;

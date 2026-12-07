@@ -2274,11 +2274,11 @@ impl Catalog {
             .execute(&mut *tx)
             .await?;
 
-            // Merge point comments idempotently so repeating a metadata-only merge does not
-            // create duplicate copies of comments already present on the kept asset.
+            // Merge point and timed comments idempotently so repeating a metadata-only merge does
+            // not create duplicate copies of comments already present on the kept asset.
             sqlx::query(
-                "INSERT INTO asset_comment (asset_id, x, y, body)
-                 SELECT ?1, src.x, src.y, src.body
+                "INSERT INTO asset_comment (asset_id, x, y, body, timestamp_ms)
+                 SELECT ?1, src.x, src.y, src.body, src.timestamp_ms
                  FROM asset_comment src
                  WHERE src.asset_id = ?2
                    AND NOT EXISTS (
@@ -2287,6 +2287,7 @@ impl Catalog {
                          AND dst.x = src.x
                          AND dst.y = src.y
                          AND dst.body = src.body
+                         AND dst.timestamp_ms IS src.timestamp_ms
                    )",
             )
             .bind(keep_bytes)

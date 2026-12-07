@@ -279,7 +279,28 @@ fn discover_direct(
                     let (_, images) =
                         craft::mesh::obj::read_mtl(bytes.as_bytes(), &Default::default())
                             .map_err(io::Error::other)?;
-                    for name in images.into_iter().filter_map(|image| image.uri) {
+                    let mut mtl_texture_names: Vec<String> =
+                        images.into_iter().filter_map(|image| image.uri).collect();
+                    for (key, value) in directives(&bytes) {
+                        if matches!(
+                            key.to_ascii_lowercase().as_str(),
+                            "map_pr"
+                                | "map_pm"
+                                | "map_ks"
+                                | "map_ns"
+                                | "map_ke"
+                                | "map_bump"
+                                | "bump"
+                                | "norm"
+                        ) && let Some(tex) = value.split_whitespace().last()
+                        {
+                            let tex = tex.trim_matches('"');
+                            if !tex.is_empty() && !mtl_texture_names.iter().any(|n| n == tex) {
+                                mtl_texture_names.push(tex.to_owned());
+                            }
+                        }
+                    }
+                    for name in mtl_texture_names {
                         let texture = relative(&name)?;
                         let beside_material =
                             library.parent().unwrap_or(Path::new("")).join(&texture);

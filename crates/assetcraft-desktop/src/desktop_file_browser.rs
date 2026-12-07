@@ -1,6 +1,6 @@
 use super::{
-    Desktop, DisplayMode, DraggedFiles, Operation, SidebarSelection, chrome_icon, file_size,
-    format_local_date, panel_padding, property_table,
+    Desktop, DisplayMode, DraggedAssets, DraggedFiles, Operation, SidebarSelection, chrome_icon,
+    file_size, format_local_date, panel_padding, property_table,
 };
 use crate::desktop_files::{self, Directory, Edit as FileEdit, FileEntry};
 use crate::desktop_recents;
@@ -420,17 +420,22 @@ impl Desktop {
             .collect();
         let mut destination = None;
         let mut unpin = None;
+        let mut exported_drop = None;
         let _ = Section::new(Word::plain("Places"))
             .id_salt("sidebar-places")
             .quiet_header()
             .show(ui, |ui, _| {
-                (destination, unpin) = self.location_rows(ui, "Places", &places);
+                let outcome = self.location_rows(ui, "Places", &places);
+                destination = outcome.destination;
+                unpin = outcome.unpin;
+                exported_drop = outcome.exported_drop;
             });
         let _ = Section::new(Word::plain("File system"))
             .id_salt("sidebar-file-system")
             .show(ui, |ui, _| {
-                let (volume, _) = self.location_rows(ui, "File system", &volumes);
-                destination = destination.take().or(volume);
+                let outcome = self.location_rows(ui, "File system", &volumes);
+                destination = destination.take().or(outcome.destination);
+                exported_drop = exported_drop.take().or(outcome.exported_drop);
                 let source = keyed(&[()], |()| ());
                 let selected = if self.sidebar_selection == SidebarSelection::Trash {
                     Selection::single(())
@@ -456,7 +461,19 @@ impl Desktop {
                 }
             });
         if self.file_manager_idle() {
-            if let Some(path) = unpin {
+            if let Some((target_dir, asset_ids)) = exported_drop
+                && let Some(library) = &self.library
+            {
+                self.submit(
+                    Operation::ExportAssetsToFolder(
+                        library.path.clone(),
+                        library.library.kind,
+                        asset_ids,
+                        target_dir,
+                    ),
+                    Word::plain("Copying assets to folder…"),
+                );
+            } else if let Some(path) = unpin {
                 self.set_folder_pin(path, false);
             } else if let Some(path) = destination {
                 self.browse_directory(path);
@@ -713,7 +730,7 @@ impl Desktop {
         ui: &mut Ui,
         title: &'static str,
         items: &[(Cow<'_, str>, &'static str, PathBuf)],
-    ) -> (Option<PathBuf>, Option<PathBuf>) {
+    ) -> LocationRowOutcome {
         let source = keyed(items, |(_, _, path)| path.clone())
             .with_text(|(name, _, _)| Cow::Borrowed(name.as_ref()));
         let selection = match &self.sidebar_selection {
@@ -722,10 +739,15 @@ impl Desktop {
             }
             _ => Selection::default(),
         };
+        let can_export_assets = self.library.is_some();
         let rows = List::new(Word::plain(title))
             .select(SelectMode::Single)
             .activate(ActivateOn::Click)
             .selection(Bind::given(selection))
+            .takes_drop(DropKind::new::<DraggedAssets>(
+                DropPlace::Onto,
+                move |_, _| can_export_assets,
+            ))
             .sizing(Sizing::FillWidth)
             .natural_height(true)
             .show_items(ui, &source, &mut |_, cx| {
@@ -752,11 +774,30 @@ impl Desktop {
                     }
                 });
         }
-        let destination = rows.events.into_iter().find_map(|event| match event {
-            CollectionEvent::Activate(path) => Some(path),
-            _ => None,
-        });
-        (destination, unpin)
+        let mut destination = None;
+        let mut exported_drop = None;
+        for event in rows.events {
+            match event {
+                CollectionEvent::Activate(path) => destination = Some(path),
+                CollectionEvent::Dropped {
+                    at: DropAt::Onto(target_dir),
+                    payload,
+                    ..
+                } => {
+                    if let Some(assets) = payload.get::<DraggedAssets>()
+                        && !assets.0.is_empty()
+                    {
+                        exported_drop = Some((target_dir, assets.0.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        LocationRowOutcome {
+            destination,
+            unpin,
+            exported_drop,
+        }
     }
 
     fn set_folder_pin(&mut self, path: PathBuf, pinned: bool) {
@@ -2398,6 +2439,12 @@ pub(super) fn path_breadcrumbs(path: &Path) -> Vec<(String, PathBuf)> {
         }
     }
     segments
+}
+
+struct LocationRowOutcome {
+    destination: Option<PathBuf>,
+    unpin: Option<PathBuf>,
+    exported_drop: Option<(PathBuf, Vec<uuid::Uuid>)>,
 }
 
 fn sort_files(visible: &mut [usize], entries: &[FileEntry], sort: Option<&ColumnSort>) {

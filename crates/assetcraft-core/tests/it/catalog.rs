@@ -167,7 +167,7 @@ fn migrating_version_eight_preserves_asset_associations_and_delete_cascades() {
             .fetch_one(&mut db)
             .await
             .unwrap();
-        assert_eq!(version, 27);
+        assert_eq!(version, 29);
         let cursor_index: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'asset_cursor_order'",
         )

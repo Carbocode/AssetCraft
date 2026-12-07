@@ -2435,4 +2435,261 @@ impl Desktop {
             }
         }
     }
+
+    pub(super) fn watch_folders_dialog(&mut self, ui: &mut Ui) {
+        let idle = self.idle();
+        let Some(mut state) = self.watch_folders_dialog.take() else {
+            return;
+        };
+
+        let mut open = true;
+        let mut pick_folder = false;
+        let mut add_watch: Option<(PathBuf, Option<Uuid>, bool)> = None;
+        let mut toggle_watch: Option<(Uuid, bool)> = None;
+        let mut scan_one: Option<Uuid> = None;
+        let mut remove_one: Option<Uuid> = None;
+        let mut scan_all = false;
+
+        let any_enabled = state.watches.iter().any(|w| w.enabled);
+        let categories = self.categories.clone();
+        let can_pick_categories = self
+            .library
+            .as_ref()
+            .is_some_and(|lib| lib.path == state.catalog_path);
+
+        let title = format!("Watched Folders — {}", state.library_name);
+        let buttons = [
+            FooterButton::new(Word::plain("Scan all now"), DialogRole::Accept)
+                .enabled(idle && !state.loading && any_enabled),
+            FooterButton::new(Word::plain("Close"), DialogRole::Cancel),
+        ];
+
+        let shown = Dialog::prompt(title)
+            .opened(Bind::bound(&mut open))
+            .buttons(buttons)
+            .show(ui, |ui, _| {
+                ui.set_min_width(560.0);
+                ui.set_max_width(640.0);
+
+                Text::new(Word::plain(
+                    "Watched folders automatically import newly added creative files into this library.",
+                ))
+                .role(TypeRole::Caption)
+                .shade(Shade::Muted)
+                .show(ui);
+
+                if let Some(status) = &state.status {
+                    ui.add_space(6.0);
+                    Text::new(status.clone())
+                        .role(TypeRole::Caption)
+                        .show(ui);
+                }
+
+                ui.add_space(10.0);
+                Text::new(Word::plain("Add watched folder"))
+                    .role(TypeRole::SectionCaption)
+                    .shade(Shade::Muted)
+                    .show(ui);
+                ui.add_space(4.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    let folder_label = state
+                        .draft_folder
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "Choose folder…".to_owned());
+                    if Button::new(folder_label)
+                        .size(ControlSize::Sm)
+                        .enabled(idle)
+                        .show(ui)
+                        .clicked()
+                    {
+                        pick_folder = true;
+                    }
+
+                    if can_pick_categories {
+                        let category_label = state
+                            .draft_category
+                            .and_then(|cid| categories.iter().find(|c| c.id == cid))
+                            .map(|c| format!("Category: {}", c.name))
+                            .unwrap_or_else(|| "Category: None".to_owned());
+                        let cat_btn = Button::new(category_label)
+                            .size(ControlSize::Sm)
+                            .enabled(idle)
+                            .show(ui);
+                        let _ = Menu::new(Word::plain("Target category"))
+                            .opened_by(&cat_btn, Trigger::Click)
+                            .show(ui, |ui, _| {
+                                if MenuItem::new(Word::plain("None (All assets)"))
+                                    .check(state.draft_category.is_none())
+                                    .show(ui)
+                                    .ran
+                                {
+                                    state.draft_category = None;
+                                }
+                                for cat in &categories {
+                                    if MenuItem::new(cat.name.clone())
+                                        .check(state.draft_category == Some(cat.id))
+                                        .show(ui)
+                                        .ran
+                                    {
+                                        state.draft_category = Some(cat.id);
+                                    }
+                                }
+                            });
+                    }
+
+                    Checkbox::new(Bind::bound(&mut state.draft_recursive))
+                        .label(Word::plain("Recursive"))
+                        .enabled(idle)
+                        .show(ui);
+
+                    if Button::new(Word::plain("Add"))
+                        .size(ControlSize::Sm)
+                        .enabled(idle && state.draft_folder.is_some())
+                        .show(ui)
+                        .clicked()
+                        && let Some(folder) = state.draft_folder.clone()
+                    {
+                        add_watch = Some((folder, state.draft_category, state.draft_recursive));
+                    }
+                });
+
+                ui.add_space(12.0);
+                Divider::horizontal().show(ui);
+                ui.add_space(8.0);
+
+                Text::new(Word::plain("Configured folders"))
+                    .role(TypeRole::SectionCaption)
+                    .shade(Shade::Muted)
+                    .show(ui);
+                ui.add_space(4.0);
+
+                if state.loading {
+                    Text::new(Word::plain("Loading watched folders…"))
+                        .shade(Shade::Muted)
+                        .show(ui);
+                } else if state.watches.is_empty() {
+                    Text::new(Word::plain("No watched folders configured yet."))
+                        .shade(Shade::Muted)
+                        .show(ui);
+                } else {
+                    craft::egui::ScrollArea::vertical()
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            for watch in &state.watches {
+                                ui.horizontal(|ui| {
+                                    let mut enabled = watch.enabled;
+                                    Checkbox::new(Bind::bound(&mut enabled))
+                                        .enabled(idle)
+                                        .show(ui);
+                                    if enabled != watch.enabled {
+                                        toggle_watch = Some((watch.id, enabled));
+                                    }
+
+                                    ui.vertical(|ui| {
+                                        Text::new(watch.folder_path.display().to_string()).show(ui);
+                                        let mut detail_parts = Vec::new();
+                                        detail_parts.push(if watch.recursive {
+                                            "Recursive".to_owned()
+                                        } else {
+                                            "Top-level only".to_owned()
+                                        });
+                                        if let Some(cid) = watch.category_id {
+                                            let cat_name = categories
+                                                .iter()
+                                                .find(|c| c.id == cid)
+                                                .map(|c| c.name.as_str())
+                                                .unwrap_or("Category");
+                                            detail_parts.push(format!("→ {cat_name}"));
+                                        }
+                                        Text::new(detail_parts.join(" · "))
+                                            .role(TypeRole::Caption)
+                                            .shade(Shade::Muted)
+                                            .show(ui);
+                                    });
+
+                                    ui.with_layout(
+                                        craft::egui::Layout::right_to_left(
+                                            craft::egui::Align::Center,
+                                        ),
+                                        |ui| {
+                                            if Button::new(Word::plain("Remove"))
+                                                .size(ControlSize::Sm)
+                                                .enabled(idle)
+                                                .show(ui)
+                                                .clicked()
+                                            {
+                                                remove_one = Some(watch.id);
+                                            }
+                                            if Button::new(Word::plain("Scan now"))
+                                                .size(ControlSize::Sm)
+                                                .enabled(idle)
+                                                .show(ui)
+                                                .clicked()
+                                            {
+                                                scan_one = Some(watch.id);
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.add_space(4.0);
+                            }
+                        });
+                }
+            });
+
+        if shown.output.picked == Some(0) {
+            scan_all = true;
+        }
+
+        let keep_open = shown.output.closed.is_none() || scan_all;
+        if keep_open {
+            if let Some((folder, category_id, recursive)) = add_watch {
+                state.draft_folder = None;
+                let catalog_path = state.catalog_path.clone();
+                self.watch_folders_dialog = Some(state);
+                self.submit(
+                    Operation::AddWatchFolder(catalog_path, folder, category_id, recursive),
+                    Word::plain("Adding watched folder…"),
+                );
+            } else if let Some((watch_id, enabled)) = toggle_watch {
+                let catalog_path = state.catalog_path.clone();
+                self.watch_folders_dialog = Some(state);
+                self.submit(
+                    Operation::SetWatchFolderEnabled(catalog_path, watch_id, enabled),
+                    Word::plain("Updating watched folder…"),
+                );
+            } else if let Some(watch_id) = scan_one {
+                let catalog_path = state.catalog_path.clone();
+                self.watch_folders_dialog = Some(state);
+                self.submit(
+                    Operation::ScanWatchFolder(catalog_path, Some(watch_id)),
+                    Word::plain("Scanning watched folder…"),
+                );
+            } else if let Some(watch_id) = remove_one {
+                let catalog_path = state.catalog_path.clone();
+                self.watch_folders_dialog = Some(state);
+                self.submit(
+                    Operation::RemoveWatchFolder(catalog_path, watch_id),
+                    Word::plain("Removing watched folder…"),
+                );
+            } else if scan_all {
+                let catalog_path = state.catalog_path.clone();
+                self.watch_folders_dialog = Some(state);
+                self.submit(
+                    Operation::ScanWatchFolder(catalog_path, None),
+                    Word::plain("Scanning watched folders…"),
+                );
+            } else {
+                self.watch_folders_dialog = Some(state);
+                if pick_folder {
+                    self.pick(
+                        Pick::WatchFolder,
+                        PickRequest::folder("watch-folder").title("Choose folder to watch"),
+                    );
+                }
+            }
+        }
+    }
 }

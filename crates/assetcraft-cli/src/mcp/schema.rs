@@ -185,7 +185,7 @@ pub(super) fn read_only_tools() -> Vec<Value> {
             "Suggest zero-shot tags for an asset using installed local semantic models (requires semantic models installed).",
             object(
                 json!({
-                    "catalog": cat,
+                    "catalog": cat.clone(),
                     "asset_id": string("Asset UUID."),
                     "model": {
                         "type": "string",
@@ -208,6 +208,13 @@ pub(super) fn read_only_tools() -> Vec<Value> {
                 }),
                 &["asset_id"],
             ),
+            Effect::ReadOnly,
+        ),
+        tool(
+            "list_watch_folders",
+            "List Watched Folders",
+            "List all watched auto-import folders configured for this library (works on both Linked and Managed libraries).",
+            object(json!({ "catalog": cat }), &[]),
             Effect::ReadOnly,
         ),
     ]
@@ -408,17 +415,18 @@ pub(super) fn write_tools() -> Vec<Value> {
         ),
         tool(
             "add_point_comment",
-            "Add Point Comment",
-            "Add a pinned point comment at normalized coordinates [x, y] (0.0 to 1.0) on an asset.",
+            "Add Point or Timed Comment",
+            "Add a pinned point comment at normalized coordinates [x, y] (0.0 to 1.0) on an image, or a timed comment at `timestamp_ms` on a video or audio asset.",
             object(
                 json!({
                     "catalog": cat.clone(),
                     "asset_id": string("Asset UUID."),
-                    "x": { "type": "number", "description": "Horizontal coordinate in [0.0, 1.0]." },
-                    "y": { "type": "number", "description": "Vertical coordinate in [0.0, 1.0]." },
+                    "x": { "type": "number", "description": "Horizontal coordinate in [0.0, 1.0]. Defaults to 0.5 when `timestamp_ms` is provided." },
+                    "y": { "type": "number", "description": "Vertical coordinate in [0.0, 1.0]. Defaults to 0.5 when `timestamp_ms` is provided." },
+                    "timestamp_ms": { "type": "integer", "minimum": 0, "description": "Optional playback timestamp in milliseconds for video/audio timed comments." },
                     "body": string("Comment text.")
                 }),
-                &["asset_id", "x", "y", "body"],
+                &["asset_id", "body"],
             ),
             Effect::Edits,
         ),
@@ -576,7 +584,7 @@ pub(super) fn write_tools() -> Vec<Value> {
             "Compute and store local multimodal semantic embeddings for one asset_id or pending assets using already-installed models only (never downloads models over the network).",
             object(
                 json!({
-                    "catalog": cat,
+                    "catalog": cat.clone(),
                     "asset_id": string("Optional single asset UUID to embed."),
                     "limit": {
                         "type": "integer",
@@ -584,6 +592,50 @@ pub(super) fn write_tools() -> Vec<Value> {
                     },
                     "model": string("Model profile: standard or max (default: standard)."),
                     "device": string("Compute device: auto, gpu, or cpu (default: auto).")
+                }),
+                &[],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "add_watch_folder",
+            "Add Watched Folder",
+            "Register a local directory (within --automation-read-root) as an auto-import watched folder for this library. Rejects watching inside a Managed library package.",
+            object(
+                json!({
+                    "catalog": cat.clone(),
+                    "folder_path": string("Absolute path to an existing directory inside --automation-read-root."),
+                    "category_id": string("Optional target category UUID to assign imported assets."),
+                    "recursive": {
+                        "type": "boolean",
+                        "description": "Whether to recursively scan subdirectories (default: false)."
+                    }
+                }),
+                &["folder_path"],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "remove_watch_folder",
+            "Remove Watched Folder",
+            "Remove a watched folder configuration by UUID (never deletes files on disk or cataloged assets).",
+            object(
+                json!({
+                    "catalog": cat.clone(),
+                    "watch_id": string("Watched folder UUID (from list_watch_folders).")
+                }),
+                &["watch_id"],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "scan_watch_folders",
+            "Scan Watched Folders",
+            "Scan enabled watched folders (or one specific watch_id) within --automation-read-root, importing newly discovered supported files and indexing them.",
+            object(
+                json!({
+                    "catalog": cat,
+                    "watch_id": string("Optional single watched folder UUID to scan; omit to scan all enabled watched folders.")
                 }),
                 &[],
             ),

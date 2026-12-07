@@ -55,19 +55,21 @@ assetcraft-cli set-license ./studio.sqlite <asset-uuid> \
 - `--notes <text>` — usage restrictions or rights notes.
 - `--commercial true|false|clear` — set or clear the commercial-use flag.
 
-## Point Comments
+## Point & Timed Comments
 
-Manage pinned image point comments with normalized coordinates `relative-x` and `relative-y` in `[0.0, 1.0]` starting from the top-left corner:
+Manage pinned image point comments with normalized coordinates `relative-x` and `relative-y` in `[0.0, 1.0]` starting from the top-left corner, or timestamped video/audio comments with `--at <seconds>`:
 
 ```sh
 assetcraft-cli comment-add ./studio.sqlite <asset-uuid> 0.42 0.35 "Tighten kerning here"
+assetcraft-cli comment-add ./studio.sqlite <video-uuid> --at 14.5 "Tighten this cut"
+assetcraft-cli comment-add ./studio.sqlite <video-uuid> 0.5 0.5 "Check lighting" --at 72.0
 assetcraft-cli comments ./studio.sqlite <asset-uuid>
 assetcraft-cli comment-edit ./studio.sqlite <asset-uuid> <comment-id> "Kerning approved"
 assetcraft-cli comment-move ./studio.sqlite <asset-uuid> <comment-id> 0.48 0.32
 assetcraft-cli comment-delete ./studio.sqlite <asset-uuid> <comment-id>
 ```
 
-Use the numeric `<comment-id>` returned by `comments` for `comment-edit`, `comment-move`, and `comment-delete`.
+When a comment has a timestamp, `comments` lists timed comments ordered chronologically (`MM:SS` or `HH:MM:SS`) ahead of untimed comments. Use the numeric `<comment-id>` returned by `comments` for `comment-edit`, `comment-move`, and `comment-delete`.
 
 ## Compacting Managed Libraries (`compact-managed`)
 

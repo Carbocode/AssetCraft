@@ -1,18 +1,18 @@
 ---
-title: MCP Tools Reference (30 Tools)
-description: Complete parameter and behavior reference for all 10 read-only and 20 opt-in non-destructive write tools in assetcraft-cli mcp.
+title: MCP Tools Reference (34 Tools)
+description: Complete parameter and behavior reference for all 11 read-only and 23 opt-in non-destructive write tools in assetcraft-cli mcp.
 section: MCP Server
 order: 13
 version: next
 ---
 
-# MCP Tools Reference (30 Tools)
+# MCP Tools Reference (34 Tools)
 
 All tools accept an optional `catalog` parameter (absolute path to a Linked `.sqlite` catalog or Managed `.assetcraft` folder). When the server is launched with `--catalog <path>`, `catalog` can be omitted on every call.
 
 ---
 
-## Read-Only Tools (10 — Always Enabled, `Effect::ReadOnly`)
+## Read-Only Tools (11 — Always Enabled, `Effect::ReadOnly`)
 
 | Tool | Required args | Description & key optional parameters |
 | --- | --- | --- |
@@ -22,14 +22,15 @@ All tools accept an optional `catalog` parameter (absolute path to a Linked `.sq
 | `list_smart_folders` | *(none)* | Lists all saved Smart Folders and their structured `SmartFolderRules`. |
 | `search_assets` | *(none)* | Searches assets via `query` and `mode` (`keyword` \| `hybrid` \| `semantic`), `model` (`standard` \| `max`), `device` (`auto` \| `gpu` \| `cpu`). Supports `tag`, `category_id`, `smart_folder`, `color_hex`, `color_tolerance` (default `0.16`), `orientation` (`landscape` \| `portrait` \| `square`), `min_rating` (`1`–`5`), `favorite_only`, `untagged_only`, `has_alpha`, `is_animated`, `is_hdr`, `has_text`, `has_c2pa`, `is_ai_generated`, `license` (`<id>`, `any`, or `none`), `formats` (`string[]`), `limit` (default `50`, max `200`), and `offset`. Each result includes its `craft://assetcraft/...` moniker plus `provenance` and `license` summaries when present. |
 | `find_similar` | *(either `asset_id` or `image_path`)* | Finds visually similar assets from an indexed `asset_id` or an external `image_path` (must reside inside `--automation-read-root`). Optional: `model`, `device`, `limit` (default `20`, max `100`). |
-| `get_asset` | `asset_id` | Returns complete metadata, EXIF, extracted C2PA/AI `provenance`, per-asset `license`, dominant OkLab palette, tags, categories, notes, source URL, native/OCR text, point comments, and Craft Link `moniker`. |
+| `get_asset` | `asset_id` | Returns complete metadata, EXIF, extracted C2PA/AI `provenance`, per-asset `license`, dominant OkLab palette, tags, categories, notes, source URL, native/OCR text, point & timed comments (including `timestamp_ms` and formatted `timestamp`), and Craft Link `moniker`. |
 | `export_palette` | `asset_id`, `format` | Formats the asset's extracted palette as `gpl`, `css`, `tailwind`, or `json`. |
 | `find_duplicates` | *(none)* | Returns exact SHA-256 and perceptual 64-bit dHash duplicate groups. Optional: `max_hamming` (default `6`). |
 | `suggest_tags` | `asset_id` | Suggests zero-shot tags using installed local semantic models. Optional: `model`, `device`, `library_only` (default `false`), `limit` (default `8`, max `32`). |
+| `list_watch_folders` | *(none)* | Lists all configured watched auto-import folders (`id`, `folder_path`, `category_id`, `recursive`, `enabled`, `created_at_unix_ms`, `last_scan_unix_ms`). |
 
 ---
 
-## Opt-In Non-Destructive Write Tools (20 — Requires `--allow-write`, `Effect::Edits`)
+## Opt-In Non-Destructive Write Tools (23 — Requires `--allow-write`, `Effect::Edits`)
 
 Bulk asset tools accept either a single `asset_id` or an `asset_ids` array (up to 500 UUIDs).
 
@@ -54,14 +55,14 @@ Bulk asset tools accept either a single `asset_id` or an `asset_ids` array (up t
 | `delete_smart_folder` | `smart_folder_id` | Deletes a Smart Folder definition (assets are untouched). |
 | `update_tag` | `name` | Renames (`new_name`) and/or sets `color`, `parent`, and complete `aliases` array on an existing tag. |
 
-### Point Comments
+### Point & Timed Comments
 
 | Tool | Required args | Description |
 | --- | --- | --- |
-| `add_point_comment` | `asset_id`, `x`, `y`, `body` | Adds a pinned point comment at normalized coordinates `x`, `y` in `[0.0, 1.0]`. |
-| `edit_point_comment` | `asset_id`, `comment_id`, `body` | Updates the text of an existing point comment. |
+| `add_point_comment` | `asset_id`, `body` (+ `x`, `y` or `timestamp_ms`) | Adds a pinned point comment at normalized coordinates `x`, `y` in `[0.0, 1.0]`, or a timed video/audio comment at `timestamp_ms` (integer ms `>= 0`; `x`/`y` default to `0.5` when omitted). |
+| `edit_point_comment` | `asset_id`, `comment_id`, `body` | Updates the text of an existing point or timed comment (preserving `timestamp_ms`). |
 | `move_point_comment` | `asset_id`, `comment_id`, `x`, `y` | Moves an existing point comment to new `[0.0, 1.0]` coordinates. |
-| `delete_point_comment` | `asset_id`, `comment_id` | Deletes a point comment from an asset. |
+| `delete_point_comment` | `asset_id`, `comment_id` | Deletes a point or timed comment from an asset. |
 
 ### Sandboxed Import, Indexing, Offline OCR & Offline Embeddings
 
@@ -72,3 +73,11 @@ Bulk asset tools accept either a single `asset_id` or an `asset_ids` array (up t
 | `index_library` | *(none)* | Reconciles file changes and extracts EXIF, dimensions, OkLab palettes, dHash, and native SVG/PDF text. Optional `limit`. |
 | `run_ocr` | *(none)* | Runs local CPU OCR on one `asset_id` or pending assets (`limit` default `20`, `max_pages` default `20`, `force` default `false`). Requires OCR models already installed; never downloads over the network. |
 | `embed_library` | *(none)* | Computes and stores local multimodal semantic embeddings for one `asset_id` or pending assets (`limit` default `20`, max `200`, `model` `standard` \| `max`, `device` `auto` \| `gpu` \| `cpu`). Uses already-installed models only; never downloads over the network. |
+
+### Watched Folders (Auto-Import)
+
+| Tool | Required args | Description & optional parameters |
+| --- | --- | --- |
+| `add_watch_folder` | `folder_path` | Registers an existing directory inside `--automation-read-root` (canonicalized & symlink-checked) as a watched folder. Optional `category_id` and `recursive` (`bool`, default `false`). Rejects watching inside a Managed library package. |
+| `remove_watch_folder` | `watch_id` | Removes a watched folder configuration by UUID without deleting any files or cataloged assets. |
+| `scan_watch_folders` | *(none)* | Scans all enabled watched folders (or one specific `watch_id`) within `--automation-read-root`, importing newly discovered supported files and running metadata indexing. |

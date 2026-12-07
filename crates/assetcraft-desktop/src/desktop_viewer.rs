@@ -46,11 +46,16 @@ use uuid::Uuid;
 mod desktop_font_viewer;
 use desktop_font_viewer::FontViewer;
 
+#[path = "desktop_pdf_viewer.rs"]
+mod desktop_pdf_viewer;
+use desktop_pdf_viewer::PdfViewer;
+
 pub enum ViewerAction {
     Back,
     Previous,
     Next,
     ToggleCommentTool,
+    AddTimedComment,
     EditComment(CommentEdit),
     OpenExternal,
 }
@@ -250,6 +255,7 @@ pub struct Viewer {
     scene: SceneViewer,
     player: Player,
     font: FontViewer,
+    pdf: PdfViewer,
     queue: JobQueue<u64, Result<DetailImage, ThumbError>>,
     comment_queue: JobQueue<u64, Result<Vec<PointComment>, Error>>,
 }
@@ -263,6 +269,7 @@ impl Viewer {
             scene: SceneViewer::new(host, wake.clone()),
             player: Player::new(host, wake.clone()),
             font: FontViewer::new(host, wake.clone()),
+            pdf: PdfViewer::new(host, wake.clone()),
             queue: JobQueue::new(
                 host.jobs_shared().clone(),
                 wake.clone(),
@@ -332,10 +339,17 @@ impl Viewer {
         }
         if format.is_video() || format.is_audio() {
             self.player.open(path, format);
+            if let Some(open) = self.open.as_ref() {
+                Self::load_comments(&self.comment_queue, generation, open);
+            }
             return;
         }
         if format.is_font() {
             self.font.open(path, format);
+            return;
+        }
+        if format == Format::Pdf {
+            self.pdf.open(path);
             return;
         }
         self.queue
@@ -393,6 +407,7 @@ impl Viewer {
         self.scene.close();
         self.player.close();
         self.font.close();
+        self.pdf.close();
         self.queue.reprioritize(|_, _| None);
         self.comment_queue.reprioritize(|_, _| None);
         self.working_bundle = None;
@@ -419,6 +434,34 @@ impl Viewer {
     pub fn toggle_comment_tool(&mut self) {
         if let Some(open) = &mut self.open {
             open.comments.toggle_tool();
+        }
+    }
+
+    pub fn start_timed_comment(&mut self) {
+        if let Some(open) = &mut self.open
+            && open
+                .format
+                .is_some_and(|format| format.is_video() || format.is_audio())
+            && self.player.has_clip()
+        {
+            self.player.pause();
+            let timestamp_ms = self.player.position_ms();
+            open.comments.start_timed_draft(timestamp_ms);
+        }
+    }
+
+    pub fn comments(&self) -> &[PointComment] {
+        self.open.as_ref().map_or(&[], |open| open.comments.items())
+    }
+
+    pub fn seek_to_comment(&mut self, id: i64, timestamp_ms: u64) {
+        if let Some(open) = &mut self.open
+            && open
+                .format
+                .is_some_and(|format| format.is_video() || format.is_audio())
+        {
+            self.player.seek_ms(timestamp_ms);
+            open.comments.focus_timed(id);
         }
     }
 
@@ -457,6 +500,7 @@ impl Viewer {
         let mut announcement = self.scene.receive();
         announcement = self.player.receive().or(announcement);
         announcement = self.font.receive().or(announcement);
+        announcement = self.pdf.receive().or(announcement);
         while let Some(finished) = self.queue.try_recv() {
             let Some(open) = self
                 .open
@@ -531,7 +575,15 @@ impl Viewer {
             if std::mem::take(&mut open.comments.placing) {
                 return None;
             }
+            if open.format == Some(Format::Pdf) && self.pdf.close_find_if_open() {
+                ctx.request_repaint();
+                return None;
+            }
             return Some(ViewerAction::Back);
+        }
+        if open.format == Some(Format::Pdf) {
+            self.pdf.keyboard(ui);
+            return None;
         }
         let slider_focused = [open.slider_id, open.transport_slider]
             .into_iter()
@@ -586,12 +638,22 @@ impl Viewer {
             } else {
                 "Add point comment"
             };
+            let is_media = format.is_some_and(|format| format.is_video() || format.is_audio());
+            let timed_comment = in_library
+                && is_media
+                && crate::chrome_icon("note", "Add timed comment")
+                    .enabled(
+                        browsing && writable && open.comments.available() && self.player.has_clip(),
+                    )
+                    .show(ui)
+                    .clicked();
             let comment_tool = in_library
                 && format.is_some_and(|format| {
                     !format.is_model()
                         && !format.is_video()
                         && !format.is_audio()
                         && !format.is_font()
+                        && format != Format::Pdf
                 })
                 && crate::chrome_icon("note", tool_label)
                     .selected(open.comments.placing)
@@ -642,6 +704,8 @@ impl Viewer {
                 Some(ViewerAction::Previous)
             } else if next {
                 Some(ViewerAction::Next)
+            } else if timed_comment {
+                Some(ViewerAction::AddTimedComment)
             } else if comment_tool {
                 Some(ViewerAction::ToggleCommentTool)
             } else {
@@ -660,11 +724,26 @@ impl Viewer {
                 return None;
             }
             if format.is_video() || format.is_audio() {
-                open.transport_slider = self.player.show(ui, name);
-                return None;
+                if let Some(error) = &open.comment_load_error {
+                    let notice = Notice::new(Tone::Bad, Word::plain("Could not load comments"))
+                        .lines([error.clone()])
+                        .action(NoticeAction::new(Word::plain("Retry loading comments")))
+                        .show(ui);
+                    if notice.action.is_some() {
+                        open.comment_load_error = None;
+                        Self::load_comments(&self.comment_queue, self.generation, open);
+                    }
+                }
+                let (slider, edit) = self.player.show(ui, name, &mut open.comments, writable);
+                open.transport_slider = slider;
+                return edit.map(ViewerAction::EditComment);
             }
             if format.is_font() {
                 self.font.show(ui);
+                return None;
+            }
+            if format == Format::Pdf {
+                self.pdf.show(ui);
                 return None;
             }
         }
@@ -812,13 +891,18 @@ impl Viewer {
                 ControlRow::new().show(ui, |ui, _| open.zoom_controls(ui, size));
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                let label = format.map_or("No preview", Format::name);
-                let metadata = size
-                    .filter(|_| format.is_some_and(|f| f.codec().is_some()))
-                    .map_or_else(
-                        || label.to_owned(),
-                        |size| format!("{label} · {} × {} px", size.width, size.height),
-                    );
+                let metadata = if format == Some(Format::Pdf)
+                    && let Some(summary) = self.pdf.status_summary()
+                {
+                    summary
+                } else {
+                    let label = format.map_or("No preview", Format::name);
+                    size.filter(|_| format.is_some_and(|f| f.codec().is_some()))
+                        .map_or_else(
+                            || label.to_owned(),
+                            |size| format!("{label} · {} × {} px", size.width, size.height),
+                        )
+                };
                 Text::new(metadata)
                     .role(TypeRole::Caption)
                     .shade(Shade::Muted)

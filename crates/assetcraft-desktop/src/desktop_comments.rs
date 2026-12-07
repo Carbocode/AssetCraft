@@ -1,4 +1,4 @@
-use assetcraft::{Error, PointComment};
+use assetcraft::{Error, PointComment, format_comment_timestamp};
 use craft::behavior::{
     CanvasView, Cursor, CursorIcon, CursorPriority, EditPolicy, Metrics, PressPhase, Sense,
     kurbo::{Point, Size},
@@ -23,6 +23,7 @@ use craft::ui::text::TextField;
 
 pub enum CommentEdit {
     Add([f64; 2], String),
+    AddTimed(u64, String),
     Text(i64, String),
     Move(i64, [f64; 2]),
     Delete(i64),
@@ -35,6 +36,7 @@ pub enum CommentChange {
 
 enum DraftKind {
     New([f64; 2]),
+    NewTimed(u64),
     Edit(i64),
 }
 
@@ -72,9 +74,33 @@ impl PointComments {
         self.comments.is_some()
     }
 
+    pub fn items(&self) -> &[PointComment] {
+        self.comments.as_deref().unwrap_or(&[])
+    }
+
     pub fn loaded(&mut self, mut comments: Vec<PointComment>) {
-        comments.sort_by_key(|comment| comment.id);
+        sort_comments(&mut comments);
         self.comments = Some(comments);
+    }
+
+    pub fn start_timed_draft(&mut self, timestamp_ms: u64) {
+        if !self.available() || self.saving {
+            return;
+        }
+        self.select(None);
+        self.draft = Some(Draft {
+            kind: DraftKind::NewTimed(timestamp_ms),
+            body: String::new(),
+            focus: true,
+        });
+    }
+
+    pub fn focus_timed(&mut self, id: i64) {
+        if self.saving {
+            return;
+        }
+        self.draft = None;
+        self.select(Some(id));
     }
 
     pub fn changed(&mut self, retry: Option<i64>, result: Result<CommentChange, Error>) {
@@ -83,10 +109,12 @@ impl PointComments {
         match result {
             Ok(CommentChange::Upsert(comment)) => {
                 let comments = self.comments.get_or_insert_with(Vec::new);
-                match comments.binary_search_by_key(&comment.id, |entry| entry.id) {
-                    Ok(index) => comments[index] = comment,
-                    Err(index) => comments.insert(index, comment),
+                if let Some(existing) = comments.iter_mut().find(|entry| entry.id == comment.id) {
+                    *existing = comment;
+                } else {
+                    comments.push(comment);
                 }
+                sort_comments(comments);
                 self.draft = None;
                 self.error = None;
             }
@@ -239,8 +267,9 @@ impl PointComments {
                     };
                     (number, view.rect.clamp(project(comment.point)))
                 }
+                DraftKind::NewTimed(_) => return (handled, None),
             };
-            return self.compose(ui, view.rect, number, anchor, writable);
+            return self.compose(ui, view.rect, number, anchor, None, writable);
         }
 
         let opener = opener
@@ -315,6 +344,165 @@ impl PointComments {
         (handled, None)
     }
 
+    pub fn timeline_markers(
+        &mut self,
+        ui: &mut Ui,
+        room: Rect,
+        track: Rect,
+        duration_ns: i64,
+        writable: bool,
+    ) -> (Option<u64>, Option<CommentEdit>) {
+        let Some(comments) = &self.comments else {
+            return (None, None);
+        };
+        if duration_ns <= 0 || track.width() <= 0.0 {
+            return (None, None);
+        }
+        let anchor_for = |timestamp_ms: u64| {
+            let fraction =
+                (timestamp_ms as f64 * 1_000_000.0 / duration_ns as f64).clamp(0.0, 1.0) as f32;
+            let x = craft::egui::lerp(track.x_range(), fraction);
+            craft::egui::pos2(x, track.top())
+        };
+        let enabled = !self.editing() && !self.saving;
+        let mut selected = self.selected;
+        let mut seek_ms = None;
+        let mut opener = None;
+        let mut timed_count = 0usize;
+        for comment in comments {
+            let Some(timestamp_ms) = comment.timestamp_ms else {
+                continue;
+            };
+            timed_count += 1;
+            let number = timed_count;
+            let anchor = anchor_for(timestamp_ms);
+            let active = selected == Some(comment.id);
+            let pin = bubble(
+                ui,
+                room,
+                anchor,
+                Some(comment.id),
+                number,
+                active,
+                if !enabled {
+                    BubbleInteraction::Disabled
+                } else {
+                    BubbleInteraction::Read
+                },
+            );
+            if matches!(pin.event, BubbleEvent::Click) {
+                selected = (!active).then_some(comment.id);
+                seek_ms = Some(timestamp_ms);
+            }
+            if selected == Some(comment.id) {
+                opener = Some((number, comment, timestamp_ms, pin.response));
+            }
+        }
+
+        if let Some(draft) = &self.draft {
+            let (number, anchor, timestamp_ms) = match draft.kind {
+                DraftKind::NewTimed(ts) => {
+                    let anchor = anchor_for(ts);
+                    let number = timed_count + 1;
+                    bubble(
+                        ui,
+                        room,
+                        anchor,
+                        None,
+                        number,
+                        true,
+                        BubbleInteraction::Disabled,
+                    );
+                    (number, anchor, Some(ts))
+                }
+                DraftKind::Edit(id) => {
+                    let Some((number, _, ts, _)) =
+                        opener.filter(|(_, comment, _, _)| comment.id == id)
+                    else {
+                        self.draft = None;
+                        return (seek_ms, None);
+                    };
+                    (number, anchor_for(ts), Some(ts))
+                }
+                DraftKind::New(_) => return (seek_ms, None),
+            };
+            let (_, edit) = self.compose(ui, room, number, anchor, timestamp_ms, writable);
+            return (seek_ms, edit);
+        }
+
+        let opener = opener
+            .filter(|(_, comment, _, _)| Some(comment.id) == selected)
+            .map(|(number, comment, ts, response)| {
+                (number, comment.id, ts, comment.body.clone(), response)
+            });
+        if selected != self.selected {
+            self.select(selected);
+        }
+        if let Some((number, id, timestamp_ms, body, response)) = opener {
+            let formatted = format_comment_timestamp(timestamp_ms);
+            let label = format!("Comment {number} · {formatted}");
+            let mut open = true;
+            let popup = Popover::new(label.clone(), Bind::bound(&mut open))
+                .id_salt(("timed-comment-popup", id))
+                .opened_by(&response)
+                .dismiss(Dismiss::new().outside(if self.saving {
+                    Outside::Keep
+                } else {
+                    Outside::Close
+                }))
+                .escape(!self.saving)
+                .overlay(|overlay| overlay.bounds(room))
+                .show(ui, |ui, _| {
+                    if heading(ui, room, &label, "Close comment", !self.saving) {
+                        return PopupAction::Close;
+                    }
+                    if self.confirming_delete {
+                        Text::new(Word::plain("Delete this comment?")).show(ui);
+                    } else {
+                        Text::new(body.clone()).sizing(Sizing::FillWidth).show(ui);
+                    }
+                    self.show_error(ui);
+                    ui.horizontal_wrapped(|ui| {
+                        let can_edit = writable && !self.saving;
+                        if self.confirming_delete {
+                            if button(ui, "Cancel", Variant::GHOST, !self.saving) {
+                                PopupAction::Read
+                            } else if button(ui, "Delete comment", Variant::DANGER, can_edit) {
+                                PopupAction::Delete
+                            } else {
+                                PopupAction::None
+                            }
+                        } else if button(ui, "Edit comment", Variant::GHOST, can_edit) {
+                            PopupAction::Edit
+                        } else if button(ui, "Delete comment", Variant::GHOST, can_edit) {
+                            PopupAction::ConfirmDelete
+                        } else {
+                            PopupAction::None
+                        }
+                    })
+                    .inner
+                });
+            match popup.inner.unwrap_or(PopupAction::None) {
+                _ if !open => self.select(None),
+                PopupAction::Close => self.select(None),
+                PopupAction::Edit => {
+                    self.draft = Some(Draft {
+                        kind: DraftKind::Edit(id),
+                        body,
+                        focus: true,
+                    });
+                    self.error = None;
+                }
+                PopupAction::ConfirmDelete => self.confirming_delete = true,
+                PopupAction::Read => self.confirming_delete = false,
+                PopupAction::Delete => return (seek_ms, Some(CommentEdit::Delete(id))),
+                PopupAction::None => return (seek_ms, None),
+            }
+            return (seek_ms, None);
+        }
+        (seek_ms, None)
+    }
+
     fn show_error(&self, ui: &mut Ui) {
         if let Some(error) = &self.error {
             Text::new(error.clone())
@@ -329,6 +517,7 @@ impl PointComments {
         room: Rect,
         number: usize,
         anchor: Pos2,
+        timestamp_ms: Option<u64>,
         writable: bool,
     ) -> (bool, Option<CommentEdit>) {
         let Some(draft) = &mut self.draft else {
@@ -336,7 +525,13 @@ impl PointComments {
         };
         let label = match draft.kind {
             DraftKind::New(_) => format!("New comment {number}"),
-            DraftKind::Edit(_) => format!("Edit comment {number}"),
+            DraftKind::NewTimed(ts) => {
+                format!("New comment · {}", format_comment_timestamp(ts))
+            }
+            DraftKind::Edit(_) => match timestamp_ms {
+                Some(ts) => format!("Edit comment {number} · {}", format_comment_timestamp(ts)),
+                None => format!("Edit comment {number}"),
+            },
         };
         let mut open = true;
         let saving = self.saving;
@@ -381,6 +576,7 @@ impl PointComments {
             let body = draft.body.clone();
             let edit = match draft.kind {
                 DraftKind::New(point) => CommentEdit::Add(point, body),
+                DraftKind::NewTimed(ts) => CommentEdit::AddTimed(ts, body),
                 DraftKind::Edit(id) => CommentEdit::Text(id, body),
             };
             return (true, Some(edit));
@@ -400,6 +596,16 @@ enum PopupAction {
     Edit,
     ConfirmDelete,
     Delete,
+}
+
+fn sort_comments(comments: &mut [PointComment]) {
+    comments.sort_by_key(|comment| {
+        (
+            comment.timestamp_ms.is_none(),
+            comment.timestamp_ms.unwrap_or(0),
+            comment.id,
+        )
+    });
 }
 
 fn relative_point(view: &CanvasView, size: Size, at: Pos2) -> [f64; 2] {

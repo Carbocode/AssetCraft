@@ -2,6 +2,7 @@ use std::{
     fs::File,
     io::Read,
     path::{Component, Path},
+    sync::LazyLock,
 };
 
 use assetcraft::Format;
@@ -9,7 +10,7 @@ use cap_primitives::fs::{self, OpenOptions, OpenOptionsExt};
 use craft::behavior::kurbo::PathEl;
 use craft::browse::thumbs::ThumbError;
 use craft::host::queue::Cancel;
-use craft::image_codecs::{ChannelLayout, Image};
+use craft::image_codecs::{self, ChannelLayout, DecodeOptions, Image};
 use craft::mesh::{self, Limits, Scene};
 use craft::svg::tree::draw::tiny_skia;
 
@@ -20,6 +21,299 @@ const MAX_VERTICES: usize = 5_000_000;
 const MAX_TRIANGLES: usize = 3_000_000;
 const MAX_DRAW_WORK: usize = 128_000_000;
 const MAX_DEPENDENCY_BYTES: usize = 256 << 20;
+pub(crate) const VIEWER_TEXTURE_EDGE: u32 = 1024;
+const THUMB_TEXTURE_EDGE: u32 = 256;
+const MAX_TEXTURE_COUNT: usize = 64;
+const MAX_DECODE_PIXELS: u64 = 16_777_216;
+const MAX_DECODE_ALLOC: u64 = 64 << 20;
+const MAX_TOTAL_TEXTURE_BYTES: usize = 64 << 20;
+
+static SRGB_TO_LINEAR_LUT: LazyLock<[f32; 256]> = LazyLock::new(|| {
+    std::array::from_fn(|i| {
+        let s = i as f32 / 255.0;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    })
+});
+
+pub(crate) struct Texture {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+impl Texture {
+    fn decode(bytes: &[u8], max_edge: u32, budget_left: &mut usize) -> Option<Self> {
+        let max_edge = max_edge.clamp(1, VIEWER_TEXTURE_EDGE);
+        let options = DecodeOptions {
+            limits: image_codecs::Limits {
+                max_pixels: MAX_DECODE_PIXELS,
+                max_alloc: MAX_DECODE_ALLOC,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let image = image_codecs::decode_with(bytes, &options).ok()?;
+        let (src_w, src_h) = image.dimensions();
+        if src_w == 0 || src_h == 0 {
+            return None;
+        }
+        let src_bytes = (src_w as usize)
+            .checked_mul(src_h as usize)?
+            .checked_mul(4)?;
+        let src_rgba = image.to_rgba8();
+        if src_rgba.len() != src_bytes {
+            return None;
+        }
+        let (width, height, rgba) = if src_w > max_edge || src_h > max_edge {
+            let max_dim = u64::from(src_w.max(src_h));
+            let dst_w = ((u64::from(src_w) * u64::from(max_edge)) / max_dim).max(1) as u32;
+            let dst_h = ((u64::from(src_h) * u64::from(max_edge)) / max_dim).max(1) as u32;
+            let dst_bytes = (dst_w as usize)
+                .checked_mul(dst_h as usize)?
+                .checked_mul(4)?;
+            if dst_bytes > *budget_left {
+                return None;
+            }
+            let downsampled = downsample_rgba8(&src_rgba, src_w, src_h, dst_w, dst_h)?;
+            (dst_w, dst_h, downsampled)
+        } else {
+            if src_rgba.len() > *budget_left {
+                return None;
+            }
+            (src_w, src_h, src_rgba)
+        };
+        *budget_left = budget_left.checked_sub(rgba.len())?;
+        Some(Self {
+            width,
+            height,
+            rgba,
+        })
+    }
+
+    pub(crate) fn sample_srgb(&self, uv: [f32; 2], tex: &mesh::TextureRef) -> [f32; 4] {
+        let lut = &*SRGB_TO_LINEAR_LUT;
+        self.sample_inner(uv, tex, |px| {
+            [
+                lut[px[0] as usize],
+                lut[px[1] as usize],
+                lut[px[2] as usize],
+                f32::from(px[3]) * (1.0 / 255.0),
+            ]
+        })
+    }
+
+    pub(crate) fn sample_linear(&self, uv: [f32; 2], tex: &mesh::TextureRef) -> [f32; 4] {
+        self.sample_inner(uv, tex, |px| {
+            [
+                f32::from(px[0]) * (1.0 / 255.0),
+                f32::from(px[1]) * (1.0 / 255.0),
+                f32::from(px[2]) * (1.0 / 255.0),
+                f32::from(px[3]) * (1.0 / 255.0),
+            ]
+        })
+    }
+
+    fn sample_inner(
+        &self,
+        uv: [f32; 2],
+        tex: &mesh::TextureRef,
+        decode: impl Fn([u8; 4]) -> [f32; 4],
+    ) -> [f32; 4] {
+        let [u, v] = match tex.transform {
+            Some(tf) => tf.apply(uv),
+            None => uv,
+        };
+        if !u.is_finite() || !v.is_finite() {
+            return [1.0; 4];
+        }
+        let u = wrap_coord(u, tex.wrap[0]);
+        let v = wrap_coord(v, tex.wrap[1]);
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let fx = (u * w as f32 - 0.5).clamp(0.0, (w - 1) as f32);
+        let fy = (v * h as f32 - 0.5).clamp(0.0, (h - 1) as f32);
+        let x0 = fx as usize;
+        let y0 = fy as usize;
+        let x1 = if tex.wrap[0] == mesh::Wrap::Repeat {
+            (x0 + 1) % w
+        } else {
+            (x0 + 1).min(w - 1)
+        };
+        let y1 = if tex.wrap[1] == mesh::Wrap::Repeat {
+            (y0 + 1) % h
+        } else {
+            (y0 + 1).min(h - 1)
+        };
+        let tx = fx - x0 as f32;
+        let ty = fy - y0 as f32;
+        let fetch = |x: usize, y: usize| -> [f32; 4] {
+            let off = (y * w + x) * 4;
+            decode([
+                self.rgba[off],
+                self.rgba[off + 1],
+                self.rgba[off + 2],
+                self.rgba[off + 3],
+            ])
+        };
+        let c00 = fetch(x0, y0);
+        let c10 = fetch(x1, y0);
+        let c01 = fetch(x0, y1);
+        let c11 = fetch(x1, y1);
+        let itx = 1.0 - tx;
+        let ity = 1.0 - ty;
+        std::array::from_fn(|i| {
+            (c00[i] * itx + c10[i] * tx) * ity + (c01[i] * itx + c11[i] * tx) * ty
+        })
+    }
+}
+
+fn wrap_coord(value: f32, mode: mesh::Wrap) -> f32 {
+    match mode {
+        mesh::Wrap::Repeat => value.rem_euclid(1.0),
+        mesh::Wrap::Clamp => value.clamp(0.0, 1.0),
+        mesh::Wrap::Mirror => {
+            let t = value.rem_euclid(2.0);
+            if t <= 1.0 { t } else { 2.0 - t }
+        }
+    }
+}
+
+fn downsample_rgba8(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Option<Vec<u8>> {
+    let dst_len = (dst_w as usize)
+        .checked_mul(dst_h as usize)?
+        .checked_mul(4)?;
+    let mut out = vec![0u8; dst_len];
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    for dy in 0..dh {
+        let y0 = dy * sh / dh;
+        let y1 = ((dy + 1) * sh / dh).max(y0 + 1).min(sh);
+        for dx in 0..dw {
+            let x0 = dx * sw / dw;
+            let x1 = ((dx + 1) * sw / dw).max(x0 + 1).min(sw);
+            let mut sum = [0u64; 4];
+            let mut count = 0u64;
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let off = (sy * sw + sx) * 4;
+                    for c in 0..4 {
+                        sum[c] += u64::from(src[off + c]);
+                    }
+                    count += 1;
+                }
+            }
+            let dst_off = (dy * dw + dx) * 4;
+            let half = count / 2;
+            for c in 0..4 {
+                out[dst_off + c] = ((sum[c] + half) / count.max(1)) as u8;
+            }
+        }
+    }
+    Some(out)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PbrMaterial {
+    pub(crate) base_color: [f32; 4],
+    pub(crate) metallic: f32,
+    pub(crate) roughness: f32,
+    pub(crate) emissive: [f32; 3],
+    pub(crate) alpha_mode: mesh::AlphaMode,
+    pub(crate) unlit: bool,
+    pub(crate) normal_scale: f32,
+    pub(crate) occlusion_strength: f32,
+    pub(crate) base_color_texture: Option<mesh::TextureRef>,
+    pub(crate) metallic_roughness_texture: Option<mesh::TextureRef>,
+    pub(crate) roughness_texture: Option<mesh::TextureRef>,
+    pub(crate) metallic_texture: Option<mesh::TextureRef>,
+    pub(crate) specular_texture: Option<mesh::TextureRef>,
+    pub(crate) normal_texture: Option<mesh::TextureRef>,
+    pub(crate) occlusion_texture: Option<mesh::TextureRef>,
+    pub(crate) emissive_texture: Option<mesh::TextureRef>,
+}
+
+impl Default for PbrMaterial {
+    fn default() -> Self {
+        Self {
+            base_color: [0.21, 0.36, 0.54, 1.0],
+            metallic: 0.0,
+            roughness: 0.55,
+            emissive: [0.0; 3],
+            alpha_mode: mesh::AlphaMode::Opaque,
+            unlit: false,
+            normal_scale: 1.0,
+            occlusion_strength: 1.0,
+            base_color_texture: None,
+            metallic_roughness_texture: None,
+            roughness_texture: None,
+            metallic_texture: None,
+            specular_texture: None,
+            normal_texture: None,
+            occlusion_texture: None,
+            emissive_texture: None,
+        }
+    }
+}
+
+impl PbrMaterial {
+    fn from_mesh(material: &mesh::Material) -> Self {
+        let finite = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+        Self {
+            base_color: [
+                finite(material.base_color[0], 1.0).clamp(0.0, 1.0),
+                finite(material.base_color[1], 1.0).clamp(0.0, 1.0),
+                finite(material.base_color[2], 1.0).clamp(0.0, 1.0),
+                finite(material.base_color[3], 1.0).clamp(0.0, 1.0),
+            ],
+            metallic: finite(material.metallic, 0.0).clamp(0.0, 1.0),
+            roughness: finite(material.roughness, 0.55).clamp(0.04, 1.0),
+            emissive: [
+                finite(material.emissive[0], 0.0).max(0.0),
+                finite(material.emissive[1], 0.0).max(0.0),
+                finite(material.emissive[2], 0.0).max(0.0),
+            ],
+            alpha_mode: match material.alpha_mode {
+                mesh::AlphaMode::Mask(cutoff) => {
+                    mesh::AlphaMode::Mask(finite(cutoff, 0.5).clamp(0.0, 1.0))
+                }
+                other => other,
+            },
+            unlit: material.unlit,
+            normal_scale: finite(material.normal_scale, 1.0).clamp(0.0, 4.0),
+            occlusion_strength: finite(material.occlusion_strength, 1.0).clamp(0.0, 1.0),
+            base_color_texture: material.base_color_texture,
+            metallic_roughness_texture: material.metallic_roughness_texture,
+            roughness_texture: None,
+            metallic_texture: None,
+            specular_texture: None,
+            normal_texture: material.normal_texture,
+            occlusion_texture: material.occlusion_texture,
+            emissive_texture: material.emissive_texture,
+        }
+    }
+
+    pub(crate) fn referenced_images(&self) -> impl Iterator<Item = usize> {
+        [
+            self.base_color_texture,
+            self.metallic_roughness_texture,
+            self.roughness_texture,
+            self.metallic_texture,
+            self.specular_texture,
+            self.normal_texture,
+            self.occlusion_texture,
+            self.emissive_texture,
+        ]
+        .into_iter()
+        .flatten()
+        .map(|slot| slot.image)
+    }
+}
 
 pub fn render(
     path: &Path,
@@ -108,13 +402,15 @@ fn model(
     edge: u32,
     cancel: &Cancel,
 ) -> Result<StillPreview, ThumbError> {
-    let model = load_model(path, format, bytes, cancel)?;
+    let model = load_model(path, format, bytes, THUMB_TEXTURE_EDGE, cancel)?;
     let Model {
         scene,
         units,
         axis,
         z_up,
         instances,
+        materials,
+        textures,
     } = model;
     let vertices: usize = scene.meshes.iter().map(|mesh| mesh.positions.len()).sum();
     let triangles: usize = scene.meshes.iter().map(mesh::Mesh::triangle_count).sum();
@@ -147,7 +443,7 @@ fn model(
                     .properties
                     .push(("Model size", format!("{x:.4} × {y:.4} × {z:.4}")));
             }
-            raster_model(&scene, &mut geometry, edge, cancel)
+            raster_model(&scene, &materials, &textures, &mut geometry, edge, cancel)
         }
         Err(error) => Err(error),
     };
@@ -161,12 +457,15 @@ pub(crate) struct Model {
     pub(crate) axis: mesh::Mat4,
     pub(crate) z_up: bool,
     pub(crate) instances: Vec<(usize, mesh::Mat4)>,
+    pub(crate) materials: Vec<PbrMaterial>,
+    pub(crate) textures: Vec<Option<Texture>>,
 }
 
 pub(crate) fn load_model(
     path: &Path,
     format: Format,
     bytes: &[u8],
+    max_texture_edge: u32,
     cancel: &Cancel,
 ) -> Result<Model, ThumbError> {
     let limits = Limits {
@@ -186,46 +485,69 @@ pub(crate) fn load_model(
         .and_then(|path| fs::open_ambient_dir(path, cap_primitives::ambient_authority()).ok());
     let mut bytes_left = MAX_DEPENDENCY_BYTES;
     let mut files_left = 64usize;
-    let resolve = &mut |name: &str| {
-        files_left = files_left.checked_sub(1)?;
-        sibling(root.as_ref()?, name, &mut bytes_left, cancel)
-    };
     let mut units = None;
     let mut axis = mesh::IDENTITY;
-    let scene = match format {
-        Format::Glb | Format::Gltf => {
-            units = Some("Metres".to_owned());
-            mesh::gltf::read(bytes, &limits, resolve)
+    let mut scene = {
+        let resolve = &mut |name: &str| {
+            files_left = files_left.checked_sub(1)?;
+            sibling(root.as_ref()?, name, &mut bytes_left, cancel)
+        };
+        match format {
+            Format::Glb | Format::Gltf => {
+                units = Some("Metres".to_owned());
+                mesh::gltf::read(bytes, &limits, resolve)
+            }
+            Format::Obj => mesh::obj::read(bytes, &limits, resolve),
+            Format::Stl => mesh::stl::read(bytes, &limits),
+            Format::Ply => mesh::ply::read(bytes, &limits),
+            Format::ThreeMf => mesh::threemf::read_model(bytes, &limits).map(|model| {
+                units = Some(format!("{:?}", model.unit));
+                model.scene
+            }),
+            Format::Fbx => mesh::fbx::read(bytes, &limits, resolve),
+            Format::Dae => mesh::dae::read_document(bytes, &limits).map(|document| {
+                axis = document.up_axis.to_y_up();
+                units = Some(format!("{} m per model unit", document.meter));
+                document.scene
+            }),
+            Format::Abc => mesh::abc::read(bytes, &limits),
+            Format::Usd => {
+                let (scene, up_axis, meters) = usd_scene(bytes, &limits, cancel)?;
+                axis = match up_axis.as_deref() {
+                    Some("Z") => mesh::dae::UpAxis::ZUp.to_y_up(),
+                    Some("X") => mesh::dae::UpAxis::XUp.to_y_up(),
+                    _ => mesh::IDENTITY,
+                };
+                units = meters.map(|meters| format!("{meters} m per model unit"));
+                Ok(scene)
+            }
+            _ => return Err(ThumbError::Unsupported),
         }
-        Format::Obj => mesh::obj::read(bytes, &limits, resolve),
-        Format::Stl => mesh::stl::read(bytes, &limits),
-        Format::Ply => mesh::ply::read(bytes, &limits),
-        Format::ThreeMf => mesh::threemf::read_model(bytes, &limits).map(|model| {
-            units = Some(format!("{:?}", model.unit));
-            model.scene
-        }),
-        Format::Fbx => mesh::fbx::read(bytes, &limits, &mut mesh::no_external),
-        Format::Dae => mesh::dae::read_document(bytes, &limits).map(|document| {
-            axis = document.up_axis.to_y_up();
-            units = Some(format!("{} m per model unit", document.meter));
-            document.scene
-        }),
-        Format::Abc => mesh::abc::read(bytes, &limits),
-        Format::Usd => {
-            let (scene, up_axis, meters) = usd_scene(bytes, &limits, cancel)?;
-            axis = match up_axis.as_deref() {
-                Some("Z") => mesh::dae::UpAxis::ZUp.to_y_up(),
-                Some("X") => mesh::dae::UpAxis::XUp.to_y_up(),
-                _ => mesh::IDENTITY,
-            };
-            units = meters.map(|meters| format!("{meters} m per model unit"));
-            Ok(scene)
-        }
-        _ => return Err(ThumbError::Unsupported),
-    }
-    .map_err(failed)?;
+        .map_err(failed)?
+    };
     cancellation(cancel)?;
     let instances = scene.instances(&limits).map_err(failed)?;
+    let mut materials: Vec<PbrMaterial> =
+        scene.materials.iter().map(PbrMaterial::from_mesh).collect();
+    if format == Format::Obj {
+        augment_obj_mtl_maps(
+            bytes,
+            root.as_ref(),
+            &mut scene,
+            &mut materials,
+            &mut bytes_left,
+            &mut files_left,
+            cancel,
+        );
+    }
+    let textures = decode_scene_textures(
+        &scene,
+        &materials,
+        root.as_ref(),
+        max_texture_edge,
+        &mut bytes_left,
+        cancel,
+    )?;
     let z_up = matches!(format, Format::Stl | Format::Ply | Format::ThreeMf);
     Ok(Model {
         scene,
@@ -233,7 +555,171 @@ pub(crate) fn load_model(
         axis,
         z_up,
         instances,
+        materials,
+        textures,
     })
+}
+
+fn augment_obj_mtl_maps(
+    obj_bytes: &[u8],
+    root: Option<&File>,
+    scene: &mut Scene,
+    materials: &mut [PbrMaterial],
+    bytes_left: &mut usize,
+    files_left: &mut usize,
+    cancel: &Cancel,
+) {
+    let Some(root) = root else {
+        return;
+    };
+    let text = String::from_utf8_lossy(obj_bytes);
+    let mut seen = std::collections::HashSet::new();
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        let Some((key, rest)) = line.split_once(char::is_whitespace) else {
+            continue;
+        };
+        if key != "mtllib" {
+            continue;
+        }
+        let lib_name = rest.trim();
+        if lib_name.is_empty() || !seen.insert(lib_name.to_string()) {
+            continue;
+        }
+        let Some(next_files) = files_left.checked_sub(1) else {
+            break;
+        };
+        *files_left = next_files;
+        let Some(mtl_bytes) = sibling(root, lib_name, bytes_left, cancel) else {
+            continue;
+        };
+        let mtl_text = String::from_utf8_lossy(&mtl_bytes);
+        let mut current: Option<usize> = None;
+        for mtl_raw in mtl_text.lines() {
+            let mtl_line = mtl_raw.split('#').next().unwrap_or("").trim();
+            let Some((mkey, mrest)) = mtl_line.split_once(char::is_whitespace) else {
+                continue;
+            };
+            let mrest = mrest.trim();
+            if mkey == "newmtl" {
+                current = scene.materials.iter().position(|m| m.name == mrest);
+                continue;
+            }
+            let Some(mat_idx) = current else {
+                continue;
+            };
+            let Some(mat) = materials.get_mut(mat_idx) else {
+                continue;
+            };
+            let slot = match mkey {
+                "map_Pr" | "map_Ns" => &mut mat.roughness_texture,
+                "map_Pm" => &mut mat.metallic_texture,
+                "map_Ks" => &mut mat.specular_texture,
+                _ => continue,
+            };
+            if slot.is_some() {
+                continue;
+            }
+            let tex_name = mtl_map_filename(mrest);
+            if tex_name.is_empty() {
+                continue;
+            }
+            let image_idx = if let Some(idx) = scene
+                .images
+                .iter()
+                .position(|img| img.uri.as_deref() == Some(tex_name))
+            {
+                idx
+            } else {
+                if scene.images.len() >= 4096 {
+                    continue;
+                }
+                scene.images.push(mesh::Image {
+                    name: tex_name.to_string(),
+                    uri: Some(tex_name.to_string()),
+                    ..Default::default()
+                });
+                scene.images.len() - 1
+            };
+            *slot = Some(mesh::TextureRef {
+                image: image_idx,
+                ..Default::default()
+            });
+        }
+    }
+}
+
+fn mtl_map_filename(rest: &str) -> &str {
+    let mut parts = rest.split_whitespace().peekable();
+    while let Some(tok) = parts.peek().copied() {
+        if !tok.starts_with('-') {
+            break;
+        }
+        parts.next();
+        let skip = match tok {
+            "-o" | "-s" | "-t" => 3,
+            "-mm" => 2,
+            "-bm" | "-boost" | "-clamp" | "-imfchan" | "-texres" | "-blendu" | "-blendv"
+            | "-cc" => 1,
+            _ => 0,
+        };
+        for _ in 0..skip {
+            if parts
+                .peek()
+                .is_some_and(|next| next.parse::<f32>().is_ok() || matches!(*next, "on" | "off"))
+            {
+                parts.next();
+            }
+        }
+    }
+    parts.next().unwrap_or("")
+}
+
+fn decode_scene_textures(
+    scene: &Scene,
+    materials: &[PbrMaterial],
+    root: Option<&File>,
+    max_texture_edge: u32,
+    bytes_left: &mut usize,
+    cancel: &Cancel,
+) -> Result<Vec<Option<Texture>>, ThumbError> {
+    if scene.images.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut referenced = vec![false; scene.images.len()];
+    for material in materials {
+        for image_idx in material.referenced_images() {
+            if let Some(slot) = referenced.get_mut(image_idx) {
+                *slot = true;
+            }
+        }
+    }
+    let mut decoded: Vec<Option<Texture>> = (0..scene.images.len()).map(|_| None).collect();
+    let mut budget_left = MAX_TOTAL_TEXTURE_BYTES;
+    let mut decoded_count = 0usize;
+    for (idx, image) in scene.images.iter().enumerate() {
+        cancellation(cancel)?;
+        if !referenced[idx] || decoded_count >= MAX_TEXTURE_COUNT || budget_left == 0 {
+            continue;
+        }
+        let external_bytes;
+        let encoded: &[u8] = if let Some(data) = image.data.as_deref() {
+            data
+        } else if let (Some(root), Some(uri)) = (root, image.uri.as_deref()) {
+            let Some(bytes) = sibling(root, uri, bytes_left, cancel) else {
+                continue;
+            };
+            external_bytes = bytes;
+            &external_bytes
+        } else {
+            continue;
+        };
+        if let Some(texture) = Texture::decode(encoded, max_texture_edge, &mut budget_left) {
+            decoded[idx] = Some(texture);
+            decoded_count += 1;
+        }
+    }
+    Ok(decoded)
 }
 
 fn usd_scene(
@@ -485,8 +971,115 @@ impl Poster {
         }
     }
 
+    pub(crate) fn pixel_blend(&mut self, x: usize, y: usize, depth: f64, rgb: [u8; 3], alpha: f32) {
+        let i = y * self.edge + x;
+        let depth = depth as f32;
+        if self.depth[i] >= depth || alpha <= 0.0 {
+            return;
+        }
+        let a = alpha.clamp(0.0, 1.0);
+        let inv = 1.0 - a;
+        let off = i * 4;
+        for (c, &src) in rgb.iter().enumerate() {
+            let blended = f32::from(src) * a + f32::from(self.color[off + c]) * inv;
+            self.color[off + c] = blended.round().clamp(0.0, 255.0) as u8;
+        }
+        self.color[off + 3] = 255;
+    }
+
     pub(crate) fn covered(&self, x: usize, y: usize) -> bool {
         self.depth[y * self.edge + x].is_finite()
+    }
+
+    pub(crate) fn triangle_shaded(
+        &mut self,
+        [a, b, c]: [[f64; 3]; 3],
+        perspective: bool,
+        wire: bool,
+        blend: bool,
+        mut shade: impl FnMut([f32; 3]) -> Option<([u8; 3], f32)>,
+    ) -> Result<(), ThumbError> {
+        let signed_area = |a: [f64; 3], b: [f64; 3], x: f64, y: f64| {
+            (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0])
+        };
+        let area = signed_area(a, b, c[0], c[1]);
+        if area.abs() < 1e-9 {
+            return Ok(());
+        }
+        let last = (self.edge - 1) as f64;
+        let range = |axis| {
+            let low = [a, b, c]
+                .map(|p: [f64; 3]| p[axis])
+                .into_iter()
+                .fold(f64::INFINITY, f64::min);
+            let high = [a, b, c]
+                .map(|p: [f64; 3]| p[axis])
+                .into_iter()
+                .fold(f64::NEG_INFINITY, f64::max);
+            let start = (low - 0.5).ceil().max(0.0);
+            let end = (high - 0.5).floor().min(last);
+            (start <= end).then_some((start as usize, end as usize))
+        };
+        let (Some((x0, x1)), Some((y0, y1))) = (range(0), range(1)) else {
+            return Ok(());
+        };
+        self.work_left = self
+            .work_left
+            .checked_sub((x1 - x0 + 1) * (y1 - y0 + 1))
+            .ok_or_else(|| failed("Model rasterization exceeds the preview work limit"))?;
+        let edge_thresholds = if wire {
+            [(b, c), (c, a), (a, b)]
+                .map(|(start, end)| (end[0] - start[0]).hypot(end[1] - start[1]) / area.abs())
+        } else {
+            [0.0; 3]
+        };
+        let step_u = (b[1] - c[1]) / area;
+        let step_v = (c[1] - a[1]) / area;
+        let first_x = x0 as f64 + 0.5;
+        for y in y0..=y1 {
+            let py = y as f64 + 0.5;
+            let mut u = signed_area(b, c, first_x, py) / area;
+            let mut v = signed_area(c, a, first_x, py) / area;
+            for x in x0..=x1 {
+                let w = 1.0 - u - v;
+                if u >= 0.0 && v >= 0.0 && w >= 0.0 {
+                    let depth = u * a[2] + v * b[2] + w * c[2];
+                    let idx = y * self.edge + x;
+                    if self.depth[idx] < depth as f32 {
+                        let weights = if perspective {
+                            let inv_w = depth;
+                            if inv_w > 1e-12 {
+                                let wu = (u * a[2] / inv_w) as f32;
+                                let wv = (v * b[2] / inv_w) as f32;
+                                [wu, wv, (1.0 - wu - wv).clamp(0.0, 1.0)]
+                            } else {
+                                [u as f32, v as f32, w as f32]
+                            }
+                        } else {
+                            [u as f32, v as f32, w as f32]
+                        };
+                        if let Some((rgb, alpha)) = shade(weights) {
+                            let outline = wire
+                                && [u, v, w]
+                                    .into_iter()
+                                    .zip(edge_thresholds)
+                                    .any(|(weight, threshold)| weight <= threshold);
+                            let pixel = if outline { [32, 42, 55] } else { rgb };
+                            if blend {
+                                self.pixel_blend(x, y, depth, pixel, alpha);
+                            } else {
+                                self.depth[idx] = depth as f32;
+                                self.color[idx * 4..idx * 4 + 3].copy_from_slice(&pixel);
+                                self.color[idx * 4 + 3] = 255;
+                            }
+                        }
+                    }
+                }
+                u += step_u;
+                v += step_v;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn triangle(
@@ -558,6 +1151,8 @@ impl Poster {
 
 fn raster_model(
     scene: &Scene,
+    materials: &[PbrMaterial],
+    textures: &[Option<Texture>],
     geometry: &mut Geometry,
     edge: u32,
     cancel: &Cancel,
@@ -568,6 +1163,10 @@ fn raster_model(
     let center = [w, h, d].map(|span| span * 0.5);
     let middle = f64::from(edge) * 0.5;
     let mut poster = Poster::new(edge);
+    let default_material = PbrMaterial {
+        base_color: [0.16, 0.37, 0.58, 1.0],
+        ..PbrMaterial::default()
+    };
     for (index, positions) in &mut geometry.instances {
         cancellation(cancel)?;
         let mesh = &scene.meshes[*index];
@@ -588,8 +1187,22 @@ fn raster_model(
             }
         }
         for part in &mesh.parts {
-            let material = part.material.and_then(|index| scene.materials.get(index));
-            let base = material.map_or([0.16, 0.37, 0.58, 1.0], |material| material.base_color);
+            let material = part
+                .material
+                .and_then(|index| materials.get(index))
+                .unwrap_or(&default_material);
+            let base = material.base_color;
+            let base_tex = material
+                .base_color_texture
+                .and_then(|slot| Some((slot, textures.get(slot.image)?.as_ref()?)));
+            let emissive_tex = material
+                .emissive_texture
+                .and_then(|slot| Some((slot, textures.get(slot.image)?.as_ref()?)));
+            let mask_cutoff = match material.alpha_mode {
+                mesh::AlphaMode::Mask(cutoff) => Some(cutoff),
+                _ => None,
+            };
+            let needs_per_pixel = base_tex.is_some() || emissive_tex.is_some();
             for (i, corners) in part.triangles_in(&mesh.positions).enumerate() {
                 if i.is_multiple_of(512) {
                     cancellation(cancel)?;
@@ -600,11 +1213,62 @@ fn raster_model(
                     continue;
                 };
                 let normal = mesh::face_normal([*a, *b, *c]).unwrap_or([0.0, 0.0, 0.0]);
-                let lighting =
-                    0.35 + 0.65 * (0.3 * normal[0] - 0.4 * normal[1] + 0.866 * normal[2]).abs();
-                let rgb = [base[0], base[1], base[2]]
-                    .map(|value| craft::color::linear_to_srgb_u8(value * lighting as f32));
-                poster.triangle([*a, *b, *c], || rgb, false)?;
+                let lighting = (0.35
+                    + 0.65 * (0.3 * normal[0] - 0.4 * normal[1] + 0.866 * normal[2]).abs())
+                    as f32;
+                let uvs = if needs_per_pixel {
+                    let uv_set = base_tex
+                        .map(|(slot, _)| slot.uv_set)
+                        .or_else(|| emissive_tex.map(|(slot, _)| slot.uv_set))
+                        .unwrap_or(0) as usize;
+                    mesh.uv_sets.get(uv_set).and_then(|set| {
+                        let u0 = set.get(corners[0].uv as usize)?;
+                        let u1 = set.get(corners[1].uv as usize)?;
+                        let u2 = set.get(corners[2].uv as usize)?;
+                        Some([*u0, *u1, *u2])
+                    })
+                } else {
+                    None
+                };
+                if let Some(uvs) = uvs {
+                    poster.triangle_shaded([*a, *b, *c], false, false, false, |[wu, wv, ww]| {
+                        let uv = [
+                            uvs[0][0] * wu + uvs[1][0] * wv + uvs[2][0] * ww,
+                            uvs[0][1] * wu + uvs[1][1] * wv + uvs[2][1] * ww,
+                        ];
+                        let sampled = match base_tex {
+                            Some((slot, tex)) => tex.sample_srgb(uv, &slot),
+                            None => [1.0; 4],
+                        };
+                        let alpha = base[3] * sampled[3];
+                        if let Some(cutoff) = mask_cutoff
+                            && alpha < cutoff
+                        {
+                            return None;
+                        }
+                        let em_sample = match emissive_tex {
+                            Some((slot, tex)) => tex.sample_srgb(uv, &slot),
+                            None => [1.0; 4],
+                        };
+                        let rgb = std::array::from_fn(|ch| {
+                            let lit = base[ch] * sampled[ch] * lighting
+                                + material.emissive[ch] * em_sample[ch];
+                            craft::color::linear_to_srgb_u8(lit.clamp(0.0, 1.0))
+                        });
+                        Some((rgb, alpha))
+                    })?;
+                } else {
+                    if let Some(cutoff) = mask_cutoff
+                        && base[3] < cutoff
+                    {
+                        continue;
+                    }
+                    let rgb = std::array::from_fn(|ch| {
+                        let lit = base[ch] * lighting + material.emissive[ch];
+                        craft::color::linear_to_srgb_u8(lit.clamp(0.0, 1.0))
+                    });
+                    poster.triangle([*a, *b, *c], || rgb, false)?;
+                }
             }
         }
     }

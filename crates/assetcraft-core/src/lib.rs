@@ -21,6 +21,7 @@ mod relink;
 pub mod search;
 pub mod semantic;
 pub mod semantic_gpu;
+mod watch_folders;
 pub use eagle_import::{EagleImportOptions, EagleImportReport, EagleRejectedItem};
 pub use formats::Format;
 pub use indexer::{AssetMeta, AssetText, ExtractedIndex};
@@ -70,6 +71,7 @@ pub use semantic::{
 pub use semantic_gpu::{
     BurnSemanticEngine, LocalSemanticEngine, probe_compute_devices, select_compute_device,
 };
+pub use watch_folders::{WatchFolder, WatchScanSummary};
 
 use chrono::Utc;
 use craft::atomic::{AtomicFs, RealFs};
@@ -110,9 +112,13 @@ const CURSOR_INDEX_VERSION: u32 = 24;
 const FORCED_OCR_VERSION: u32 = 25;
 const STAGE_REVISION_VERSION: u32 = 26;
 const PROVENANCE_LICENSE_VERSION: u32 = 27;
-const SCHEMA_VERSION: u32 = PROVENANCE_LICENSE_VERSION;
+const WATCH_FOLDERS_VERSION: u32 = 28;
+const TIMED_COMMENTS_VERSION: u32 = 29;
+const SCHEMA_VERSION: u32 = TIMED_COMMENTS_VERSION;
 const LIBRARY_FORMAT_VERSION: u32 = 1;
 const CONTENT_LIBRARY_FORMAT: u32 = 2;
+const TIMED_COMMENTS_SCHEMA: &str = include_str!("../migrations/schema_29.sql");
+const WATCH_FOLDERS_SCHEMA: &str = include_str!("../migrations/schema_28.sql");
 const PROVENANCE_LICENSE_SCHEMA: &str = include_str!("../migrations/schema_27.sql");
 const STAGE_REVISION_SCHEMA: &str = include_str!("../migrations/schema_26.sql");
 const FORCED_OCR_SCHEMA: &str = include_str!("../migrations/schema_25.sql");
@@ -146,6 +152,7 @@ pub enum Error {
     CategoryMissing,
     InvalidRating,
     InvalidCommentPoint,
+    InvalidCommentTimestamp,
     InvalidCommentText,
     CommentMissing,
     EmptyTagName,
@@ -161,6 +168,7 @@ pub enum Error {
     FileChanged,
     Relink(String),
     EagleImport(String),
+    WatchFolder(String),
 }
 
 impl Error {
@@ -189,8 +197,11 @@ impl fmt::Display for Error {
             Self::TagExists => out.write_str("That tag already exists"),
             Self::UnknownTag => out.write_str("Create the tag in the library before assigning it"),
             Self::InvalidRating => out.write_str("Choose a rating from zero to five stars"),
-            Self::CommentMissing => out.write_str("This comment no longer exists on the image"),
+            Self::CommentMissing => out.write_str("This comment no longer exists on the asset"),
             Self::InvalidCommentPoint => out.write_str("Choose a point inside the image"),
+            Self::InvalidCommentTimestamp => {
+                out.write_str("Choose a valid non-negative timestamp for this comment")
+            }
             Self::InvalidCommentText => {
                 out.write_str("Enter a comment of 1 to 4096 characters without null characters")
             }
@@ -209,6 +220,7 @@ impl fmt::Display for Error {
             Self::FileChanged => out.write_str("The original changed while it was being read"),
             Self::Relink(message) => out.write_str(message),
             Self::EagleImport(message) => out.write_str(message),
+            Self::WatchFolder(message) => out.write_str(message),
         }
     }
 }
@@ -339,6 +351,28 @@ pub struct PointComment {
     /// Relative to the image, from its top-left to its bottom-right.
     pub point: [f64; 2],
     pub body: String,
+    /// Optional playback timestamp in milliseconds for video/audio timed comments.
+    pub timestamp_ms: Option<u64>,
+}
+
+impl PointComment {
+    /// Formats `timestamp_ms` as `MM:SS` (or `HH:MM:SS` when `>= 1 hour`), if present.
+    pub fn formatted_timestamp(&self) -> Option<String> {
+        self.timestamp_ms.map(format_comment_timestamp)
+    }
+}
+
+/// Formats a playback timestamp in milliseconds as `MM:SS` (or `HH:MM:SS` for >= 1 hour).
+pub fn format_comment_timestamp(timestamp_ms: u64) -> String {
+    let total_seconds = timestamp_ms / 1000;
+    let hours = total_seconds / 3600;
+    let minutes = (total_seconds % 3600) / 60;
+    let seconds = total_seconds % 60;
+    if hours > 0 {
+        format!("{hours:02}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes:02}:{seconds:02}")
+    }
 }
 
 #[derive(Debug, Default)]
@@ -991,18 +1025,31 @@ impl Catalog {
     }
 
     pub async fn point_comments(&mut self, asset: Uuid) -> Result<Vec<PointComment>, Error> {
-        sqlx::query("SELECT id, x, y, body FROM asset_comment WHERE asset_id = ? ORDER BY id")
-            .bind(asset.as_bytes().as_slice())
-            .try_map(|row: sqlx::sqlite::SqliteRow| {
-                Ok(PointComment {
-                    id: row.try_get("id")?,
-                    point: [row.try_get("x")?, row.try_get("y")?],
-                    body: row.try_get("body")?,
+        sqlx::query(
+            "SELECT id, x, y, body, timestamp_ms \
+             FROM asset_comment \
+             WHERE asset_id = ? \
+             ORDER BY timestamp_ms IS NULL, timestamp_ms ASC, id ASC",
+        )
+        .bind(asset.as_bytes().as_slice())
+        .try_map(|row: sqlx::sqlite::SqliteRow| {
+            let raw_ts: Option<i64> = row.try_get("timestamp_ms")?;
+            let timestamp_ms = raw_ts
+                .map(|value| {
+                    u64::try_from(value)
+                        .map_err(|_| sqlx::Error::Decode("negative comment timestamp_ms".into()))
                 })
+                .transpose()?;
+            Ok(PointComment {
+                id: row.try_get("id")?,
+                point: [row.try_get("x")?, row.try_get("y")?],
+                body: row.try_get("body")?,
+                timestamp_ms,
             })
-            .fetch_all(&mut self.db)
-            .await
-            .map_err(Error::from)
+        })
+        .fetch_all(&mut self.db)
+        .await
+        .map_err(Error::from)
     }
 
     pub async fn add_point_comment(
@@ -1011,17 +1058,41 @@ impl Catalog {
         point: [f64; 2],
         body: &str,
     ) -> Result<PointComment, Error> {
+        self.add_comment_with_timestamp(asset, point, body, None)
+            .await
+    }
+
+    pub async fn add_timed_comment(
+        &mut self,
+        asset: Uuid,
+        timestamp_ms: u64,
+        body: &str,
+    ) -> Result<PointComment, Error> {
+        self.add_comment_with_timestamp(asset, [0.5, 0.5], body, Some(timestamp_ms))
+            .await
+    }
+
+    pub async fn add_comment_with_timestamp(
+        &mut self,
+        asset: Uuid,
+        point: [f64; 2],
+        body: &str,
+        timestamp_ms: Option<u64>,
+    ) -> Result<PointComment, Error> {
         let body = comment_text(body)?;
         validate_comment_point(point)?;
+        let db_ts = validate_comment_timestamp(timestamp_ms)?;
         let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
         // Drain RETURNING through statement completion before committing with FTS sync.
         let id = sqlx::query_scalar(
-            "INSERT INTO asset_comment (asset_id, x, y, body) VALUES (?, ?, ?, ?) RETURNING id",
+            "INSERT INTO asset_comment (asset_id, x, y, body, timestamp_ms) \
+             VALUES (?, ?, ?, ?, ?) RETURNING id",
         )
         .bind(asset.as_bytes().as_slice())
         .bind(point[0])
         .bind(point[1])
         .bind(body)
+        .bind(db_ts)
         .fetch_all(&mut *tx)
         .await?
         .pop()
@@ -1032,6 +1103,7 @@ impl Catalog {
             id,
             point,
             body: body.to_owned(),
+            timestamp_ms,
         })
     }
 
@@ -1043,8 +1115,9 @@ impl Catalog {
     ) -> Result<PointComment, Error> {
         let body = comment_text(body)?;
         let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
-        let (x, y) = sqlx::query_as(
-            "UPDATE asset_comment SET body = ? WHERE asset_id = ? AND id = ? RETURNING x, y",
+        let (x, y, raw_ts): (f64, f64, Option<i64>) = sqlx::query_as(
+            "UPDATE asset_comment SET body = ? WHERE asset_id = ? AND id = ? \
+             RETURNING x, y, timestamp_ms",
         )
         .bind(body)
         .bind(asset.as_bytes().as_slice())
@@ -1055,10 +1128,12 @@ impl Catalog {
         .ok_or(Error::CommentMissing)?;
         phase1::sync_fts_asset(&mut tx, asset).await?;
         tx.commit().await?;
+        let timestamp_ms = decode_comment_timestamp(raw_ts)?;
         Ok(PointComment {
             id,
             point: [x, y],
             body: body.to_owned(),
+            timestamp_ms,
         })
     }
 
@@ -1069,8 +1144,9 @@ impl Catalog {
         point: [f64; 2],
     ) -> Result<PointComment, Error> {
         validate_comment_point(point)?;
-        let body = sqlx::query_scalar(
-            "UPDATE asset_comment SET x = ?, y = ? WHERE asset_id = ? AND id = ? RETURNING body",
+        let (body, raw_ts): (String, Option<i64>) = sqlx::query_as(
+            "UPDATE asset_comment SET x = ?, y = ? WHERE asset_id = ? AND id = ? \
+             RETURNING body, timestamp_ms",
         )
         .bind(point[0])
         .bind(point[1])
@@ -1080,7 +1156,39 @@ impl Catalog {
         .await?
         .pop()
         .ok_or(Error::CommentMissing)?;
-        Ok(PointComment { id, point, body })
+        let timestamp_ms = decode_comment_timestamp(raw_ts)?;
+        Ok(PointComment {
+            id,
+            point,
+            body,
+            timestamp_ms,
+        })
+    }
+
+    pub async fn update_comment_timestamp(
+        &mut self,
+        asset: Uuid,
+        id: i64,
+        timestamp_ms: Option<u64>,
+    ) -> Result<PointComment, Error> {
+        let db_ts = validate_comment_timestamp(timestamp_ms)?;
+        let (x, y, body): (f64, f64, String) = sqlx::query_as(
+            "UPDATE asset_comment SET timestamp_ms = ? WHERE asset_id = ? AND id = ? \
+             RETURNING x, y, body",
+        )
+        .bind(db_ts)
+        .bind(asset.as_bytes().as_slice())
+        .bind(id)
+        .fetch_all(&mut self.db)
+        .await?
+        .pop()
+        .ok_or(Error::CommentMissing)?;
+        Ok(PointComment {
+            id,
+            point: [x, y],
+            body,
+            timestamp_ms,
+        })
     }
 
     pub async fn delete_point_comment(&mut self, asset: Uuid, id: i64) -> Result<(), Error> {
@@ -2067,6 +2175,17 @@ fn validate_comment_point(point: [f64; 2]) -> Result<(), Error> {
     Ok(())
 }
 
+fn validate_comment_timestamp(timestamp_ms: Option<u64>) -> Result<Option<i64>, Error> {
+    timestamp_ms
+        .map(|ts| i64::try_from(ts).map_err(|_| Error::InvalidCommentTimestamp))
+        .transpose()
+}
+
+fn decode_comment_timestamp(raw: Option<i64>) -> Result<Option<u64>, Error> {
+    raw.map(|ts| u64::try_from(ts).map_err(|_| Error::InvalidRecord("comment timestamp_ms")))
+        .transpose()
+}
+
 fn catalog_options() -> SqliteConnectOptions {
     SqliteConnectOptions::new()
         .foreign_keys(true)
@@ -2186,6 +2305,8 @@ async fn apply_migrations(db: &mut SqliteConnection, from_version: u32) -> Resul
         (FORCED_OCR_VERSION, FORCED_OCR_SCHEMA, false),
         (STAGE_REVISION_VERSION, STAGE_REVISION_SCHEMA, false),
         (PROVENANCE_LICENSE_VERSION, PROVENANCE_LICENSE_SCHEMA, false),
+        (WATCH_FOLDERS_VERSION, WATCH_FOLDERS_SCHEMA, false),
+        (TIMED_COMMENTS_VERSION, TIMED_COMMENTS_SCHEMA, false),
     ];
     for &(target_version, sql, check_foreign_keys) in MIGRATIONS {
         if from_version < target_version {
@@ -2206,6 +2327,30 @@ async fn apply_migrations(db: &mut SqliteConnection, from_version: u32) -> Resul
     if from_version < FTS_ROWID_VERSION {
         phase1::rebuild_fts_in_tx(db).await?;
     }
+    if from_version < TIMED_COMMENTS_VERSION {
+        ensure_v29_columns(db).await?;
+    }
+    Ok(())
+}
+
+async fn ensure_v29_columns(db: &mut SqliteConnection) -> Result<(), Error> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('asset_comment') WHERE name = 'timestamp_ms')",
+    )
+    .fetch_one(&mut *db)
+    .await?;
+    if !exists {
+        sqlx::raw_sql(
+            "ALTER TABLE asset_comment ADD COLUMN timestamp_ms INTEGER CHECK (timestamp_ms IS NULL OR timestamp_ms >= 0);",
+        )
+        .execute(&mut *db)
+        .await?;
+    }
+    sqlx::raw_sql(
+        "CREATE INDEX IF NOT EXISTS asset_comment_timestamp ON asset_comment(asset_id, timestamp_ms);",
+    )
+    .execute(&mut *db)
+    .await?;
     Ok(())
 }
 
