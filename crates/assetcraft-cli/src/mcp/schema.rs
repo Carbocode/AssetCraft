@@ -415,17 +415,18 @@ pub(super) fn write_tools() -> Vec<Value> {
         ),
         tool(
             "add_point_comment",
-            "Add Point Comment",
-            "Add a pinned point comment at normalized coordinates [x, y] (0.0 to 1.0) on an asset.",
+            "Add Point or Timed Comment",
+            "Add a pinned point comment at normalized coordinates [x, y] (0.0 to 1.0) on an image, or a timed comment at `timestamp_ms` on a video or audio asset.",
             object(
                 json!({
                     "catalog": cat.clone(),
                     "asset_id": string("Asset UUID."),
-                    "x": { "type": "number", "description": "Horizontal coordinate in [0.0, 1.0]." },
-                    "y": { "type": "number", "description": "Vertical coordinate in [0.0, 1.0]." },
+                    "x": { "type": "number", "description": "Horizontal coordinate in [0.0, 1.0]. Defaults to 0.5 when `timestamp_ms` is provided." },
+                    "y": { "type": "number", "description": "Vertical coordinate in [0.0, 1.0]. Defaults to 0.5 when `timestamp_ms` is provided." },
+                    "timestamp_ms": { "type": "integer", "minimum": 0, "description": "Optional playback timestamp in milliseconds for video/audio timed comments." },
                     "body": string("Comment text.")
                 }),
-                &["asset_id", "x", "y", "body"],
+                &["asset_id", "body"],
             ),
             Effect::Edits,
         ),

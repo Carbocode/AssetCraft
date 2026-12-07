@@ -55,6 +55,7 @@ pub enum ViewerAction {
     Previous,
     Next,
     ToggleCommentTool,
+    AddTimedComment,
     EditComment(CommentEdit),
     OpenExternal,
 }
@@ -338,6 +339,9 @@ impl Viewer {
         }
         if format.is_video() || format.is_audio() {
             self.player.open(path, format);
+            if let Some(open) = self.open.as_ref() {
+                Self::load_comments(&self.comment_queue, generation, open);
+            }
             return;
         }
         if format.is_font() {
@@ -430,6 +434,34 @@ impl Viewer {
     pub fn toggle_comment_tool(&mut self) {
         if let Some(open) = &mut self.open {
             open.comments.toggle_tool();
+        }
+    }
+
+    pub fn start_timed_comment(&mut self) {
+        if let Some(open) = &mut self.open
+            && open
+                .format
+                .is_some_and(|format| format.is_video() || format.is_audio())
+            && self.player.has_clip()
+        {
+            self.player.pause();
+            let timestamp_ms = self.player.position_ms();
+            open.comments.start_timed_draft(timestamp_ms);
+        }
+    }
+
+    pub fn comments(&self) -> &[PointComment] {
+        self.open.as_ref().map_or(&[], |open| open.comments.items())
+    }
+
+    pub fn seek_to_comment(&mut self, id: i64, timestamp_ms: u64) {
+        if let Some(open) = &mut self.open
+            && open
+                .format
+                .is_some_and(|format| format.is_video() || format.is_audio())
+        {
+            self.player.seek_ms(timestamp_ms);
+            open.comments.focus_timed(id);
         }
     }
 
@@ -606,6 +638,15 @@ impl Viewer {
             } else {
                 "Add point comment"
             };
+            let is_media = format.is_some_and(|format| format.is_video() || format.is_audio());
+            let timed_comment = in_library
+                && is_media
+                && crate::chrome_icon("note", "Add timed comment")
+                    .enabled(
+                        browsing && writable && open.comments.available() && self.player.has_clip(),
+                    )
+                    .show(ui)
+                    .clicked();
             let comment_tool = in_library
                 && format.is_some_and(|format| {
                     !format.is_model()
@@ -663,6 +704,8 @@ impl Viewer {
                 Some(ViewerAction::Previous)
             } else if next {
                 Some(ViewerAction::Next)
+            } else if timed_comment {
+                Some(ViewerAction::AddTimedComment)
             } else if comment_tool {
                 Some(ViewerAction::ToggleCommentTool)
             } else {
@@ -681,8 +724,19 @@ impl Viewer {
                 return None;
             }
             if format.is_video() || format.is_audio() {
-                open.transport_slider = self.player.show(ui, name);
-                return None;
+                if let Some(error) = &open.comment_load_error {
+                    let notice = Notice::new(Tone::Bad, Word::plain("Could not load comments"))
+                        .lines([error.clone()])
+                        .action(NoticeAction::new(Word::plain("Retry loading comments")))
+                        .show(ui);
+                    if notice.action.is_some() {
+                        open.comment_load_error = None;
+                        Self::load_comments(&self.comment_queue, self.generation, open);
+                    }
+                }
+                let (slider, edit) = self.player.show(ui, name, &mut open.comments, writable);
+                open.transport_slider = slider;
+                return edit.map(ViewerAction::EditComment);
             }
             if format.is_font() {
                 self.font.show(ui);

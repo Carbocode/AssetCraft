@@ -30,6 +30,7 @@ use craft::ui::value_drag::Slider;
 use crate::{
     chrome_icon,
     desktop_audio::{self, Waveform},
+    desktop_comments::{CommentEdit, PointComments},
     desktop_sound::{self, Sound},
     desktop_thumbnails::decode_preview,
     desktop_transport::Transport,
@@ -285,19 +286,79 @@ impl Player {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, name: &str) -> Option<Id> {
+    pub fn has_clip(&self) -> bool {
+        self.clip.is_some()
+    }
+
+    pub fn position_ms(&self) -> u64 {
+        (self.transport.position.max(0) / 1_000_000) as u64
+    }
+
+    pub fn pause(&mut self) {
+        if self.transport.playing() {
+            self.transport.pause();
+            let audio = self
+                .source
+                .as_ref()
+                .is_some_and(|(_, format)| format.is_audio());
+            if !audio {
+                self.stop_decode();
+                self.last_request = None;
+            }
+            self.sound.stop();
+        }
+    }
+
+    pub fn seek_ms(&mut self, timestamp_ms: u64) {
+        let Some(duration) = self.clip.as_ref().map(|clip| clip.duration) else {
+            return;
+        };
         let audio = self
             .source
             .as_ref()
             .is_some_and(|(_, format)| format.is_audio());
-        self.show_media(ui, name, audio)
+        let target_ns = i64::try_from(timestamp_ms)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(1_000_000)
+            .clamp(0, duration);
+        if !audio {
+            self.transport.pause();
+        }
+        self.transport.seek(target_ns);
+        if !audio {
+            self.seek = true;
+            self.error = None;
+            self.stop_decode();
+        }
+        self.sound_toggle();
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        name: &str,
+        comments: &mut PointComments,
+        writable: bool,
+    ) -> (Option<Id>, Option<CommentEdit>) {
+        let audio = self
+            .source
+            .as_ref()
+            .is_some_and(|(_, format)| format.is_audio());
+        self.show_media(ui, name, audio, comments, writable)
     }
 
     pub fn control_focused(&self, ctx: &Context) -> bool {
         self.volume_control.is_some_and(|id| focus::has(ctx, id))
     }
 
-    fn show_media(&mut self, ui: &mut Ui, name: &str, audio: bool) -> Option<Id> {
+    fn show_media(
+        &mut self,
+        ui: &mut Ui,
+        name: &str,
+        audio: bool,
+        comments: &mut PointComments,
+        writable: bool,
+    ) -> (Option<Id>, Option<CommentEdit>) {
         let real = !craft::ui::runtime::measure::active(ui.ctx());
         let duration = self.clip.as_ref().map_or(0, |clip| clip.duration);
         let has_audio = audio
@@ -331,7 +392,7 @@ impl Player {
             if real && (wrapped || playing != self.transport.playing()) {
                 self.sound_toggle();
             }
-            return None;
+            return (None, None);
         }
         if real && let Some(pixels) = self.pixels.take() {
             if let Some(texture) = &mut self.texture {
@@ -405,6 +466,17 @@ impl Player {
             .enabled(duration > 0)
             .show(ui)
         });
+        let (marker_seek_ms, comment_edit) = if real && duration > 0 {
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .id_salt("player-timed-comment-markers")
+                    .max_rect(panel),
+                |ui| comments.timeline_markers(ui, panel, track, duration, writable),
+            )
+            .inner
+        } else {
+            (None, None)
+        };
         let shown = scrub
             .shown
             .as_ref()
@@ -634,10 +706,13 @@ impl Player {
         }
 
         if real {
-            let seek = scrub
-                .events
-                .committed()
-                .map(|time| (*time * 1e9) as i64)
+            let marker_seek = marker_seek_ms.map(|ms| {
+                i64::try_from(ms)
+                    .unwrap_or(i64::MAX)
+                    .saturating_mul(1_000_000)
+            });
+            let seek = marker_seek
+                .or_else(|| scrub.events.committed().map(|time| (*time * 1e9) as i64))
                 .or(waveform_seek)
                 .or(frame_seek)
                 .or(restart.then_some(0));
@@ -701,7 +776,7 @@ impl Player {
                 )
             });
         }
-        Some(scrub.response.id)
+        (Some(scrub.response.id), comment_edit)
     }
 
     fn quality(&self) -> Quality {

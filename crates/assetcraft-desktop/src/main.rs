@@ -606,6 +606,7 @@ fn library_dropdown(
     catalog_idle: bool,
     reveal_folder: Option<&std::path::Path>,
     auto_ocr: bool,
+    hover_preview: bool,
     semantic_perf: SemanticPerfProfile,
     semantic_loaded: bool,
 ) -> Option<LibraryMenuAction> {
@@ -660,6 +661,13 @@ fn library_dropdown(
                 } else {
                     LibraryMenuAction::RevealDefault(folder)
                 });
+            }
+            if MenuItem::new(Word::plain("Animated hover previews"))
+                .check(hover_preview)
+                .show(ui)
+                .ran
+            {
+                action = Some(LibraryMenuAction::ToggleHoverPreview);
             }
             let Some(appearance) = appearance else {
                 return;
@@ -1247,6 +1255,7 @@ enum LibraryMenuAction {
     Reindex,
     RunOcr,
     ToggleAutoOcr,
+    ToggleHoverPreview,
     RunSemantic,
     ReindexSemantic,
     ManageSemanticModels,
@@ -2145,6 +2154,7 @@ struct Desktop {
     background_jobs: BackgroundJobManager,
     ipc: Option<assetcraft::AssetCraftIpcServer>,
     auto_ocr: bool,
+    hover_preview: bool,
     ocr_download_dialog: Option<OcrModelDownloadDialog>,
     on_demand_ocr: Option<OnDemandOcrJob>,
     asset_text_cache: Option<(PathBuf, Uuid, assetcraft::AssetText)>,
@@ -2283,9 +2293,9 @@ impl Desktop {
             ))));
             texture
         });
-        let previews = Previews::new(ctx);
-        let ctx = ctx.clone();
-        let wake = Wake::new(move || ctx.request_repaint());
+        let hover_preview = desktop_recents::hover_preview_enabled();
+        let ctx_clone = ctx.clone();
+        let wake = Wake::new(move || ctx_clone.request_repaint());
         let (files, panels) = FileService::new(wake.clone());
         let host = Arc::new(
             Host::builder(AppInfo {
@@ -2296,6 +2306,7 @@ impl Desktop {
             .files(Arc::new(files))
             .build(),
         );
+        let previews = Previews::new(ctx, &host, wake.clone(), hover_preview);
         let options = QueueOptions {
             lanes: 1,
             ..QueueOptions::default()
@@ -2327,6 +2338,7 @@ impl Desktop {
             #[cfg(test)]
             ipc: None,
             auto_ocr: desktop_recents::auto_ocr_enabled(),
+            hover_preview,
             ocr_download_dialog: (!assetcraft::ocrs_model_status().installed
                 && !desktop_recents::ocr_prompt_seen())
             .then(|| OcrModelDownloadDialog::new(None)),
@@ -5571,6 +5583,7 @@ impl Desktop {
         let state = row.state;
         let format = row.asset.format;
         self.asset_metadata(ui, &assets);
+        self.inspector_timed_comments(ui, selected, format);
         self.inspector_text(ui, selected, format);
         self.inspector_provenance_and_license(ui, selected);
         self.file_properties(ui, &self.rows[at]);
@@ -5745,6 +5758,74 @@ impl Desktop {
             if !exif.is_empty() {
                 property_table(ui, "Metadata", &exif);
             }
+        }
+    }
+
+    fn inspector_timed_comments(&mut self, ui: &mut Ui, asset_id: Uuid, format: Format) {
+        if !(format.is_video() || format.is_audio()) || self.viewer.asset() != Some(asset_id) {
+            return;
+        }
+        let timed: Vec<(i64, u64, String, String)> = self
+            .viewer
+            .comments()
+            .iter()
+            .filter_map(|comment| {
+                let ts = comment.timestamp_ms?;
+                Some((
+                    comment.id,
+                    ts,
+                    assetcraft::format_comment_timestamp(ts),
+                    comment.body.clone(),
+                ))
+            })
+            .collect();
+        let can_write = self.can_write_comment();
+        let gap = Env::of(ui).tokens.space.gap.section;
+        ui.add_space(gap);
+        ui.horizontal(|ui| {
+            Text::new(Word::plain("Timed comments"))
+                .role(TypeRole::SectionCaption)
+                .shade(Shade::Muted)
+                .show(ui);
+            if can_write
+                && Button::new(Word::plain("Add"))
+                    .size(ControlSize::Sm)
+                    .variant(Variant::GHOST)
+                    .show(ui)
+                    .clicked()
+            {
+                self.viewer.start_timed_comment();
+                ui.ctx().request_repaint();
+            }
+        });
+        if timed.is_empty() {
+            Text::new(Word::plain("No timed comments yet."))
+                .role(TypeRole::Caption)
+                .shade(Shade::Muted)
+                .show(ui);
+            return;
+        }
+        let mut seek_target = None;
+        for (id, ts_ms, label, body) in timed {
+            ui.horizontal_top(|ui| {
+                if Button::new(label)
+                    .id_salt(("inspector-timed-comment", asset_id, id))
+                    .size(ControlSize::Sm)
+                    .variant(Variant::GHOST)
+                    .show(ui)
+                    .clicked()
+                {
+                    seek_target = Some((id, ts_ms));
+                }
+                Text::new(body)
+                    .role(TypeRole::Caption)
+                    .elide(Elide::End)
+                    .show(ui);
+            });
+        }
+        if let Some((id, ts_ms)) = seek_target {
+            self.viewer.seek_to_comment(id, ts_ms);
+            ui.ctx().request_repaint();
         }
     }
 
@@ -7130,6 +7211,13 @@ impl Desktop {
                 ctx.request_repaint();
                 return;
             }
+            ViewerAction::AddTimedComment => {
+                if self.can_write_comment() {
+                    self.viewer.start_timed_comment();
+                }
+                ctx.request_repaint();
+                return;
+            }
             ViewerAction::EditComment(edit) => {
                 if self.can_write_comment()
                     && let Some(library) = &self.library
@@ -7211,6 +7299,7 @@ impl Desktop {
         let mut action = None;
         let mut show_list = false;
         let auto_ocr = self.auto_ocr;
+        let hover_preview = self.hover_preview;
         let semantic_perf = self.semantic_perf;
         let semantic_loaded = self.background_jobs.shared_semantic_engine().is_loaded();
         let shown = Section::new(Word::plain("Library"))
@@ -7225,6 +7314,7 @@ impl Desktop {
                             idle,
                             reveal_folder.as_deref(),
                             auto_ocr,
+                            hover_preview,
                             semantic_perf,
                             semantic_loaded,
                         )
@@ -7367,6 +7457,12 @@ impl Desktop {
                         false,
                     );
                 }
+            }
+            LibraryMenuAction::ToggleHoverPreview => {
+                self.hover_preview = !self.hover_preview;
+                desktop_recents::set_hover_preview_enabled(self.hover_preview);
+                self.previews.set_hover_preview_enabled(self.hover_preview);
+                ctx.request_repaint();
             }
             LibraryMenuAction::RunSemantic => {
                 if let Some(library) = self.active_sidebar_library() {
@@ -10087,6 +10183,7 @@ impl ShellApp for Desktop {
     }
 
     fn ui(&mut self, ui: &mut Ui) {
+        self.previews.begin_frame();
         let opened = !self.browsing_files && self.library.is_some();
         let file_viewing = self.browsing_files && self.files.open_file.is_some();
         let viewing = file_viewing || (opened && self.viewed_position().is_some());
@@ -10160,6 +10257,7 @@ impl ShellApp for Desktop {
             })
             .show(ui, self);
         let modal_open = self.any_modal_open();
+        self.previews.end_frame(ui.ctx(), modal_open || viewing);
         self.file_name_dialog(ui);
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         self.empty_system_trash_dialog(ui);

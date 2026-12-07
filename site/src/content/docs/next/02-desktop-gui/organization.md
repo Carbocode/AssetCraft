@@ -28,6 +28,7 @@ Once a Linked or Managed library is open, the sidebar displays its standard view
 
 - Switch between **Justified**, **Grid**, and **List** layouts from the top bar.
 - Use the bottom zoom slider (or smaller/larger grid buttons) to resize thumbnails smoothly, and toggle captions on or off.
+- **Animated Grid Hover Preview:** Hovering an animated GIF, animated WebP, or video tile in a Linked library, Managed library, or File Browser grid plays a lightweight, memory- and frame-rate-bounded preview directly inside the tile and stops immediately when the pointer leaves. Toggle **Animated hover previews** in the Library actions menu to disable or re-enable this behavior (enabled by default).
 - **Nested category sections:** Opening a parent category displays its direct assets followed by ordered collapsible sections for each descendant category. Click a section header to collapse/expand a branch, or toggle **Hide subcategories** in the toolbar to view only direct items.
 - Selecting a category in the sidebar while inside an asset viewer closes the viewer and opens that category immediately.
 
@@ -51,6 +52,7 @@ The right-hand **Inspector** shows file properties (format, dimensions, file siz
   - **AI Generation Metadata:** Detects and displays embedded AI generation metadata from C2PA assertions as well as PNG/JPEG/WebP chunks (Stable Diffusion / AUTOMATIC1111, ComfyUI, NovelAI, Midjourney, Adobe Firefly, etc.), including generator, model, prompt, negative prompt, seed, steps, CFG scale, and sampler.
   - **License & Rights Tracking:** Assign a license preset (`CC0-1.0`, `CC-BY-4.0`, `CC-BY-SA-4.0`, `MIT`, `Apache-2.0`, `Commercial`, `Proprietary`, or custom ID), author/credit, license URL (with quick-open link), commercial-use status, and rights notes.
 - **Point Comments (Image Viewer):** Switch on **Add point comment** in the image viewer toolbar, click any point on the image, and save your note. Numbered bubbles track creation order, can be clicked to edit/delete, and can be dragged to reposition. Coordinates are stored normalized (`0.0` to `1.0`) from the top-left corner.
+- **Timed Comments (Video & Audio Viewers):** Click **Add timed comment** in the video or audio viewer toolbar (or **Add** in the Inspector's **Timed comments** section) to capture the current playback timestamp (`MM:SS` / `HH:MM:SS`). Numbered markers appear directly along the scrub bar and in the Inspector list; clicking any marker or timestamp seeks immediately to that moment and opens the comment popup to read, edit, or delete.
 
 ## Unified Keyboard Shortcuts, Clipboard & Undo/Redo
 

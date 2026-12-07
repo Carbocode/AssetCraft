@@ -499,10 +499,13 @@ impl AssetCraftTools {
             let comments_json: Vec<Value> = comments
                 .into_iter()
                 .map(|c| {
+                    let timestamp = c.formatted_timestamp();
                     json!({
                         "id": c.id,
                         "point": c.point,
                         "body": c.body,
+                        "timestamp_ms": c.timestamp_ms,
+                        "timestamp": timestamp,
                     })
                 })
                 .collect();

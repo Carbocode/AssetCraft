@@ -897,6 +897,11 @@ impl Operation {
                         CommentEdit::Add(point, body) => CommentChange::Upsert(
                             catalog.add_point_comment(asset, point, &body).await?,
                         ),
+                        CommentEdit::AddTimed(timestamp_ms, body) => CommentChange::Upsert(
+                            catalog
+                                .add_timed_comment(asset, timestamp_ms, &body)
+                                .await?,
+                        ),
                         CommentEdit::Text(id, body) => CommentChange::Upsert(
                             catalog.edit_point_comment(asset, id, &body).await?,
                         ),

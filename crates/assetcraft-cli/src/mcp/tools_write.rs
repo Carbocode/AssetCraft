@@ -553,14 +553,29 @@ impl AssetCraftTools {
     pub(super) fn tool_add_point_comment(&self, args: &Value) -> Result<Value, String> {
         let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), true)?;
         let asset_id = parse_required_uuid(args, "asset_id")?;
-        let x = args
-            .get("x")
-            .and_then(Value::as_f64)
-            .ok_or_else(|| "missing numeric `x`".to_owned())?;
-        let y = args
-            .get("y")
-            .and_then(Value::as_f64)
-            .ok_or_else(|| "missing numeric `y`".to_owned())?;
+        let timestamp_ms = match args.get("timestamp_ms") {
+            None | Some(Value::Null) => None,
+            Some(value) => {
+                let ts = value
+                    .as_u64()
+                    .ok_or_else(|| "expected non-negative integer `timestamp_ms`".to_owned())?;
+                Some(ts)
+            }
+        };
+        let x = match args.get("x") {
+            Some(value) => value
+                .as_f64()
+                .ok_or_else(|| "missing numeric `x`".to_owned())?,
+            None if timestamp_ms.is_some() => 0.5,
+            None => return Err("missing numeric `x`".to_owned()),
+        };
+        let y = match args.get("y") {
+            Some(value) => value
+                .as_f64()
+                .ok_or_else(|| "missing numeric `y`".to_owned())?,
+            None if timestamp_ms.is_some() => 0.5,
+            None => return Err("missing numeric `y`".to_owned()),
+        };
         let body = arg_str(args, "body")
             .ok_or_else(|| "missing `body`".to_owned())?
             .to_owned();
@@ -568,7 +583,7 @@ impl AssetCraftTools {
         block_on(async move {
             let mut catalog = catalog_ref.open().await?;
             let added = catalog
-                .add_point_comment(asset_id, [x, y], &body)
+                .add_comment_with_timestamp(asset_id, [x, y], &body, timestamp_ms)
                 .await
                 .map_err(|e| e.to_string());
             let closed = catalog.close().await.map_err(|e| e.to_string());
@@ -579,6 +594,8 @@ impl AssetCraftTools {
                 "asset_id": asset_id.to_string(),
                 "point": comment.point,
                 "body": comment.body,
+                "timestamp_ms": comment.timestamp_ms,
+                "timestamp": comment.formatted_timestamp(),
             }))
         })
     }
@@ -608,6 +625,8 @@ impl AssetCraftTools {
                 "asset_id": asset_id.to_string(),
                 "point": comment.point,
                 "body": comment.body,
+                "timestamp_ms": comment.timestamp_ms,
+                "timestamp": comment.formatted_timestamp(),
             }))
         })
     }
@@ -642,6 +661,8 @@ impl AssetCraftTools {
                 "asset_id": asset_id.to_string(),
                 "point": comment.point,
                 "body": comment.body,
+                "timestamp_ms": comment.timestamp_ms,
+                "timestamp": comment.formatted_timestamp(),
             }))
         })
     }

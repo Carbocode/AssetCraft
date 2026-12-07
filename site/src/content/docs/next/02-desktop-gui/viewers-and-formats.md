@@ -14,7 +14,7 @@ AssetCraft ships dedicated, pure-Rust viewers powered by `storytold/craft-libs` 
 
 - **Formats:** PNG, JPEG, WebP, GIF, TIFF, BMP, ICO, TGA, QOI, AVIF, HEIF, JPEG XL, Cineon, JPEG-LS variants, and Camera RAW (depends on file/decoder preview payload).
 - **Controls:** Smooth zoom and pan, fit-to-window vs actual size, and pinned **point comments**.
-- **Animations:** GIF and animated WebP support play/pause, timeline seeking, looping, and frame-by-frame stepping.
+- **Animations:** GIF and animated WebP support play/pause, timeline seeking, looping, frame-by-frame stepping, and bounded **animated grid hover previews** directly in the Library and File Browser grids.
 
 ## Vector, Print & Layered Design Files
 
@@ -29,13 +29,13 @@ AssetCraft ships dedicated, pure-Rust viewers powered by `storytold/craft-libs` 
 ## Audio
 
 - **Formats:** WAV, AIFF, FLAC, MP3, M4A (AAC / ALAC), and Ogg (Opus / Vorbis).
-- **Controls:** Themed waveform visualization, fixed playback bar, play/pause, scrubbing, looping, mute, and volume control via **CPAL** (PipeWire/ALSA on Linux, CoreAudio on macOS, WASAPI on Windows). Large PCM WAV files stream via range reads.
+- **Controls:** Themed waveform visualization, fixed playback bar, play/pause, scrubbing, looping, mute, volume control via **CPAL** (PipeWire/ALSA on Linux, CoreAudio on macOS, WASAPI on Windows), and **timed comments** with clickable timeline markers (`MM:SS` / `HH:MM:SS`). Large PCM WAV files stream via range reads.
 
 ## Video
 
 - **Containers:** MP4, QuickTime (`.mov`), WebM, Matroska (`.mkv`), AVI, MXF, and MPEG transport streams.
 - **Codecs:** H.264, HEVC, AV1, VP8, VP9, ProRes, DNx, Motion JPEG, and MPEG-2 (pure Rust, zero external FFmpeg).
-- **Controls:** Play/pause, seeking, looping, frame stepping, and synchronized native audio output via CPAL (packet range reads for MP4/QuickTime; Matroska/WebM audio playback up to 128 MiB).
+- **Controls:** Play/pause, seeking, looping, frame stepping, synchronized native audio output via CPAL (packet range reads for MP4/QuickTime; Matroska/WebM audio playback up to 128 MiB), **timed comments** with clickable timeline markers (`MM:SS` / `HH:MM:SS`), and bounded **grid hover previews** (toggleable in the Library actions menu).
 
 ## Fonts
 

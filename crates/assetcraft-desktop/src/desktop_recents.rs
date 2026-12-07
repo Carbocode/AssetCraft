@@ -53,6 +53,8 @@ struct DesktopSettings {
     ocr_prompt_seen: bool,
     #[serde(default = "default_true")]
     auto_ocr: bool,
+    #[serde(default = "default_true")]
+    hover_preview: bool,
     #[serde(default = "default_semantic_profile")]
     semantic_profile: SemanticModelProfile,
     #[serde(default)]
@@ -73,6 +75,7 @@ impl Default for DesktopSettings {
             trash_access_intro_seen: false,
             ocr_prompt_seen: false,
             auto_ocr: true,
+            hover_preview: true,
             semantic_profile: SemanticModelProfile::CompactSiglip2,
             semantic_perf: SemanticPerfProfile::Balanced,
             semantic_compute: ComputeDevicePreference::Auto,
@@ -201,6 +204,17 @@ pub fn auto_ocr_enabled() -> bool {
 pub fn set_auto_ocr_enabled(enabled: bool) {
     let (mut store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
     store.update(|settings| settings.auto_ocr = enabled);
+    let _ = store.flush();
+}
+
+pub fn hover_preview_enabled() -> bool {
+    let (store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    store.get().hover_preview
+}
+
+pub fn set_hover_preview_enabled(enabled: bool) {
+    let (mut store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    store.update(|settings| settings.hover_preview = enabled);
     let _ = store.flush();
 }
 
@@ -401,6 +415,19 @@ mod tests {
         assert!(recents.iter().any(|entry| entry.path() == second));
         let updated = recents.iter().find(|entry| entry.path() == first).unwrap();
         assert_eq!(updated.appearance, library.appearance);
+    }
+
+    #[test]
+    fn hover_preview_setting_defaults_true_and_persists_toggle() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, _) = SettingsStore::<DesktopSettings>::open_at(dir.path());
+        assert!(store.get().hover_preview);
+        store.update(|settings| settings.hover_preview = false);
+        store.flush().unwrap();
+        drop(store);
+
+        let (reopened, _) = SettingsStore::<DesktopSettings>::open_at(dir.path());
+        assert!(!reopened.get().hover_preview);
     }
 }
 

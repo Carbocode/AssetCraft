@@ -7,12 +7,13 @@ use craft::browse::thumbs::{
 };
 use craft::color::linear_to_srgb_u8;
 use craft::egui::{
-    Color32, Context, Pos2, Rect, Stroke,
+    Color32, ColorImage, Context, Pos2, Rect, Stroke, TextureHandle, TextureOptions,
     emath::Rot2,
     epaint::{Mesh, Shape, tessellator::Path as PaintPath},
     vec2,
 };
-use craft::host::queue::Cancel;
+use craft::host::queue::{Cancel, JobQueue, Priority as JobPriority, QueueOptions};
+use craft::host::{Host, Wake};
 use craft::image_codecs::{
     AnimationFrame, ChannelLayout, CodecError, DecodeOptions, DecodeWarning, Image, Limits,
     decode_as_with, decode_gif_frames, decode_webp_frames, has_unretained_source_data,
@@ -30,6 +31,16 @@ use std::fs::File;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub(crate) const HOVER_MAX_FRAMES: usize = 24;
+pub(crate) const HOVER_MAX_EDGE: u32 = 256;
+pub(crate) const HOVER_MAX_MEMORY_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const HOVER_MIN_FRAME_DELAY_MS: u32 = 66;
+pub(crate) const HOVER_MAX_FRAME_DELAY_MS: u32 = 1000;
+pub(crate) const HOVER_VIDEO_SAMPLE_FRAMES: usize = 12;
+pub(crate) const HOVER_VIDEO_FRAME_DELAY_MS: u32 = 250;
+pub(crate) const HOVER_DEBOUNCE_MS: u64 = 120;
 
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const LIMITS: Limits = Limits {
@@ -494,27 +505,225 @@ pub enum SelectionPreview<'a> {
     Unavailable,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PreviewSurface {
     Grid,
     Inspector,
     Drag,
 }
 
+pub(crate) struct HoverFrame {
+    pub(crate) image: ColorImage,
+    pub(crate) delay: Duration,
+    pub(crate) bytes: usize,
+}
+
+struct HoverDecodeResult {
+    path: PathBuf,
+    frames: Vec<HoverFrame>,
+}
+
+struct HoverPreviewState {
+    enabled: bool,
+    hovered_this_frame: Option<PathBuf>,
+    candidate: Option<(PathBuf, Instant)>,
+    active_path: Option<PathBuf>,
+    failed_path: Option<PathBuf>,
+    pending_key: Option<u64>,
+    next_key: u64,
+    frames: Vec<HoverFrame>,
+    total_bytes: usize,
+    frame_index: usize,
+    last_advance: Instant,
+    texture: Option<TextureHandle>,
+    uploaded_index: Option<usize>,
+}
+
+impl HoverPreviewState {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            hovered_this_frame: None,
+            candidate: None,
+            active_path: None,
+            failed_path: None,
+            pending_key: None,
+            next_key: 0,
+            frames: Vec::new(),
+            total_bytes: 0,
+            frame_index: 0,
+            last_advance: Instant::now(),
+            texture: None,
+            uploaded_index: None,
+        }
+    }
+
+    fn clear_playback(&mut self) {
+        self.active_path = None;
+        self.pending_key = None;
+        self.frames.clear();
+        self.total_bytes = 0;
+        self.frame_index = 0;
+        self.texture = None;
+        self.uploaded_index = None;
+    }
+
+    fn stop_all(&mut self) {
+        self.clear_playback();
+        self.candidate = None;
+        self.failed_path = None;
+        self.hovered_this_frame = None;
+    }
+
+    fn advance_at(&mut self, now: Instant) -> Option<Duration> {
+        if self.frames.len() < 2 {
+            return None;
+        }
+        let current_delay = self.frames[self.frame_index].delay;
+        let elapsed = now.saturating_duration_since(self.last_advance);
+        if elapsed >= current_delay {
+            self.frame_index = (self.frame_index + 1) % self.frames.len();
+            self.last_advance = now;
+            self.uploaded_index = None;
+            Some(self.frames[self.frame_index].delay)
+        } else {
+            Some(current_delay.saturating_sub(elapsed))
+        }
+    }
+}
+
 pub struct Previews {
     decoder: Arc<ImageDecoder>,
     files: FileThumbSource,
     textures: Thumbnails<FileThumbKey>,
+    hover: Mutex<HoverPreviewState>,
+    hover_jobs: JobQueue<u64, HoverDecodeResult>,
 }
 
 impl Previews {
-    pub fn new(ctx: &Context) -> Self {
+    pub fn new(ctx: &Context, host: &Host, wake: Wake, hover_enabled: bool) -> Self {
         let decoder = Arc::new(ImageDecoder::default());
         Self {
             files: FileThumbSource::new(decoder.clone(), None),
             decoder,
             textures: Thumbnails::in_context(ctx, "assetcraft-images", ThumbnailOptions::new()),
+            hover: Mutex::new(HoverPreviewState::new(hover_enabled)),
+            hover_jobs: JobQueue::new(
+                host.jobs_shared().clone(),
+                wake,
+                QueueOptions {
+                    lanes: 1,
+                    name: "Decode hover preview",
+                    ..QueueOptions::default()
+                },
+            ),
         }
+    }
+
+    pub fn set_hover_preview_enabled(&self, enabled: bool) {
+        if let Ok(mut hover) = self.hover.lock() {
+            hover.enabled = enabled;
+            if !enabled {
+                self.hover_jobs.reprioritize(|_, _| None);
+                hover.stop_all();
+            }
+        }
+    }
+
+    pub fn begin_frame(&self) {
+        let Ok(mut hover) = self.hover.lock() else {
+            return;
+        };
+        hover.hovered_this_frame = None;
+        while let Some(job) = self.hover_jobs.try_recv() {
+            if hover.pending_key != Some(job.key) {
+                continue;
+            }
+            hover.pending_key = None;
+            if hover.active_path.as_deref() != Some(job.result.path.as_path()) {
+                continue;
+            }
+            if job.result.frames.len() >= 2 {
+                hover.total_bytes = job.result.frames.iter().map(|f| f.bytes).sum();
+                hover.frames = job.result.frames;
+                hover.frame_index = 0;
+                hover.last_advance = Instant::now();
+                hover.uploaded_index = None;
+                hover.failed_path = None;
+            } else {
+                hover.failed_path = Some(job.result.path);
+                hover.clear_playback();
+            }
+        }
+    }
+
+    pub fn end_frame(&self, ctx: &Context, suppressed: bool) {
+        let Ok(mut hover) = self.hover.lock() else {
+            return;
+        };
+        if !hover.enabled || suppressed {
+            if hover.active_path.is_some()
+                || hover.pending_key.is_some()
+                || hover.candidate.is_some()
+                || !hover.frames.is_empty()
+            {
+                self.hover_jobs.reprioritize(|_, _| None);
+                hover.stop_all();
+            }
+            return;
+        }
+        let Some(hovered_path) = hover.hovered_this_frame.take() else {
+            if hover.active_path.is_some()
+                || hover.pending_key.is_some()
+                || hover.candidate.is_some()
+                || !hover.frames.is_empty()
+                || hover.failed_path.is_some()
+            {
+                self.hover_jobs.reprioritize(|_, _| None);
+                hover.stop_all();
+            }
+            return;
+        };
+        if hover.active_path.as_deref() == Some(hovered_path.as_path())
+            || hover.failed_path.as_deref() == Some(hovered_path.as_path())
+        {
+            return;
+        }
+        let now = Instant::now();
+        let debounce = Duration::from_millis(HOVER_DEBOUNCE_MS);
+        if let Some((candidate_path, started_at)) = &hover.candidate
+            && *candidate_path == hovered_path
+        {
+            let elapsed = now.saturating_duration_since(*started_at);
+            if elapsed < debounce {
+                ctx.request_repaint_after(debounce.saturating_sub(elapsed));
+                return;
+            }
+        } else {
+            self.hover_jobs.reprioritize(|_, _| None);
+            hover.clear_playback();
+            hover.failed_path = None;
+            hover.candidate = Some((hovered_path, now));
+            ctx.request_repaint_after(debounce);
+            return;
+        }
+        self.hover_jobs.reprioritize(|_, _| None);
+        hover.clear_playback();
+        hover.candidate = None;
+        hover.active_path = Some(hovered_path.clone());
+        hover.next_key = hover.next_key.wrapping_add(1);
+        let key = hover.next_key;
+        hover.pending_key = Some(key);
+        let decoder = Arc::clone(&self.decoder);
+        self.hover_jobs
+            .submit(key, JobPriority::VISIBLE, move |cancel| {
+                let frames =
+                    decode_hover_frames(&decoder, &hovered_path, cancel).unwrap_or_default();
+                HoverDecodeResult {
+                    path: hovered_path,
+                    frames,
+                }
+            });
     }
 
     pub fn dimensions(&self, path: &Path) -> Option<PixelSize> {
@@ -600,6 +809,10 @@ impl Previews {
 
     pub fn clear(&self) {
         self.files.clear();
+        self.hover_jobs.reprioritize(|_, _| None);
+        if let Ok(mut hover) = self.hover.lock() {
+            hover.stop_all();
+        }
         if let Ok(mut originals) = self.decoder.originals.lock() {
             originals.clear();
         }
@@ -615,6 +828,9 @@ impl Previews {
         path: &Path,
         surface: PreviewSurface,
     ) -> bool {
+        if surface == PreviewSurface::Grid && self.paint_hover_if_active(cx, rect, path) {
+            return true;
+        }
         let state = self.state(cx, rect, path, surface);
         self.textures.paint(
             cx,
@@ -622,6 +838,68 @@ impl Previews {
             &state,
             &ThumbPaint::default().fit(ThumbFit::Contain).checker(false),
         )
+    }
+
+    fn paint_hover_if_active(&self, cx: &ContentPainterCx<'_>, rect: Rect, path: &Path) -> bool {
+        let ctx = cx.painter.ctx();
+        let Some(pointer) = ctx.pointer_hover_pos() else {
+            return false;
+        };
+        if !rect.contains(pointer) || !cx.painter.clip_rect().contains(pointer) {
+            return false;
+        }
+        let known_format = self
+            .decoder
+            .originals
+            .lock()
+            .ok()
+            .and_then(|originals| originals.get(path).and_then(|o| o.format));
+        if !is_hover_preview_candidate(path, known_format) {
+            return false;
+        }
+        let Ok(mut hover) = self.hover.lock() else {
+            return false;
+        };
+        if !hover.enabled {
+            return false;
+        }
+        hover.hovered_this_frame = Some(path.to_path_buf());
+        if hover.active_path.as_deref() != Some(path) || hover.frames.len() < 2 {
+            return false;
+        }
+        if let Some(next_wait) = hover.advance_at(Instant::now()) {
+            ctx.request_repaint_after(next_wait);
+        }
+        let index = hover.frame_index;
+        let needs_upload = hover.uploaded_index != Some(index) || hover.texture.is_none();
+        if needs_upload {
+            let pixels = hover.frames[index].image.clone();
+            if let Some(texture) = &mut hover.texture {
+                texture.set(pixels, TextureOptions::LINEAR);
+            } else {
+                hover.texture = Some(ctx.load_texture(
+                    "assetcraft-hover-preview",
+                    pixels,
+                    TextureOptions::LINEAR,
+                ));
+            }
+            hover.uploaded_index = Some(index);
+        }
+        let Some(texture) = &hover.texture else {
+            return false;
+        };
+        let aspect = texture.size_vec2();
+        if aspect.x <= 0.0 || aspect.y <= 0.0 {
+            return false;
+        }
+        let target = fit_rect(rect, aspect);
+        cx.painter.image(
+            texture.id(),
+            target,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        true
     }
 
     pub fn paint_selection(
@@ -861,6 +1139,272 @@ fn paint_stack_count(cx: &ContentPainterCx<'_>, room: Rect, anchor: Pos2, count:
         );
         draw.galley(badge.center() - label.size() / 2.0, &label);
     });
+}
+
+pub(crate) fn is_hover_preview_candidate(path: &Path, format: Option<Format>) -> bool {
+    if let Some(format) = format {
+        return matches!(format, Format::Gif | Format::WebP) || format.is_video();
+    }
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(
+        extension.as_str(),
+        "gif"
+            | "webp"
+            | "mp4"
+            | "mov"
+            | "webm"
+            | "mkv"
+            | "avi"
+            | "mxf"
+            | "mpegts"
+            | "mpg"
+            | "mpeg"
+            | "wmv"
+            | "flv"
+    )
+}
+
+pub(crate) fn clamp_hover_delay(delay_ms: u32) -> Duration {
+    Duration::from_millis(u64::from(
+        delay_ms.clamp(HOVER_MIN_FRAME_DELAY_MS, HOVER_MAX_FRAME_DELAY_MS),
+    ))
+}
+
+pub(crate) fn sample_frame_indices(total: usize, max_frames: usize) -> Vec<usize> {
+    if total == 0 || max_frames == 0 {
+        return Vec::new();
+    }
+    if total <= max_frames {
+        return (0..total).collect();
+    }
+    if max_frames == 1 {
+        return vec![0];
+    }
+    (0..max_frames)
+        .map(|i| i * (total - 1) / (max_frames - 1))
+        .collect()
+}
+
+fn downscale_hover_frame(image: &Image, delay_ms: u32) -> Option<HoverFrame> {
+    let (width, height) = image.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let size = PixelSize::new(width, height);
+    let rgba = image.to_rgba8();
+    let edge = HOVER_MAX_EDGE.min(width.max(height));
+    let color_image = thumb_image(size, edge, |x, y| {
+        let start = (y as usize * width as usize + x as usize) * 4;
+        [
+            rgba[start],
+            rgba[start + 1],
+            rgba[start + 2],
+            rgba[start + 3],
+        ]
+    });
+    let bytes = color_image.size[0]
+        .checked_mul(color_image.size[1])?
+        .checked_mul(4)?;
+    Some(HoverFrame {
+        image: color_image,
+        delay: clamp_hover_delay(delay_ms),
+        bytes,
+    })
+}
+
+fn collect_bounded_animation(
+    raw_frames: Vec<AnimationFrame>,
+    cancel: &Cancel,
+) -> Result<Vec<HoverFrame>, ThumbError> {
+    if raw_frames.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let indices = sample_frame_indices(raw_frames.len(), HOVER_MAX_FRAMES);
+    let mut frames = Vec::with_capacity(indices.len());
+    let mut total_bytes = 0usize;
+    for idx in indices {
+        if cancel.is_cancelled() {
+            return Err(ThumbError::Cancelled);
+        }
+        let raw = &raw_frames[idx];
+        let Some(frame) = downscale_hover_frame(&raw.image, raw.delay_ms) else {
+            continue;
+        };
+        if total_bytes.saturating_add(frame.bytes) > HOVER_MAX_MEMORY_BYTES {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(frame.bytes);
+        frames.push(frame);
+    }
+    Ok(frames)
+}
+
+fn decode_hover_frames(
+    decoder: &ImageDecoder,
+    path: &Path,
+    cancel: &Cancel,
+) -> Result<Vec<HoverFrame>, ThumbError> {
+    if cancel.is_cancelled() {
+        return Err(ThumbError::Cancelled);
+    }
+    let (format, managed) = decoder
+        .originals
+        .lock()
+        .ok()
+        .and_then(|originals| {
+            originals
+                .get(path)
+                .map(|original| (original.format, original.managed.clone()))
+        })
+        .unwrap_or_default();
+    let working = managed
+        .map(|preview| decoder.materialized_bundle(preview, cancel))
+        .transpose()?;
+    let source_path = working.as_ref().map_or(path, |entry| entry.1.as_path());
+    let (source, _) = read_asset_source(source_path, format, cancel)?;
+    match source {
+        AssetSource::Media(_file, format) if format.is_video() => {
+            use crate::desktop_video::stream::{FrameUpdate, Quality, Video};
+            let mut video = Video::open(source_path, format, cancel)?;
+            let marks = video.timeline();
+            if marks.len() < 2 {
+                return Ok(Vec::new());
+            }
+            let sample_count = HOVER_VIDEO_SAMPLE_FRAMES.min(HOVER_MAX_FRAMES);
+            let indices = sample_frame_indices(marks.len(), sample_count);
+            let mut frames = Vec::with_capacity(indices.len());
+            let mut total_bytes = 0usize;
+            for idx in indices {
+                if cancel.is_cancelled() {
+                    return Err(ThumbError::Cancelled);
+                }
+                let ts = marks[idx];
+                let decoded = loop {
+                    if cancel.is_cancelled() {
+                        return Err(ThumbError::Cancelled);
+                    }
+                    match video.frame(ts, true, Quality::Playback, cancel)? {
+                        FrameUpdate::Ready(frame) => break frame,
+                        FrameUpdate::Pending => {}
+                    }
+                };
+                let Some(image) = decoded else {
+                    continue;
+                };
+                let Some(frame) = downscale_hover_frame(&image, HOVER_VIDEO_FRAME_DELAY_MS) else {
+                    continue;
+                };
+                if total_bytes.saturating_add(frame.bytes) > HOVER_MAX_MEMORY_BYTES {
+                    break;
+                }
+                total_bytes = total_bytes.saturating_add(frame.bytes);
+                frames.push(frame);
+            }
+            Ok(frames)
+        }
+        AssetSource::Image(bytes, Format::Gif) => {
+            let animated = has_unretained_source_data(&bytes)
+                .map_err(|e| ThumbError::Failed(e.to_string()))?;
+            if !animated {
+                return Ok(Vec::new());
+            }
+            let options = DecodeOptions {
+                limits: Limits {
+                    max_alloc: 32 * 1024 * 1024,
+                    ..LIMITS
+                },
+                ..DecodeOptions::default()
+            };
+            let raw = decode_gif_frames(&bytes, &options)
+                .map_err(|e| ThumbError::Failed(e.to_string()))?;
+            collect_bounded_animation(raw, cancel)
+        }
+        AssetSource::Image(bytes, Format::WebP) if webp_is_animated(&bytes) => {
+            let options = DecodeOptions {
+                limits: Limits {
+                    max_alloc: 32 * 1024 * 1024,
+                    ..LIMITS
+                },
+                ..DecodeOptions::default()
+            };
+            let orientation =
+                craft::image_codecs::webp_probe::header(&bytes).map_or(1, |(_, _, value)| value);
+            let raw = decode_webp_frames(&bytes, &options)
+                .and_then(|frames| {
+                    frames
+                        .into_iter()
+                        .map(|mut frame| {
+                            frame.image = frame.image.oriented(orientation)?;
+                            Ok(frame)
+                        })
+                        .collect()
+                })
+                .map_err(|e| ThumbError::Failed(e.to_string()))?;
+            collect_bounded_animation(raw, cancel)
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+#[test]
+fn hover_preview_bounds_and_pointer_leave_reset_state() {
+    assert!(is_hover_preview_candidate(Path::new("clip.mp4"), None));
+    assert!(is_hover_preview_candidate(Path::new("loop.GIF"), None));
+    assert!(is_hover_preview_candidate(Path::new("anim.webp"), None));
+    assert!(!is_hover_preview_candidate(Path::new("still.png"), None));
+    assert!(is_hover_preview_candidate(
+        Path::new("opaque"),
+        Some(Format::Mp4)
+    ));
+    assert!(!is_hover_preview_candidate(
+        Path::new("track.mp3"),
+        Some(Format::Mp3)
+    ));
+
+    // Frame-rate cap and max delay clamping.
+    assert_eq!(
+        clamp_hover_delay(10),
+        Duration::from_millis(u64::from(HOVER_MIN_FRAME_DELAY_MS))
+    );
+    assert_eq!(clamp_hover_delay(120), Duration::from_millis(120));
+    assert_eq!(
+        clamp_hover_delay(5000),
+        Duration::from_millis(u64::from(HOVER_MAX_FRAME_DELAY_MS))
+    );
+
+    // Frame sampling stays bounded by HOVER_MAX_FRAMES and covers first + last frames.
+    let sampled = sample_frame_indices(120, HOVER_MAX_FRAMES);
+    assert_eq!(sampled.len(), HOVER_MAX_FRAMES);
+    assert_eq!(sampled.first().copied(), Some(0));
+    assert_eq!(sampled.last().copied(), Some(119));
+
+    // Playback state advances cleanly and clears immediately on stop_all (pointer leave).
+    let mut state = HoverPreviewState::new(true);
+    let make_frame = || HoverFrame {
+        image: ColorImage::new([4, 4], vec![Color32::WHITE; 16]),
+        delay: Duration::from_millis(100),
+        bytes: 64,
+    };
+    state.active_path = Some(PathBuf::from("anim.gif"));
+    state.frames = vec![make_frame(), make_frame()];
+    state.total_bytes = 128;
+    let t0 = Instant::now();
+    state.last_advance = t0;
+    let wait = state.advance_at(t0 + Duration::from_millis(30)).unwrap();
+    assert!(wait <= Duration::from_millis(70));
+    assert_eq!(state.frame_index, 0);
+    let _ = state.advance_at(t0 + Duration::from_millis(120)).unwrap();
+    assert_eq!(state.frame_index, 1);
+
+    state.stop_all();
+    assert!(state.active_path.is_none());
+    assert!(state.frames.is_empty());
+    assert_eq!(state.total_bytes, 0);
+    assert!(state.texture.is_none());
 }
 
 #[test]

@@ -36,7 +36,7 @@ const USAGE: &str = "assetcraft-cli create <catalog> <name>\n\
                      assetcraft-cli smart-folders <catalog>\n\
                      assetcraft-cli rebuild-fts <catalog>\n\
                      assetcraft-cli compact-managed <catalog>\n\
-                     assetcraft-cli comment-add <catalog> <asset-id> <relative-x> <relative-y> <text>\n\
+                     assetcraft-cli comment-add <catalog> <asset-id> [<relative-x> <relative-y>] <text> [--at <seconds>]\n\
                      assetcraft-cli comment-edit <catalog> <asset-id> <comment-id> <text>\n\
                      assetcraft-cli comment-move <catalog> <asset-id> <comment-id> <relative-x> <relative-y>\n\
                      assetcraft-cli comment-delete <catalog> <asset-id> <comment-id>\n\
@@ -58,6 +58,54 @@ fn parse_device_arg(raw: &str) -> Result<ComputeDevicePreference, io::Error> {
         "gpu" => Ok(ComputeDevicePreference::Gpu),
         "cpu" | "cpu_only" => Ok(ComputeDevicePreference::CpuOnly),
         _ => Err(io::Error::other("expected --device auto|gpu|cpu")),
+    }
+}
+
+struct CommentAddArgs {
+    point: [f64; 2],
+    body: String,
+    timestamp_ms: Option<u64>,
+}
+
+fn parse_comment_add_args(rest: &[OsString]) -> Result<CommentAddArgs, Box<dyn Error>> {
+    let mut timestamp_ms = None;
+    let mut positional = Vec::new();
+    let mut idx = 0usize;
+    while idx < rest.len() {
+        let arg = text_arg(&rest[idx])?;
+        if arg == "--at" {
+            idx += 1;
+            let raw = rest
+                .get(idx)
+                .ok_or_else(|| io::Error::other("missing value for --at"))?;
+            let seconds: f64 = text_arg(raw)?.parse()?;
+            if !seconds.is_finite() || seconds < 0.0 || seconds * 1000.0 > i64::MAX as f64 {
+                return Err(io::Error::other(
+                    "expected a finite non-negative number of seconds for --at",
+                )
+                .into());
+            }
+            timestamp_ms = Some((seconds * 1000.0).round() as u64);
+        } else {
+            positional.push(arg);
+        }
+        idx += 1;
+    }
+    match positional.as_slice() {
+        [x, y, body] => Ok(CommentAddArgs {
+            point: [x.parse()?, y.parse()?],
+            body: (*body).to_owned(),
+            timestamp_ms,
+        }),
+        [body] if timestamp_ms.is_some() => Ok(CommentAddArgs {
+            point: [0.5, 0.5],
+            body: (*body).to_owned(),
+            timestamp_ms,
+        }),
+        _ => Err(io::Error::other(
+            "expected <relative-x> <relative-y> <text> [--at <seconds>] or --at <seconds> <text>",
+        )
+        .into()),
     }
 }
 
@@ -732,16 +780,21 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
             closed?;
             println!("rebuilt");
         }
-        [command, path, asset, x, y, body] if command == "comment-add" => {
+        [command, path, asset, rest @ ..] if command == "comment-add" => {
             let asset = Uuid::parse_str(text_arg(asset)?)?;
-            let point = [text_arg(x)?.parse()?, text_arg(y)?.parse()?];
-            let body = text_arg(body)?;
+            let parsed = parse_comment_add_args(rest)?;
             let mut catalog = Catalog::open(Path::new(path)).await?;
-            let added = catalog.add_point_comment(asset, point, body).await;
+            let added = catalog
+                .add_comment_with_timestamp(asset, parsed.point, &parsed.body, parsed.timestamp_ms)
+                .await;
             let closed = catalog.close().await;
             let comment = added?;
             closed?;
-            println!("added\t{}", comment.id);
+            if let Some(ts) = comment.formatted_timestamp() {
+                println!("added\t{}\t{ts}", comment.id);
+            } else {
+                println!("added\t{}", comment.id);
+            }
         }
         [command, path, asset, id, body] if command == "comment-edit" => {
             let asset = Uuid::parse_str(text_arg(asset)?)?;
@@ -885,10 +938,17 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
             let asset = Uuid::parse_str(text_arg(asset)?)?;
             let comments = Catalog::point_comments_at(Path::new(path), asset).await?;
             for comment in comments {
-                println!(
-                    "{}\t{}\t{}\t{:?}",
-                    comment.id, comment.point[0], comment.point[1], comment.body
-                );
+                if let Some(ts) = comment.formatted_timestamp() {
+                    println!(
+                        "{}\t{}\t{}\t{}\t{:?}",
+                        comment.id, comment.point[0], comment.point[1], ts, comment.body
+                    );
+                } else {
+                    println!(
+                        "{}\t{}\t{}\t{:?}",
+                        comment.id, comment.point[0], comment.point[1], comment.body
+                    );
+                }
             }
         }
         [command, path] if command == "watch-list" => {
