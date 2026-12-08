@@ -179,10 +179,9 @@ fn starter_kit_actions_and_sources_work_on_linked_and_managed_libraries() {
             assert_eq!(card_report.imported_asset_ids.len(), 1);
             if kind == LibraryKind::Linked {
                 assert_eq!(card_report.saved_paths.len(), 1);
-                assert_eq!(
-                    card_report.saved_paths[0].parent(),
-                    Some(assets_dir.as_path())
-                );
+                let saved_canon = fs::canonicalize(&card_report.saved_paths[0]).expect("canon");
+                let expected_dir = fs::canonicalize(&assets_dir).expect("canon assets_dir");
+                assert_eq!(saved_canon.parent(), Some(expected_dir.as_path()));
                 assert!(card_report.saved_paths[0].is_file());
             } else {
                 assert!(card_report.saved_paths.is_empty());
@@ -238,7 +237,9 @@ fn starter_kit_actions_and_sources_work_on_linked_and_managed_libraries() {
             assert_eq!(import_report.imported_asset_ids.len(), 1);
             if kind == LibraryKind::Linked {
                 assert_eq!(import_report.saved_paths.len(), 1);
-                assert!(import_report.saved_paths[0].starts_with(&linked_dest));
+                let saved_canon = fs::canonicalize(&import_report.saved_paths[0]).expect("canon");
+                let expected_dest = fs::canonicalize(&linked_dest).expect("canon dest");
+                assert!(saved_canon.starts_with(&expected_dest));
                 assert!(import_report.saved_paths[0].is_file());
             }
 
