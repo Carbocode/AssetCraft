@@ -14,7 +14,7 @@ AssetCraft ships dedicated, pure-Rust viewers powered by `storytold/craft-libs` 
 
 - **Formats:** PNG, JPEG, WebP, GIF, TIFF, BMP, ICO, TGA, QOI, AVIF, HEIF, JPEG XL, Cineon, JPEG-LS variants, and Camera RAW (depends on file/decoder preview payload).
 - **Controls:** Smooth zoom and pan, fit-to-window vs actual size, and pinned **point comments**.
-- **Animations:** GIF and animated WebP support play/pause, timeline seeking, looping, frame-by-frame stepping, and bounded **animated grid hover previews** directly in the Library and File Browser grids.
+- **Animations:** The full preview for animated GIF and WebP uses the same bottom playback bar as video. Use the timeline to seek and the buttons to play or pause, restart, loop, or step between frames. Zoom and pan remain available in the image. Animated tiles also play a bounded preview on hover in the Library and File Browser grids.
 
 ## Vector, Print & Layered Design Files
 

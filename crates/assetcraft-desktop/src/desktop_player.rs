@@ -5,7 +5,6 @@ use std::{
 };
 
 use assetcraft::{Format, local_file};
-use craft::behavior::EditPolicy;
 use craft::browse::thumbs::ThumbError;
 use craft::egui::{
     self, Color32, ColorImage, Context, Id, Rect, Sense, TextureHandle, TextureOptions, Ui,
@@ -14,13 +13,9 @@ use craft::host::queue::{JobQueue, Priority, QueueOptions};
 use craft::host::{Host, Wake};
 use craft::i18n::Word;
 use craft::image_codecs::Image;
-use craft::theme::{
-    ControlSize, Srgba, TypeRole,
-    variant::{Tone, Variant},
-};
-use craft::ui::contract::{Bind, Props, Show, ShowContainer, Sizing, Trigger};
+use craft::theme::{ControlSize, Srgba, TypeRole, variant::Tone};
+use craft::ui::contract::{Bind, Props, Show, Sizing};
 use craft::ui::display::{Elide, Text};
-use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::runtime::{
     env::{Env, in_room},
     focus,
@@ -33,7 +28,7 @@ use crate::{
     desktop_comments::{CommentEdit, PointComments},
     desktop_sound::{self, Sound},
     desktop_thumbnails::decode_preview,
-    desktop_transport::Transport,
+    desktop_transport::{Transport, playback_bands},
     desktop_video::stream::{FrameUpdate, Quality, Video},
 };
 
@@ -450,52 +445,19 @@ impl Player {
             }
         });
 
-        let controls = band(content.bottom() - 34.0, content.bottom());
-        let timeline = band(controls.top() - 34.0, controls.top());
-        let time_width = (timeline.width() * 0.22).min(66.0);
-        let track = timeline.shrink2(egui::vec2(time_width + 3.0, 0.0));
-        let mut position = self.transport.position as f64 / 1e9;
-        let scrub = in_room(ui, track, |ui| {
-            Slider::new(
-                Bind::bound(&mut position).policy(EditPolicy::OnCommit),
-                0.0..=(duration.max(1) as f64 / 1e9),
-            )
-            .label(Word::plain("Playback position"))
-            .value_text(media_timestamp(self.transport.position, duration, audio))
-            .sizing(Sizing::FillWidth)
-            .enabled(duration > 0)
-            .show(ui)
-        });
+        let (timeline, controls) = playback_bands(content);
+        let scrub = self.transport.show_timeline(ui, timeline, duration, audio);
         let (marker_seek_ms, comment_edit) = if real && duration > 0 {
             ui.scope_builder(
                 egui::UiBuilder::new()
                     .id_salt("player-timed-comment-markers")
                     .max_rect(panel),
-                |ui| comments.timeline_markers(ui, panel, track, duration, writable),
+                |ui| comments.timeline_markers(ui, panel, scrub.track, duration, writable),
             )
             .inner
         } else {
             (None, None)
         };
-        let shown = scrub
-            .shown
-            .as_ref()
-            .and_then(|value| value.same())
-            .map_or(self.transport.position, |seconds| (**seconds * 1e9) as i64);
-        let time_font = egui::FontId::monospace(if time_width < 52.0 { 10.0 } else { 12.0 });
-        for (x, align, value) in [
-            (timeline.left(), egui::Align2::LEFT_CENTER, shown),
-            (timeline.right(), egui::Align2::RIGHT_CENTER, duration),
-        ] {
-            ui.painter().text(
-                egui::pos2(x, timeline.center().y),
-                align,
-                media_timestamp(value, duration, audio),
-                time_font.clone(),
-                color(colors.text.muted),
-            );
-        }
-
         let media = band(header.bottom() + 4.0, timeline.top() - 4.0);
         let mut toggle = false;
         let mut waveform_seek = None;
@@ -507,7 +469,8 @@ impl Player {
                 let hit = ui.interact(plot, ui.scope_id().with("audio-waveform"), Sense::click());
                 let peaks = self.clip.as_ref().and_then(|clip| clip.waveform.as_deref());
                 if let Some(peaks) = peaks {
-                    let progress = (shown as f64 / duration.max(1) as f64).clamp(0.0, 1.0) as f32;
+                    let progress =
+                        (scrub.shown as f64 / duration.max(1) as f64).clamp(0.0, 1.0) as f32;
                     paint_waveform(
                         ui,
                         plot,
@@ -569,104 +532,10 @@ impl Player {
             }
         }
 
-        let mut restart = false;
-        let mut frame_seek = None;
-        let (icon, label) = if self.transport.playing() {
-            ("pause", "Pause")
-        } else {
-            ("play", "Play")
-        };
-        let next = marks.partition_point(|&ns| ns <= self.transport.position);
-        let actions = Rect::from_min_size(
-            controls.left_top(),
-            egui::vec2((controls.width() * 0.5 - 24.0).max(28.0), controls.height()),
-        );
-        in_room(ui, actions, |ui| {
-            ui.horizontal(|ui| {
-                if !audio && marks.len() > 1 && actions.width() < 140.0 {
-                    let opener = chrome_icon("chevron_down", "Playback actions")
-                        .size(ControlSize::Sm)
-                        .show(ui);
-                    Menu::new(Word::plain("Playback actions"))
-                        .opened_by(&opener, Trigger::Click)
-                        .show(ui, |ui, _| {
-                            restart = MenuItem::new(Word::plain("Restart"))
-                                .enabled(duration > 0)
-                                .show(ui)
-                                .ran;
-                            if MenuItem::new(Word::plain("Loop"))
-                                .check(self.transport.looping)
-                                .enabled(duration > 0)
-                                .show(ui)
-                                .ran
-                            {
-                                self.transport.looping = !self.transport.looping;
-                            }
-                            if MenuItem::new(Word::plain("Previous frame"))
-                                .enabled(duration > 0)
-                                .show(ui)
-                                .ran
-                            {
-                                frame_seek = Some(marks[next.saturating_sub(2)]);
-                            }
-                            if MenuItem::new(Word::plain("Next frame"))
-                                .enabled(duration > 0)
-                                .show(ui)
-                                .ran
-                            {
-                                frame_seek = marks.get(next).or_else(|| marks.last()).copied();
-                            }
-                        });
-                    return;
-                }
-                if actions.width() >= 59.0 {
-                    restart = chrome_icon("arrow_left_fixed", "Restart")
-                        .size(ControlSize::Sm)
-                        .enabled(duration > 0)
-                        .show(ui)
-                        .clicked();
-                }
-                if chrome_icon("reset", "Loop")
-                    .size(ControlSize::Sm)
-                    .selected(self.transport.looping)
-                    .enabled(duration > 0)
-                    .show(ui)
-                    .clicked()
-                {
-                    self.transport.looping = !self.transport.looping;
-                }
-                if !audio && marks.len() > 1 && actions.width() >= 140.0 {
-                    if chrome_icon("step_back", "Previous frame")
-                        .size(ControlSize::Sm)
-                        .enabled(duration > 0)
-                        .show(ui)
-                        .clicked()
-                    {
-                        frame_seek = Some(marks[next.saturating_sub(2)]);
-                    }
-                    if chrome_icon("step_forward", "Next frame")
-                        .size(ControlSize::Sm)
-                        .enabled(duration > 0)
-                        .show(ui)
-                        .clicked()
-                    {
-                        frame_seek = marks.get(next).copied().or_else(|| marks.last().copied());
-                    }
-                }
-            });
-        });
-        let can_play = duration > 0;
-        let play = Rect::from_center_size(controls.center(), egui::Vec2::splat(32.0));
-        ui.painter()
-            .circle_filled(play.center(), 16.0, color(colors.state.selected));
-        in_room(ui, play, |ui| {
-            toggle |= chrome_icon(icon, label)
-                .id(ui.scope_id().with("play-pause"))
-                .variant(Variant::PRIMARY)
-                .enabled(can_play)
-                .show_at(ui, play.shrink(4.0))
-                .clicked();
-        });
+        let buttons =
+            self.transport
+                .show_buttons(ui, controls, duration, if audio { &[] } else { &marks });
+        toggle |= buttons.toggle;
         let control_width = (controls.width() * 0.5 - 24.0).clamp(28.0, 164.0);
         let volume = Rect::from_min_max(
             egui::pos2(controls.right() - control_width, controls.top()),
@@ -712,10 +581,9 @@ impl Player {
                     .saturating_mul(1_000_000)
             });
             let seek = marker_seek
-                .or_else(|| scrub.events.committed().map(|time| (*time * 1e9) as i64))
+                .or(scrub.seek)
                 .or(waveform_seek)
-                .or(frame_seek)
-                .or(restart.then_some(0));
+                .or(buttons.seek);
             if let Some(next) = seek {
                 if !audio {
                     self.transport.pause();
@@ -776,7 +644,7 @@ impl Player {
                 )
             });
         }
-        (Some(scrub.response.id), comment_edit)
+        (Some(scrub.id), comment_edit)
     }
 
     fn quality(&self) -> Quality {
@@ -786,25 +654,6 @@ impl Player {
             Quality::Still
         }
     }
-}
-
-fn media_timestamp(ns: i64, duration: i64, audio: bool) -> String {
-    let seconds = ns.max(0) / 1_000_000_000;
-    let mut text = if duration >= 3_600_000_000_000 {
-        format!(
-            "{:02}:{:02}:{:02}",
-            seconds / 3600,
-            seconds / 60 % 60,
-            seconds % 60
-        )
-    } else {
-        format!("{:02}:{:02}", seconds / 60, seconds % 60)
-    };
-    if !audio {
-        use std::fmt::Write;
-        let _ = write!(text, ".{:03}", ns.max(0) / 1_000_000 % 1000);
-    }
-    text
 }
 
 fn paint_waveform(

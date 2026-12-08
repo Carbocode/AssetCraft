@@ -1,0 +1,178 @@
+use super::*;
+use assetcraft::{Added, Appearance, LibraryKind};
+use craft::egui::{
+    CentralPanel, Event, FullOutput, Modifiers, PointerButton, Pos2, RawInput, vec2,
+};
+use craft::image_codecs::{self, ChannelLayout, EncodeOptions, web::GifFrame};
+use craft::ui::{runtime::InstallSpec, shell::embed};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+const COLORS: [[u8; 3]; 2] = [[255, 0, 0], [0, 0, 255]];
+
+fn animated_gif() -> Vec<u8> {
+    let frames = COLORS.map(|color| GifFrame {
+        indices: vec![0; 4],
+        palette: vec![color, [0; 3]],
+        transparent: None,
+        delay_cs: 10,
+    });
+    image_codecs::web::encode_gif_animated(2, 2, &frames, true).unwrap()
+}
+
+fn animated_webp() -> Vec<u8> {
+    fn chunk(bytes: &mut Vec<u8>, name: &[u8; 4], data: &[u8]) {
+        bytes.extend(name);
+        bytes.extend((data.len() as u32).to_le_bytes());
+        bytes.extend(data);
+        if !data.len().is_multiple_of(2) {
+            bytes.push(0);
+        }
+    }
+
+    let mut webp = b"RIFF\0\0\0\0WEBP".to_vec();
+    // Animation flag and a 2×2 canvas, then the background and loop count.
+    chunk(&mut webp, b"VP8X", &[2, 0, 0, 0, 1, 0, 0, 1, 0, 0]);
+    chunk(&mut webp, b"ANIM", &[0; 6]);
+    for color in COLORS {
+        let image = Image::from_u8(2, 2, ChannelLayout::Rgb, color.repeat(4)).unwrap();
+        let still = image_codecs::encode(
+            &image,
+            image_codecs::Format::WebP,
+            &EncodeOptions::default(),
+        )
+        .unwrap();
+        // Full-canvas frame at the origin with a 100 ms delay and no blending.
+        let mut frame = vec![0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 100, 0, 0, 2];
+        frame.extend(&still[12..]);
+        chunk(&mut webp, b"ANMF", &frame);
+    }
+    let size = (webp.len() - 8) as u32;
+    webp[4..8].copy_from_slice(&size.to_le_bytes());
+    webp
+}
+
+fn import_preview(kind: LibraryKind, source: &Path) -> (PathBuf, (Uuid, PathBuf)) {
+    let folder = source.with_extension(format!(
+        "{}-{kind:?}.assetcraft",
+        source.extension().unwrap().to_string_lossy()
+    ));
+    std::fs::create_dir(&folder).unwrap();
+    let path = folder.join("catalog.sqlite");
+    block_on(async {
+        let mut catalog =
+            Catalog::create_with_kind(&path, "Animations", &Appearance::default(), kind)
+                .await
+                .unwrap();
+        let added = catalog.add(&[source.to_owned()]).await.unwrap();
+        let [Added::Imported(asset)] = added.as_slice() else {
+            panic!("expected animation import for {kind:?}");
+        };
+        catalog.close().await.unwrap();
+        (asset.path.clone(), (asset.id, path))
+    })
+}
+
+fn render(ctx: &craft::egui::Context, viewer: &mut Viewer, events: Vec<Event>) -> FullOutput {
+    let mut output = ctx.run_ui(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(860.0, 600.0))),
+            events,
+            ..Default::default()
+        },
+        |ui| {
+            CentralPanel::default().show(ui, |ui| {
+                viewer.body(ui, "Animation", false);
+            });
+        },
+    );
+    output.textures_delta.clear();
+    output
+}
+
+fn control(output: &FullOutput, label: &str) -> Pos2 {
+    let bounds = output
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .find_map(|(_, node)| {
+            (node.label() == Some(label))
+                .then(|| node.bounds())
+                .flatten()
+        })
+        .unwrap_or_else(|| panic!("missing playback control {label}"));
+    Pos2::new(
+        ((bounds.x0 + bounds.x1) / 2.0) as f32,
+        ((bounds.y0 + bounds.y1) / 2.0) as f32,
+    )
+}
+
+#[test]
+fn animated_previews_step_using_controls_below_the_canvas() {
+    let files = tempfile::tempdir().unwrap();
+    let ctx = craft::egui::Context::default();
+    let spec = InstallSpec::new(
+        Default::default(),
+        Arc::new(craft::window::system::NoWindows),
+    );
+    let fonts = craft::ui::fonts::UiFonts::new(&craft::ui::fonts::I18nScripts);
+    embed::install(&ctx, spec, &fonts).unwrap();
+    ctx.enable_accesskit();
+    let mut desktop = crate::Desktop::new(&ctx);
+    let viewer = &mut desktop.viewer;
+
+    for (name, bytes) in [
+        ("animation.gif", animated_gif()),
+        ("animation.webp", animated_webp()),
+    ] {
+        let source = files.path().join(name);
+        std::fs::write(&source, &bytes).unwrap();
+        let format = Format::detect(&source, &bytes);
+        let linked = import_preview(LibraryKind::Linked, &source);
+        let managed = import_preview(LibraryKind::Managed, &source);
+
+        for (path, catalog) in [
+            (source, None),
+            (linked.0, Some(linked.1)),
+            (managed.0, Some(managed.1)),
+        ] {
+            viewer.open(path, format, catalog);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while matches!(viewer.open.as_ref().unwrap().state, ImageState::Loading) {
+                assert!(Instant::now() < deadline, "preview timed out for {name}");
+                viewer.receive();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let ImageState::Ready(image) = &viewer.open.as_ref().unwrap().state else {
+                panic!("could not decode {name}");
+            };
+            let first_pixel = image.current().pixels.pixels[0];
+            let output = render(&ctx, viewer, vec![]);
+            let step = control(&output, "Next frame");
+            let timeline = control(&output, "Playback position");
+            let canvas = viewer.open.as_ref().unwrap().camera.rect;
+            assert!(canvas.is_positive());
+            assert!(timeline.y > canvas.bottom());
+            assert!(control(&output, "Play").y > timeline.y);
+            assert!(control(&output, "Loop").y > timeline.y);
+            assert!(step.y > timeline.y);
+
+            let event = |pressed| Event::PointerButton {
+                pos: step,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            render(&ctx, viewer, vec![Event::PointerMoved(step), event(true)]);
+            render(&ctx, viewer, vec![event(false)]);
+            let ImageState::Ready(image) = &viewer.open.as_ref().unwrap().state else {
+                panic!("could not decode {name}");
+            };
+            assert_ne!(image.current().pixels.pixels[0], first_pixel, "{name}");
+        }
+    }
+}

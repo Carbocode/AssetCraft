@@ -3,7 +3,7 @@ use crate::{
     desktop_player::Player,
     desktop_scene_viewer::SceneViewer,
     desktop_thumbnails::decode_preview,
-    desktop_transport::Transport,
+    desktop_transport::{Transport, playback_bands},
 };
 use assetcraft::{Catalog, Error, Format, PointComment};
 use craft::behavior::{
@@ -151,23 +151,24 @@ impl DetailImage {
         &self.frames[self.index]
     }
 
-    fn control_animation(&mut self, ui: &mut Ui) -> Option<Id> {
-        if self.frames.len() <= 1 {
-            return None;
-        }
+    fn control_animation(&mut self, ui: &mut Ui, timeline: Rect, controls: Rect) -> Id {
         let real = !craft::ui::runtime::measure::active(ui.ctx());
         if real {
             self.transport
                 .advance_at_frames(ui, self.duration_ns, &self.timestamps);
         }
-        let (input, slider) = self
+        let scrub = self
             .transport
-            .controls(ui, self.duration_ns, &self.timestamps);
+            .show_timeline(ui, timeline, self.duration_ns, false);
+        let buttons = self
+            .transport
+            .show_buttons(ui, controls, self.duration_ns, &self.timestamps);
         if real {
-            if let Some(ns) = input.seek {
+            if let Some(ns) = scrub.seek.or(buttons.seek) {
                 self.transport.pause();
-                self.transport.seek(ns);
-            } else if input.toggle {
+                self.transport.seek(ns.clamp(0, self.duration_ns));
+                ui.ctx().request_repaint();
+            } else if buttons.toggle {
                 if self.transport.playing() {
                     self.transport.pause();
                 } else {
@@ -180,7 +181,7 @@ impl DetailImage {
                 .partition_point(|&ns| ns <= self.transport.position)
                 .saturating_sub(1);
         }
-        Some(slider)
+        scrub.id
     }
 }
 
@@ -762,20 +763,31 @@ impl Viewer {
         {
             Text::new(Word::plain("Loading comments…")).show(ui);
         }
-        if let ImageState::Ready(image) = &mut open.state {
-            open.transport_slider = image.control_animation(ui);
-            if let Some(error) = &image.animation_error {
-                Notice::new(Tone::Bad, Word::plain("Could not play animation"))
-                    .lines([error.clone()])
-                    .show(ui);
-            }
+        if let ImageState::Ready(image) = &open.state
+            && let Some(error) = &image.animation_error
+        {
+            Notice::new(Tone::Bad, Word::plain("Could not play animation"))
+                .lines([error.clone()])
+                .show(ui);
         }
-        Self::image(open, ui, name, writable)
+        let mut room = ui.available_rect_before_wrap();
+        open.transport_slider = None;
+        if let ImageState::Ready(image) = &mut open.state
+            && image.frames.len() > 1
+            && room.width() >= 80.0
+            && room.height() >= 120.0
+        {
+            let (timeline, controls) = playback_bands(room);
+            open.transport_slider = Some(image.control_animation(ui, timeline, controls));
+            room.max.y = timeline.top();
+        }
+        Self::image(open, ui, room, name, writable)
     }
 
     fn image(
         open: &mut OpenAsset,
         ui: &mut Ui,
+        room: Rect,
         name: &str,
         writable: bool,
     ) -> Option<ViewerAction> {
@@ -826,7 +838,6 @@ impl Viewer {
         if real && std::mem::take(&mut open.jumped) {
             canvas = canvas.jumped();
         }
-        let room = ui.available_rect_before_wrap();
         let mut tool_view = None;
         let shown = canvas.show_at(ui, room, |ui, body| {
             RasterDisplay::new(Label::from(name.to_owned()), image)
@@ -969,3 +980,6 @@ impl OpenAsset {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
