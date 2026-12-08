@@ -523,6 +523,20 @@ pub fn load_manifest_from_dir(ext_dir: &Path) -> Result<ExtensionManifest, Strin
     Ok(manifest)
 }
 
+fn hash_file_streaming(hasher: &mut Sha256, path: &Path) -> std::io::Result<()> {
+    use std::io::Read as _;
+    let mut file = fs::File::open(path)?;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(())
+}
+
 /// Compute a stable SHA-256 fingerprint binding user consent and saved settings to a specific
 /// installation directory, `manifest.json`, and local entrypoint/script files.
 pub fn compute_installation_fingerprint(
@@ -537,12 +551,10 @@ pub fn compute_installation_fingerprint(
     hasher.update(b"\0");
     hasher.update(&manifest_bytes);
     if let Ok((cmd, args)) = manifest.entrypoint.resolve_for_current_os(ext_dir) {
-        if cmd.starts_with(&canon_dir)
-            && cmd.is_file()
-            && let Ok(bytes) = fs::read(&cmd)
-        {
+        if cmd.starts_with(&canon_dir) && cmd.is_file() {
             hasher.update(b"\0cmd:");
-            hasher.update(&bytes);
+            hash_file_streaming(&mut hasher, &cmd)
+                .map_err(|err| format!("Failed hashing entrypoint `{}`: {err}", cmd.display()))?;
         }
         for arg in args {
             let direct = PathBuf::from(&arg);
@@ -554,12 +566,16 @@ pub fn compute_installation_fingerprint(
             if let Ok(canon_arg) = fs::canonicalize(&candidate)
                 && canon_arg.starts_with(&canon_dir)
                 && canon_arg.is_file()
-                && let Ok(bytes) = fs::read(&canon_arg)
             {
                 hasher.update(b"\0arg:");
                 hasher.update(arg.as_bytes());
                 hasher.update(b"\0");
-                hasher.update(&bytes);
+                hash_file_streaming(&mut hasher, &canon_arg).map_err(|err| {
+                    format!(
+                        "Failed hashing entrypoint argument `{}`: {err}",
+                        canon_arg.display()
+                    )
+                })?;
             }
         }
     }

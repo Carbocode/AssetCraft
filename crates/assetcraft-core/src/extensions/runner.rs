@@ -403,6 +403,33 @@ fn resolve_staged_file(staging_root: &Path, reported: &str) -> Result<PathBuf, E
     Ok(canon)
 }
 
+/// Stage a Managed import under `desired_name` inside an isolated temporary slot so
+/// `Catalog::add` records the friendly display name (instead of a UUID staging name).
+fn prepare_managed_import_path(
+    staged: &Path,
+    desired_name: Option<&str>,
+) -> Result<(Option<tempfile::TempDir>, PathBuf), ExtensionError> {
+    let Some(raw) = desired_name.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok((None, staged.to_path_buf()));
+    };
+    let Some(safe_name) = Path::new(raw)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+    else {
+        return Ok((None, staged.to_path_buf()));
+    };
+    if staged.file_name().and_then(|n| n.to_str()) == Some(safe_name) {
+        return Ok((None, staged.to_path_buf()));
+    }
+    let slot = tempfile::Builder::new()
+        .prefix("assetcraft-ext-name-")
+        .tempdir()?;
+    let named_path = slot.path().join(safe_name);
+    fs::copy(staged, &named_path)?;
+    Ok((Some(slot), named_path))
+}
+
 /// Exclusively copy `src` into `dest_dir` via a pinned directory handle with `create_new` +
 /// no-follow semantics so concurrent runs never overwrite each other.
 fn copy_unique_into_dir(
@@ -690,8 +717,13 @@ pub async fn run_extension_action_on_catalog(
         let mut owned_pin: Option<CatalogRootPin> = None;
         let mut pinned_ref: Option<&CatalogRootPin> = None;
         let mut pinned_file_name: Option<String> = None;
+        let mut _managed_name_slot: Option<tempfile::TempDir> = None;
         let import_path = match library_kind {
-            LibraryKind::Managed => staged,
+            LibraryKind::Managed => {
+                let (slot, path) = prepare_managed_import_path(&staged, spec.name.as_deref())?;
+                _managed_name_slot = slot;
+                path
+            }
             LibraryKind::Linked => {
                 let source_uuid = spec
                     .source_asset_id
@@ -913,8 +945,13 @@ pub async fn import_from_extension_source(
     for (staged, spec) in validated_files {
         let mut owned_pin: Option<CatalogRootPin> = None;
         let mut pinned_file_name: Option<String> = None;
+        let mut _managed_name_slot: Option<tempfile::TempDir> = None;
         let import_path = match library_kind {
-            LibraryKind::Managed => staged,
+            LibraryKind::Managed => {
+                let (slot, path) = prepare_managed_import_path(&staged, spec.name.as_deref())?;
+                _managed_name_slot = slot;
+                path
+            }
             LibraryKind::Linked => {
                 let dest = linked_dest_dir.ok_or_else(|| {
                     ExtensionError::Io(std::io::Error::other(
