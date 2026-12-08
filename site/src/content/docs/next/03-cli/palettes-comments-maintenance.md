@@ -80,3 +80,21 @@ assetcraft-cli compact-managed ./Studio.assetcraft/catalog.sqlite
 ```
 
 Outputs the count of removed duplicate copies and reclaimed bytes, reporting any modified or unverified files as warnings without deleting them.
+
+## Third-Party Extensions (`ext-*`)
+
+Discover, enable/disable, and run third-party extensions (both **Actions** and **Sources**) from the command line. Set `ASSETCRAFT_EXTENSIONS_DIR` to override the default extensions directory:
+
+```sh
+assetcraft-cli ext-list
+assetcraft-cli ext-enable com.assetcraft.starter-kit
+assetcraft-cli ext-disable com.assetcraft.starter-kit
+
+# Run an extension Action on selected assets (Linked saves produced files alongside originals unless --output-dir is set; Managed imports directly)
+assetcraft-cli ext-run ./studio.sqlite com.assetcraft.starter-kit:auto_tag_format --asset <asset-uuid> --option extra_tag=reviewed
+assetcraft-cli ext-run ./studio.sqlite com.assetcraft.starter-kit:create_svg_card --asset <asset-uuid> --option accent=#10b981
+
+# Search and import from an extension Source (--dest is required for Linked libraries; optional for Managed)
+assetcraft-cli ext-search com.assetcraft.starter-kit:starter_svgs grid --limit 10
+assetcraft-cli ext-import ./studio.sqlite com.assetcraft.starter-kit:starter_svgs grid-4x4 --variant dark --dest ./downloads
+```

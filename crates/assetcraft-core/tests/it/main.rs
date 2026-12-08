@@ -1,6 +1,7 @@
 mod catalog;
 mod common;
 mod eagle_import;
+mod extensions;
 mod managed;
 mod phase1;
 mod phase2_ocr;

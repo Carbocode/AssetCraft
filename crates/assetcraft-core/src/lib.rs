@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod eagle_import;
+pub mod extensions;
 mod formats;
 pub mod indexer;
 #[doc(hidden)]
@@ -23,6 +24,21 @@ pub mod semantic;
 pub mod semantic_gpu;
 mod watch_folders;
 pub use eagle_import::{EagleImportOptions, EagleImportReport, EagleRejectedItem};
+pub use extensions::{
+    ActionAccepts, ActionCapability, ActionCategory, ActionExecutionReport, ActionRunResult,
+    AssetMetadataUpdate, EXTENSION_API_MAJOR, EXTENSION_API_MINOR, EXTENSION_API_VERSION,
+    EXTENSIONS_DIR_ENV, Entrypoint, ExtensionAssetInput, ExtensionEntryState, ExtensionError,
+    ExtensionLoadError, ExtensionManifest, ExtensionPermission, ExtensionProgress,
+    ExtensionRegistry, ExtensionsState, FieldKind, FieldSchema, InstalledExtension,
+    MANIFEST_FILE_NAME, OsEntrypoint, PROTOCOL_VERSION, ProducedFileSpec, SelectOption,
+    SourceAuthMode, SourceAuthStart, SourceAuthStatus, SourceCapability, SourceDownloadResult,
+    SourceImportReport, SourceItem, SourceSearchResult, SourceVariant, asset_kind_for_format,
+    default_extensions_dir, discover_extensions, extension_source_auth_complete,
+    extension_source_auth_start, extension_source_auth_status, extension_source_search,
+    extensions_state_path, import_from_extension_source, load_extensions_state,
+    load_manifest_from_dir, run_extension_action_on_catalog, save_extensions_state,
+    validate_api_version,
+};
 pub use formats::Format;
 pub use indexer::{AssetMeta, AssetText, ExtractedIndex};
 #[cfg(not(target_arch = "wasm32"))]

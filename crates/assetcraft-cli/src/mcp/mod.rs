@@ -505,6 +505,7 @@ impl AssetCraftTools {
             "find_duplicates" => self.tool_find_duplicates(args),
             "suggest_tags" => self.tool_suggest_tags(args),
             "list_watch_folders" => self.tool_list_watch_folders(args),
+            "list_extensions" => self.tool_list_extensions(args),
             // Opt-in non-destructive write tools (`--allow-write`)
             "set_asset_tags" => self.tool_set_asset_tags(args),
             "set_asset_metadata" => self.tool_set_asset_metadata(args),
@@ -529,6 +530,7 @@ impl AssetCraftTools {
             "add_watch_folder" => self.tool_add_watch_folder(args),
             "remove_watch_folder" => self.tool_remove_watch_folder(args),
             "scan_watch_folders" => self.tool_scan_watch_folders(args),
+            "run_extension_action" => self.tool_run_extension_action(args),
             other => Err(format!("unknown tool `{other}`")),
         }
     }

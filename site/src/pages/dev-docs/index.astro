@@ -1,0 +1,25 @@
+---
+import Layout from '../../layouts/Layout.astro';
+import devDocsVersions from '../../data/dev-docs-versions.json';
+
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const target = `${base}/dev-docs/${devDocsVersions.latest}/`;
+---
+
+<Layout title={`AssetCraft Extension API Documentation (${devDocsVersions.latest})`}>
+  <meta http-equiv="refresh" content={`0;url=${target}`} />
+  <main class="frame">
+    <div class="redirect-panel">
+      <p class="hud-label text-faint" style="margin: 0;">
+        DEV API / {devDocsVersions.latest}
+      </p>
+      <h1>AssetCraft Extension API</h1>
+      <p>
+        Redirecting to the latest Extension API documentation (<strong>{devDocsVersions.latest}</strong>)…
+      </p>
+      <a class="btn btn-primary" href={target}>
+        Open Extension API {devDocsVersions.latest} →
+      </a>
+    </div>
+  </main>
+</Layout>

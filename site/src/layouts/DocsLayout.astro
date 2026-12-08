@@ -1,7 +1,8 @@
 ---
 import Layout from './Layout.astro';
 import docsVersions from '../data/docs-versions.json';
-import type { DocMeta, DocSection } from '../lib/docs';
+import devDocsVersions from '../data/dev-docs-versions.json';
+import type { DocMeta, DocSection, DocTrack } from '../lib/docs';
 
 interface Heading {
   depth: number;
@@ -19,6 +20,7 @@ interface Props {
   prev?: DocMeta | null;
   next?: DocMeta | null;
   githubUrl?: string;
+  track?: DocTrack;
 }
 
 const {
@@ -31,11 +33,15 @@ const {
   prev = null,
   next = null,
   githubUrl,
+  track = 'docs',
 } = Astro.props;
 
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 const repoUrl = 'https://github.com/Carbocode/AssetCraft';
-const isLatest = version === docsVersions.latest;
+const isDev = track === 'dev-docs';
+const versionConfig = isDev ? devDocsVersions : docsVersions;
+const trackBase = `${base}/${track}`;
+const isLatest = version === versionConfig.latest;
 const isNext = version === 'next';
 const tocHeadings = headings.filter((h) => h.depth >= 2 && h.depth <= 3);
 
@@ -49,7 +55,7 @@ const searchIndex = sections.flatMap((sec) =>
 );
 ---
 
-<Layout title={`${title} — AssetCraft ${version} Docs`} description={description}>
+<Layout title={`${title} — AssetCraft ${isDev ? 'Extension API ' : ''}${version} Docs`} description={description}>
   <header class="site-header">
     <div class="nav-bar">
       <div class="nav-left">
@@ -58,13 +64,15 @@ const searchIndex = sections.flatMap((sec) =>
           <span>Asset<span class="brand-craft">Craft</span></span>
         </a>
         <div class="docs-header-meta">
-          <a class="docs-home-link hud-label" href={`${base}/docs/${version}/`}>Docs</a>
+          <a class="docs-home-link hud-label" href={`${trackBase}/${version}/`}>
+            {isDev ? 'Dev API' : 'Docs'}
+          </a>
           <span class="docs-sep" aria-hidden="true">/</span>
           <label class="version-select-wrap" aria-label="Documentation version">
             <select id="docs-version-select" class="version-select">
-              {docsVersions.versions.map((v) => (
-                <option value={`${base}/docs/${v}/`} selected={v === version}>
-                  {v === 'next' ? 'next · unreleased' : `${v}${v === docsVersions.latest ? ' · latest' : ''}`}
+              {versionConfig.versions.map((v) => (
+                <option value={`${trackBase}/${v}/`} selected={v === version}>
+                  {v === 'next' ? 'next · unreleased' : `${v}${v === versionConfig.latest ? ' · latest' : ''}`}
                 </option>
               ))}
             </select>
@@ -77,10 +85,17 @@ const searchIndex = sections.flatMap((sec) =>
           </a>
           <a
             class="hud-label"
-            href={`${base}/docs/${version}/`}
-            aria-current="page"
+            href={`${base}/docs/${docsVersions.latest}/`}
+            aria-current={!isDev ? 'page' : undefined}
           >
             <span class="nav-pill-label">Documentation</span>
+          </a>
+          <a
+            class="hud-label"
+            href={`${base}/dev-docs/${devDocsVersions.latest}/`}
+            aria-current={isDev ? 'page' : undefined}
+          >
+            <span class="nav-pill-label">Developers</span>
           </a>
           <a class="hud-label" href={`${base}/#download`}>
             <span class="nav-pill-label">Download</span>
@@ -133,8 +148,12 @@ const searchIndex = sections.flatMap((sec) =>
         <span>Home / Overview</span>
         <span aria-hidden="true">→</span>
       </a>
-      <a class="mobile-nav-link hud-label invert-block" href={`${base}/docs/${version}/`}>
-        <span>Docs Index ({version})</span>
+      <a class="mobile-nav-link hud-label invert-block" href={`${base}/docs/${docsVersions.latest}/`}>
+        <span>Documentation</span>
+        <span aria-hidden="true">→</span>
+      </a>
+      <a class="mobile-nav-link hud-label invert-block" href={`${base}/dev-docs/${devDocsVersions.latest}/`}>
+        <span>Developers (Extension API)</span>
         <span aria-hidden="true">→</span>
       </a>
       <a class="mobile-nav-link hud-label invert-block" href={`${base}/#download`}>
@@ -206,9 +225,9 @@ const searchIndex = sections.flatMap((sec) =>
               class:list={[
                 'docs-nav-overview',
                 'hud-label',
-                { active: activeHref === `${base}/docs/${version}/` },
+                { active: activeHref === `${trackBase}/${version}/` },
               ]}
-              href={`${base}/docs/${version}/`}
+              href={`${trackBase}/${version}/`}
             >
               Overview · {version}
             </a>
@@ -245,8 +264,8 @@ const searchIndex = sections.flatMap((sec) =>
                 You are reading archived documentation for <strong>{version}</strong>.
               </>
             )}
-            <a href={`${base}/docs/${docsVersions.latest}/`}>
-              Switch to latest stable ({docsVersions.latest}) →
+            <a href={`${trackBase}/${versionConfig.latest}/`}>
+              Switch to latest stable ({versionConfig.latest}) →
             </a>
           </div>
         )}
@@ -330,8 +349,8 @@ const searchIndex = sections.flatMap((sec) =>
         <nav class="footer-col" aria-label="Documentation">
           <p class="hud-label text-faint" style="margin: 0;">Documentation</p>
           <ul>
-            <li><a href={`${base}/docs/${version}/`}>Docs Index ({version})</a></li>
-            <li><a href={`${base}/docs/${docsVersions.latest}/`}>Latest ({docsVersions.latest})</a></li>
+            <li><a href={`${trackBase}/${version}/`}>{isDev ? 'Extension API' : 'Docs'} Index ({version})</a></li>
+            <li><a href={`${trackBase}/${versionConfig.latest}/`}>Latest ({versionConfig.latest})</a></li>
           </ul>
         </nav>
         <nav class="footer-col" aria-label="Project">

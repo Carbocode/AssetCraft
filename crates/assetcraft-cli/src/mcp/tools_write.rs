@@ -1139,4 +1139,98 @@ impl AssetCraftTools {
             Ok(json!({ "scans": results }))
         })
     }
+
+    pub(super) fn tool_run_extension_action(&self, args: &Value) -> Result<Value, String> {
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), true)?;
+        let ext_id = arg_str(args, "extension_id")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing required parameter `extension_id`".to_owned())?;
+        let action_id = arg_str(args, "action_id")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "missing required parameter `action_id`".to_owned())?;
+        let asset_ids = parse_target_asset_ids(args)?;
+        let options: std::collections::BTreeMap<String, Value> = match args.get("options") {
+            None | Some(Value::Null) => std::collections::BTreeMap::new(),
+            Some(Value::Object(map)) => map.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            Some(_) => return Err("`options` must be a JSON object".to_owned()),
+        };
+
+        let root = assetcraft::default_extensions_dir()
+            .ok_or_else(|| "Could not determine extensions directory".to_owned())?;
+        let registry = assetcraft::discover_extensions(&root);
+        let ext = registry
+            .find(ext_id)
+            .ok_or_else(|| format!("Extension `{ext_id}` not found"))?
+            .clone();
+        if !ext.enabled {
+            return Err(format!("Extension `{ext_id}` is disabled"));
+        }
+        if ext
+            .manifest
+            .has_permission(assetcraft::ExtensionPermission::Network)
+        {
+            return Err(format!(
+                "Extension `{ext_id}` declares `network` permission and cannot be run via MCP"
+            ));
+        }
+        let action = ext
+            .manifest
+            .action(action_id)
+            .ok_or_else(|| format!("Action `{action_id}` not found in extension `{ext_id}`"))?
+            .clone();
+
+        let output_dir = match arg_str(args, "output_dir") {
+            Some(raw) => Some(self.resolve_write_dir_path(raw, "output_dir")?),
+            None => None,
+        };
+
+        block_on(async {
+            if !asset_ids.is_empty() {
+                catalog_ref.ensure_assets_exist(&asset_ids).await?;
+            }
+            let mut catalog = catalog_ref.open().await?;
+            if catalog.library().kind == assetcraft::LibraryKind::Linked
+                && action.produces_files
+                && output_dir.is_none()
+            {
+                for &id in &asset_ids {
+                    if let Ok(Some((asset, _))) = catalog.asset(id).await
+                        && let Some(parent) = asset.path.parent()
+                    {
+                        let parent_str = parent.to_string_lossy();
+                        if let Err(err) = self.resolve_write_dir_path(&parent_str, "output_dir") {
+                            let _ = catalog.close().await;
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+            let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let outcome = assetcraft::run_extension_action_on_catalog(
+                &mut catalog,
+                &ext,
+                action_id,
+                &asset_ids,
+                options,
+                output_dir.as_deref(),
+                cancel,
+                &mut |_| {},
+            )
+            .await
+            .map_err(|e| e.to_string());
+            let closed = catalog.close().await.map_err(|e| e.to_string());
+            let report = outcome?;
+            closed?;
+            Ok(json!({
+                "extension_id": ext_id,
+                "action_id": action_id,
+                "message": report.message,
+                "imported_asset_ids": report.imported_asset_ids.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                "updated_asset_ids": report.updated_asset_ids.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                "saved_paths": report.saved_paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+            }))
+        })
+    }
 }

@@ -1,0 +1,55 @@
+---
+import { getCollection } from 'astro:content';
+import DocsLayout from '../../../layouts/DocsLayout.astro';
+import devDocsVersions from '../../../data/dev-docs-versions.json';
+import { groupDocsBySection } from '../../../lib/docs';
+
+export async function getStaticPaths() {
+  return devDocsVersions.versions.map((version) => ({
+    params: { version },
+  }));
+}
+
+const { version } = Astro.params;
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const allDocs = await getCollection('devDocs');
+const sections = groupDocsBySection(allDocs, version, base, 'dev-docs');
+const activeHref = `${base}/dev-docs/${version}/`;
+const githubIndex = `https://github.com/Carbocode/AssetCraft/blob/main/site/src/content/dev-docs/${version}/README.md`;
+---
+
+<DocsLayout
+  title={`Extension API (${version})`}
+  description={`Developer documentation for the AssetCraft Extension API (${version}): manifest schema, independent API versioning, JSON-RPC 2.0 protocol, Actions, and Sources.`}
+  version={version}
+  sections={sections}
+  activeHref={activeHref}
+  githubUrl={githubIndex}
+  track="dev-docs"
+>
+  <h1>AssetCraft Extension API ({version})</h1>
+  <p>
+    Developer reference for building third-party AssetCraft extensions against
+    <strong>Extension API {version}</strong>. The Extension API is versioned independently from the
+    AssetCraft desktop app so third-party integrations remain stable across app releases.
+  </p>
+
+  {sections.map((section) => (
+    <section class="docs-index-section">
+      <h2>{section.name}</h2>
+      <div class="docs-index-grid">
+        {section.items.map((item, idx) => (
+          <a class="docs-index-card" href={item.href}>
+            <div class="docs-index-card-top">
+              <h3>{item.entry.data.title}</h3>
+              <span class="hud-label text-faint">
+                {String(idx + 1).padStart(2, '0')}
+              </span>
+            </div>
+            <p>{item.entry.data.description}</p>
+          </a>
+        ))}
+      </div>
+    </section>
+  ))}
+</DocsLayout>

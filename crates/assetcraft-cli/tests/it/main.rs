@@ -1,6 +1,7 @@
 #![allow(unused_imports)]
 
 mod eagle_import;
+mod extensions;
 mod phase4;
 mod provenance;
 mod timed_comments;
