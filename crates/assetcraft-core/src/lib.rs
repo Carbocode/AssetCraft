@@ -706,13 +706,15 @@ impl CatalogRootPin {
         &self.path
     }
 
-    /// Atomically create a collision-safe new file inside this pinned directory handle using
-    /// `create_new` + no-follow semantics and copy `src` into it.
+    /// Exclusively create a collision-safe new file inside this pinned directory handle using
+    /// `create_new` + no-follow semantics, copy `src` into it, and return `(full_path, file_name)`.
+    /// Also verifies that `full_path` still resolves to the newly created file (protecting
+    /// against concurrent directory rename); if not, cleans up through `self.dir` and errors.
     pub fn copy_unique_file_from(
         &self,
         src: &Path,
         desired_name: Option<&str>,
-    ) -> Result<PathBuf, Error> {
+    ) -> Result<(PathBuf, String), Error> {
         let fallback = src.file_name().and_then(|n| n.to_str()).unwrap_or("asset");
         let raw_name = desired_name
             .map(str::trim)
@@ -754,7 +756,30 @@ impl CatalogRootPin {
                             cap_primitives::fs::remove_file(&self.dir, Path::new(&candidate_name));
                         return Err(Error::Io(err));
                     }
-                    return Ok(self.path.join(candidate_name));
+                    let full_path = self.path.join(&candidate_name);
+                    let handle_meta = dest_file.metadata()?;
+                    let path_ok = fs::symlink_metadata(&full_path).ok().is_some_and(|pm| {
+                        if !pm.is_file() {
+                            return false;
+                        }
+                        #[cfg(unix)]
+                        {
+                            pm.dev() == handle_meta.dev() && pm.ino() == handle_meta.ino()
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            pm.len() == handle_meta.len()
+                        }
+                    });
+                    drop(dest_file);
+                    if !path_ok {
+                        let _ =
+                            cap_primitives::fs::remove_file(&self.dir, Path::new(&candidate_name));
+                        return Err(Error::Io(io::Error::other(
+                            "Destination directory moved or changed during file copy",
+                        )));
+                    }
+                    return Ok((full_path, candidate_name));
                 }
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(err) => return Err(Error::Io(err)),
@@ -764,6 +789,12 @@ impl CatalogRootPin {
             "Could not reserve a unique filename for `{safe_name}` in {}",
             self.path.display()
         ))))
+    }
+
+    /// Remove a file directly through this pinned directory handle.
+    pub fn remove_pinned_file(&self, file_name: &str) -> Result<(), Error> {
+        cap_primitives::fs::remove_file(&self.dir, Path::new(file_name))?;
+        Ok(())
     }
 
     /// Pin a catalog file inside this authorized root by traversing every relative path component

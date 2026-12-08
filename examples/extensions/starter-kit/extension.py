@@ -164,7 +164,7 @@ def main() -> None:
                         notify_progress(idx, len(assets), f"Rendering card for {asset['name']}")
                         stem = os.path.splitext(os.path.basename(asset["path"]))[0] or "asset"
                         filename = f"{stem}-card.svg"
-                        staged_name = f"{asset['id']}-{filename}"
+                        staged_name = f"{asset['id']}.svg"
                         out_path = os.path.join(output_dir, staged_name)
                         with open(out_path, "w", encoding="utf-8") as fh:
                             fh.write(render_svg_card(asset["name"], asset["format"], accent))

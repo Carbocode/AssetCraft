@@ -62,6 +62,9 @@ impl ExtensionsState {
         settings: BTreeMap<String, Value>,
     ) {
         let entry = self.extensions.entry(ext_id.to_owned()).or_default();
+        if entry.installation_fingerprint.as_deref() != Some(fingerprint) {
+            entry.enabled = false;
+        }
         entry.installation_fingerprint = Some(fingerprint.to_owned());
         entry.settings = settings;
     }

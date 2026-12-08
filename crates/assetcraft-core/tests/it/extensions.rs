@@ -150,6 +150,7 @@ fn starter_kit_actions_and_sources_work_on_linked_and_managed_libraries() {
                 opts,
                 None,
                 None,
+                None,
                 cancel.clone(),
                 &mut |_| progress_seen += 1,
             )
@@ -172,6 +173,7 @@ fn starter_kit_actions_and_sources_work_on_linked_and_managed_libraries() {
                 "create_svg_card",
                 &[asset_id],
                 BTreeMap::new(),
+                None,
                 None,
                 None,
                 cancel.clone(),

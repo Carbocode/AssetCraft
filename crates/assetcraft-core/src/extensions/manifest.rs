@@ -545,10 +545,16 @@ pub fn compute_installation_fingerprint(
             hasher.update(&bytes);
         }
         for arg in args {
-            let p = PathBuf::from(&arg);
-            if p.starts_with(&canon_dir)
-                && p.is_file()
-                && let Ok(bytes) = fs::read(&p)
+            let direct = PathBuf::from(&arg);
+            let candidate = if direct.is_absolute() {
+                direct
+            } else {
+                ext_dir.join(&arg)
+            };
+            if let Ok(canon_arg) = fs::canonicalize(&candidate)
+                && canon_arg.starts_with(&canon_dir)
+                && canon_arg.is_file()
+                && let Ok(bytes) = fs::read(&canon_arg)
             {
                 hasher.update(b"\0arg:");
                 hasher.update(arg.as_bytes());

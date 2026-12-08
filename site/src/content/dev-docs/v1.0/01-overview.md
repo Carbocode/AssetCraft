@@ -50,6 +50,6 @@ Extensions never need to know whether the active library is **Linked** or **Mana
 3. **Declared permissions:** `manifest.json` declares the capabilities used (`read_assets`, `write_metadata`, `produce_files`, `network`, `subprocess`). `read_assets`, `write_metadata`, and `produce_files` are enforced by AssetCraft's catalog host; `network` and `subprocess` are transparency/policy declarations (not OS-level sandbox restrictions).
 4. **Host-enforced catalog containment:**
    - Relative entrypoint paths cannot escape the extension folder (`..` and absolute paths are rejected).
-   - Every file returned in `produced_files` or `source/download` is canonicalized and verified to reside inside the assigned staging directory, and Linked copies are written atomically with no-follow semantics.
+   - Every file returned in `produced_files` or `source/download` is canonicalized and verified to reside inside the assigned staging directory, and Linked copies use exclusive filename creation with no-follow semantics.
    - `metadata_updates` may only modify asset UUIDs that were explicitly selected for that run.
 5. **MCP safety:** `run_extension_action` via `assetcraft-cli mcp` refuses any extension declaring `network` permission and pins Linked output directories inside `--automation-write-root`.

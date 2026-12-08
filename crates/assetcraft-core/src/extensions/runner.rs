@@ -1,6 +1,6 @@
 use super::manifest::{
     ExtensionError, ExtensionPermission, InstalledExtension, asset_kind_for_format,
-    validate_api_version,
+    compute_installation_fingerprint, validate_api_version,
 };
 use super::protocol::{
     ActionExecutionReport, ActionRunResult, AssetMetadataUpdate, ExtensionAssetInput,
@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -38,7 +38,8 @@ enum StdoutEvent {
 
 struct ExtensionSession {
     child: Child,
-    stdin: ChildStdin,
+    stdin_tx: Option<mpsc::SyncSender<Vec<u8>>>,
+    stdin_ack_rx: Receiver<Result<(), std::io::Error>>,
     stdout_rx: Receiver<StdoutEvent>,
     stderr_rx: Option<Receiver<String>>,
     next_id: u64,
@@ -51,6 +52,16 @@ impl ExtensionSession {
         }
         if cancel.load(Ordering::Relaxed) {
             return Err(ExtensionError::Cancelled);
+        }
+        // Recheck the installation fingerprint immediately before launching so a swap on disk
+        // after discovery cannot execute unapproved code.
+        let current_fp = compute_installation_fingerprint(&ext.dir, &ext.manifest)
+            .map_err(ExtensionError::InvalidManifest)?;
+        if current_fp != ext.fingerprint {
+            return Err(ExtensionError::PermissionDenied(format!(
+                "Extension `{}` files changed on disk since approval; reload and re-enable it",
+                ext.manifest.id
+            )));
         }
         let (cmd, args) = ext
             .manifest
@@ -67,7 +78,7 @@ impl ExtensionSession {
             .stderr(Stdio::piped());
 
         let mut child = command.spawn()?;
-        let stdin = child
+        let mut stdin = child
             .stdin
             .take()
             .ok_or_else(|| ExtensionError::Protocol("Extension stdin unavailable".to_owned()))?;
@@ -77,7 +88,19 @@ impl ExtensionSession {
             .ok_or_else(|| ExtensionError::Protocol("Extension stdout unavailable".to_owned()))?;
         let stderr = child.stderr.take();
 
-        let (stdout_tx, stdout_rx) = mpsc::channel();
+        let (stdin_tx, stdin_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+        let (stdin_ack_tx, stdin_ack_rx) = mpsc::sync_channel::<Result<(), std::io::Error>>(1);
+        thread::spawn(move || {
+            while let Ok(bytes) = stdin_rx.recv() {
+                let res = stdin.write_all(&bytes).and_then(|_| stdin.flush());
+                let failed = res.is_err();
+                if stdin_ack_tx.send(res).is_err() || failed {
+                    break;
+                }
+            }
+        });
+
+        let (stdout_tx, stdout_rx) = mpsc::sync_channel(64);
         thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             loop {
@@ -100,7 +123,7 @@ impl ExtensionSession {
         });
 
         let stderr_rx = stderr.map(|mut pipe| {
-            let (tx, rx) = mpsc::channel();
+            let (tx, rx) = mpsc::sync_channel(1);
             thread::spawn(move || {
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 4096];
@@ -120,7 +143,8 @@ impl ExtensionSession {
 
         let mut session = Self {
             child,
-            stdin,
+            stdin_tx: Some(stdin_tx),
+            stdin_ack_rx,
             stdout_rx,
             stderr_rx,
             next_id: 1,
@@ -155,6 +179,7 @@ impl ExtensionSession {
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
 
+        let deadline = Instant::now() + timeout;
         let request = JsonRpcRequest {
             jsonrpc: "2.0",
             id,
@@ -163,10 +188,46 @@ impl ExtensionSession {
         };
         let mut encoded = serde_json::to_vec(&request)?;
         encoded.push(b'\n');
-        self.stdin.write_all(&encoded)?;
-        self.stdin.flush()?;
 
-        let deadline = Instant::now() + timeout;
+        let Some(tx) = self.stdin_tx.as_ref() else {
+            return Err(ExtensionError::Protocol(
+                "Extension stdin closed".to_owned(),
+            ));
+        };
+        if tx.send(encoded).is_err() {
+            return Err(ExtensionError::Protocol(
+                "Extension stdin writer terminated".to_owned(),
+            ));
+        }
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = self.child.kill();
+                return Err(ExtensionError::Cancelled);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                let _ = self.child.kill();
+                return Err(ExtensionError::Protocol(format!(
+                    "Extension timed out while sending `{method}`"
+                )));
+            }
+            let wait_for = (deadline - now).min(POLL_SLICE);
+            match self.stdin_ack_rx.recv_timeout(wait_for) {
+                Ok(Ok(())) => break,
+                Ok(Err(err)) => {
+                    let _ = self.child.kill();
+                    return Err(ExtensionError::Io(err));
+                }
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    let _ = self.child.kill();
+                    return Err(ExtensionError::Protocol(
+                        "Extension stdin closed while sending request".to_owned(),
+                    ));
+                }
+            }
+        }
+
         loop {
             if cancel.load(Ordering::Relaxed) {
                 let _ = self.child.kill();
@@ -271,6 +332,7 @@ impl ExtensionSession {
 
 impl Drop for ExtensionSession {
     fn drop(&mut self) {
+        self.stdin_tx = None;
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -341,16 +403,17 @@ fn resolve_staged_file(staging_root: &Path, reported: &str) -> Result<PathBuf, E
     Ok(canon)
 }
 
-/// Atomically copy `src` into `dest_dir` via a pinned directory handle with exclusive creation
-/// (`create_new` + no-follow) so concurrent runs never overwrite each other.
+/// Exclusively copy `src` into `dest_dir` via a pinned directory handle with `create_new` +
+/// no-follow semantics so concurrent runs never overwrite each other.
 fn copy_unique_into_dir(
     src: &Path,
     dest_dir: &Path,
     desired_name: Option<&str>,
-) -> Result<PathBuf, ExtensionError> {
+) -> Result<(CatalogRootPin, PathBuf, String), ExtensionError> {
     fs::create_dir_all(dest_dir)?;
     let pin = CatalogRootPin::open(dest_dir)?;
-    Ok(pin.copy_unique_file_from(src, desired_name)?)
+    let (full_path, file_name) = pin.copy_unique_file_from(src, desired_name)?;
+    Ok((pin, full_path, file_name))
 }
 
 async fn apply_produced_metadata(
@@ -433,6 +496,7 @@ pub async fn run_extension_action_on_catalog(
     options: BTreeMap<String, Value>,
     linked_output_dir: Option<&Path>,
     pinned_linked_output: Option<&CatalogRootPin>,
+    pinned_linked_outputs: Option<&HashMap<Uuid, CatalogRootPin>>,
     cancel: Arc<AtomicBool>,
     on_progress: &mut dyn FnMut(ExtensionProgress),
 ) -> Result<ActionExecutionReport, ExtensionError> {
@@ -587,6 +651,12 @@ pub async fn run_extension_action_on_catalog(
     let mut validated_files: Vec<(PathBuf, &ProducedFileSpec)> =
         Vec::with_capacity(run_result.produced_files.len());
     if !run_result.produced_files.is_empty() {
+        if !action.produces_files {
+            return Err(ExtensionError::PermissionDenied(format!(
+                "Action `{action_id}` in `{}` produced files without declaring `produces_files: true`",
+                ext.manifest.id
+            )));
+        }
         if !ext
             .manifest
             .has_permission(ExtensionPermission::ProduceFiles)
@@ -615,17 +685,40 @@ pub async fn run_extension_action_on_catalog(
         report.updated_asset_ids.push(target_id);
     }
 
+    let first_asset_id = asset_ids.first().copied();
     for (staged, spec) in validated_files {
+        let mut owned_pin: Option<CatalogRootPin> = None;
+        let mut pinned_ref: Option<&CatalogRootPin> = None;
+        let mut pinned_file_name: Option<String> = None;
         let import_path = match library_kind {
             LibraryKind::Managed => staged,
             LibraryKind::Linked => {
+                let source_uuid = spec
+                    .source_asset_id
+                    .as_deref()
+                    .and_then(|raw| Uuid::parse_str(raw.trim()).ok());
                 if let Some(pin) = pinned_linked_output {
-                    pin.copy_unique_file_from(&staged, spec.name.as_deref())?
+                    let (full_path, file_name) =
+                        pin.copy_unique_file_from(&staged, spec.name.as_deref())?;
+                    pinned_ref = Some(pin);
+                    pinned_file_name = Some(file_name);
+                    full_path
+                } else if let Some(pins_map) = pinned_linked_outputs {
+                    let pin = source_uuid
+                        .and_then(|sid| pins_map.get(&sid))
+                        .or_else(|| first_asset_id.and_then(|fid| pins_map.get(&fid)))
+                        .ok_or_else(|| {
+                            ExtensionError::PermissionDenied(
+                                "No authorized pinned output directory for Linked output"
+                                    .to_owned(),
+                            )
+                        })?;
+                    let (full_path, file_name) =
+                        pin.copy_unique_file_from(&staged, spec.name.as_deref())?;
+                    pinned_ref = Some(pin);
+                    pinned_file_name = Some(file_name);
+                    full_path
                 } else {
-                    let source_uuid = spec
-                        .source_asset_id
-                        .as_deref()
-                        .and_then(|raw| Uuid::parse_str(raw.trim()).ok());
                     let target_dir = linked_output_dir
                         .map(Path::to_path_buf)
                         .or_else(|| source_uuid.and_then(|sid| original_parents.get(&sid).cloned()))
@@ -635,7 +728,11 @@ pub async fn run_extension_action_on_catalog(
                                 "No destination folder available for Linked library output",
                             ))
                         })?;
-                    copy_unique_into_dir(&staged, &target_dir, spec.name.as_deref())?
+                    let (pin, full_path, file_name) =
+                        copy_unique_into_dir(&staged, &target_dir, spec.name.as_deref())?;
+                    owned_pin = Some(pin);
+                    pinned_file_name = Some(file_name);
+                    full_path
                 }
             }
         };
@@ -651,8 +748,14 @@ pub async fn run_extension_action_on_catalog(
                     }
                 }
                 Added::Rejected { path, error } => {
-                    if library_kind == LibraryKind::Linked {
-                        let _ = fs::remove_file(&import_path);
+                    if library_kind == LibraryKind::Linked
+                        && let Some(fname) = pinned_file_name.as_deref()
+                    {
+                        if let Some(pin) = pinned_ref.or(owned_pin.as_ref()) {
+                            let _ = pin.remove_pinned_file(fname);
+                        } else {
+                            let _ = fs::remove_file(&import_path);
+                        }
                     }
                     report
                         .rejected_files
@@ -808,6 +911,8 @@ pub async fn import_from_extension_source(
     };
 
     for (staged, spec) in validated_files {
+        let mut owned_pin: Option<CatalogRootPin> = None;
+        let mut pinned_file_name: Option<String> = None;
         let import_path = match library_kind {
             LibraryKind::Managed => staged,
             LibraryKind::Linked => {
@@ -816,7 +921,11 @@ pub async fn import_from_extension_source(
                         "Missing destination folder for Linked library",
                     ))
                 })?;
-                copy_unique_into_dir(&staged, dest, spec.name.as_deref())?
+                let (pin, full_path, file_name) =
+                    copy_unique_into_dir(&staged, dest, spec.name.as_deref())?;
+                owned_pin = Some(pin);
+                pinned_file_name = Some(file_name);
+                full_path
             }
         };
 
@@ -831,8 +940,14 @@ pub async fn import_from_extension_source(
                     }
                 }
                 Added::Rejected { path, error } => {
-                    if library_kind == LibraryKind::Linked {
-                        let _ = fs::remove_file(&import_path);
+                    if library_kind == LibraryKind::Linked
+                        && let Some(fname) = pinned_file_name.as_deref()
+                    {
+                        if let Some(pin) = owned_pin.as_ref() {
+                            let _ = pin.remove_pinned_file(fname);
+                        } else {
+                            let _ = fs::remove_file(&import_path);
+                        }
                     }
                     report
                         .rejected_files

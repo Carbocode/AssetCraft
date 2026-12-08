@@ -1189,6 +1189,7 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
                 options,
                 output_dir.as_deref(),
                 None,
+                None,
                 cancel,
                 &mut |_| {},
             )

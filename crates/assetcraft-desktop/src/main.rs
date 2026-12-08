@@ -4479,6 +4479,50 @@ impl Desktop {
                 {
                     let lib_path = lib.path.clone();
                     let lib_name = lib.library.name.clone();
+                    if !report.updated_asset_ids.is_empty() {
+                        if let Some((draft_id, draft_text)) = &self.notes_draft
+                            && report.updated_asset_ids.contains(draft_id)
+                        {
+                            let saved = self
+                                .organization
+                                .assets
+                                .get(draft_id)
+                                .map(|d| d.notes.as_str())
+                                .unwrap_or("");
+                            if draft_text == saved {
+                                self.notes_draft = None;
+                            }
+                        }
+                        if let Some((draft_id, draft_url)) = &self.source_url_draft
+                            && report.updated_asset_ids.contains(draft_id)
+                        {
+                            let saved = self
+                                .organization
+                                .assets
+                                .get(draft_id)
+                                .map(|d| d.source_url.as_str())
+                                .unwrap_or("");
+                            if draft_url == saved {
+                                self.source_url_draft = None;
+                            }
+                        }
+                        if let Some((draft_id, draft_lic)) = &self.license_draft
+                            && report.updated_asset_ids.contains(draft_id)
+                        {
+                            let saved = self.organization.assets.get(draft_id).map(|d| &d.license);
+                            if saved.is_some_and(|s| {
+                                let prev = LicenseDraft::from_license(s);
+                                draft_lic.preset == prev.preset
+                                    && draft_lic.custom_license == prev.custom_license
+                                    && draft_lic.license_url == prev.license_url
+                                    && draft_lic.author_credit == prev.author_credit
+                                    && draft_lic.rights_notes == prev.rights_notes
+                                    && draft_lic.commercial_use == prev.commercial_use
+                            }) {
+                                self.license_draft = None;
+                            }
+                        }
+                    }
                     self.displayed_search_mode = search_mode;
                     self.categories = categories;
                     self.organization = organization;
