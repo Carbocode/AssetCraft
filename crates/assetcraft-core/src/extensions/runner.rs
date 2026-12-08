@@ -403,31 +403,78 @@ fn resolve_staged_file(staging_root: &Path, reported: &str) -> Result<PathBuf, E
     Ok(canon)
 }
 
-/// Stage a Managed import under `desired_name` inside an isolated temporary slot so
-/// `Catalog::add` records the friendly display name (instead of a UUID staging name).
-fn prepare_managed_import_path(
-    staged: &Path,
-    desired_name: Option<&str>,
-) -> Result<(Option<tempfile::TempDir>, PathBuf), ExtensionError> {
-    let Some(raw) = desired_name.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok((None, staged.to_path_buf()));
-    };
-    let Some(safe_name) = Path::new(raw)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
-    else {
-        return Ok((None, staged.to_path_buf()));
-    };
-    if staged.file_name().and_then(|n| n.to_str()) == Some(safe_name) {
-        return Ok((None, staged.to_path_buf()));
+/// Temporarily rename a staged file in place (inside its own staging directory) to `desired_name`
+/// so `Catalog::add` records the friendly display name while keeping all sibling companion
+/// resources (e.g. `.bin`, `.mtl`, textures) intact in the same folder. Restores or removes the
+/// renamed path on drop so subsequent items with the same friendly name do not collide.
+struct ManagedImportNameGuard {
+    original: PathBuf,
+    active: PathBuf,
+    renamed: bool,
+}
+
+impl ManagedImportNameGuard {
+    fn prepare(staged: &Path, desired_name: Option<&str>) -> Result<Self, ExtensionError> {
+        let Some(raw) = desired_name.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(Self {
+                original: staged.to_path_buf(),
+                active: staged.to_path_buf(),
+                renamed: false,
+            });
+        };
+        let Some(safe_name) = Path::new(raw)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        else {
+            return Ok(Self {
+                original: staged.to_path_buf(),
+                active: staged.to_path_buf(),
+                renamed: false,
+            });
+        };
+        if staged.file_name().and_then(|n| n.to_str()) == Some(safe_name) {
+            return Ok(Self {
+                original: staged.to_path_buf(),
+                active: staged.to_path_buf(),
+                renamed: false,
+            });
+        }
+        let Some(parent) = staged.parent() else {
+            return Ok(Self {
+                original: staged.to_path_buf(),
+                active: staged.to_path_buf(),
+                renamed: false,
+            });
+        };
+        let target = parent.join(safe_name);
+        if target.exists() {
+            // Never overwrite a sibling companion resource or another staged file.
+            return Ok(Self {
+                original: staged.to_path_buf(),
+                active: staged.to_path_buf(),
+                renamed: false,
+            });
+        }
+        fs::rename(staged, &target)?;
+        Ok(Self {
+            original: staged.to_path_buf(),
+            active: target,
+            renamed: true,
+        })
     }
-    let slot = tempfile::Builder::new()
-        .prefix("assetcraft-ext-name-")
-        .tempdir()?;
-    let named_path = slot.path().join(safe_name);
-    fs::copy(staged, &named_path)?;
-    Ok((Some(slot), named_path))
+
+    fn path(&self) -> &Path {
+        &self.active
+    }
+}
+
+impl Drop for ManagedImportNameGuard {
+    fn drop(&mut self) {
+        if self.renamed && self.active.exists() && !self.original.exists() {
+            let _ = fs::rename(&self.active, &self.original);
+        }
+    }
 }
 
 /// Exclusively copy `src` into `dest_dir` via a pinned directory handle with `create_new` +
@@ -717,11 +764,12 @@ pub async fn run_extension_action_on_catalog(
         let mut owned_pin: Option<CatalogRootPin> = None;
         let mut pinned_ref: Option<&CatalogRootPin> = None;
         let mut pinned_file_name: Option<String> = None;
-        let mut _managed_name_slot: Option<tempfile::TempDir> = None;
+        let mut _managed_name_guard: Option<ManagedImportNameGuard> = None;
         let import_path = match library_kind {
             LibraryKind::Managed => {
-                let (slot, path) = prepare_managed_import_path(&staged, spec.name.as_deref())?;
-                _managed_name_slot = slot;
+                let guard = ManagedImportNameGuard::prepare(&staged, spec.name.as_deref())?;
+                let path = guard.path().to_path_buf();
+                _managed_name_guard = Some(guard);
                 path
             }
             LibraryKind::Linked => {
@@ -945,11 +993,12 @@ pub async fn import_from_extension_source(
     for (staged, spec) in validated_files {
         let mut owned_pin: Option<CatalogRootPin> = None;
         let mut pinned_file_name: Option<String> = None;
-        let mut _managed_name_slot: Option<tempfile::TempDir> = None;
+        let mut _managed_name_guard: Option<ManagedImportNameGuard> = None;
         let import_path = match library_kind {
             LibraryKind::Managed => {
-                let (slot, path) = prepare_managed_import_path(&staged, spec.name.as_deref())?;
-                _managed_name_slot = slot;
+                let guard = ManagedImportNameGuard::prepare(&staged, spec.name.as_deref())?;
+                let path = guard.path().to_path_buf();
+                _managed_name_guard = Some(guard);
                 path
             }
             LibraryKind::Linked => {
