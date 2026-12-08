@@ -11,8 +11,8 @@ pub use manifest::{
     EXTENSION_API_VERSION, EXTENSIONS_DIR_ENV, Entrypoint, ExtensionError, ExtensionLoadError,
     ExtensionManifest, ExtensionPermission, ExtensionRegistry, FieldKind, FieldSchema,
     InstalledExtension, MANIFEST_FILE_NAME, OsEntrypoint, SelectOption, SourceAuthMode,
-    SourceCapability, asset_kind_for_format, default_extensions_dir, load_manifest_from_dir,
-    validate_api_version,
+    SourceCapability, asset_kind_for_format, compute_installation_fingerprint,
+    default_extensions_dir, load_manifest_from_dir, validate_api_version,
 };
 pub use protocol::{
     ActionExecutionReport, ActionRunResult, AssetMetadataUpdate, ExtensionAssetInput,
@@ -24,6 +24,7 @@ pub use runner::{
     extension_source_search, import_from_extension_source, run_extension_action_on_catalog,
 };
 pub use state::{
-    ExtensionEntryState, ExtensionsState, discover_extensions, extensions_state_path,
-    load_extensions_state, save_extensions_state,
+    ExtensionEntryState, ExtensionsState, discover_extensions, discover_extensions_with_state_path,
+    extensions_state_path, load_extensions_state, load_extensions_state_from_path,
+    save_extensions_state, save_extensions_state_to_path,
 };

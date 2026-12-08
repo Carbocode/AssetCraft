@@ -2,6 +2,7 @@ use crate::Format;
 use crate::local_file::join_slash_path;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
@@ -145,7 +146,9 @@ impl Default for ActionAccepts {
 }
 
 impl ActionAccepts {
-    pub fn matches(&self, format: Format, path: &Path) -> bool {
+    /// Match against an asset's format and logical display name (so Managed assets whose
+    /// on-disk content-digest paths have no extension match identically to Linked assets).
+    pub fn matches(&self, format: Format, logical_name: &str) -> bool {
         let kind = asset_kind_for_format(format);
         let kind_ok = self.kinds.is_empty()
             || self
@@ -158,14 +161,17 @@ impl ActionAccepts {
         if self.extensions.is_empty() {
             return true;
         }
-        let ext = path
+        let name_ext = Path::new(logical_name)
             .extension()
             .and_then(|e| e.to_str())
             .map(|s| s.trim_start_matches('.').to_ascii_lowercase());
-        ext.is_some_and(|e| {
-            self.extensions
-                .iter()
-                .any(|allowed| allowed.trim_start_matches('.').eq_ignore_ascii_case(&e))
+        let format_ext = format.as_str();
+        self.extensions.iter().any(|allowed| {
+            let norm = allowed.trim_start_matches('.');
+            name_ext
+                .as_deref()
+                .is_some_and(|e| norm.eq_ignore_ascii_case(e))
+                || norm.eq_ignore_ascii_case(format_ext)
         })
     }
 }
@@ -320,6 +326,7 @@ impl ExtensionManifest {
 pub struct InstalledExtension {
     pub manifest: ExtensionManifest,
     pub dir: PathBuf,
+    pub fingerprint: String,
     pub enabled: bool,
     pub settings: BTreeMap<String, Value>,
 }
@@ -361,10 +368,10 @@ impl ExtensionRegistry {
 
     pub fn enabled_actions_for<'a>(
         &'a self,
-        formats_and_paths: &[(Format, &'a Path)],
+        formats_and_names: &[(Format, &'a str)],
     ) -> Vec<(&'a InstalledExtension, &'a ActionCapability)> {
         let mut out = Vec::new();
-        let multi = formats_and_paths.len() > 1;
+        let multi = formats_and_names.len() > 1;
         for ext in &self.extensions {
             if !ext.enabled {
                 continue;
@@ -373,10 +380,10 @@ impl ExtensionRegistry {
                 if multi && !action.accepts.multi {
                     continue;
                 }
-                if formats_and_paths.is_empty()
-                    || formats_and_paths
+                if formats_and_names.is_empty()
+                    || formats_and_names
                         .iter()
-                        .all(|(fmt, path)| action.accepts.matches(*fmt, path))
+                        .all(|(fmt, name)| action.accepts.matches(*fmt, name))
                 {
                     out.push((ext, action));
                 }
@@ -514,6 +521,49 @@ pub fn load_manifest_from_dir(ext_dir: &Path) -> Result<ExtensionManifest, Strin
         .map_err(|err| format!("Failed parsing {}: {err}", manifest_path.display()))?;
     manifest.validate(ext_dir)?;
     Ok(manifest)
+}
+
+/// Compute a stable SHA-256 fingerprint binding user consent and saved settings to a specific
+/// installation directory, `manifest.json`, and local entrypoint/script files.
+pub fn compute_installation_fingerprint(
+    ext_dir: &Path,
+    manifest: &ExtensionManifest,
+) -> Result<String, String> {
+    let canon_dir = fs::canonicalize(ext_dir).unwrap_or_else(|_| ext_dir.to_path_buf());
+    let manifest_bytes = fs::read(ext_dir.join(MANIFEST_FILE_NAME))
+        .map_err(|err| format!("Failed reading manifest for fingerprint: {err}"))?;
+    let mut hasher = Sha256::new();
+    hasher.update(canon_dir.to_string_lossy().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(&manifest_bytes);
+    if let Ok((cmd, args)) = manifest.entrypoint.resolve_for_current_os(ext_dir) {
+        if cmd.starts_with(&canon_dir)
+            && cmd.is_file()
+            && let Ok(bytes) = fs::read(&cmd)
+        {
+            hasher.update(b"\0cmd:");
+            hasher.update(&bytes);
+        }
+        for arg in args {
+            let p = PathBuf::from(&arg);
+            if p.starts_with(&canon_dir)
+                && p.is_file()
+                && let Ok(bytes) = fs::read(&p)
+            {
+                hasher.update(b"\0arg:");
+                hasher.update(arg.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(&bytes);
+            }
+        }
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
 }
 
 fn default_accept_kinds() -> Vec<String> {

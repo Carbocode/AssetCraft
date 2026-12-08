@@ -97,6 +97,10 @@ def render_source_svg(item_id: str, variant_id: str) -> str:
 
 
 def main() -> None:
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     settings = {}
     for raw_line in sys.stdin:
         line = raw_line.strip()
@@ -127,11 +131,19 @@ def main() -> None:
                         tags = [f"{prefix}{asset['format']}"]
                         if extra:
                             tags.append(extra)
+                        summary = f"Enriched by Starter Kit ({asset['kind']}/{asset['format']})"
+                        existing_notes = str(asset.get("notes") or "")
+                        if summary in existing_notes:
+                            new_notes = existing_notes
+                        elif existing_notes.strip():
+                            new_notes = f"{existing_notes.rstrip()}\n{summary}"
+                        else:
+                            new_notes = summary
                         updates.append(
                             {
                                 "asset_id": asset["id"],
                                 "add_tags": tags,
-                                "notes": f"Enriched by Starter Kit ({asset['kind']}/{asset['format']})",
+                                "notes": new_notes,
                             }
                         )
                     send(
@@ -152,7 +164,8 @@ def main() -> None:
                         notify_progress(idx, len(assets), f"Rendering card for {asset['name']}")
                         stem = os.path.splitext(os.path.basename(asset["path"]))[0] or "asset"
                         filename = f"{stem}-card.svg"
-                        out_path = os.path.join(output_dir, filename)
+                        staged_name = f"{asset['id']}-{filename}"
+                        out_path = os.path.join(output_dir, staged_name)
                         with open(out_path, "w", encoding="utf-8") as fh:
                             fh.write(render_svg_card(asset["name"], asset["format"], accent))
                         produced.append(

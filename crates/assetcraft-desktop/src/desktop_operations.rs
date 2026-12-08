@@ -1150,6 +1150,7 @@ impl Operation {
                     &asset_ids,
                     options,
                     None,
+                    None,
                     cancel,
                     &mut |_| {},
                 )
@@ -1187,12 +1188,19 @@ impl Operation {
                 source_id,
                 query,
                 filters,
+                generation,
             } => {
+                let ext_id = extension.manifest.id.clone();
                 let result = assetcraft::extension_source_search(
                     &extension, &source_id, &query, filters, None, 30,
                 )
                 .map_err(|err| Error::Io(std::io::Error::other(err.to_string())))?;
-                Ok(Update::ExtensionSourceSearched(result))
+                Ok(Update::ExtensionSourceSearched {
+                    extension_id: ext_id,
+                    source_id,
+                    generation,
+                    result,
+                })
             }
             Self::ImportFromExtensionSource {
                 catalog: path,
@@ -1247,20 +1255,34 @@ impl Operation {
             Self::ExtensionSourceAuthStart {
                 extension,
                 source_id,
+                generation,
             } => {
+                let ext_id = extension.manifest.id.clone();
                 let start = assetcraft::extension_source_auth_start(&extension, &source_id)
                     .map_err(|err| Error::Io(std::io::Error::other(err.to_string())))?;
-                Ok(Update::ExtensionSourceAuthStarted(start))
+                Ok(Update::ExtensionSourceAuthStarted {
+                    extension_id: ext_id,
+                    source_id,
+                    generation,
+                    start,
+                })
             }
             Self::ExtensionSourceAuthComplete {
                 extension,
                 source_id,
                 code,
+                generation,
             } => {
+                let ext_id = extension.manifest.id.clone();
                 let status =
                     assetcraft::extension_source_auth_complete(&extension, &source_id, &code)
                         .map_err(|err| Error::Io(std::io::Error::other(err.to_string())))?;
-                Ok(Update::ExtensionSourceAuthCompleted(status))
+                Ok(Update::ExtensionSourceAuthCompleted {
+                    extension_id: ext_id,
+                    source_id,
+                    generation,
+                    status,
+                })
             }
             Self::Edit(path, id, edit, browse, semantic_ctx) => {
                 let mut catalog = Catalog::open(&path).await?;

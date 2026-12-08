@@ -296,6 +296,7 @@ enum Operation {
         source_id: String,
         query: String,
         filters: BTreeMap<String, serde_json::Value>,
+        generation: u64,
     },
     ImportFromExtensionSource {
         catalog: PathBuf,
@@ -309,11 +310,13 @@ enum Operation {
     ExtensionSourceAuthStart {
         extension: assetcraft::InstalledExtension,
         source_id: String,
+        generation: u64,
     },
     ExtensionSourceAuthComplete {
         extension: assetcraft::InstalledExtension,
         source_id: String,
         code: String,
+        generation: u64,
     },
 }
 
@@ -1392,7 +1395,12 @@ enum Update {
         organization: Organization,
         search_mode: assetcraft::SearchMode,
     },
-    ExtensionSourceSearched(assetcraft::SourceSearchResult),
+    ExtensionSourceSearched {
+        extension_id: String,
+        source_id: String,
+        generation: u64,
+        result: assetcraft::SourceSearchResult,
+    },
     ExtensionSourceImported {
         catalog: PathBuf,
         report: assetcraft::SourceImportReport,
@@ -1401,8 +1409,18 @@ enum Update {
         organization: Organization,
         search_mode: assetcraft::SearchMode,
     },
-    ExtensionSourceAuthStarted(assetcraft::SourceAuthStart),
-    ExtensionSourceAuthCompleted(assetcraft::SourceAuthStatus),
+    ExtensionSourceAuthStarted {
+        extension_id: String,
+        source_id: String,
+        generation: u64,
+        start: assetcraft::SourceAuthStart,
+    },
+    ExtensionSourceAuthCompleted {
+        extension_id: String,
+        source_id: String,
+        generation: u64,
+        status: assetcraft::SourceAuthStatus,
+    },
     LibraryStepsApplied {
         label: String,
         history_entry: Option<desktop_undo::LibraryUndoEntry>,
@@ -4456,11 +4474,22 @@ impl Desktop {
                 organization,
                 search_mode,
             }) => {
-                if self.library.as_ref().is_some_and(|l| l.path == catalog) {
+                if let Some(lib) = self.library.as_ref()
+                    && lib.path == catalog
+                {
+                    let lib_path = lib.path.clone();
+                    let lib_name = lib.library.name.clone();
                     self.displayed_search_mode = search_mode;
                     self.categories = categories;
                     self.organization = organization;
                     self.replace_rows(rows);
+                    if !report.imported_asset_ids.is_empty() {
+                        self.background_jobs.enqueue_library_defaults(
+                            lib_path,
+                            lib_name,
+                            self.auto_ocr,
+                        );
+                    }
                 }
                 let msg = if !report.message.trim().is_empty() {
                     report.message
@@ -4471,10 +4500,23 @@ impl Desktop {
                         report.updated_asset_ids.len()
                     )
                 };
-                self.set_status(Tone::Good, msg, Vec::new());
+                let tone = if report.rejected_files.is_empty() {
+                    Tone::Good
+                } else {
+                    Tone::Warn
+                };
+                self.set_status(tone, msg, report.rejected_files);
             }
-            Ok(Update::ExtensionSourceSearched(result)) => {
-                if let Some(dialog) = self.extension_sources_dialog.as_mut() {
+            Ok(Update::ExtensionSourceSearched {
+                extension_id,
+                source_id,
+                generation,
+                result,
+            }) => {
+                if let Some(dialog) = self.extension_sources_dialog.as_mut()
+                    && dialog.generation == generation
+                    && dialog.active_source_key.as_ref() == Some(&(extension_id, source_id))
+                {
                     let count = result.items.len();
                     dialog.items = result.items;
                     dialog.status = Some(format!("Found {count} item(s)"));
@@ -4488,11 +4530,22 @@ impl Desktop {
                 organization,
                 search_mode,
             }) => {
-                if self.library.as_ref().is_some_and(|l| l.path == catalog) {
+                if let Some(lib) = self.library.as_ref()
+                    && lib.path == catalog
+                {
+                    let lib_path = lib.path.clone();
+                    let lib_name = lib.library.name.clone();
                     self.displayed_search_mode = search_mode;
                     self.categories = categories;
                     self.organization = organization;
                     self.replace_rows(rows);
+                    if !report.imported_asset_ids.is_empty() {
+                        self.background_jobs.enqueue_library_defaults(
+                            lib_path,
+                            lib_name,
+                            self.auto_ocr,
+                        );
+                    }
                 }
                 let msg = if !report.message.trim().is_empty() {
                     report.message
@@ -4505,15 +4558,36 @@ impl Desktop {
                 if let Some(dialog) = self.extension_sources_dialog.as_mut() {
                     dialog.status = Some(msg.clone());
                 }
-                self.set_status(Tone::Good, msg, Vec::new());
+                let tone = if report.rejected_files.is_empty() {
+                    Tone::Good
+                } else {
+                    Tone::Warn
+                };
+                self.set_status(tone, msg, report.rejected_files);
             }
-            Ok(Update::ExtensionSourceAuthStarted(start)) => {
-                if let Some(dialog) = self.extension_sources_dialog.as_mut() {
+            Ok(Update::ExtensionSourceAuthStarted {
+                extension_id,
+                source_id,
+                generation,
+                start,
+            }) => {
+                if let Some(dialog) = self.extension_sources_dialog.as_mut()
+                    && dialog.generation == generation
+                    && dialog.active_source_key.as_ref() == Some(&(extension_id, source_id))
+                {
                     dialog.auth_start = Some(start);
                 }
             }
-            Ok(Update::ExtensionSourceAuthCompleted(status)) => {
-                if let Some(dialog) = self.extension_sources_dialog.as_mut() {
+            Ok(Update::ExtensionSourceAuthCompleted {
+                extension_id,
+                source_id,
+                generation,
+                status,
+            }) => {
+                if let Some(dialog) = self.extension_sources_dialog.as_mut()
+                    && dialog.generation == generation
+                    && dialog.active_source_key.as_ref() == Some(&(extension_id, source_id))
+                {
                     dialog.status = status.message.clone().or_else(|| {
                         Some(if status.authenticated {
                             "Signed in successfully".to_owned()
@@ -9914,17 +9988,17 @@ impl Desktop {
             assetcraft::InstalledExtension,
             assetcraft::ActionCapability,
         )> = None;
-        let selected_formats_and_paths: Vec<(Format, &std::path::Path)> = ids
+        let selected_formats_and_names: Vec<(Format, &str)> = ids
             .iter()
             .filter_map(|id| self.rows.iter().find(|r| r.asset.id == *id))
-            .map(|r| (r.asset.format, r.asset.path.as_path()))
+            .map(|r| (r.asset.format, r.asset.display_name.as_str()))
             .collect();
         let matching_ext_actions: Vec<(
             assetcraft::InstalledExtension,
             assetcraft::ActionCapability,
         )> = self
             .extensions_registry
-            .enabled_actions_for(&selected_formats_and_paths)
+            .enabled_actions_for(&selected_formats_and_names)
             .into_iter()
             .map(|(ext, act)| (ext.clone(), act.clone()))
             .collect();

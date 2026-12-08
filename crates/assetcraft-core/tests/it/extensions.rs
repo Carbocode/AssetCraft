@@ -1,7 +1,7 @@
 use assetcraft::{
-    Added, Catalog, ExtensionError, LibraryKind, discover_extensions, extension_source_search,
-    import_from_extension_source, load_manifest_from_dir, run_extension_action_on_catalog,
-    validate_api_version,
+    Added, Catalog, ExtensionError, LibraryKind, discover_extensions_with_state_path,
+    extension_source_search, import_from_extension_source, load_manifest_from_dir,
+    run_extension_action_on_catalog, validate_api_version,
 };
 use futures_executor::block_on;
 use serde_json::{Value, json};
@@ -91,7 +91,8 @@ fn starter_kit_actions_and_sources_work_on_linked_and_managed_libraries() {
             let ext_root = root.path().join("extensions");
             install_starter_kit(&ext_root);
 
-            let registry = discover_extensions(&ext_root);
+            let state_path = root.path().join("extensions-state.json");
+            let registry = discover_extensions_with_state_path(&ext_root, &state_path);
             assert!(
                 registry.errors.is_empty(),
                 "unexpected load errors: {:?}",
@@ -148,6 +149,7 @@ fn starter_kit_actions_and_sources_work_on_linked_and_managed_libraries() {
                 &[asset_id],
                 opts,
                 None,
+                None,
                 cancel.clone(),
                 &mut |_| progress_seen += 1,
             )
@@ -170,6 +172,7 @@ fn starter_kit_actions_and_sources_work_on_linked_and_managed_libraries() {
                 "create_svg_card",
                 &[asset_id],
                 BTreeMap::new(),
+                None,
                 None,
                 cancel.clone(),
                 &mut |_| {},

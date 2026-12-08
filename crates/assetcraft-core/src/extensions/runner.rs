@@ -1,40 +1,56 @@
 use super::manifest::{
     ExtensionError, ExtensionPermission, InstalledExtension, asset_kind_for_format,
+    validate_api_version,
 };
 use super::protocol::{
     ActionExecutionReport, ActionRunResult, AssetMetadataUpdate, ExtensionAssetInput,
-    ExtensionProgress, JsonRpcIncoming, JsonRpcRequest, ProducedFileSpec, SourceAuthStart,
-    SourceAuthStatus, SourceDownloadResult, SourceImportReport, SourceSearchResult,
-    initialize_params,
+    ExtensionProgress, InitializeResponse, JsonRpcIncoming, JsonRpcRequest, ProducedFileSpec,
+    SourceAuthStart, SourceAuthStatus, SourceDownloadResult, SourceImportReport,
+    SourceSearchResult, initialize_params,
 };
-use crate::{Added, Catalog, LibraryKind, LicenseUpdate, MetadataEdit};
+use crate::{Added, Catalog, CatalogRootPin, LibraryKind, LicenseUpdate, MetadataEdit};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const MAX_RPC_LINE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 64 * 1024;
+const POLL_SLICE: Duration = Duration::from_millis(100);
+const SHORT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const LONG_RPC_TIMEOUT: Duration = Duration::from_secs(120);
+const EXIT_GRACE_PERIOD: Duration = Duration::from_millis(500);
+
+enum StdoutEvent {
+    Line(String),
+    Eof,
+    Error(ExtensionError),
+}
 
 struct ExtensionSession {
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-    stderr_handle: Option<thread::JoinHandle<String>>,
+    stdout_rx: Receiver<StdoutEvent>,
+    stderr_rx: Option<Receiver<String>>,
     next_id: u64,
 }
 
 impl ExtensionSession {
-    fn spawn(ext: &InstalledExtension) -> Result<Self, ExtensionError> {
+    fn spawn(ext: &InstalledExtension, cancel: &AtomicBool) -> Result<Self, ExtensionError> {
         if !ext.enabled {
             return Err(ExtensionError::Disabled(ext.manifest.id.clone()));
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ExtensionError::Cancelled);
         }
         let (cmd, args) = ext
             .manifest
@@ -61,7 +77,30 @@ impl ExtensionSession {
             .ok_or_else(|| ExtensionError::Protocol("Extension stdout unavailable".to_owned()))?;
         let stderr = child.stderr.take();
 
-        let stderr_handle = stderr.map(|mut pipe| {
+        let (stdout_tx, stdout_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                match read_bounded_line(&mut reader, MAX_RPC_LINE_BYTES) {
+                    Ok(Some(line)) => {
+                        if stdout_tx.send(StdoutEvent::Line(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = stdout_tx.send(StdoutEvent::Eof);
+                        break;
+                    }
+                    Err(err) => {
+                        let _ = stdout_tx.send(StdoutEvent::Error(err));
+                        break;
+                    }
+                }
+            }
+        });
+
+        let stderr_rx = stderr.map(|mut pipe| {
+            let (tx, rx) = mpsc::channel();
             thread::spawn(move || {
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 4096];
@@ -74,26 +113,30 @@ impl ExtensionSession {
                         buf.extend_from_slice(&chunk[..read.min(remaining)]);
                     }
                 }
-                String::from_utf8_lossy(&buf).into_owned()
-            })
+                let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
+            });
+            rx
         });
 
         let mut session = Self {
             child,
             stdin,
-            stdout: BufReader::new(stdout),
-            stderr_handle,
+            stdout_rx,
+            stderr_rx,
             next_id: 1,
         };
 
         let settings = ext.effective_settings();
-        let noop_cancel = AtomicBool::new(false);
-        let _: Value = session.call(
+        let init_resp: InitializeResponse = session.call(
             "initialize",
             initialize_params(&settings),
-            &noop_cancel,
+            cancel,
+            SHORT_RPC_TIMEOUT,
             &mut |_| {},
         )?;
+        validate_api_version(&init_resp.api_version).map_err(|msg| {
+            ExtensionError::Protocol(format!("Extension `initialize` handshake rejected: {msg}"))
+        })?;
         Ok(session)
     }
 
@@ -102,9 +145,11 @@ impl ExtensionSession {
         method: &str,
         params: Value,
         cancel: &AtomicBool,
+        timeout: Duration,
         on_progress: &mut dyn FnMut(ExtensionProgress),
     ) -> Result<T, ExtensionError> {
         if cancel.load(Ordering::Relaxed) {
+            let _ = self.child.kill();
             return Err(ExtensionError::Cancelled);
         }
         let id = self.next_id;
@@ -121,19 +166,47 @@ impl ExtensionSession {
         self.stdin.write_all(&encoded)?;
         self.stdin.flush()?;
 
+        let deadline = Instant::now() + timeout;
         loop {
             if cancel.load(Ordering::Relaxed) {
                 let _ = self.child.kill();
                 return Err(ExtensionError::Cancelled);
             }
-            let Some(line) = read_bounded_line(&mut self.stdout, MAX_RPC_LINE_BYTES)? else {
-                let status = self.child.wait().ok().and_then(|s| s.code());
-                let stderr = self.take_stderr();
-                return Err(ExtensionError::ProcessFailed {
-                    exit_code: status,
-                    stderr,
-                });
+            let now = Instant::now();
+            if now >= deadline {
+                let _ = self.child.kill();
+                return Err(ExtensionError::Protocol(format!(
+                    "Extension timed out waiting for `{method}`"
+                )));
+            }
+            let wait_for = (deadline - now).min(POLL_SLICE);
+            let event = match self.stdout_rx.recv_timeout(wait_for) {
+                Ok(ev) => ev,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => StdoutEvent::Eof,
             };
+
+            let line = match event {
+                StdoutEvent::Line(line) => line,
+                StdoutEvent::Error(err) => {
+                    let _ = self.child.kill();
+                    return Err(err);
+                }
+                StdoutEvent::Eof => {
+                    let status = self.bounded_shutdown();
+                    let stderr = self.take_stderr_bounded();
+                    return Err(ExtensionError::ProcessFailed {
+                        exit_code: status,
+                        stderr,
+                    });
+                }
+            };
+
+            if cancel.load(Ordering::Relaxed) {
+                let _ = self.child.kill();
+                return Err(ExtensionError::Cancelled);
+            }
+
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -169,10 +242,29 @@ impl ExtensionSession {
         }
     }
 
-    fn take_stderr(&mut self) -> String {
-        self.stderr_handle
+    /// Wait briefly for the child to exit after stdout closes, then force-terminate so a
+    /// misbehaving child can never block the host indefinitely.
+    fn bounded_shutdown(&mut self) -> Option<i32> {
+        let deadline = Instant::now() + EXIT_GRACE_PERIOD;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => return status.code(),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = self.child.kill();
+                        return self.child.wait().ok().and_then(|s| s.code());
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
+    fn take_stderr_bounded(&mut self) -> String {
+        self.stderr_rx
             .take()
-            .and_then(|handle| handle.join().ok())
+            .and_then(|rx| rx.recv_timeout(Duration::from_millis(200)).ok())
             .unwrap_or_default()
     }
 }
@@ -249,53 +341,16 @@ fn resolve_staged_file(staging_root: &Path, reported: &str) -> Result<PathBuf, E
     Ok(canon)
 }
 
-/// Copy `src` into `dest_dir` using `desired_name` (or `src`'s filename) without overwriting existing files.
+/// Atomically copy `src` into `dest_dir` via a pinned directory handle with exclusive creation
+/// (`create_new` + no-follow) so concurrent runs never overwrite each other.
 fn copy_unique_into_dir(
     src: &Path,
     dest_dir: &Path,
     desired_name: Option<&str>,
 ) -> Result<PathBuf, ExtensionError> {
     fs::create_dir_all(dest_dir)?;
-    let fallback = src.file_name().and_then(|n| n.to_str()).unwrap_or("asset");
-    let raw_name = desired_name
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(fallback);
-    // Strip any path separators so the filename cannot escape `dest_dir`.
-    let safe_name = Path::new(raw_name)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
-        .unwrap_or(fallback);
-
-    let initial = dest_dir.join(safe_name);
-    if !initial.exists() {
-        fs::copy(src, &initial)?;
-        return Ok(initial);
-    }
-
-    let path_obj = Path::new(safe_name);
-    let stem = path_obj
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("asset");
-    let ext = path_obj.extension().and_then(|e| e.to_str());
-
-    for n in 2..10_000u32 {
-        let candidate_name = match ext {
-            Some(ext) if !ext.is_empty() => format!("{stem} ({n}).{ext}"),
-            _ => format!("{stem} ({n})"),
-        };
-        let candidate = dest_dir.join(candidate_name);
-        if !candidate.exists() {
-            fs::copy(src, &candidate)?;
-            return Ok(candidate);
-        }
-    }
-    Err(ExtensionError::Io(std::io::Error::other(format!(
-        "Could not find unique destination filename for `{safe_name}` in {}",
-        dest_dir.display()
-    ))))
+    let pin = CatalogRootPin::open(dest_dir)?;
+    Ok(pin.copy_unique_file_from(src, desired_name)?)
 }
 
 async fn apply_produced_metadata(
@@ -364,9 +419,9 @@ async fn apply_produced_metadata(
 
 /// Execute an extension `action` against selected assets in `catalog`.
 ///
-/// - **Linked libraries:** passes live asset paths; any produced files are copied alongside
-///   the original asset (or into `linked_output_dir` if provided) with collision-safe names
-///   and linked into the catalog.
+/// - **Linked libraries:** passes live asset paths; any produced files are copied atomically
+///   alongside the original asset (or through `pinned_linked_output` / `linked_output_dir` if
+///   provided) with collision-safe names and linked into the catalog.
 /// - **Managed libraries:** materializes selected assets into a temporary directory, then
 ///   imports any produced files directly into the Managed `.assetcraft` package.
 #[allow(clippy::too_many_arguments)]
@@ -377,6 +432,7 @@ pub async fn run_extension_action_on_catalog(
     asset_ids: &[Uuid],
     options: BTreeMap<String, Value>,
     linked_output_dir: Option<&Path>,
+    pinned_linked_output: Option<&CatalogRootPin>,
     cancel: Arc<AtomicBool>,
     on_progress: &mut dyn FnMut(ExtensionProgress),
 ) -> Result<ActionExecutionReport, ExtensionError> {
@@ -487,18 +543,20 @@ pub async fn run_extension_action_on_catalog(
         "output_dir": output_staging.path().to_string_lossy(),
     });
 
-    let mut session = ExtensionSession::spawn(ext)?;
-    let run_result: ActionRunResult =
-        session.call("action/run", params, cancel.as_ref(), on_progress)?;
+    let mut session = ExtensionSession::spawn(ext, cancel.as_ref())?;
+    let run_result: ActionRunResult = session.call(
+        "action/run",
+        params,
+        cancel.as_ref(),
+        LONG_RPC_TIMEOUT,
+        on_progress,
+    )?;
     drop(session);
 
-    let mut report = ActionExecutionReport {
-        message: run_result.message,
-        imported_asset_ids: Vec::new(),
-        updated_asset_ids: Vec::new(),
-        saved_paths: Vec::new(),
-    };
-
+    // Preflight-validate EVERY metadata update and produced file BEFORE mutating the catalog
+    // or copying files to disk, so a malformed/unauthorized item cannot leave partial edits.
+    let mut validated_updates: Vec<(Uuid, &AssetMetadataUpdate)> =
+        Vec::with_capacity(run_result.metadata_updates.len());
     if !run_result.metadata_updates.is_empty() {
         if !ext
             .manifest
@@ -522,11 +580,12 @@ pub async fn run_extension_action_on_catalog(
                     "Extension attempted to modify unselected asset `{target_id}`"
                 )));
             }
-            apply_asset_metadata_update(catalog, target_id, update).await?;
-            report.updated_asset_ids.push(target_id);
+            validated_updates.push((target_id, update));
         }
     }
 
+    let mut validated_files: Vec<(PathBuf, &ProducedFileSpec)> =
+        Vec::with_capacity(run_result.produced_files.len());
     if !run_result.produced_files.is_empty() {
         if !ext
             .manifest
@@ -537,12 +596,32 @@ pub async fn run_extension_action_on_catalog(
                 ext.manifest.id
             )));
         }
-
         for spec in &run_result.produced_files {
             let staged = resolve_staged_file(output_staging.path(), &spec.path)?;
-            let import_path = match library_kind {
-                LibraryKind::Managed => staged,
-                LibraryKind::Linked => {
+            validated_files.push((staged, spec));
+        }
+    }
+
+    let mut report = ActionExecutionReport {
+        message: run_result.message,
+        imported_asset_ids: Vec::new(),
+        updated_asset_ids: Vec::new(),
+        saved_paths: Vec::new(),
+        rejected_files: Vec::new(),
+    };
+
+    for (target_id, update) in validated_updates {
+        apply_asset_metadata_update(catalog, target_id, update).await?;
+        report.updated_asset_ids.push(target_id);
+    }
+
+    for (staged, spec) in validated_files {
+        let import_path = match library_kind {
+            LibraryKind::Managed => staged,
+            LibraryKind::Linked => {
+                if let Some(pin) = pinned_linked_output {
+                    pin.copy_unique_file_from(&staged, spec.name.as_deref())?
+                } else {
                     let source_uuid = spec
                         .source_asset_id
                         .as_deref()
@@ -558,24 +637,31 @@ pub async fn run_extension_action_on_catalog(
                         })?;
                     copy_unique_into_dir(&staged, &target_dir, spec.name.as_deref())?
                 }
-            };
+            }
+        };
 
-            let added = catalog.add(std::slice::from_ref(&import_path)).await?;
-            for item in added {
-                let imported_id = match item {
-                    Added::Imported(asset) | Added::Existing(asset) => asset.id,
-                    Added::Rejected { .. } => continue,
-                };
-                apply_produced_metadata(catalog, imported_id, spec).await?;
-                report.imported_asset_ids.push(imported_id);
-                if library_kind == LibraryKind::Linked {
-                    report.saved_paths.push(import_path.clone());
+        let added = catalog.add(std::slice::from_ref(&import_path)).await?;
+        for item in added {
+            match item {
+                Added::Imported(asset) | Added::Existing(asset) => {
+                    apply_produced_metadata(catalog, asset.id, spec).await?;
+                    report.imported_asset_ids.push(asset.id);
+                    if library_kind == LibraryKind::Linked {
+                        report.saved_paths.push(import_path.clone());
+                    }
+                }
+                Added::Rejected { path, error } => {
+                    if library_kind == LibraryKind::Linked {
+                        let _ = fs::remove_file(&import_path);
+                    }
+                    report
+                        .rejected_files
+                        .push(format!("{}: {error}", path.display()));
                 }
             }
         }
     }
 
-    // `input_staging` and `output_staging` drop cleanly here, leaving zero temp leaks.
     drop(input_staging);
     drop(output_staging);
     Ok(report)
@@ -586,12 +672,13 @@ pub fn extension_source_auth_status(
     source_id: &str,
 ) -> Result<SourceAuthStatus, ExtensionError> {
     ensure_source_exists(ext, source_id)?;
-    let mut session = ExtensionSession::spawn(ext)?;
     let cancel = AtomicBool::new(false);
+    let mut session = ExtensionSession::spawn(ext, &cancel)?;
     session.call(
         "source/auth_status",
         json!({ "source_id": source_id }),
         &cancel,
+        SHORT_RPC_TIMEOUT,
         &mut |_| {},
     )
 }
@@ -601,12 +688,13 @@ pub fn extension_source_auth_start(
     source_id: &str,
 ) -> Result<SourceAuthStart, ExtensionError> {
     ensure_source_exists(ext, source_id)?;
-    let mut session = ExtensionSession::spawn(ext)?;
     let cancel = AtomicBool::new(false);
+    let mut session = ExtensionSession::spawn(ext, &cancel)?;
     session.call(
         "source/auth_start",
         json!({ "source_id": source_id }),
         &cancel,
+        SHORT_RPC_TIMEOUT,
         &mut |_| {},
     )
 }
@@ -617,12 +705,13 @@ pub fn extension_source_auth_complete(
     code_or_token: &str,
 ) -> Result<SourceAuthStatus, ExtensionError> {
     ensure_source_exists(ext, source_id)?;
-    let mut session = ExtensionSession::spawn(ext)?;
     let cancel = AtomicBool::new(false);
+    let mut session = ExtensionSession::spawn(ext, &cancel)?;
     session.call(
         "source/auth_complete",
         json!({ "source_id": source_id, "code": code_or_token }),
         &cancel,
+        SHORT_RPC_TIMEOUT,
         &mut |_| {},
     )
 }
@@ -636,8 +725,8 @@ pub fn extension_source_search(
     limit: usize,
 ) -> Result<SourceSearchResult, ExtensionError> {
     ensure_source_exists(ext, source_id)?;
-    let mut session = ExtensionSession::spawn(ext)?;
     let cancel = AtomicBool::new(false);
+    let mut session = ExtensionSession::spawn(ext, &cancel)?;
     session.call(
         "source/search",
         json!({
@@ -648,6 +737,7 @@ pub fn extension_source_search(
             "limit": limit.clamp(1, 100),
         }),
         &cancel,
+        SHORT_RPC_TIMEOUT,
         &mut |_| {},
     )
 }
@@ -655,7 +745,7 @@ pub fn extension_source_search(
 /// Download an item from an extension `source` and import it into `catalog`.
 ///
 /// - **Linked libraries:** requires `linked_dest_dir` (the folder chosen by the user),
-///   copies downloaded files there with collision-safe names, and links them in the catalog.
+///   copies downloaded files there atomically with collision-safe names, and links them in the catalog.
 /// - **Managed libraries:** imports downloaded files straight into the `.assetcraft` package.
 #[allow(clippy::too_many_arguments)]
 pub async fn import_from_extension_source(
@@ -689,7 +779,7 @@ pub async fn import_from_extension_source(
         .prefix("assetcraft-ext-src-")
         .tempdir()?;
 
-    let mut session = ExtensionSession::spawn(ext)?;
+    let mut session = ExtensionSession::spawn(ext, cancel.as_ref())?;
     let dl: SourceDownloadResult = session.call(
         "source/download",
         json!({
@@ -699,18 +789,25 @@ pub async fn import_from_extension_source(
             "staging_dir": staging.path().to_string_lossy(),
         }),
         cancel.as_ref(),
+        LONG_RPC_TIMEOUT,
         on_progress,
     )?;
     drop(session);
+
+    let mut validated_files = Vec::with_capacity(dl.files.len());
+    for spec in &dl.files {
+        let staged = resolve_staged_file(staging.path(), &spec.path)?;
+        validated_files.push((staged, spec));
+    }
 
     let mut report = SourceImportReport {
         message: dl.message,
         imported_asset_ids: Vec::new(),
         saved_paths: Vec::new(),
+        rejected_files: Vec::new(),
     };
 
-    for spec in &dl.files {
-        let staged = resolve_staged_file(staging.path(), &spec.path)?;
+    for (staged, spec) in validated_files {
         let import_path = match library_kind {
             LibraryKind::Managed => staged,
             LibraryKind::Linked => {
@@ -725,14 +822,22 @@ pub async fn import_from_extension_source(
 
         let added = catalog.add(std::slice::from_ref(&import_path)).await?;
         for item in added {
-            let imported_id = match item {
-                Added::Imported(asset) | Added::Existing(asset) => asset.id,
-                Added::Rejected { .. } => continue,
-            };
-            apply_produced_metadata(catalog, imported_id, spec).await?;
-            report.imported_asset_ids.push(imported_id);
-            if library_kind == LibraryKind::Linked {
-                report.saved_paths.push(import_path.clone());
+            match item {
+                Added::Imported(asset) | Added::Existing(asset) => {
+                    apply_produced_metadata(catalog, asset.id, spec).await?;
+                    report.imported_asset_ids.push(asset.id);
+                    if library_kind == LibraryKind::Linked {
+                        report.saved_paths.push(import_path.clone());
+                    }
+                }
+                Added::Rejected { path, error } => {
+                    if library_kind == LibraryKind::Linked {
+                        let _ = fs::remove_file(&import_path);
+                    }
+                    report
+                        .rejected_files
+                        .push(format!("{}: {error}", path.display()));
+                }
             }
         }
     }

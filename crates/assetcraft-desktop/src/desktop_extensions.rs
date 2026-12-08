@@ -66,6 +66,8 @@ pub(super) struct ExtensionSourcesDialog {
     pub(super) library_id: Uuid,
     pub(super) library_kind: LibraryKind,
     pub(super) selected_source_idx: usize,
+    pub(super) generation: u64,
+    pub(super) active_source_key: Option<(String, String)>,
     pub(super) query: String,
     pub(super) filter_values: BTreeMap<String, String>,
     pub(super) items: Vec<SourceItem>,
@@ -89,6 +91,8 @@ impl ExtensionSourcesDialog {
             library_id,
             library_kind,
             selected_source_idx: 0,
+            generation: 0,
+            active_source_key: None,
             query: String::new(),
             filter_values: BTreeMap::new(),
             items: Vec::new(),
@@ -104,9 +108,11 @@ impl ExtensionSourcesDialog {
     }
 
     pub(super) fn sync_selected_source(&mut self, registry: &ExtensionRegistry) {
+        self.generation = self.generation.saturating_add(1);
         let sources = registry.enabled_sources();
         if sources.is_empty() {
             self.selected_source_idx = 0;
+            self.active_source_key = None;
             self.filter_values.clear();
             self.linked_dest_dir = None;
             return;
@@ -115,11 +121,15 @@ impl ExtensionSourcesDialog {
             self.selected_source_idx = 0;
         }
         let (ext, source) = sources[self.selected_source_idx];
+        self.active_source_key = Some((ext.manifest.id.clone(), source.id.clone()));
         self.filter_values = initial_field_strings(&source.filters, &BTreeMap::new());
-        let state = load_extensions_state(&registry.root_dir);
-        self.linked_dest_dir = state
-            .source_download_dir(self.library_id, &ext.manifest.id, &source.id)
-            .map(Path::to_path_buf);
+        self.linked_dest_dir = load_extensions_state(&registry.root_dir)
+            .ok()
+            .and_then(|state| {
+                state
+                    .source_download_dir(self.library_id, &ext.manifest.id, &source.id)
+                    .map(Path::to_path_buf)
+            });
         self.auth_status = None;
         self.auth_start = None;
         self.auth_code_input.clear();
@@ -249,8 +259,8 @@ impl Desktop {
         let mut open = true;
         let mut open_folder = false;
         let mut reload_now = false;
-        let mut toggle_ext: Option<(String, bool)> = None;
-        let mut save_settings: Option<(String, BTreeMap<String, Value>)> = None;
+        let mut toggle_ext: Option<(String, String, bool)> = None;
+        let mut save_settings: Option<(String, String, BTreeMap<String, Value>)> = None;
 
         let shown = Dialog::prompt(Word::plain("Extensions"))
             .opened(Bind::bound(&mut open))
@@ -316,7 +326,11 @@ impl Desktop {
                                             .label(Word::plain("Enabled"))
                                             .show(ui);
                                         if enabled != prev {
-                                            toggle_ext = Some((ext.manifest.id.clone(), enabled));
+                                            toggle_ext = Some((
+                                                ext.manifest.id.clone(),
+                                                ext.fingerprint.clone(),
+                                                enabled,
+                                            ));
                                         }
                                     });
                                     if !ext.manifest.description.is_empty() {
@@ -383,8 +397,11 @@ impl Desktop {
                                                     &ext.manifest.settings,
                                                     &dialog.settings_draft,
                                                 );
-                                                save_settings =
-                                                    Some((ext.manifest.id.clone(), parsed));
+                                                save_settings = Some((
+                                                    ext.manifest.id.clone(),
+                                                    ext.fingerprint.clone(),
+                                                    parsed,
+                                                ));
                                             }
                                         }
                                     }
@@ -411,35 +428,51 @@ impl Desktop {
             let _ = std::fs::create_dir_all(&dialog.registry.root_dir);
             self.browse_directory(dialog.registry.root_dir.clone());
         }
-        if let Some((ext_id, enabled)) = toggle_ext {
-            let mut state = load_extensions_state(&dialog.registry.root_dir);
-            state.set_enabled(&ext_id, enabled);
-            match save_extensions_state(&dialog.registry.root_dir, &state) {
-                Ok(()) => {
-                    dialog.reload();
-                    self.extensions_registry = dialog.registry.clone();
-                    dialog.status = Some(format!(
-                        "{} `{ext_id}`",
-                        if enabled { "Enabled" } else { "Disabled" }
-                    ));
+        if let Some((ext_id, fingerprint, enabled)) = toggle_ext {
+            match load_extensions_state(&dialog.registry.root_dir) {
+                Ok(mut state) => {
+                    state.set_enabled_for(&ext_id, &fingerprint, enabled);
+                    match save_extensions_state(&dialog.registry.root_dir, &state) {
+                        Ok(()) => {
+                            dialog.reload();
+                            self.extensions_registry = dialog.registry.clone();
+                            dialog.status = Some(format!(
+                                "{} `{ext_id}`",
+                                if enabled { "Enabled" } else { "Disabled" }
+                            ));
+                        }
+                        Err(err) => {
+                            dialog.status = Some(format!("Failed saving extension state: {err}"));
+                        }
+                    }
                 }
                 Err(err) => {
-                    dialog.status = Some(format!("Failed saving extension state: {err}"));
+                    dialog.status = Some(format!(
+                        "Cannot modify extensions while state file is unreadable: {err}"
+                    ));
                 }
             }
         }
-        if let Some((ext_id, values)) = save_settings {
-            let mut state = load_extensions_state(&dialog.registry.root_dir);
-            state.set_settings(&ext_id, values);
-            match save_extensions_state(&dialog.registry.root_dir, &state) {
-                Ok(()) => {
-                    dialog.reload();
-                    self.extensions_registry = dialog.registry.clone();
-                    dialog.editing_settings_for = None;
-                    dialog.status = Some(format!("Saved settings for `{ext_id}`"));
+        if let Some((ext_id, fingerprint, values)) = save_settings {
+            match load_extensions_state(&dialog.registry.root_dir) {
+                Ok(mut state) => {
+                    state.set_settings_for(&ext_id, &fingerprint, values);
+                    match save_extensions_state(&dialog.registry.root_dir, &state) {
+                        Ok(()) => {
+                            dialog.reload();
+                            self.extensions_registry = dialog.registry.clone();
+                            dialog.editing_settings_for = None;
+                            dialog.status = Some(format!("Saved settings for `{ext_id}`"));
+                        }
+                        Err(err) => {
+                            dialog.status = Some(format!("Failed saving settings: {err}"));
+                        }
+                    }
                 }
                 Err(err) => {
-                    dialog.status = Some(format!("Failed saving settings: {err}"));
+                    dialog.status = Some(format!(
+                        "Cannot save settings while state file is unreadable: {err}"
+                    ));
                 }
             }
         }
@@ -754,6 +787,7 @@ impl Desktop {
                 Operation::ExtensionSourceAuthStart {
                     extension: ext,
                     source_id,
+                    generation: dialog.generation,
                 },
                 Word::plain("Starting extension sign-in…"),
             );
@@ -764,6 +798,7 @@ impl Desktop {
                     extension: ext,
                     source_id,
                     code,
+                    generation: dialog.generation,
                 },
                 Word::plain("Completing extension sign-in…"),
             );
@@ -775,6 +810,7 @@ impl Desktop {
                     source_id,
                     query,
                     filters,
+                    generation: dialog.generation,
                 },
                 Word::plain("Searching extension source…"),
             );
@@ -787,8 +823,9 @@ impl Desktop {
             linked_dest_dir,
         }) = run_import
         {
-            if let Some(dest) = &linked_dest_dir {
-                let mut state = load_extensions_state(&self.extensions_registry.root_dir);
+            if let Some(dest) = &linked_dest_dir
+                && let Ok(mut state) = load_extensions_state(&self.extensions_registry.root_dir)
+            {
                 state.set_source_download_dir(
                     dialog.library_id,
                     &ext.manifest.id,

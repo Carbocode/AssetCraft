@@ -1124,11 +1124,11 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
             let root = default_extensions_dir()
                 .ok_or_else(|| io::Error::other("Could not determine extensions directory"))?;
             let registry = discover_extensions(&root);
-            if registry.find(ext_id).is_none() {
-                return Err(io::Error::other(format!("Extension `{ext_id}` not found")).into());
-            }
-            let mut state = load_extensions_state(&root);
-            state.set_enabled(ext_id, enable);
+            let ext = registry
+                .find(ext_id)
+                .ok_or_else(|| io::Error::other(format!("Extension `{ext_id}` not found")))?;
+            let mut state = load_extensions_state(&root)?;
+            state.set_enabled_for(ext_id, &ext.fingerprint, enable);
             save_extensions_state(&root, &state)?;
             println!(
                 "extension-{}\t{ext_id}",
@@ -1188,6 +1188,7 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
                 &asset_ids,
                 options,
                 output_dir.as_deref(),
+                None,
                 cancel,
                 &mut |_| {},
             )
@@ -1195,9 +1196,13 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
             let closed = catalog.close().await;
             let report = outcome?;
             closed?;
+            for rejected in &report.rejected_files {
+                eprintln!("assetcraft: rejected file: {rejected}");
+            }
             println!(
-                "ext-ran\t{ext_id}:{action_id}\timported={}\tmessage={}",
+                "ext-ran\t{ext_id}:{action_id}\timported={}\trejected={}\tmessage={}",
                 report.imported_asset_ids.len(),
+                report.rejected_files.len(),
                 report.message
             );
             for id in &report.imported_asset_ids {
@@ -1308,9 +1313,13 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
             let closed = catalog.close().await;
             let report = outcome?;
             closed?;
+            for rejected in &report.rejected_files {
+                eprintln!("assetcraft: rejected file: {rejected}");
+            }
             println!(
-                "ext-imported\t{ext_id}:{source_id}\t{item_id}\timported={}\tmessage={}",
+                "ext-imported\t{ext_id}:{source_id}\t{item_id}\timported={}\trejected={}\tmessage={}",
                 report.imported_asset_ids.len(),
+                report.rejected_files.len(),
                 report.message
             );
             for id in &report.imported_asset_ids {

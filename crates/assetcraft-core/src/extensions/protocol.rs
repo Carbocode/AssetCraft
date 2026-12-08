@@ -85,6 +85,7 @@ pub struct ActionExecutionReport {
     pub imported_asset_ids: Vec<Uuid>,
     pub updated_asset_ids: Vec<Uuid>,
     pub saved_paths: Vec<PathBuf>,
+    pub rejected_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,6 +158,12 @@ pub struct SourceImportReport {
     pub message: String,
     pub imported_asset_ids: Vec<Uuid>,
     pub saved_paths: Vec<PathBuf>,
+    pub rejected_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct InitializeResponse {
+    pub api_version: String,
 }
 
 #[derive(Debug, Clone, Serialize)]

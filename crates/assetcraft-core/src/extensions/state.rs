@@ -1,12 +1,12 @@
 use super::manifest::{
     EXTENSIONS_DIR_ENV, ExtensionError, ExtensionLoadError, ExtensionRegistry, InstalledExtension,
-    load_manifest_from_dir,
+    compute_installation_fingerprint, load_manifest_from_dir,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -16,6 +16,10 @@ const STATE_FILE_NAME: &str = "extensions-state.json";
 #[serde(default)]
 pub struct ExtensionEntryState {
     pub enabled: bool,
+    /// Verified installation fingerprint that the user approved. If a replacement package
+    /// declares the same `manifest.id` with a different fingerprint, consent & settings are NOT
+    /// inherited until re-approved.
+    pub installation_fingerprint: Option<String>,
     pub settings: BTreeMap<String, Value>,
 }
 
@@ -28,31 +32,38 @@ pub struct ExtensionsState {
 }
 
 impl ExtensionsState {
-    pub fn is_enabled(&self, ext_id: &str) -> bool {
-        self.extensions
-            .get(ext_id)
-            .is_some_and(|entry| entry.enabled)
+    pub fn is_enabled_for(&self, ext_id: &str, fingerprint: &str) -> bool {
+        self.extensions.get(ext_id).is_some_and(|entry| {
+            entry.enabled && entry.installation_fingerprint.as_deref() == Some(fingerprint)
+        })
     }
 
-    pub fn set_enabled(&mut self, ext_id: &str, enabled: bool) {
-        self.extensions
-            .entry(ext_id.to_owned())
-            .or_default()
-            .enabled = enabled;
+    pub fn set_enabled_for(&mut self, ext_id: &str, fingerprint: &str, enabled: bool) {
+        let entry = self.extensions.entry(ext_id.to_owned()).or_default();
+        if entry.installation_fingerprint.as_deref() != Some(fingerprint) {
+            entry.settings.clear();
+        }
+        entry.enabled = enabled;
+        entry.installation_fingerprint = Some(fingerprint.to_owned());
     }
 
-    pub fn settings_for(&self, ext_id: &str) -> BTreeMap<String, Value> {
+    pub fn settings_for(&self, ext_id: &str, fingerprint: &str) -> BTreeMap<String, Value> {
         self.extensions
             .get(ext_id)
+            .filter(|entry| entry.installation_fingerprint.as_deref() == Some(fingerprint))
             .map(|entry| entry.settings.clone())
             .unwrap_or_default()
     }
 
-    pub fn set_settings(&mut self, ext_id: &str, settings: BTreeMap<String, Value>) {
-        self.extensions
-            .entry(ext_id.to_owned())
-            .or_default()
-            .settings = settings;
+    pub fn set_settings_for(
+        &mut self,
+        ext_id: &str,
+        fingerprint: &str,
+        settings: BTreeMap<String, Value>,
+    ) {
+        let entry = self.extensions.entry(ext_id.to_owned()).or_default();
+        entry.installation_fingerprint = Some(fingerprint.to_owned());
+        entry.settings = settings;
     }
 
     pub fn source_download_dir(
@@ -90,19 +101,24 @@ pub fn extensions_state_path(extensions_dir: &Path) -> PathBuf {
         .unwrap_or_else(|| extensions_dir.join(STATE_FILE_NAME))
 }
 
-pub fn load_extensions_state(extensions_dir: &Path) -> ExtensionsState {
-    let path = extensions_state_path(extensions_dir);
-    let Ok(bytes) = fs::read(&path) else {
-        return ExtensionsState::default();
-    };
-    serde_json::from_slice(&bytes).unwrap_or_default()
+/// Load `extensions-state.json`, returning an empty default ONLY when the file does not exist.
+/// Any I/O or JSON parse error is returned so callers never silently overwrite corrupt state.
+pub fn load_extensions_state_from_path(path: &Path) -> Result<ExtensionsState, ExtensionError> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(ExtensionsState::default()),
+        Err(err) => Err(ExtensionError::Io(err)),
+    }
 }
 
-pub fn save_extensions_state(
-    extensions_dir: &Path,
+pub fn load_extensions_state(extensions_dir: &Path) -> Result<ExtensionsState, ExtensionError> {
+    load_extensions_state_from_path(&extensions_state_path(extensions_dir))
+}
+
+pub fn save_extensions_state_to_path(
+    path: &Path,
     state: &ExtensionsState,
 ) -> Result<(), ExtensionError> {
-    let path = extensions_state_path(extensions_dir);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -113,14 +129,39 @@ pub fn save_extensions_state(
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     temp.write_all(&json)?;
     temp.flush()?;
-    temp.persist(&path).map_err(|err| err.error)?;
+    temp.persist(path).map_err(|err| err.error)?;
     Ok(())
 }
 
+pub fn save_extensions_state(
+    extensions_dir: &Path,
+    state: &ExtensionsState,
+) -> Result<(), ExtensionError> {
+    save_extensions_state_to_path(&extensions_state_path(extensions_dir), state)
+}
+
 pub fn discover_extensions(root_dir: &Path) -> ExtensionRegistry {
-    let state = load_extensions_state(root_dir);
-    let mut extensions = Vec::new();
+    discover_extensions_with_state_path(root_dir, &extensions_state_path(root_dir))
+}
+
+pub fn discover_extensions_with_state_path(
+    root_dir: &Path,
+    state_path: &Path,
+) -> ExtensionRegistry {
     let mut errors = Vec::new();
+    let state = match load_extensions_state_from_path(state_path) {
+        Ok(state) => state,
+        Err(err) => {
+            errors.push(ExtensionLoadError {
+                dir: state_path.to_path_buf(),
+                message: format!(
+                    "Could not read extension state ({err}); extensions kept disabled until fixed"
+                ),
+            });
+            ExtensionsState::default()
+        }
+    };
+    let mut extensions = Vec::new();
     let mut seen_ids = BTreeSet::new();
 
     if let Ok(entries) = fs::read_dir(root_dir) {
@@ -132,7 +173,6 @@ pub fn discover_extensions(root_dir: &Path) -> ExtensionRegistry {
         dirs.sort();
 
         for dir in dirs {
-            // Skip hidden folders such as `.git` or staging temp directories.
             if dir
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -149,11 +189,19 @@ pub fn discover_extensions(root_dir: &Path) -> ExtensionRegistry {
                         });
                         continue;
                     }
-                    let enabled = state.is_enabled(&manifest.id);
-                    let settings = state.settings_for(&manifest.id);
+                    let fingerprint = match compute_installation_fingerprint(&dir, &manifest) {
+                        Ok(fp) => fp,
+                        Err(message) => {
+                            errors.push(ExtensionLoadError { dir, message });
+                            continue;
+                        }
+                    };
+                    let enabled = state.is_enabled_for(&manifest.id, &fingerprint);
+                    let settings = state.settings_for(&manifest.id, &fingerprint);
                     extensions.push(InstalledExtension {
                         manifest,
                         dir,
+                        fingerprint,
                         enabled,
                         settings,
                     });

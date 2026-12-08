@@ -33,11 +33,12 @@ pub use extensions::{
     MANIFEST_FILE_NAME, OsEntrypoint, PROTOCOL_VERSION, ProducedFileSpec, SelectOption,
     SourceAuthMode, SourceAuthStart, SourceAuthStatus, SourceCapability, SourceDownloadResult,
     SourceImportReport, SourceItem, SourceSearchResult, SourceVariant, asset_kind_for_format,
-    default_extensions_dir, discover_extensions, extension_source_auth_complete,
+    compute_installation_fingerprint, default_extensions_dir, discover_extensions,
+    discover_extensions_with_state_path, extension_source_auth_complete,
     extension_source_auth_start, extension_source_auth_status, extension_source_search,
     extensions_state_path, import_from_extension_source, load_extensions_state,
-    load_manifest_from_dir, run_extension_action_on_catalog, save_extensions_state,
-    validate_api_version,
+    load_extensions_state_from_path, load_manifest_from_dir, run_extension_action_on_catalog,
+    save_extensions_state, save_extensions_state_to_path, validate_api_version,
 };
 pub use formats::Format;
 pub use indexer::{AssetMeta, AssetText, ExtractedIndex};
@@ -703,6 +704,66 @@ impl CatalogRootPin {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Atomically create a collision-safe new file inside this pinned directory handle using
+    /// `create_new` + no-follow semantics and copy `src` into it.
+    pub fn copy_unique_file_from(
+        &self,
+        src: &Path,
+        desired_name: Option<&str>,
+    ) -> Result<PathBuf, Error> {
+        let fallback = src.file_name().and_then(|n| n.to_str()).unwrap_or("asset");
+        let raw_name = desired_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback);
+        let safe_name = Path::new(raw_name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+            .unwrap_or(fallback);
+
+        let path_obj = Path::new(safe_name);
+        let stem = path_obj
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("asset");
+        let ext = path_obj.extension().and_then(|e| e.to_str());
+
+        let mut opts = cap_primitives::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+
+        let mut reader = fs::File::open(src)?;
+        for attempt in 1..10_000u32 {
+            let candidate_name = if attempt == 1 {
+                safe_name.to_owned()
+            } else {
+                match ext {
+                    Some(ext) if !ext.is_empty() => format!("{stem} ({attempt}).{ext}"),
+                    _ => format!("{stem} ({attempt})"),
+                }
+            };
+            match cap_primitives::fs::open(&self.dir, Path::new(&candidate_name), &opts) {
+                Ok(mut dest_file) => {
+                    if let Err(err) =
+                        io::copy(&mut reader, &mut dest_file).and_then(|_| dest_file.sync_all())
+                    {
+                        drop(dest_file);
+                        let _ =
+                            cap_primitives::fs::remove_file(&self.dir, Path::new(&candidate_name));
+                        return Err(Error::Io(err));
+                    }
+                    return Ok(self.path.join(candidate_name));
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(Error::Io(err)),
+            }
+        }
+        Err(Error::Io(io::Error::other(format!(
+            "Could not reserve a unique filename for `{safe_name}` in {}",
+            self.path.display()
+        ))))
     }
 
     /// Pin a catalog file inside this authorized root by traversing every relative path component

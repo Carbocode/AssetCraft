@@ -45,10 +45,11 @@ Extensions never need to know whether the active library is **Linked** or **Mana
 
 ## Security & Trust Model
 
-1. **Opt-in by default:** discovered extensions start **disabled** until explicitly enabled by the user.
-2. **Declared permissions:** `manifest.json` must declare every capability used (`read_assets`, `write_metadata`, `produce_files`, `network`, `subprocess`).
-3. **Strict containment:**
-   - Entrypoint commands cannot escape the extension folder (`..` and absolute paths are rejected).
-   - Every file returned in `produced_files` or `source/download` is canonicalized and verified to reside inside the assigned staging directory.
+1. **Trusted local executables (unsandboxed):** AssetCraft spawns extensions as normal local processes without an OS sandbox, and bare `entrypoint.command` values (such as `python3`) resolve via `PATH` outside the extension folder. Only enable extensions you trust.
+2. **Opt-in by default & installation fingerprinting:** discovered extensions start **disabled** until explicitly enabled by the user. Approval and saved settings are bound to a SHA-256 fingerprint of the installation (directory, `manifest.json`, and local entrypoint/script files), so replacing an installation with different code under the same `id` requires fresh approval.
+3. **Declared permissions:** `manifest.json` declares the capabilities used (`read_assets`, `write_metadata`, `produce_files`, `network`, `subprocess`). `read_assets`, `write_metadata`, and `produce_files` are enforced by AssetCraft's catalog host; `network` and `subprocess` are transparency/policy declarations (not OS-level sandbox restrictions).
+4. **Host-enforced catalog containment:**
+   - Relative entrypoint paths cannot escape the extension folder (`..` and absolute paths are rejected).
+   - Every file returned in `produced_files` or `source/download` is canonicalized and verified to reside inside the assigned staging directory, and Linked copies are written atomically with no-follow semantics.
    - `metadata_updates` may only modify asset UUIDs that were explicitly selected for that run.
-4. **MCP safety:** `run_extension_action` via `assetcraft-cli mcp` refuses any extension declaring `network` permission and enforces `--automation-write-root` boundaries on Linked outputs.
+5. **MCP safety:** `run_extension_action` via `assetcraft-cli mcp` refuses any extension declaring `network` permission and pins Linked output directories inside `--automation-write-root`.

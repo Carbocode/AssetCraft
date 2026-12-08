@@ -1175,38 +1175,74 @@ impl AssetCraftTools {
                 "Extension `{ext_id}` declares `network` permission and cannot be run via MCP"
             ));
         }
-        let action = ext
+        let _action = ext
             .manifest
             .action(action_id)
-            .ok_or_else(|| format!("Action `{action_id}` not found in extension `{ext_id}`"))?
-            .clone();
+            .ok_or_else(|| format!("Action `{action_id}` not found in extension `{ext_id}`"))?;
 
-        let output_dir = match arg_str(args, "output_dir") {
+        let explicit_output_dir = match arg_str(args, "output_dir") {
             Some(raw) => Some(self.resolve_write_dir_path(raw, "output_dir")?),
             None => None,
         };
+        let can_produce_files = ext
+            .manifest
+            .has_permission(assetcraft::ExtensionPermission::ProduceFiles);
 
         block_on(async {
             if !asset_ids.is_empty() {
                 catalog_ref.ensure_assets_exist(&asset_ids).await?;
             }
             let mut catalog = catalog_ref.open().await?;
-            if catalog.library().kind == assetcraft::LibraryKind::Linked
-                && action.produces_files
-                && output_dir.is_none()
-            {
-                for &id in &asset_ids {
-                    if let Ok(Some((asset, _))) = catalog.asset(id).await
-                        && let Some(parent) = asset.path.parent()
-                    {
-                        let parent_str = parent.to_string_lossy();
-                        if let Err(err) = self.resolve_write_dir_path(&parent_str, "output_dir") {
+            let pinned_output: Option<assetcraft::CatalogRootPin> =
+                if catalog.library().kind == assetcraft::LibraryKind::Linked && can_produce_files {
+                    let dest_dir = if let Some(dir) = &explicit_output_dir {
+                        std::fs::create_dir_all(dir)
+                            .map_err(|e| format!("Failed creating output_dir: {e}"))?;
+                        dir.clone()
+                    } else {
+                        // Authorize every selected asset's parent directory independently of
+                        // `action.produces_files` so an extension with `produce_files` permission
+                        // can never bypass `--automation-write-root`.
+                        let mut authorized_parent: Option<PathBuf> = None;
+                        for &id in &asset_ids {
+                            if let Ok(Some((asset, _))) = catalog.asset(id).await
+                                && let Some(parent) = asset.path.parent()
+                            {
+                                let parent_str = parent.to_string_lossy();
+                                let verified =
+                                    match self.resolve_write_dir_path(&parent_str, "output_dir") {
+                                        Ok(p) => p,
+                                        Err(err) => {
+                                            let _ = catalog.close().await;
+                                            return Err(err);
+                                        }
+                                    };
+                                if authorized_parent.is_none() {
+                                    authorized_parent = Some(verified);
+                                }
+                            }
+                        }
+                        match authorized_parent {
+                            Some(p) => p,
+                            None => {
+                                let _ = catalog.close().await;
+                                return Err(
+                                "Linked output requires `output_dir` inside --automation-write-root"
+                                    .to_owned(),
+                            );
+                            }
+                        }
+                    };
+                    match assetcraft::CatalogRootPin::open(&dest_dir) {
+                        Ok(pin) => Some(pin),
+                        Err(err) => {
                             let _ = catalog.close().await;
-                            return Err(err);
+                            return Err(format!("Could not pin output directory: {err}"));
                         }
                     }
-                }
-            }
+                } else {
+                    None
+                };
             let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let outcome = assetcraft::run_extension_action_on_catalog(
                 &mut catalog,
@@ -1214,7 +1250,8 @@ impl AssetCraftTools {
                 action_id,
                 &asset_ids,
                 options,
-                output_dir.as_deref(),
+                explicit_output_dir.as_deref(),
+                pinned_output.as_ref(),
                 cancel,
                 &mut |_| {},
             )
@@ -1230,6 +1267,7 @@ impl AssetCraftTools {
                 "imported_asset_ids": report.imported_asset_ids.iter().map(ToString::to_string).collect::<Vec<_>>(),
                 "updated_asset_ids": report.updated_asset_ids.iter().map(ToString::to_string).collect::<Vec<_>>(),
                 "saved_paths": report.saved_paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+                "rejected_files": report.rejected_files,
             }))
         })
     }
