@@ -15,6 +15,7 @@ Welcome to the user guide for **AssetCraft (`main` / unreleased)** (also availab
 - [Viewers & Supported Formats](./02-desktop-gui/viewers-and-formats.md)
 - [Local OCR & Multimodal Semantic AI](./02-desktop-gui/ocr-and-semantic-ai.md)
 - [Color Palettes & Craft Link IPC](./02-desktop-gui/palettes-and-ipc.md)
+- [Third-Party Extensions](./02-desktop-gui/extensions.md)
 
 ## Command-Line Interface (CLI)
 
@@ -25,4 +26,8 @@ Welcome to the user guide for **AssetCraft (`main` / unreleased)** (also availab
 ## MCP Server
 
 - [MCP Setup, Transports & Security Boundaries](./04-mcp/setup-and-security.md)
-- [MCP Tools Reference (34 Tools)](./04-mcp/tools-reference.md)
+- [MCP Tools Reference (36 Tools)](./04-mcp/tools-reference.md)
+
+## Extension Developers
+
+- [Extension API Documentation (`v1.0`)](../../dev-docs/v1.0/README.md)

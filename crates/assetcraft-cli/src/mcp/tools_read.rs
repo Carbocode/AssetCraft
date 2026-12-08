@@ -697,4 +697,44 @@ impl AssetCraftTools {
             Ok(json!({ "watch_folders": items }))
         })
     }
+
+    pub(super) fn tool_list_extensions(&self, _args: &Value) -> Result<Value, String> {
+        let root = assetcraft::default_extensions_dir()
+            .ok_or_else(|| "Could not determine extensions directory".to_owned())?;
+        let registry = assetcraft::discover_extensions(&root);
+        let extensions: Vec<Value> = registry
+            .extensions
+            .iter()
+            .map(|ext| {
+                json!({
+                    "id": ext.manifest.id,
+                    "api_version": ext.manifest.api_version,
+                    "name": ext.manifest.name,
+                    "version": ext.manifest.version,
+                    "description": ext.manifest.description,
+                    "author": ext.manifest.author,
+                    "enabled": ext.enabled,
+                    "permissions": ext.manifest.permissions.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
+                    "actions": ext.manifest.actions,
+                    "sources": ext.manifest.sources,
+                })
+            })
+            .collect();
+        let errors: Vec<Value> = registry
+            .errors
+            .iter()
+            .map(|err| {
+                json!({
+                    "dir": err.dir.display().to_string(),
+                    "message": err.message,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "extension_api_version": assetcraft::EXTENSION_API_VERSION,
+            "extensions_dir": registry.root_dir.display().to_string(),
+            "extensions": extensions,
+            "errors": errors,
+        }))
+    }
 }

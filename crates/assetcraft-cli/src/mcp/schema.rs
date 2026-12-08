@@ -217,6 +217,13 @@ pub(super) fn read_only_tools() -> Vec<Value> {
             object(json!({ "catalog": cat }), &[]),
             Effect::ReadOnly,
         ),
+        tool(
+            "list_extensions",
+            "List Installed Extensions",
+            "List installed third-party AssetCraft extensions, their enabled status, declared permissions, actions, sources, and any manifest load errors.",
+            object(json!({}), &[]),
+            Effect::ReadOnly,
+        ),
     ]
 }
 
@@ -634,10 +641,31 @@ pub(super) fn write_tools() -> Vec<Value> {
             "Scan enabled watched folders (or one specific watch_id) within --automation-read-root, importing newly discovered supported files and indexing them.",
             object(
                 json!({
-                    "catalog": cat,
+                    "catalog": cat.clone(),
                     "watch_id": string("Optional single watched folder UUID to scan; omit to scan all enabled watched folders.")
                 }),
                 &[],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "run_extension_action",
+            "Run Extension Action",
+            "Run an enabled local third-party extension action on selected assets (refuses extensions declaring network permission; Linked outputs must stay within --automation-write-root).",
+            object(
+                json!({
+                    "catalog": cat,
+                    "extension_id": string("Installed and enabled extension ID (from list_extensions)."),
+                    "action_id": string("Action capability ID declared by the extension."),
+                    "asset_id": string("Single asset UUID."),
+                    "asset_ids": asset_ids_prop(),
+                    "output_dir": string("Optional destination directory inside --automation-write-root for Linked library produced files."),
+                    "options": {
+                        "type": "object",
+                        "description": "Optional key-value options matching the action's declared schema."
+                    }
+                }),
+                &["extension_id", "action_id"],
             ),
             Effect::Edits,
         ),

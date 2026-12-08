@@ -1133,6 +1133,158 @@ impl Operation {
                 .map_err(std::io::Error::other)?;
                 Ok(Update::ExportedAssets(copied, destination_dir))
             }
+            Self::RunExtensionAction {
+                catalog: path,
+                extension,
+                action_id,
+                asset_ids,
+                options,
+                browse,
+            } => {
+                let mut catalog = Catalog::open(&path).await?;
+                let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let run_outcome = assetcraft::run_extension_action_on_catalog(
+                    &mut catalog,
+                    &extension,
+                    &action_id,
+                    &asset_ids,
+                    options,
+                    None,
+                    None,
+                    None,
+                    cancel,
+                    &mut |_| {},
+                )
+                .await
+                .map_err(|err| Error::Io(std::io::Error::other(err.to_string())));
+                let refreshed = match &run_outcome {
+                    Ok(_) => {
+                        let categories = catalog.categories().await;
+                        let found = refresh_with_mode(&mut catalog, &browse, None).await;
+                        Some((categories, found))
+                    }
+                    Err(_) => None,
+                };
+                let closed = catalog.close().await;
+                let report = run_outcome?;
+                let (categories, found) = refreshed.ok_or_else(|| {
+                    Error::Io(std::io::Error::other(
+                        "Missing refresh snapshot after extension run",
+                    ))
+                })?;
+                let categories = categories?;
+                let (rows, organization, search_mode) = found?;
+                closed?;
+                Ok(Update::ExtensionActionFinished {
+                    catalog: path,
+                    report,
+                    rows,
+                    categories,
+                    organization,
+                    search_mode,
+                })
+            }
+            Self::SearchExtensionSource {
+                extension,
+                source_id,
+                query,
+                filters,
+                generation,
+            } => {
+                let ext_id = extension.manifest.id.clone();
+                let result = assetcraft::extension_source_search(
+                    &extension, &source_id, &query, filters, None, 30,
+                )
+                .map_err(|err| Error::Io(std::io::Error::other(err.to_string())))?;
+                Ok(Update::ExtensionSourceSearched {
+                    extension_id: ext_id,
+                    source_id,
+                    generation,
+                    result,
+                })
+            }
+            Self::ImportFromExtensionSource {
+                catalog: path,
+                extension,
+                source_id,
+                item_id,
+                variant_id,
+                linked_dest_dir,
+                browse,
+            } => {
+                let mut catalog = Catalog::open(&path).await?;
+                let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let import_outcome = assetcraft::import_from_extension_source(
+                    &mut catalog,
+                    &extension,
+                    &source_id,
+                    &item_id,
+                    variant_id.as_deref(),
+                    linked_dest_dir.as_deref(),
+                    cancel,
+                    &mut |_| {},
+                )
+                .await
+                .map_err(|err| Error::Io(std::io::Error::other(err.to_string())));
+                let refreshed = match &import_outcome {
+                    Ok(_) => {
+                        let categories = catalog.categories().await;
+                        let found = refresh_with_mode(&mut catalog, &browse, None).await;
+                        Some((categories, found))
+                    }
+                    Err(_) => None,
+                };
+                let closed = catalog.close().await;
+                let report = import_outcome?;
+                let (categories, found) = refreshed.ok_or_else(|| {
+                    Error::Io(std::io::Error::other(
+                        "Missing refresh snapshot after source import",
+                    ))
+                })?;
+                let categories = categories?;
+                let (rows, organization, search_mode) = found?;
+                closed?;
+                Ok(Update::ExtensionSourceImported {
+                    catalog: path,
+                    report,
+                    rows,
+                    categories,
+                    organization,
+                    search_mode,
+                })
+            }
+            Self::ExtensionSourceAuthStart {
+                extension,
+                source_id,
+                generation,
+            } => {
+                let ext_id = extension.manifest.id.clone();
+                let start = assetcraft::extension_source_auth_start(&extension, &source_id)
+                    .map_err(|err| Error::Io(std::io::Error::other(err.to_string())))?;
+                Ok(Update::ExtensionSourceAuthStarted {
+                    extension_id: ext_id,
+                    source_id,
+                    generation,
+                    start,
+                })
+            }
+            Self::ExtensionSourceAuthComplete {
+                extension,
+                source_id,
+                code,
+                generation,
+            } => {
+                let ext_id = extension.manifest.id.clone();
+                let status =
+                    assetcraft::extension_source_auth_complete(&extension, &source_id, &code)
+                        .map_err(|err| Error::Io(std::io::Error::other(err.to_string())))?;
+                Ok(Update::ExtensionSourceAuthCompleted {
+                    extension_id: ext_id,
+                    source_id,
+                    generation,
+                    status,
+                })
+            }
             Self::Edit(path, id, edit, browse, semantic_ctx) => {
                 let mut catalog = Catalog::open(&path).await?;
                 let message = match edit {

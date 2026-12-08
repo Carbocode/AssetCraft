@@ -1,6 +1,7 @@
 import type { CollectionEntry } from 'astro:content';
 
-export type DocEntry = CollectionEntry<'docs'>;
+export type DocEntry = CollectionEntry<'docs'> | CollectionEntry<'devDocs'>;
+export type DocTrack = 'docs' | 'dev-docs';
 
 export interface DocMeta {
   entry: DocEntry;
@@ -15,9 +16,13 @@ export interface DocSection {
   items: DocMeta[];
 }
 
-const GITHUB_DOCS_BASE = 'https://github.com/Carbocode/AssetCraft/blob/main/site/src/content/docs';
+const GITHUB_CONTENT_BASE = 'https://github.com/Carbocode/AssetCraft/blob/main/site/src/content';
 
-export function parseDocEntry(entry: DocEntry, base: string): DocMeta {
+export function parseDocEntry(
+  entry: DocEntry,
+  base: string,
+  track: DocTrack = 'docs',
+): DocMeta {
   // Astro 5's glob loader strips dots from directory names in `entry.id` (e.g. "v040/..."),
   // so always take the canonical dotted version from frontmatter (`entry.data.version`).
   const cleanId = entry.id.replace(/\.md$/i, '');
@@ -29,14 +34,19 @@ export function parseDocEntry(entry: DocEntry, base: string): DocMeta {
     entry,
     version,
     slug,
-    href: `${normalizedBase}/docs/${version}/${slug}/`,
-    githubUrl: `${GITHUB_DOCS_BASE}/${version}/${slug}.md`,
+    href: `${normalizedBase}/${track}/${version}/${slug}/`,
+    githubUrl: `${GITHUB_CONTENT_BASE}/${track}/${version}/${slug}.md`,
   };
 }
 
-export function groupDocsBySection(entries: DocEntry[], version: string, base: string): DocSection[] {
+export function groupDocsBySection(
+  entries: DocEntry[],
+  version: string,
+  base: string,
+  track: DocTrack = 'docs',
+): DocSection[] {
   const docs = entries
-    .map((entry) => parseDocEntry(entry, base))
+    .map((entry) => parseDocEntry(entry, base, track))
     .filter((doc) => doc.version === version)
     .sort((a, b) => a.entry.data.order - b.entry.data.order);
 
@@ -55,9 +65,14 @@ export function groupDocsBySection(entries: DocEntry[], version: string, base: s
   return sections;
 }
 
-export function orderedDocsForVersion(entries: DocEntry[], version: string, base: string): DocMeta[] {
+export function orderedDocsForVersion(
+  entries: DocEntry[],
+  version: string,
+  base: string,
+  track: DocTrack = 'docs',
+): DocMeta[] {
   return entries
-    .map((entry) => parseDocEntry(entry, base))
+    .map((entry) => parseDocEntry(entry, base, track))
     .filter((doc) => doc.version === version)
     .sort((a, b) => a.entry.data.order - b.entry.data.order);
 }

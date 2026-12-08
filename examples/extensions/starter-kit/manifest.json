@@ -1,0 +1,101 @@
+{
+  "api_version": "1.0",
+  "id": "com.assetcraft.starter-kit",
+  "name": "AssetCraft Starter Kit",
+  "version": "1.0.0",
+  "description": "Reference third-party extension demonstrating Actions (file transform/export & metadata enrichment) and Sources (search & import) using AssetCraft Extension API v1.0.",
+  "author": "AssetCraft Contributors",
+  "homepage": "https://github.com/Carbocode/AssetCraft",
+  "license": "Apache-2.0",
+  "entrypoint": {
+    "command": "python3",
+    "args": ["${ext_dir}/extension.py"],
+    "windows": {
+      "command": "python",
+      "args": ["${ext_dir}/extension.py"]
+    }
+  },
+  "permissions": [
+    "read_assets",
+    "write_metadata",
+    "produce_files"
+  ],
+  "settings": [
+    {
+      "key": "tag_prefix",
+      "label": "Auto-tag prefix",
+      "description": "Optional prefix applied by the Auto-Tag Format action (e.g. `ext-`).",
+      "kind": "string",
+      "default": "starter-"
+    }
+  ],
+  "actions": [
+    {
+      "id": "auto_tag_format",
+      "label": "Auto-Tag by Format",
+      "description": "Adds a format tag and summary note to each selected asset in place.",
+      "category": "enrich",
+      "accepts": {
+        "kinds": ["*"],
+        "multi": true
+      },
+      "options": [
+        {
+          "key": "extra_tag",
+          "label": "Extra tag",
+          "description": "Optional extra tag to add alongside the format tag.",
+          "kind": "string",
+          "default": ""
+        }
+      ],
+      "produces_files": false,
+      "updates_metadata": true
+    },
+    {
+      "id": "create_svg_card",
+      "label": "Create SVG Reference Card",
+      "description": "Generates a clean SVG reference card for each selected asset (saved alongside the original in Linked libraries, or imported into Managed libraries).",
+      "category": "export",
+      "accepts": {
+        "kinds": ["*"],
+        "multi": true
+      },
+      "options": [
+        {
+          "key": "accent",
+          "label": "Accent color",
+          "kind": "select",
+          "default": "#3b82f6",
+          "options": [
+            { "value": "#3b82f6", "label": "Blue" },
+            { "value": "#10b981", "label": "Emerald" },
+            { "value": "#f59e0b", "label": "Amber" }
+          ]
+        }
+      ],
+      "produces_files": true,
+      "updates_metadata": false
+    }
+  ],
+  "sources": [
+    {
+      "id": "starter_svgs",
+      "label": "Starter SVG Templates",
+      "description": "Built-in offline reference SVG templates demonstrating the AssetCraft Source protocol.",
+      "auth": "none",
+      "filters": [
+        {
+          "key": "category",
+          "label": "Category",
+          "kind": "select",
+          "default": "all",
+          "options": [
+            { "value": "all", "label": "All" },
+            { "value": "grid", "label": "Grids" },
+            { "value": "badge", "label": "Badges" }
+          ]
+        }
+      ]
+    }
+  ]
+}

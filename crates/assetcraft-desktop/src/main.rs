@@ -10,6 +10,7 @@ mod desktop_dialogs;
 mod desktop_directory_watch;
 mod desktop_documents;
 mod desktop_drag_out;
+mod desktop_extensions;
 mod desktop_extra;
 mod desktop_file_browser;
 #[cfg(target_os = "linux")]
@@ -144,6 +145,7 @@ enum Pick {
     SearchByImage,
     ImportSemanticModels,
     WatchFolder,
+    ExtensionSourceDest,
     ExportPalette {
         content: String,
         format_label: &'static str,
@@ -281,6 +283,41 @@ enum Operation {
     SetWatchFolderEnabled(PathBuf, Uuid, bool),
     ScanWatchFolder(PathBuf, Option<Uuid>),
     ExportAssetsToFolder(PathBuf, LibraryKind, Vec<Uuid>, PathBuf),
+    RunExtensionAction {
+        catalog: PathBuf,
+        extension: assetcraft::InstalledExtension,
+        action_id: String,
+        asset_ids: Vec<Uuid>,
+        options: BTreeMap<String, serde_json::Value>,
+        browse: Browse,
+    },
+    SearchExtensionSource {
+        extension: assetcraft::InstalledExtension,
+        source_id: String,
+        query: String,
+        filters: BTreeMap<String, serde_json::Value>,
+        generation: u64,
+    },
+    ImportFromExtensionSource {
+        catalog: PathBuf,
+        extension: assetcraft::InstalledExtension,
+        source_id: String,
+        item_id: String,
+        variant_id: Option<String>,
+        linked_dest_dir: Option<PathBuf>,
+        browse: Browse,
+    },
+    ExtensionSourceAuthStart {
+        extension: assetcraft::InstalledExtension,
+        source_id: String,
+        generation: u64,
+    },
+    ExtensionSourceAuthComplete {
+        extension: assetcraft::InstalledExtension,
+        source_id: String,
+        code: String,
+        generation: u64,
+    },
 }
 
 enum AssetEdit {
@@ -669,10 +706,24 @@ fn library_dropdown(
             {
                 action = Some(LibraryMenuAction::ToggleHoverPreview);
             }
+            if MenuItem::new(Word::plain("Extensions…"))
+                .icon(IconSpec::svg(IconId::new("sparkles")))
+                .show(ui)
+                .ran
+            {
+                action = Some(LibraryMenuAction::ManageExtensions);
+            }
             let Some(appearance) = appearance else {
                 return;
             };
             if catalog_idle {
+                if MenuItem::new(Word::plain("Browse Extension Sources…"))
+                    .icon(IconSpec::svg(IconId::new("search")))
+                    .show(ui)
+                    .ran
+                {
+                    action = Some(LibraryMenuAction::BrowseExtensionSources);
+                }
                 Menu::submenu_row(ui, Word::plain("Import from Eagle…"), |ui, _| {
                     if MenuItem::new(Word::plain("Eagle library (.library)…"))
                         .icon(IconSpec::svg(IconId::new("folder_open")))
@@ -1263,6 +1314,8 @@ enum LibraryMenuAction {
     UnloadSemanticModels,
     FindDuplicates,
     WatchFolders,
+    ManageExtensions,
+    BrowseExtensionSources,
 }
 
 struct OpenLibrary {
@@ -1333,6 +1386,40 @@ enum Update {
     ClipboardImageSavedToFolder {
         path: PathBuf,
         directory: std::io::Result<Directory>,
+    },
+    ExtensionActionFinished {
+        catalog: PathBuf,
+        report: assetcraft::ActionExecutionReport,
+        rows: Vec<Row>,
+        categories: Vec<Category>,
+        organization: Organization,
+        search_mode: assetcraft::SearchMode,
+    },
+    ExtensionSourceSearched {
+        extension_id: String,
+        source_id: String,
+        generation: u64,
+        result: assetcraft::SourceSearchResult,
+    },
+    ExtensionSourceImported {
+        catalog: PathBuf,
+        report: assetcraft::SourceImportReport,
+        rows: Vec<Row>,
+        categories: Vec<Category>,
+        organization: Organization,
+        search_mode: assetcraft::SearchMode,
+    },
+    ExtensionSourceAuthStarted {
+        extension_id: String,
+        source_id: String,
+        generation: u64,
+        start: assetcraft::SourceAuthStart,
+    },
+    ExtensionSourceAuthCompleted {
+        extension_id: String,
+        source_id: String,
+        generation: u64,
+        status: assetcraft::SourceAuthStatus,
     },
     LibraryStepsApplied {
         label: String,
@@ -2185,6 +2272,10 @@ struct Desktop {
     directory_watch: desktop_directory_watch::DirectoryWatch,
     watch_runtime: desktop_watch_folders::LibraryWatchRuntime,
     watch_folders_dialog: Option<desktop_watch_folders::WatchFoldersDialogState>,
+    extensions_registry: assetcraft::ExtensionRegistry,
+    extensions_dialog: Option<desktop_extensions::ExtensionsManagerDialog>,
+    extension_action_dialog: Option<desktop_extensions::ExtensionActionDialog>,
+    extension_sources_dialog: Option<desktop_extensions::ExtensionSourcesDialog>,
     drag_out_staging: desktop_drag_out::OutboundDragStaging,
     refreshing_directory: bool,
     library_lifecycle: Option<PathBuf>,
@@ -2371,6 +2462,13 @@ impl Desktop {
             directory_watch: desktop_directory_watch::DirectoryWatch::default(),
             watch_runtime: desktop_watch_folders::LibraryWatchRuntime::default(),
             watch_folders_dialog: None,
+            extensions_registry: assetcraft::discover_extensions(
+                &assetcraft::default_extensions_dir()
+                    .unwrap_or_else(|| PathBuf::from("extensions")),
+            ),
+            extensions_dialog: None,
+            extension_action_dialog: None,
+            extension_sources_dialog: None,
             drag_out_staging: desktop_drag_out::OutboundDragStaging::default(),
             refreshing_directory: false,
             library_lifecycle: None,
@@ -2999,6 +3097,8 @@ impl Desktop {
         self.background_jobs.stop_all();
         self.watch_runtime.clear();
         self.watch_folders_dialog = None;
+        self.extension_action_dialog = None;
+        self.extension_sources_dialog = None;
         self.drag_out_staging.clear();
         self.library_needs_reload = false;
         self.selection = Selection::default();
@@ -3057,6 +3157,9 @@ impl Desktop {
             || self.delete_smart_folder.is_some()
             || self.duplicates.is_some()
             || self.watch_folders_dialog.is_some()
+            || self.extensions_dialog.is_some()
+            || self.extension_action_dialog.is_some()
+            || self.extension_sources_dialog.is_some()
             || self.ocr_download_dialog.is_some()
             || self.semantic_download_dialog.is_some()
             || self.delete_library.is_some()
@@ -3387,6 +3490,13 @@ impl Desktop {
                         && let Some(dialog) = self.watch_folders_dialog.as_mut()
                     {
                         dialog.draft_folder = Some(dir);
+                    }
+                }
+                Pick::ExtensionSourceDest => {
+                    if let Some(dir) = picked.first_path()
+                        && let Some(dialog) = self.extension_sources_dialog.as_mut()
+                    {
+                        dialog.linked_dest_dir = Some(dir);
                     }
                 }
             },
@@ -4355,6 +4465,184 @@ impl Desktop {
                     Tone::Warn
                 };
                 self.set_status(tone, summary, errors);
+            }
+            Ok(Update::ExtensionActionFinished {
+                catalog,
+                report,
+                rows,
+                categories,
+                organization,
+                search_mode,
+            }) => {
+                if let Some(lib) = self.library.as_ref()
+                    && lib.path == catalog
+                {
+                    let lib_path = lib.path.clone();
+                    let lib_name = lib.library.name.clone();
+                    if !report.updated_asset_ids.is_empty() {
+                        if let Some((draft_id, draft_text)) = &self.notes_draft
+                            && report.updated_asset_ids.contains(draft_id)
+                        {
+                            let saved = self
+                                .organization
+                                .assets
+                                .get(draft_id)
+                                .map(|d| d.notes.as_str())
+                                .unwrap_or("");
+                            if draft_text == saved {
+                                self.notes_draft = None;
+                            }
+                        }
+                        if let Some((draft_id, draft_url)) = &self.source_url_draft
+                            && report.updated_asset_ids.contains(draft_id)
+                        {
+                            let saved = self
+                                .organization
+                                .assets
+                                .get(draft_id)
+                                .map(|d| d.source_url.as_str())
+                                .unwrap_or("");
+                            if draft_url == saved {
+                                self.source_url_draft = None;
+                            }
+                        }
+                        if let Some((draft_id, draft_lic)) = &self.license_draft
+                            && report.updated_asset_ids.contains(draft_id)
+                        {
+                            let saved = self.organization.assets.get(draft_id).map(|d| &d.license);
+                            if saved.is_some_and(|s| {
+                                let prev = LicenseDraft::from_license(s);
+                                draft_lic.preset == prev.preset
+                                    && draft_lic.custom_license == prev.custom_license
+                                    && draft_lic.license_url == prev.license_url
+                                    && draft_lic.author_credit == prev.author_credit
+                                    && draft_lic.rights_notes == prev.rights_notes
+                                    && draft_lic.commercial_use == prev.commercial_use
+                            }) {
+                                self.license_draft = None;
+                            }
+                        }
+                    }
+                    self.displayed_search_mode = search_mode;
+                    self.categories = categories;
+                    self.organization = organization;
+                    self.replace_rows(rows);
+                    if !report.imported_asset_ids.is_empty() {
+                        self.background_jobs.enqueue_library_defaults(
+                            lib_path,
+                            lib_name,
+                            self.auto_ocr,
+                        );
+                    }
+                }
+                let msg = if !report.message.trim().is_empty() {
+                    report.message
+                } else {
+                    format!(
+                        "Extension finished ({} imported, {} updated)",
+                        report.imported_asset_ids.len(),
+                        report.updated_asset_ids.len()
+                    )
+                };
+                let tone = if report.rejected_files.is_empty() {
+                    Tone::Good
+                } else {
+                    Tone::Warn
+                };
+                self.set_status(tone, msg, report.rejected_files);
+            }
+            Ok(Update::ExtensionSourceSearched {
+                extension_id,
+                source_id,
+                generation,
+                result,
+            }) => {
+                if let Some(dialog) = self.extension_sources_dialog.as_mut()
+                    && dialog.generation == generation
+                    && dialog.active_source_key.as_ref() == Some(&(extension_id, source_id))
+                {
+                    let count = result.items.len();
+                    dialog.items = result.items;
+                    dialog.status = Some(format!("Found {count} item(s)"));
+                }
+            }
+            Ok(Update::ExtensionSourceImported {
+                catalog,
+                report,
+                rows,
+                categories,
+                organization,
+                search_mode,
+            }) => {
+                if let Some(lib) = self.library.as_ref()
+                    && lib.path == catalog
+                {
+                    let lib_path = lib.path.clone();
+                    let lib_name = lib.library.name.clone();
+                    self.displayed_search_mode = search_mode;
+                    self.categories = categories;
+                    self.organization = organization;
+                    self.replace_rows(rows);
+                    if !report.imported_asset_ids.is_empty() {
+                        self.background_jobs.enqueue_library_defaults(
+                            lib_path,
+                            lib_name,
+                            self.auto_ocr,
+                        );
+                    }
+                }
+                let msg = if !report.message.trim().is_empty() {
+                    report.message
+                } else {
+                    format!(
+                        "Imported {} asset(s) from source",
+                        report.imported_asset_ids.len()
+                    )
+                };
+                if let Some(dialog) = self.extension_sources_dialog.as_mut() {
+                    dialog.status = Some(msg.clone());
+                }
+                let tone = if report.rejected_files.is_empty() {
+                    Tone::Good
+                } else {
+                    Tone::Warn
+                };
+                self.set_status(tone, msg, report.rejected_files);
+            }
+            Ok(Update::ExtensionSourceAuthStarted {
+                extension_id,
+                source_id,
+                generation,
+                start,
+            }) => {
+                if let Some(dialog) = self.extension_sources_dialog.as_mut()
+                    && dialog.generation == generation
+                    && dialog.active_source_key.as_ref() == Some(&(extension_id, source_id))
+                {
+                    dialog.auth_start = Some(start);
+                }
+            }
+            Ok(Update::ExtensionSourceAuthCompleted {
+                extension_id,
+                source_id,
+                generation,
+                status,
+            }) => {
+                if let Some(dialog) = self.extension_sources_dialog.as_mut()
+                    && dialog.generation == generation
+                    && dialog.active_source_key.as_ref() == Some(&(extension_id, source_id))
+                {
+                    dialog.status = status.message.clone().or_else(|| {
+                        Some(if status.authenticated {
+                            "Signed in successfully".to_owned()
+                        } else {
+                            "Sign-in did not complete".to_owned()
+                        })
+                    });
+                    dialog.auth_status = Some(status);
+                    dialog.auth_start = None;
+                    dialog.auth_code_input.clear();
+                }
             }
             Ok(Update::ExportedAssets(copied, dest_dir)) => {
                 if copied > 0 {
@@ -7521,6 +7809,25 @@ impl Desktop {
                     );
                 }
             }
+            LibraryMenuAction::ManageExtensions => {
+                self.reload_extensions_registry();
+                self.extensions_dialog = Some(desktop_extensions::ExtensionsManagerDialog::open());
+            }
+            LibraryMenuAction::BrowseExtensionSources => {
+                self.reload_extensions_registry();
+                if let Some(library) = self.active_sidebar_library() {
+                    let path = library.path.clone();
+                    let id = library.library.id;
+                    let kind = library.library.kind;
+                    self.extension_sources_dialog =
+                        Some(desktop_extensions::ExtensionSourcesDialog::new(
+                            path,
+                            id,
+                            kind,
+                            &self.extensions_registry,
+                        ));
+                }
+            }
         }
     }
 
@@ -9721,6 +10028,24 @@ impl Desktop {
         let mut do_select_all = false;
         let mut do_undo = false;
         let mut do_redo = false;
+        let mut run_ext_action: Option<(
+            assetcraft::InstalledExtension,
+            assetcraft::ActionCapability,
+        )> = None;
+        let selected_formats_and_names: Vec<(Format, &str)> = ids
+            .iter()
+            .filter_map(|id| self.rows.iter().find(|r| r.asset.id == *id))
+            .map(|r| (r.asset.format, r.asset.display_name.as_str()))
+            .collect();
+        let matching_ext_actions: Vec<(
+            assetcraft::InstalledExtension,
+            assetcraft::ActionCapability,
+        )> = self
+            .extensions_registry
+            .enabled_actions_for(&selected_formats_and_names)
+            .into_iter()
+            .map(|(ext, act)| (ext.clone(), act.clone()))
+            .collect();
         let trashed = self.rows[at].state.trashed;
         let idle = self.idle();
         let can_paste = idle && (self.can_import() || cut_cat.is_some());
@@ -9736,6 +10061,16 @@ impl Desktop {
                     .enabled(idle)
                     .show(ui)
                     .ran;
+                if !matching_ext_actions.is_empty() {
+                    Menu::submenu_row(ui, Word::plain("Extensions"), |ui, _| {
+                        for (ext, act) in &matching_ext_actions {
+                            let label = format!("{} — {}", ext.manifest.name, act.label);
+                            if MenuItem::new(label).enabled(idle).show(ui).ran {
+                                run_ext_action = Some((ext.clone(), act.clone()));
+                            }
+                        }
+                    });
+                }
             }
             Divider::horizontal().show(ui);
             do_copy = MenuItem::new(copy_label.clone())
@@ -9779,7 +10114,8 @@ impl Desktop {
             || do_paste
             || do_select_all
             || do_undo
-            || do_redo;
+            || do_redo
+            || run_ext_action.is_some();
         if acted || shown.output.closed.is_some() {
             self.asset_menu_target = None;
         }
@@ -9800,6 +10136,30 @@ impl Desktop {
             self.undo_library();
         } else if do_redo {
             self.redo_library();
+        } else if let Some((ext, act)) = run_ext_action
+            && let Some(library) = self.library.as_ref()
+        {
+            if act.options.is_empty() {
+                self.submit(
+                    Operation::RunExtensionAction {
+                        catalog: library.path.clone(),
+                        extension: ext,
+                        action_id: act.id,
+                        asset_ids: ids,
+                        options: BTreeMap::new(),
+                        browse: self.browse.clone(),
+                    },
+                    Word::plain("Running extension…"),
+                );
+            } else {
+                self.extension_action_dialog =
+                    Some(desktop_extensions::ExtensionActionDialog::new(
+                        library.path.clone(),
+                        ext,
+                        act,
+                        ids,
+                    ));
+            }
         }
         acted
     }
@@ -10291,6 +10651,9 @@ impl ShellApp for Desktop {
         self.smart_folder_delete_dialog(ui);
         self.duplicates_dialog(ui);
         self.watch_folders_dialog(ui);
+        self.extensions_manager_dialog(ui);
+        self.extension_action_dialog(ui);
+        self.extension_sources_dialog(ui);
         self.ocr_download_dialog(ui);
         self.semantic_model_dialog(ui);
         self.library_delete_dialog(ui);

@@ -35,6 +35,9 @@ const repoUrl = 'https://github.com/Carbocode/AssetCraft';
               <span class="nav-pill-label">Docs {release.tag}</span>
             </a>
           </span>
+          <a class="hud-label" href={`${base}/dev-docs/`}>
+            <span class="nav-pill-label">Developers</span>
+          </a>
         </nav>
       </div>
       <div class="nav-right">
@@ -752,6 +755,7 @@ assetcraft-cli mcp --catalog ./catalog.sqlite</code></pre>
           <ul>
             <li><a href={`${base}/docs/${release.tag}/`}>Docs Index ({release.tag})</a></li>
             <li><a href={`${base}/docs/`}>Latest Version</a></li>
+            <li><a href={`${base}/dev-docs/`}>Extension API (Developers)</a></li>
           </ul>
         </nav>
 

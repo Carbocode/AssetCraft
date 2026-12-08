@@ -6,16 +6,21 @@ use assetcraft::{
     Added, Catalog, ComputeDevicePreference, DEFAULT_BACKGROUND_PDF_MAX_PAGES,
     DEFAULT_EG2_SOFT_TOKENS, EagleImportOptions, EmbeddingModality, LicenseUpdate,
     LocalSemanticEngine, OcrsEngine, PaletteExportFormat, SearchMode, SemanticEngine,
-    SemanticModelProfile, SmartFolderRules, decode_external_image_rgb8, download_ocrs_models,
-    download_semantic_models, format_palette, import_semantic_models_from_dir, ocrs_model_status,
-    semantic_model_status,
+    SemanticModelProfile, SmartFolderRules, decode_external_image_rgb8, default_extensions_dir,
+    discover_extensions, download_ocrs_models, download_semantic_models, extension_source_search,
+    format_palette, import_from_extension_source, import_semantic_models_from_dir,
+    load_extensions_state, ocrs_model_status, run_extension_action_on_catalog,
+    save_extensions_state, semantic_model_status,
 };
 use futures_executor::block_on;
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use uuid::Uuid;
 
 const USAGE: &str = "assetcraft-cli create <catalog> <name>\n\
@@ -44,7 +49,13 @@ const USAGE: &str = "assetcraft-cli create <catalog> <name>\n\
                      assetcraft-cli watch-list <catalog>\n\
                      assetcraft-cli watch-add <catalog> <folder> [--category <uuid>] [--recursive]\n\
                      assetcraft-cli watch-remove <catalog> <watch-id>\n\
-                     assetcraft-cli watch-scan <catalog>";
+                     assetcraft-cli watch-scan <catalog>\n\
+                     assetcraft-cli ext-list\n\
+                     assetcraft-cli ext-enable <extension-id>\n\
+                     assetcraft-cli ext-disable <extension-id>\n\
+                     assetcraft-cli ext-run <catalog> <extension-id>:<action-id> [--asset <uuid>]... [--output-dir <dir>] [--option <key=value>]...\n\
+                     assetcraft-cli ext-search <extension-id>:<source-id> [query] [--filter <key=value>]... [--limit <n>]\n\
+                     assetcraft-cli ext-import <catalog> <extension-id>:<source-id> <item-id> [--variant <id>] [--dest <dir>]";
 
 fn text_arg(argument: &OsStr) -> Result<&str, io::Error> {
     argument
@@ -59,6 +70,31 @@ fn parse_device_arg(raw: &str) -> Result<ComputeDevicePreference, io::Error> {
         "cpu" | "cpu_only" => Ok(ComputeDevicePreference::CpuOnly),
         _ => Err(io::Error::other("expected --device auto|gpu|cpu")),
     }
+}
+
+fn parse_ext_target(raw: &str) -> Result<(&str, &str), io::Error> {
+    let (ext_id, cap_id) = raw.split_once(':').ok_or_else(|| {
+        io::Error::other("expected `<extension-id>:<action-or-source-id>` target")
+    })?;
+    if ext_id.trim().is_empty() || cap_id.trim().is_empty() {
+        return Err(io::Error::other(
+            "expected `<extension-id>:<action-or-source-id>` target",
+        ));
+    }
+    Ok((ext_id.trim(), cap_id.trim()))
+}
+
+fn parse_kv_option(raw: &str) -> Result<(String, serde_json::Value), io::Error> {
+    let (k, v) = raw
+        .split_once('=')
+        .ok_or_else(|| io::Error::other(format!("expected `key=value`, got `{raw}`")))?;
+    let key = k.trim();
+    if key.is_empty() {
+        return Err(io::Error::other("option key must not be empty"));
+    }
+    let val = serde_json::from_str::<serde_json::Value>(v)
+        .unwrap_or_else(|_| serde_json::Value::String(v.to_owned()));
+    Ok((key.to_owned(), val))
 }
 
 struct CommentAddArgs {
@@ -1044,6 +1080,251 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
                     summary.skipped,
                     summary.indexed
                 );
+            }
+        }
+        [command] if command == "ext-list" => {
+            let root = default_extensions_dir()
+                .ok_or_else(|| io::Error::other("Could not determine extensions directory"))?;
+            let registry = discover_extensions(&root);
+            println!("extensions-dir\t{}", registry.root_dir.display());
+            for ext in &registry.extensions {
+                let status = if ext.enabled { "enabled" } else { "disabled" };
+                let perms: Vec<&str> = ext
+                    .manifest
+                    .permissions
+                    .iter()
+                    .map(|p| p.as_str())
+                    .collect();
+                let actions: Vec<&str> =
+                    ext.manifest.actions.iter().map(|a| a.id.as_str()).collect();
+                let sources: Vec<&str> =
+                    ext.manifest.sources.iter().map(|s| s.id.as_str()).collect();
+                println!(
+                    "extension\t{}\t{}\t{}\t{}\tperms={}\tactions={}\tsources={}",
+                    ext.manifest.id,
+                    ext.manifest.version,
+                    status,
+                    ext.manifest.name,
+                    perms.join(","),
+                    actions.join(","),
+                    sources.join(",")
+                );
+            }
+            for err in &registry.errors {
+                eprintln!(
+                    "assetcraft: invalid extension at {}: {}",
+                    err.dir.display(),
+                    err.message
+                );
+            }
+        }
+        [command, ext_id] if command == "ext-enable" || command == "ext-disable" => {
+            let ext_id = text_arg(ext_id)?;
+            let enable = command == "ext-enable";
+            let root = default_extensions_dir()
+                .ok_or_else(|| io::Error::other("Could not determine extensions directory"))?;
+            let registry = discover_extensions(&root);
+            let ext = registry
+                .find(ext_id)
+                .ok_or_else(|| io::Error::other(format!("Extension `{ext_id}` not found")))?;
+            let mut state = load_extensions_state(&root)?;
+            state.set_enabled_for(ext_id, &ext.fingerprint, enable);
+            save_extensions_state(&root, &state)?;
+            println!(
+                "extension-{}\t{ext_id}",
+                if enable { "enabled" } else { "disabled" }
+            );
+        }
+        [command, path, target, rest @ ..] if command == "ext-run" => {
+            let (ext_id, action_id) = parse_ext_target(text_arg(target)?)?;
+            let mut asset_ids = Vec::new();
+            let mut output_dir: Option<PathBuf> = None;
+            let mut options = BTreeMap::new();
+            let mut idx = 0usize;
+            while idx < rest.len() {
+                match text_arg(&rest[idx])? {
+                    "--asset" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --asset"))?;
+                        asset_ids.push(Uuid::parse_str(text_arg(raw)?)?);
+                    }
+                    "--output-dir" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --output-dir"))?;
+                        output_dir = Some(PathBuf::from(raw));
+                    }
+                    "--option" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --option"))?;
+                        let (k, v) = parse_kv_option(text_arg(raw)?)?;
+                        options.insert(k, v);
+                    }
+                    other => {
+                        return Err(
+                            io::Error::other(format!("unknown ext-run flag: {other}")).into()
+                        );
+                    }
+                }
+                idx += 1;
+            }
+            let root = default_extensions_dir()
+                .ok_or_else(|| io::Error::other("Could not determine extensions directory"))?;
+            let registry = discover_extensions(&root);
+            let ext = registry
+                .find(ext_id)
+                .ok_or_else(|| io::Error::other(format!("Extension `{ext_id}` not found")))?;
+            let mut catalog = Catalog::open(Path::new(path)).await?;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let outcome = run_extension_action_on_catalog(
+                &mut catalog,
+                ext,
+                action_id,
+                &asset_ids,
+                options,
+                output_dir.as_deref(),
+                None,
+                None,
+                cancel,
+                &mut |_| {},
+            )
+            .await;
+            let closed = catalog.close().await;
+            let report = outcome?;
+            closed?;
+            for rejected in &report.rejected_files {
+                eprintln!("assetcraft: rejected file: {rejected}");
+            }
+            println!(
+                "ext-ran\t{ext_id}:{action_id}\timported={}\trejected={}\tmessage={}",
+                report.imported_asset_ids.len(),
+                report.rejected_files.len(),
+                report.message
+            );
+            for id in &report.imported_asset_ids {
+                println!("imported\t{id}");
+            }
+        }
+        [command, target, rest @ ..] if command == "ext-search" => {
+            let (ext_id, source_id) = parse_ext_target(text_arg(target)?)?;
+            let mut query = String::new();
+            let mut filters = BTreeMap::new();
+            let mut limit = 20usize;
+            let mut idx = 0usize;
+            while idx < rest.len() {
+                match text_arg(&rest[idx])? {
+                    "--filter" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --filter"))?;
+                        let (k, v) = parse_kv_option(text_arg(raw)?)?;
+                        filters.insert(k, v);
+                    }
+                    "--limit" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --limit"))?;
+                        limit = text_arg(raw)?.parse()?;
+                    }
+                    arg if !arg.starts_with("--") && query.is_empty() => {
+                        query = arg.to_owned();
+                    }
+                    other => {
+                        return Err(
+                            io::Error::other(format!("unknown ext-search flag: {other}")).into(),
+                        );
+                    }
+                }
+                idx += 1;
+            }
+            let root = default_extensions_dir()
+                .ok_or_else(|| io::Error::other("Could not determine extensions directory"))?;
+            let registry = discover_extensions(&root);
+            let ext = registry
+                .find(ext_id)
+                .ok_or_else(|| io::Error::other(format!("Extension `{ext_id}` not found")))?;
+            let result = extension_source_search(ext, source_id, &query, filters, None, limit)?;
+            for item in &result.items {
+                let variants: Vec<&str> = item.variants.iter().map(|v| v.id.as_str()).collect();
+                println!(
+                    "source-item\t{}\t{}\tlicense={}\tvariants={}",
+                    item.id,
+                    item.title,
+                    item.license.as_deref().unwrap_or("-"),
+                    variants.join(",")
+                );
+            }
+        }
+        [command, path, target, item_id, rest @ ..] if command == "ext-import" => {
+            let (ext_id, source_id) = parse_ext_target(text_arg(target)?)?;
+            let item_id = text_arg(item_id)?;
+            let mut variant: Option<String> = None;
+            let mut dest: Option<PathBuf> = None;
+            let mut idx = 0usize;
+            while idx < rest.len() {
+                match text_arg(&rest[idx])? {
+                    "--variant" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --variant"))?;
+                        variant = Some(text_arg(raw)?.to_owned());
+                    }
+                    "--dest" => {
+                        idx += 1;
+                        let raw = rest
+                            .get(idx)
+                            .ok_or_else(|| io::Error::other("missing value for --dest"))?;
+                        dest = Some(PathBuf::from(raw));
+                    }
+                    other => {
+                        return Err(
+                            io::Error::other(format!("unknown ext-import flag: {other}")).into(),
+                        );
+                    }
+                }
+                idx += 1;
+            }
+            let root = default_extensions_dir()
+                .ok_or_else(|| io::Error::other("Could not determine extensions directory"))?;
+            let registry = discover_extensions(&root);
+            let ext = registry
+                .find(ext_id)
+                .ok_or_else(|| io::Error::other(format!("Extension `{ext_id}` not found")))?;
+            let mut catalog = Catalog::open(Path::new(path)).await?;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let outcome = import_from_extension_source(
+                &mut catalog,
+                ext,
+                source_id,
+                item_id,
+                variant.as_deref(),
+                dest.as_deref(),
+                cancel,
+                &mut |_| {},
+            )
+            .await;
+            let closed = catalog.close().await;
+            let report = outcome?;
+            closed?;
+            for rejected in &report.rejected_files {
+                eprintln!("assetcraft: rejected file: {rejected}");
+            }
+            println!(
+                "ext-imported\t{ext_id}:{source_id}\t{item_id}\timported={}\trejected={}\tmessage={}",
+                report.imported_asset_ids.len(),
+                report.rejected_files.len(),
+                report.message
+            );
+            for id in &report.imported_asset_ids {
+                println!("imported\t{id}");
             }
         }
         _ => {
