@@ -56,7 +56,7 @@ pub use palette::{
     PaletteColor, PaletteExportFormat, PaletteSummary, format_palette, palette_slug,
     palette_to_css, palette_to_gpl, palette_to_json, palette_to_tailwind,
 };
-pub use phase1::ReconcileReport;
+pub use phase1::{OcrBatchReport, ReconcileReport};
 pub use phase3::{
     PrecomputedTagVector, SemanticEmbedReport, SemanticStats, SimilarAssetMatch, TagSuggestion,
 };

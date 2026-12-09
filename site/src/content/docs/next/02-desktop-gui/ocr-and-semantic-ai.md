@@ -15,6 +15,7 @@ All AI capabilities in AssetCraft are **100% local, offline after opt-in model i
 - **What it reads:** All decodable raster images (screenshots, UI mockups, scans, photos) and scanned/text-less PDFs (up to 20 pages in background jobs).
 - **Models:** ~15 MB total (`text-detection.rten` + `text-recognition.rten`), downloaded only with explicit consent and verified by SHA-256.
 - **Using OCR in the Inspector:** Select an asset and open the **Text** section to view or copy extracted native/OCR text, or click **Extract text (OCR)** / **Re-run OCR** on demand.
+- **Skipped files:** Background OCR continues with readable assets when it encounters an unreadable file or an unsupported variant, such as a JPEG-LS file with interleaved scans. Open **Jobs** to see how many assets were skipped and the first reason. Skipped files stay pending for a later retry.
 - **Auto-OCR & Reconcile:** Once models are installed, background OCR runs gently for new or modified assets (can be toggled off in settings). Per-stage file-change reconciliation automatically refreshes stale assets on both Linked and Managed libraries.
 
 ## Multimodal Semantic Search (CPU + Vulkan/Metal GPU)

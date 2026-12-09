@@ -27,6 +27,8 @@ assetcraft-cli ocr ./studio.sqlite --limit 50 --max-pages 20
 - `--limit <n>` — maximum number of pending assets to process.
 - `--max-pages <n>` — maximum PDF pages rendered per scanned document (default: `20`).
 
+When a batch processes readable assets and skips others, it prints the skipped count and the first skipped asset with its reason to standard error. Skipped files remain pending. A batch that skips every attempted asset exits with an error.
+
 ## Multimodal Semantic Embeddings (`embed`)
 
 Compute and store quantized embeddings inside the SQLite catalog using `rten` CPU or `burn`/`wgpu` GPU (Vulkan/Metal):

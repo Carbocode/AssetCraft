@@ -66,6 +66,7 @@ pub enum OcrError {
         actual: String,
     },
     Cancelled,
+    Decode(String),
     Engine(String),
 }
 
@@ -89,6 +90,7 @@ impl fmt::Display for OcrError {
                 "OCR model checksum mismatch for {file} (expected {expected}, got {actual})"
             ),
             Self::Cancelled => f.write_str("OCR model download cancelled"),
+            Self::Decode(msg) => write!(f, "Could not decode OCR input: {msg}"),
             Self::Engine(msg) => write!(f, "OCR engine error: {msg}"),
         }
     }
@@ -444,7 +446,7 @@ pub fn extract_text_from_asset(
         ..DecodeOptions::default()
     };
     let image =
-        decode_as_with(codec, &bytes, &opts).map_err(|err| OcrError::Engine(err.to_string()))?;
+        decode_as_with(codec, &bytes, &opts).map_err(|err| OcrError::Decode(err.to_string()))?;
     let w = image.width();
     let h = image.height();
     if w == 0 || h == 0 {
@@ -475,7 +477,7 @@ fn extract_text_from_scanned_pdf(
             .with_max_image_pixels(32_000_000),
     };
     let document = pdf::open_with_options(Arc::new(bytes), None, &options)
-        .map_err(|err| OcrError::Engine(format!("PDF open failed: {err:?}")))?;
+        .map_err(|err| OcrError::Decode(format!("PDF open failed: {err:?}")))?;
     let pages = document.pages();
     let cache = raster::RenderCache::new();
     let settings = InterpreterSettings {
@@ -498,7 +500,7 @@ fn extract_text_from_scanned_pdf(
             ..Default::default()
         };
         let rendered = raster::render(page, &cache, &settings, &render_opts)
-            .map_err(|err| OcrError::Engine(format!("PDF page render failed: {err:?}")))?;
+            .map_err(|err| OcrError::Decode(format!("PDF page render failed: {err:?}")))?;
         let (rgb, out_w, out_h) = rgba_to_rgb8_white_bg(
             rendered.bytes(),
             rendered.width,
