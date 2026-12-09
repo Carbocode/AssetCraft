@@ -13,9 +13,8 @@ use craft::host::queue::{JobQueue, Priority, QueueOptions};
 use craft::host::{Host, Wake};
 use craft::i18n::Word;
 use craft::image_codecs::Image;
-use craft::theme::{ControlSize, Srgba, TypeRole, variant::Tone};
+use craft::theme::{ControlSize, Srgba};
 use craft::ui::contract::{Bind, Props, Show, Sizing};
-use craft::ui::display::{Elide, Text};
 use craft::ui::runtime::{
     env::{Env, in_room},
     focus,
@@ -28,7 +27,7 @@ use crate::{
     desktop_comments::{CommentEdit, PointComments},
     desktop_sound::{self, Sound},
     desktop_thumbnails::decode_preview,
-    desktop_transport::{Transport, playback_bands},
+    desktop_transport::{PlaybackPanel, Transport},
     desktop_video::stream::{FrameUpdate, Quality, Video},
 };
 
@@ -382,13 +381,19 @@ impl Player {
         let env = Env::of(ui);
         let colors = &env.tokens.color;
         let color = |value| Color32::from(Srgba::from(value));
-        let room = ui.available_rect_before_wrap();
-        if room.width() < 80.0 || room.height() < 120.0 {
+        let error = self.error.as_deref().or(self.audio_error.as_deref());
+        let Some(PlaybackPanel {
+            bounds: panel,
+            media,
+            timeline,
+            controls,
+        }) = PlaybackPanel::show(ui, name, audio, error)
+        else {
             if real && (wrapped || playing != self.transport.playing()) {
                 self.sound_toggle();
             }
             return (None, None);
-        }
+        };
         if real && let Some(pixels) = self.pixels.take() {
             if let Some(texture) = &mut self.texture {
                 texture.set(pixels, TextureOptions::LINEAR);
@@ -401,51 +406,6 @@ impl Player {
             }
         }
 
-        let pad = env.tokens.space.pad.regular;
-        let max_width = if audio {
-            760.0
-        } else {
-            (room.width() - 2.0 * pad).max(80.0)
-        };
-        let max_height = if audio {
-            320.0
-        } else {
-            (room.height() - 2.0 * pad).max(120.0)
-        };
-        let width = (room.width() - 2.0 * pad).clamp(80.0, max_width);
-        let height = (room.height() - 2.0 * pad).clamp(120.0, max_height);
-        let panel = Rect::from_center_size(room.center(), egui::vec2(width, height));
-        let radius = crate::UiTokens::corner(env.tokens.shape.radius.panel);
-        ui.painter().rect(
-            panel,
-            radius,
-            color(colors.surface.panel),
-            egui::Stroke::new(1.0, color(colors.line.border)),
-            egui::StrokeKind::Inside,
-        );
-        let content = panel.shrink2(egui::vec2(pad.min(width * 0.08), pad.min(height * 0.06)));
-        let band = |top, bottom| {
-            Rect::from_min_max(
-                egui::pos2(content.left(), top),
-                egui::pos2(content.right(), bottom),
-            )
-        };
-        let header = band(content.top(), content.top() + 44.0);
-        in_room(ui, header, |ui| {
-            Text::new(name.to_owned())
-                .role(TypeRole::Heading)
-                .elide(Elide::Middle)
-                .show(ui);
-            if let Some(message) = self.error.as_ref().or(self.audio_error.as_ref()) {
-                Text::new(message.clone())
-                    .role(TypeRole::Caption)
-                    .tone(Tone::Bad)
-                    .elide(Elide::End)
-                    .show(ui);
-            }
-        });
-
-        let (timeline, controls) = playback_bands(content);
         let scrub = self.transport.show_timeline(ui, timeline, duration, audio);
         let (marker_seek_ms, comment_edit) = if real && duration > 0 {
             ui.scope_builder(
@@ -458,12 +418,9 @@ impl Player {
         } else {
             (None, None)
         };
-        let media = band(header.bottom() + 4.0, timeline.top() - 4.0);
         let mut toggle = false;
         let mut waveform_seek = None;
         if media.height() > 10.0 {
-            ui.painter()
-                .rect_filled(media, radius, color(colors.surface.sunken));
             if audio {
                 let plot = media.shrink2(egui::vec2(8.0, 6.0));
                 let hit = ui.interact(plot, ui.scope_id().with("audio-waveform"), Sense::click());

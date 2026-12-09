@@ -3,7 +3,7 @@ use crate::{
     desktop_player::Player,
     desktop_scene_viewer::SceneViewer,
     desktop_thumbnails::decode_preview,
-    desktop_transport::{Transport, playback_bands},
+    desktop_transport::{PlaybackPanel, Transport},
 };
 use assetcraft::{Catalog, Error, Format, PointComment};
 use craft::behavior::{
@@ -774,12 +774,14 @@ impl Viewer {
         open.transport_slider = None;
         if let ImageState::Ready(image) = &mut open.state
             && image.frames.len() > 1
-            && room.width() >= 80.0
-            && room.height() >= 120.0
+            && let Some(panel) = PlaybackPanel::show(ui, name, false, None)
         {
-            let (timeline, controls) = playback_bands(room);
-            open.transport_slider = Some(image.control_animation(ui, timeline, controls));
-            room.max.y = timeline.top();
+            open.transport_slider =
+                Some(image.control_animation(ui, panel.timeline, panel.controls));
+            if panel.media.height() <= 10.0 {
+                return None;
+            }
+            room = panel.media.shrink(4.0);
         }
         Self::image(open, ui, room, name, writable)
     }

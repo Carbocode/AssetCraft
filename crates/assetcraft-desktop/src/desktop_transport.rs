@@ -3,8 +3,12 @@ use std::time::{Duration, Instant};
 use craft::behavior::EditPolicy;
 use craft::egui::{self, Color32, Id, Rect, Ui};
 use craft::i18n::Word;
-use craft::theme::{ControlSize, Srgba, variant::Variant};
+use craft::theme::{
+    ControlSize, Srgba, TypeRole,
+    variant::{Tone, Variant},
+};
 use craft::ui::contract::{Bind, Props, Show, ShowContainer, Sizing, Trigger};
+use craft::ui::display::{Elide, Text};
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::runtime::env::{Env, in_room};
 use craft::ui::value_drag::Slider;
@@ -283,16 +287,80 @@ impl Transport {
     }
 }
 
-pub fn playback_bands(room: Rect) -> (Rect, Rect) {
-    let controls = Rect::from_min_max(
-        egui::pos2(room.left(), room.bottom() - 34.0),
-        room.right_bottom(),
-    );
-    let timeline = Rect::from_min_max(
-        egui::pos2(controls.left(), controls.top() - 34.0),
-        controls.right_top(),
-    );
-    (timeline, controls)
+pub struct PlaybackPanel {
+    pub bounds: Rect,
+    pub media: Rect,
+    pub timeline: Rect,
+    pub controls: Rect,
+}
+
+impl PlaybackPanel {
+    pub fn show(ui: &mut Ui, name: &str, audio: bool, error: Option<&str>) -> Option<Self> {
+        let room = ui.available_rect_before_wrap();
+        if room.width() < 80.0 || room.height() < 120.0 {
+            return None;
+        }
+        let env = Env::of(ui);
+        let colors = &env.tokens.color;
+        let color = |value| Color32::from(Srgba::from(value));
+        let pad = env.tokens.space.pad.regular;
+        let max_width = if audio {
+            760.0
+        } else {
+            (room.width() - 2.0 * pad).max(80.0)
+        };
+        let max_height = if audio {
+            320.0
+        } else {
+            (room.height() - 2.0 * pad).max(120.0)
+        };
+        let width = (room.width() - 2.0 * pad).clamp(80.0, max_width);
+        let height = (room.height() - 2.0 * pad).clamp(120.0, max_height);
+        let panel = Rect::from_center_size(room.center(), egui::vec2(width, height));
+        let radius = crate::UiTokens::corner(env.tokens.shape.radius.panel);
+        ui.painter().rect(
+            panel,
+            radius,
+            color(colors.surface.panel),
+            egui::Stroke::new(1.0, color(colors.line.border)),
+            egui::StrokeKind::Inside,
+        );
+        let content = panel.shrink2(egui::vec2(pad.min(width * 0.08), pad.min(height * 0.06)));
+        let band = |top, bottom| {
+            Rect::from_min_max(
+                egui::pos2(content.left(), top),
+                egui::pos2(content.right(), bottom),
+            )
+        };
+        let header = band(content.top(), content.top() + 44.0);
+        in_room(ui, header, |ui| {
+            Text::new(name.to_owned())
+                .role(TypeRole::Heading)
+                .elide(Elide::Middle)
+                .show(ui);
+            if let Some(message) = error {
+                Text::new(message.to_owned())
+                    .role(TypeRole::Caption)
+                    .tone(Tone::Bad)
+                    .elide(Elide::End)
+                    .show(ui);
+            }
+        });
+
+        let controls = band(content.bottom() - 34.0, content.bottom());
+        let timeline = band(controls.top() - 34.0, controls.top());
+        let media = band(header.bottom() + 4.0, timeline.top() - 4.0);
+        if media.height() > 10.0 {
+            ui.painter()
+                .rect_filled(media, radius, color(colors.surface.sunken));
+        }
+        Some(Self {
+            bounds: panel,
+            media,
+            timeline,
+            controls,
+        })
+    }
 }
 
 fn media_timestamp(ns: i64, duration: i64, audio: bool) -> String {

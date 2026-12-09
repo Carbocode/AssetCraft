@@ -112,7 +112,7 @@ fn control(output: &FullOutput, label: &str) -> Pos2 {
 }
 
 #[test]
-fn animated_previews_step_using_controls_below_the_canvas() {
+fn animated_previews_step_inside_the_player_panel() {
     let files = tempfile::tempdir().unwrap();
     let ctx = craft::egui::Context::default();
     let spec = InstallSpec::new(
@@ -160,6 +160,18 @@ fn animated_previews_step_using_controls_below_the_canvas() {
             assert!(control(&output, "Play").y > timeline.y);
             assert!(control(&output, "Loop").y > timeline.y);
             assert!(step.y > timeline.y);
+            assert!(
+                output.shapes.iter().any(|shape| {
+                    let craft::egui::Shape::Rect(panel) = &shape.shape else {
+                        return false;
+                    };
+                    panel.stroke.width > 0.0
+                        && panel.rect.contains_rect(canvas)
+                        && panel.rect.contains(timeline)
+                        && panel.rect.contains(step)
+                }),
+                "the animation and controls must share a bordered panel for {name}"
+            );
 
             let event = |pressed| Event::PointerButton {
                 pos: step,
