@@ -9140,7 +9140,7 @@ impl Desktop {
         Frame::new()
             .inner_margin(Margin::symmetric(panel_padding(ui), 0))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_centered(|ui| {
                     self.jobs_status(ui);
                     ui.separator();
                     self.ai_status_pill(ui);
@@ -10756,6 +10756,51 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod file_workspace_render_tests {
     use super::*;
+
+    #[test]
+    fn status_buttons_fit_inside_the_bottom_bar() {
+        use craft::egui::{Pos2, RawInput, Rect, vec2};
+        use craft::ui::{runtime::InstallSpec, shell::embed};
+
+        let ctx = Context::default();
+        let spec = InstallSpec::new(
+            Default::default(),
+            Arc::new(craft::window::system::NoWindows),
+        );
+        let fonts = craft::ui::fonts::UiFonts::new(&craft::ui::fonts::I18nScripts);
+        embed::install(&ctx, spec, &fonts).expect("install Craft UI");
+        ctx.enable_accesskit();
+        let mut desktop = Desktop::new(&ctx);
+        embed::before_input(&ctx, |_| desktop.frame_input());
+        let mut output = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1050.0, 800.0))),
+                ..Default::default()
+            },
+            |ui| ShellApp::ui(&mut desktop, ui),
+        );
+        output.textures_delta.clear();
+        let tree = output.platform_output.accesskit_update.unwrap();
+        let bounds = |label: &str| {
+            tree.nodes
+                .iter()
+                .find(|(_, node)| node.label().is_some_and(|name| name.starts_with(label)))
+                .and_then(|(_, node)| node.bounds())
+                .unwrap_or_else(|| panic!("missing {label}"))
+        };
+        let bar = bounds("Status");
+        for label in ["Jobs", "AI ·"] {
+            let button = bounds(label);
+            assert!(
+                button.y0 >= bar.y0 && button.y1 <= bar.y1,
+                "{label}: {button:?}, bottom bar: {bar:?}"
+            );
+            assert!(
+                ((button.y0 + button.y1 - bar.y0 - bar.y1) / 2.0).abs() <= 1.0,
+                "{label} is off center"
+            );
+        }
+    }
 
     #[test]
     fn jobs_dialog_copies_selected_details_and_complete_reports() {

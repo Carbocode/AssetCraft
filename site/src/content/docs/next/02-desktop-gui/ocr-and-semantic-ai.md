@@ -40,7 +40,7 @@ AssetCraft supports two Apache-2.0 local embedding profiles:
 
 ## Background Jobs & Performance Profiles
 
-Click **Jobs** in the status bar to pause, resume, cancel, or dismiss active indexing, OCR, and semantic embedding tasks. Use **Copy job report** beside a recent job to copy its title, status, and details. A shared AI scheduler guarantees interactive searches always take priority over background work, with four profiles:
+Click **Jobs** beside **AI Setup** in the bottom status bar to pause, resume, cancel, or dismiss active indexing, OCR, and semantic embedding tasks. Use **Copy job report** beside a recent job to copy its title, status, and details. A shared AI scheduler guarantees interactive searches always take priority over background work, with four profiles:
 
 - **Off** — No automatic background semantic indexing.
 - **Eco** — Minimal CPU/GPU footprint while working in other apps.
