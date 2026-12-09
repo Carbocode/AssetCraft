@@ -15,11 +15,12 @@ use craft::egui::{
 use craft::host::queue::{Cancel, JobQueue, Priority, QueueOptions};
 use craft::host::{Host, Wake};
 use craft::i18n::Word;
-use craft::theme::{Srgba, TypeRole, ensure_contrast, variant::Tone};
-use craft::ui::contract::Show;
+use craft::theme::{ControlSize, Srgba, TypeRole, ensure_contrast, variant::Tone};
+use craft::ui::contract::{Bind, Props, Show};
 use craft::ui::display::{Shade, Text};
 use craft::ui::notices::Notice;
 use craft::ui::runtime::env::{Env, Label};
+use craft::ui::value_drag::{Slider, SliderScale};
 use unicode_width::UnicodeWidthStr;
 
 use crate::desktop_text_syntax::{self, Syntax, SyntaxSpan, TONES, line_body};
@@ -99,16 +100,18 @@ struct Editor {
     look: Option<TextLook>,
     rows: HashMap<usize, Arc<Galley>>,
     scroll_to_row: Option<f32>,
+    first_visible_row: f32,
 }
 
 impl Editor {
-    fn show(&mut self, ui: &mut Ui, document: &Document, key: u64) {
+    fn show(&mut self, ui: &mut Ui, document: &Document, key: u64, zoom: f64) {
         let env = Env::of(ui);
         let colors = &env.tokens.color;
         let color = |value| Color32::from(Srgba::from(value));
         let surface = colors.surface.panel;
         let palette = desktop_text_syntax::palette(colors);
-        let font = TextStyle::Monospace.resolve(ui.style());
+        let mut font = TextStyle::Monospace.resolve(ui.style());
+        font.size *= zoom as f32;
         let look = TextLook {
             font: font.clone(),
             palette,
@@ -370,12 +373,13 @@ impl Editor {
                                 },
                             )
                             .inner;
+                        self.first_visible_row = output.state.clamped_offset().y / row_height;
                         if minimap_width > 0.0 {
                             let rect = Rect::from_min_max(
                                 editor.right_top(),
                                 egui::pos2(room.right(), editor.bottom()),
                             );
-                            let first = output.state.clamped_offset().y / row_height;
+                            let first = self.first_visible_row;
                             let rows = first..first + output.inner_rect.height() / row_height;
                             if let Some(row) = document.minimap.show(ui, rect, palette, rows) {
                                 self.scroll_to_row = Some(row);
@@ -449,6 +453,7 @@ pub(super) struct TextViewer {
     key: u64,
     preview: Option<io::Result<Document>>,
     editor: Editor,
+    zoom: f64,
 }
 
 enum Update {
@@ -471,6 +476,7 @@ impl TextViewer {
             key: 0,
             preview: None,
             editor: Editor::default(),
+            zoom: 1.0,
         }
     }
 
@@ -536,6 +542,26 @@ impl TextViewer {
             .is_some_and(|id| ctx.memory(|memory| memory.has_focus(id)))
     }
 
+    pub(super) fn zoom_controls(&mut self, ui: &mut Ui) -> Id {
+        let units = Env::of(ui).units();
+        let before = self.zoom;
+        let response = Slider::new(Bind::bound(&mut self.zoom).reset(1.0), 0.5..=3.0)
+            .scale(SliderScale::Log)
+            .short(true)
+            .label(Word::plain("Text zoom"))
+            .value_text(units.zoom_percent(before * 100.0))
+            .size(ControlSize::Md)
+            .show(ui);
+        Text::new(units.zoom_percent(self.zoom * 100.0))
+            .role(TypeRole::Caption)
+            .show(ui);
+        if self.zoom != before {
+            self.editor.scroll_to_row = Some(self.editor.first_visible_row);
+            ui.ctx().request_repaint();
+        }
+        response.response.id
+    }
+
     pub(super) fn show(&mut self, ui: &mut Ui) {
         match &self.preview {
             None => super::show_asset_loading(
@@ -551,7 +577,7 @@ impl TextViewer {
             Some(Ok(document))
                 if !craft::ui::runtime::measure::active(ui.ctx()) && !ui.is_sizing_pass() =>
             {
-                self.editor.show(ui, document, self.key);
+                self.editor.show(ui, document, self.key, self.zoom);
             }
             Some(Ok(_)) => {}
         }

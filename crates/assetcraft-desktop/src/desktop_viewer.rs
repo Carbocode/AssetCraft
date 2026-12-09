@@ -957,7 +957,15 @@ impl Viewer {
         };
         let format = open.format;
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if let Some(size) = size.filter(|_| open.camera.rect.is_positive()) {
+            if format == Some(Format::Text) {
+                let zoom = ControlRow::new().show(ui, |ui, _| self.text.zoom_controls(ui));
+                if let Some(id) = zoom.inner {
+                    open.slider_id = Some(id);
+                }
+            } else if format == Some(Format::Pdf) {
+                let compact = ui.available_width() < 240.0;
+                ControlRow::new().show(ui, |ui, _| self.pdf.zoom_controls(ui, compact));
+            } else if let Some(size) = size.filter(|_| open.camera.rect.is_positive()) {
                 ControlRow::new().show(ui, |ui, _| open.zoom_controls(ui, size));
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {

@@ -21,7 +21,7 @@ AssetCraft ships dedicated, pure-Rust viewers powered by `storytold/craft-libs` 
 - **Formats:** SVG (sharp vector rendering with system fonts), PDF (interactive multi-page reader + native text extraction), EPS (embedded previews & ImageMagick RGB payloads), XCF (approximate visible-layer composite), PSD, PSB, ORA, KRA, Sketch embedded previews, Lottie / dotLottie first-frame vector shapes, After Effects metadata, and native Craft formats (`.pcraft`, `.vcraft`, `.dcraft`).
 - **PDF Reader:** Pure-Rust multi-page PDF reader with identical support across Linked libraries, Managed libraries, and the File Browser:
   - **Page navigation:** Previous/Next page buttons, `Page X / N` indicator, direct page jump input, and keyboard shortcuts (`PageUp`/`PageDown` and `Left`/`Right` arrows when not in a text input).
-  - **Zoom & rotation:** Fit-to-width, Fit-to-page, step zoom (`25%`–`400%`), and 90° clockwise/counter-clockwise page rotation.
+  - **Zoom & rotation:** Use the footer for **Fit width**, **Fit page**, and step zoom (`25%`–`400%`). The top toolbar rotates the page 90° clockwise or counter-clockwise.
   - **In-document text search:** Press `Ctrl+F` (`Cmd+F` on macOS) or click the search button to open the compact Find bar for case-insensitive search across all pages, with match counts and Previous/Next match navigation that jumps directly to matching pages.
   - **Copy page text:** Copy the extracted text of the current page to the clipboard with one click.
   - **Responsive background rendering:** Pages render off the UI thread with bounded pixel limits and an LRU page cache while preserving first-page PDF thumbnails in the grid.
@@ -31,6 +31,7 @@ AssetCraft ships dedicated, pure-Rust viewers powered by `storytold/craft-libs` 
 - **Formats:** Plain text (`.txt`, `.text`), Markdown, logs, CSV and TSV, JSON, XML, YAML, TOML, common configuration and source files, and extensionless files named `README`, `LICENSE`, `COPYING`, `CHANGELOG`, `Makefile`, or `Dockerfile`.
 - **Thumbnails:** The grid and Inspector show the first A4 page with margins, line wrapping, and syntax highlighting for recognized extensions.
 - **Open and copy:** Double-click a text asset in a Linked or Managed library or in the file browser. The read-only viewer has line numbers and syntax highlighting for recognized extensions. Click or drag in the minimap to navigate the document. The Inspector can be toggled while reading. Select text and use `Ctrl+C` (`Cmd+C` on macOS), or use **Copy all** in the context menu.
+- **Zoom:** Use the **Text zoom** slider in the footer to set the text size from `50%` to `300%`.
 - **Encoding and length:** Supports UTF-8 and UTF-16 with a byte order mark. The viewer indicates when it shows only the first 128 KiB. Formats such as SVG and Lottie still open in their dedicated viewers.
 
 ## Audio
