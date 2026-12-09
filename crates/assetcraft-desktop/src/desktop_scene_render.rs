@@ -101,6 +101,14 @@ impl Default for Orbit {
     }
 }
 
+impl Orbit {
+    /// Screen directions and camera depth for the positive X, Y, and Z axes.
+    pub fn projected_axes(self) -> [[f64; 3]; 3] {
+        let camera = Camera::new(self, [1; 2]);
+        [0, 1, 2].map(|i| [camera.right[i], -camera.up[i], camera.forward[i]])
+    }
+}
+
 struct Face {
     indices: [u32; 3],
     face_normal: [f32; 3],
@@ -334,28 +342,42 @@ impl Scene {
         &self,
         view: Orbit,
         environment: Option<&Environment>,
-        edge: u32,
+        size: [u32; 2],
         quality: Quality,
         cancel: &Cancel,
     ) -> Result<Image, ThumbError> {
-        let edge = edge.clamp(96, 2048);
-        let work_budget = |size: u32| (size as usize).pow(2).saturating_mul(32).max(48_000_000);
+        let size = size.map(|side| side.clamp(1, 2048));
+        let long = size[0].max(size[1]);
+        let scaled = |edge: u32| size.map(|side| (side * edge).div_ceil(long));
+        let work_budget = |[width, height]: [u32; 2]| {
+            (width as usize * height as usize)
+                .saturating_mul(32)
+                .max(48_000_000)
+        };
+        let output = scaled(long.max(96));
         if quality == Quality::Settled {
-            let samples = (edge * 2).min(MAX_SAMPLE_EDGE);
+            let samples = scaled((long.max(96) * 2).min(MAX_SAMPLE_EDGE));
             match self.draw(view, environment, samples, work_budget(samples), cancel) {
-                Ok(pixels) => return rgba(edge, edge, resolve(&pixels, samples, edge, cancel)?),
+                Ok(pixels) => {
+                    return rgba(
+                        output[0],
+                        output[1],
+                        resolve(&pixels, samples, output, cancel)?,
+                    );
+                }
                 Err(ThumbError::Failed(_)) => {}
                 Err(error) => return Err(error),
             }
         }
         let mut last_size = None;
-        for size in [edge, edge * 3 / 4, edge / 2, edge / 4].map(|size| size.max(96)) {
+        for reduced in [long, long * 3 / 4, long / 2, long / 4] {
+            let size = scaled(reduced.max(96));
             if last_size.replace(size) == Some(size) {
                 continue;
             }
             match self.draw(view, environment, size, work_budget(size), cancel) {
                 Err(ThumbError::Failed(_)) => continue,
-                output => return rgba(size, size, output?),
+                output => return rgba(size[0], size[1], output?),
             }
         }
         Err(failed("Visible geometry exceeds the 3D rendering budget"))
@@ -365,14 +387,14 @@ impl Scene {
         &self,
         view: Orbit,
         environment: Option<&Environment>,
-        edge: u32,
+        size: [u32; 2],
         work: usize,
         cancel: &Cancel,
     ) -> Result<Vec<u8>, ThumbError> {
         cancelled(cancel)?;
-        let camera = Camera::new(view, edge);
+        let camera = Camera::new(view, size);
         let [r, g, b] = view.studio.background;
-        let mut poster = Poster::with_work_budget(edge, work, [r, g, b, 255]);
+        let mut poster = Poster::with_work_budget(size, work, [r, g, b, 255]);
         if view.grid {
             let studio = if environment.is_some() && view.show_environment {
                 Studio::default()
@@ -390,21 +412,21 @@ impl Scene {
                     &camera,
                     [[-end, y, line], [end, y, line]],
                     color,
-                    edge,
+                    size,
                 );
                 draw_grid_line(
                     &mut poster,
                     &camera,
                     [[line, y, -end], [line, y, end]],
                     color,
-                    edge,
+                    size,
                 );
             }
         }
         let projected: Vec<_> = self.points.iter().map(|&p| camera.project(p)).collect();
         for &i in &self.standalone {
             let [x, y, z] = projected[i];
-            if x >= 0.0 && y >= 0.0 && x < f64::from(edge) && y < f64::from(edge) {
+            if x >= 0.0 && y >= 0.0 && x < f64::from(size[0]) && y < f64::from(size[1]) {
                 poster.pixel(x as usize, y as usize, z, [32, 87, 143]);
             }
         }
@@ -455,7 +477,7 @@ impl Scene {
         if view.show_environment
             && let Some(environment) = environment
         {
-            environment.background(&mut poster, &camera, edge, view, cancel)?;
+            environment.background(&mut poster, &camera, size, view, cancel)?;
         }
         if !transparent.is_empty() {
             transparent.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -904,14 +926,15 @@ fn transform_vector(m: &mesh::Mat4, v: Point) -> Point {
 /// used when the sample buffer reaches its size limit.
 fn resolve(
     source: &[u8],
-    sample_edge: u32,
-    edge: u32,
+    samples: [u32; 2],
+    size: [u32; 2],
     cancel: &Cancel,
 ) -> Result<Vec<u8>, ThumbError> {
-    let (sample_edge, edge) = (sample_edge as usize, edge as usize);
-    let mut pixels = Vec::with_capacity(edge * edge * 4);
-    if sample_edge == edge * 2 {
-        let stride = sample_edge * 4;
+    let [sample_width, sample_height] = samples.map(|side| side as usize);
+    let [width, height] = size.map(|side| side as usize);
+    let mut pixels = Vec::with_capacity(width * height * 4);
+    if sample_width == width * 2 && sample_height == height * 2 {
+        let stride = sample_width * 4;
         for pair in source.chunks_exact(stride * 2) {
             cancelled(cancel)?;
             let (top, bottom) = pair.split_at(stride);
@@ -928,26 +951,30 @@ fn resolve(
         }
         return Ok(pixels);
     }
-    let spans: Vec<_> = (0..edge)
-        .map(|index| {
-            let start = index * sample_edge;
-            let end = start + sample_edge;
-            (start / edge..end.div_ceil(edge))
-                .map(|sample| {
-                    let overlap = ((sample + 1) * edge).min(end) - (sample * edge).max(start);
-                    (sample, overlap as u32)
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    let weight = (sample_edge * sample_edge) as u32;
-    for rows in &spans {
+    let spans = |sample_edge: usize, edge: usize| {
+        (0..edge)
+            .map(|index| {
+                let start = index * sample_edge;
+                let end = start + sample_edge;
+                (start / edge..end.div_ceil(edge))
+                    .map(|sample| {
+                        let overlap = ((sample + 1) * edge).min(end) - (sample * edge).max(start);
+                        (sample, overlap as u32)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    let rows = spans(sample_height, height);
+    let columns = spans(sample_width, width);
+    let weight = (sample_width * sample_height) as u32;
+    for rows in &rows {
         cancelled(cancel)?;
-        for columns in &spans {
+        for columns in &columns {
             let mut sum = [0u32; 3];
             for &(sy, wy) in rows {
                 for &(sx, wx) in columns {
-                    let offset = (sy * sample_edge + sx) * 4;
+                    let offset = (sy * sample_width + sx) * 4;
                     for (channel, value) in sum.iter_mut().zip(&source[offset..offset + 3]) {
                         *channel += u32::from(*value) * wx * wy;
                     }
@@ -1013,16 +1040,19 @@ fn direction(yaw: f64, pitch: f64) -> Point {
 }
 
 impl Camera {
-    fn new(view: Orbit, edge: u32) -> Self {
+    fn new(view: Orbit, size: [u32; 2]) -> Self {
         let (sy, cy) = view.azimuth.to_radians().sin_cos();
         let (sp, cp) = view.elevation.to_radians().sin_cos();
+        let [width, height] = size.map(f64::from);
+        let short = width.min(height);
+        let [pan_x, pan_y] = view.offset.map(|offset| offset * short);
         Self {
             projection: view.projection,
             right: [cy, 0.0, -sy],
             up: [-sy * sp, cp, -cy * sp],
             forward: direction(view.azimuth, view.elevation),
-            scale: 0.55 * f64::from(edge) * view.zoom,
-            center: view.offset.map(|offset| (0.5 + offset) * f64::from(edge)),
+            scale: 0.55 * short * view.zoom,
+            center: [0.5 * width + pan_x, 0.5 * height + pan_y],
         }
     }
 
@@ -1057,14 +1087,15 @@ fn draw_grid_line(
     camera: &Camera,
     points: [Point; 2],
     color: [u8; 3],
-    edge: u32,
+    size: [u32; 2],
 ) {
     let [a, b] = points.map(|p| camera.project(p));
-    let n = ((b[0] - a[0]).abs().max((b[1] - a[1]).abs()).ceil() as u32).clamp(1, edge * 16);
+    let n = ((b[0] - a[0]).abs().max((b[1] - a[1]).abs()).ceil() as u32)
+        .clamp(1, size[0].max(size[1]) * 16);
     for i in 0..=n {
         let t = f64::from(i) / f64::from(n);
         let [x, y, z] = std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t);
-        if x >= 0.0 && y >= 0.0 && x < f64::from(edge) && y < f64::from(edge) {
+        if x >= 0.0 && y >= 0.0 && x < f64::from(size[0]) && y < f64::from(size[1]) {
             poster.pixel(x as usize, y as usize, z, color);
         }
     }
@@ -1266,7 +1297,7 @@ impl Environment {
         &self,
         poster: &mut Poster,
         camera: &Camera,
-        edge: u32,
+        size: [u32; 2],
         view: Orbit,
         cancel: &Cancel,
     ) -> Result<(), ThumbError> {
@@ -1274,17 +1305,21 @@ impl Environment {
         let exposure = 2f32.powf(view.exposure as f32);
         let [right, up, forward] =
             [camera.right, camera.up, camera.forward].map(|p| rotate_y(p, angle));
+        let [width, height] = size;
         let ([cx, cy], focal) = match camera.projection {
-            Projection::Orthographic => ([f64::from(edge) * 0.5; 2], f64::from(edge)),
+            Projection::Orthographic => (
+                size.map(|side| f64::from(side) * 0.5),
+                f64::from(width.min(height)),
+            ),
             Projection::Perspective => (camera.center, camera.scale * EYE_DISTANCE),
         };
         let inverse_focal = focal.recip();
-        for y in 0..edge {
+        for y in 0..height {
             if y.is_multiple_of(16) {
                 cancelled(cancel)?;
             }
             let dy = (cy - f64::from(y)) * inverse_focal;
-            for x in 0..edge {
+            for x in 0..width {
                 if poster.covered(x as usize, y as usize) {
                     continue;
                 }
@@ -1293,7 +1328,7 @@ impl Environment {
                     std::array::from_fn::<_, 3, _>(|i| -forward[i] + right[i] * dx + up[i] * dy);
                 let u = ((dir[0].atan2(dir[2]) + PI) / TAU).rem_euclid(1.0);
                 let v = (dir[1] / dot(dir, dir).sqrt()).clamp(-1.0, 1.0).acos() / PI;
-                let offset = ((y * edge + x) * 4) as usize;
+                let offset = ((y * width + x) * 4) as usize;
                 poster.color[offset..offset + 3]
                     .copy_from_slice(&tone(self.sample(u, v).map(|v| v * exposure)));
             }

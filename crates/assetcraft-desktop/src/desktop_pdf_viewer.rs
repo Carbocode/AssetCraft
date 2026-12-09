@@ -546,9 +546,11 @@ impl PdfViewer {
         let doc = match &self.state {
             PdfViewerState::Ready(doc) => Arc::clone(doc),
             PdfViewerState::Loading => {
-                ui.centered_and_justified(|ui| {
-                    Text::new(Word::plain("Loading PDF…")).show(ui);
-                });
+                super::show_asset_loading(
+                    ui,
+                    ui.available_rect_before_wrap(),
+                    Word::plain("Loading PDF…"),
+                );
                 return;
             }
             PdfViewerState::Unavailable => {

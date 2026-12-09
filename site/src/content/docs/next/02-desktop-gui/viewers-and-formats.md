@@ -8,7 +8,7 @@ version: next
 
 # Viewers & Supported Formats
 
-AssetCraft ships dedicated, pure-Rust viewers powered by `storytold/craft-libs` so Linux, macOS, and Windows share identical format coverage with zero external FFmpeg or WebView dependencies.
+AssetCraft ships dedicated, pure-Rust viewers powered by `storytold/craft-libs` so Linux, macOS, and Windows share identical format coverage with zero external FFmpeg or WebView dependencies. A centered loading indicator appears in the preview area while an asset prepares.
 
 ## Images, Animations & RAW
 
@@ -46,6 +46,7 @@ AssetCraft ships dedicated, pure-Rust viewers powered by `storytold/craft-libs` 
 
 - **3D Meshes:** GLB, glTF, OBJ/MTL, STL, PLY, 3MF, FBX, COLLADA (`.dae`), Alembic (`.abc`), and local static USD meshes.
   - **Full PBR Material Shading:** Pure-Rust GGX/Cook-Torrance PBR rendering supporting diffuse/albedo textures (embedded or local companion files strictly contained inside the model folder), tangent-space normal maps, metallic/roughness and specular maps, ambient occlusion, emissive color & maps, and alpha transparency (`OPAQUE`, `MASK` cutoff, and depth-sorted `BLEND`). Grid thumbnails also render textured diffuse & emissive materials.
+  - **Viewport:** The 3D canvas uses the available width and height while preserving the model’s proportions. Select a filled axis marker in the upper-right orientation control to align the view, or select a hollow marker to view it from the opposite direction. The buttons below group the 3D controls.
   - **Controls:** Interactive orbit, pan, and zoom; **Shading** selector (`PBR` default, `Base Color`, `Normals`, `Wireframe`); perspective vs orthographic projection; floor grid toggle; adjustable key light; and **HDR/EXR IBL lighting & backdrop** (diffuse irradiance + roughness-aware specular reflections) using any 2:1 panorama from your library.
 - **CAD:** Visible model-space linework for DXF and supported DWG files.
 - **Textures & Materials:** DDS, KTX, KTX2, and Basis Universal previews with dimensions & mip-level inspection; GIMP palette swatches (`.gpl`); MaterialX (`.mtlx`) graph inspection.

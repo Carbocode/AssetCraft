@@ -29,6 +29,7 @@ use crate::{
     desktop_thumbnails::decode_preview,
     desktop_transport::{PlaybackPanel, Transport},
     desktop_video::stream::{FrameUpdate, Quality, Video},
+    desktop_viewer::show_asset_loading,
 };
 
 type Session = Arc<Mutex<Video>>;
@@ -442,19 +443,16 @@ impl Player {
                         let part = ((pointer.x - plot.left()) / plot.width()).clamp(0.0, 1.0);
                         waveform_seek = Some((f64::from(part) * duration as f64) as i64);
                     }
-                } else {
-                    let message = if self.started {
-                        "Waveform unavailable"
-                    } else {
-                        "Loading waveform…"
-                    };
+                } else if self.started {
                     ui.painter().text(
                         plot.center(),
                         egui::Align2::CENTER_CENTER,
-                        message,
+                        "Waveform unavailable",
                         egui::FontId::proportional(12.0),
                         color(colors.text.muted),
                     );
+                } else {
+                    show_asset_loading(ui, plot, Word::plain("Loading waveform…"));
                 }
             } else if let Some(texture) = &self.texture {
                 let inner = media.shrink(4.0);
@@ -471,21 +469,21 @@ impl Player {
                 );
                 let hit = ui.interact(media, ui.scope_id().with("video-surface"), Sense::click());
                 toggle = hit.clicked();
-            } else {
-                let message = if !self.started {
-                    "Opening video…"
-                } else if self.error.is_some() {
-                    "Playback unavailable"
-                } else {
-                    "Loading video…"
-                };
+            } else if self.error.is_some() {
                 ui.painter().text(
                     media.center(),
                     egui::Align2::CENTER_CENTER,
-                    message,
+                    "Playback unavailable",
                     egui::FontId::proportional(12.0),
                     color(colors.text.muted),
                 );
+            } else {
+                let label = if self.started {
+                    Word::plain("Loading video…")
+                } else {
+                    Word::plain("Opening video…")
+                };
+                show_asset_loading(ui, media, label);
             }
         }
 

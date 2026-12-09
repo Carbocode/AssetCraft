@@ -50,6 +50,42 @@ use desktop_font_viewer::FontViewer;
 mod desktop_pdf_viewer;
 use desktop_pdf_viewer::PdfViewer;
 
+pub(crate) fn show_asset_loading(ui: &mut Ui, room: Rect, label: Word) {
+    use craft::theme::Srgba;
+    use craft::ui::display::Spinner;
+    use craft::ui::runtime::env::in_room;
+
+    if room.width() < 48.0 || room.height() < 56.0 {
+        return;
+    }
+    let env = Env::of(ui);
+    let colors = &env.tokens.color;
+    let card = Rect::from_center_size(
+        room.center(),
+        craft::egui::vec2(room.width().min(224.0), room.height().min(84.0)),
+    );
+    let color = |value| Color32::from(Srgba::from(value));
+    ui.painter().rect(
+        card,
+        crate::UiTokens::corner(env.tokens.shape.radius.panel),
+        color(colors.surface.panel),
+        craft::egui::Stroke::new(1.0, color(colors.line.border)),
+        craft::egui::StrokeKind::Inside,
+    );
+    in_room(ui, card, |ui| {
+        ui.vertical_centered(|ui| {
+            let spinner = env.tokens.size.icon.md;
+            ui.add_space(((card.height() - spinner - 27.0) * 0.5).max(0.0));
+            Spinner::new().label(label).show(ui);
+            Text::new(label)
+                .role(TypeRole::Caption)
+                .shade(Shade::Muted)
+                .elide(Elide::End)
+                .show(ui);
+        });
+    });
+}
+
 pub enum ViewerAction {
     Back,
     Previous,
@@ -795,9 +831,12 @@ impl Viewer {
     ) -> Option<ViewerAction> {
         let image = match &open.state {
             ImageState::Ready(image) => image,
+            ImageState::Loading => {
+                show_asset_loading(ui, room, Word::plain("Loading preview…"));
+                return None;
+            }
             state => {
                 let (label, detail) = match state {
-                    ImageState::Loading => (Word::plain("Loading preview…"), None),
                     ImageState::Unavailable => (Word::plain("Original unavailable"), None),
                     ImageState::Unsupported => (
                         Word::plain("Preview unavailable for this format or variant"),
@@ -806,7 +845,7 @@ impl Viewer {
                     ImageState::Failed(error) => {
                         (Word::plain("Could not open preview"), Some(error.as_str()))
                     }
-                    ImageState::Ready(_) => return None,
+                    ImageState::Ready(_) | ImageState::Loading => return None,
                 };
                 let unsupported = matches!(state, ImageState::Unsupported);
                 let mut external = false;

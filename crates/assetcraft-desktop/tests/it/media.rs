@@ -769,7 +769,7 @@ fn orbit_reprojects_geometry_and_environment_lights_the_scene() {
         ..Default::default()
     };
     let first = scene
-        .render(view, None, 96, Quality::Settled, &cancel)
+        .render(view, None, [96; 2], Quality::Settled, &cancel)
         .unwrap()
         .to_rgba8();
     let orbit = scene
@@ -779,15 +779,36 @@ fn orbit_reprojects_geometry_and_environment_lights_the_scene() {
                 ..view
             },
             None,
-            96,
+            [96; 2],
             Quality::Settled,
             &cancel,
         )
         .unwrap()
         .to_rgba8();
     assert_ne!(first, orbit);
+
+    // With the same shorter side, widening the viewport adds room around the
+    // model without changing its scale or projection in the overlapping area.
+    let wide = scene
+        .render(view, None, [192, 96], Quality::Settled, &cancel)
+        .unwrap();
+    assert_eq!(wide.dimensions(), (192, 96));
+    let wide_pixels = wide.to_rgba8();
+    let center_rows: Vec<_> = wide_pixels
+        .chunks_exact(192 * 4)
+        .flat_map(|row| row[48 * 4..144 * 4].iter().copied())
+        .collect();
+    assert_eq!(center_rows, first);
+
+    let front = Orbit {
+        azimuth: 0.0,
+        elevation: 0.0,
+        ..view
+    };
+    let [x, y, z] = front.projected_axes();
+    assert!(x[0] > 0.0 && y[1] < 0.0 && z[2] > 0.0);
     let larger = scene
-        .render(view, None, 1024, Quality::Settled, &cancel)
+        .render(view, None, [1024; 2], Quality::Settled, &cancel)
         .unwrap();
     assert!(larger.dimensions().0 > 640);
     assert!(
@@ -823,7 +844,7 @@ fn orbit_reprojects_geometry_and_environment_lights_the_scene() {
     );
     let environment = Environment::open(&fixture.0.join("environment.hdr"), &cancel).unwrap();
     let lit = scene
-        .render(view, Some(&environment), 96, Quality::Settled, &cancel)
+        .render(view, Some(&environment), [96; 2], Quality::Settled, &cancel)
         .unwrap()
         .to_rgba8();
     let rotated = scene
@@ -833,7 +854,7 @@ fn orbit_reprojects_geometry_and_environment_lights_the_scene() {
                 ..view
             },
             Some(&environment),
-            96,
+            [96; 2],
             Quality::Settled,
             &cancel,
         )
@@ -852,7 +873,7 @@ fn orbit_reprojects_geometry_and_environment_lights_the_scene() {
         ..view
     };
     let image = scene
-        .render(dark, Some(&environment), 96, Quality::Settled, &cancel)
+        .render(dark, Some(&environment), [96; 2], Quality::Settled, &cancel)
         .unwrap()
         .to_rgba8();
     assert_eq!(&image[..4], &[22, 24, 28, 255]);
@@ -864,7 +885,7 @@ fn orbit_reprojects_geometry_and_environment_lights_the_scene() {
                 ..dark
             },
             Some(&environment),
-            96,
+            [96; 2],
             Quality::Settled,
             &cancel,
         )
@@ -901,7 +922,7 @@ fn perspective_scales_geometry_by_depth() {
     const EDGE: u32 = 256;
     let projected_areas = |view| {
         let rgba = scene
-            .render(view, None, EDGE, Quality::Settled, &cancel)
+            .render(view, None, [EDGE; 2], Quality::Settled, &cancel)
             .unwrap()
             .to_rgba8();
         let mut areas = [0usize; 2];
@@ -918,11 +939,11 @@ fn perspective_scales_geometry_by_depth() {
     let [near, far] = projected_areas(perspective);
     assert!(far > 0 && near * 2 > far * 3, "{near} vs {far}");
     let quick = scene
-        .render(perspective, None, 96, Quality::Interactive, &cancel)
+        .render(perspective, None, [96; 2], Quality::Interactive, &cancel)
         .unwrap()
         .to_rgba8();
     let settled = scene
-        .render(perspective, None, 96, Quality::Settled, &cancel)
+        .render(perspective, None, [96; 2], Quality::Settled, &cancel)
         .unwrap()
         .to_rgba8();
     let colors: std::collections::HashSet<_> = quick.as_chunks::<4>().0.iter().collect();
@@ -1601,11 +1622,11 @@ fn pbr_glb_renders_diffuse_normal_metallic_roughness_emissive_alpha_and_modes() 
         Scene::open(&fixture.0.join("textured.glb"), Format::Glb, &cancel).unwrap();
     let flat_scene = Scene::open(&fixture.0.join("flat.glb"), Format::Glb, &cancel).unwrap();
     let pbr_img = textured_scene
-        .render(front, None, 96, Quality::Interactive, &cancel)
+        .render(front, None, [96; 2], Quality::Interactive, &cancel)
         .unwrap()
         .to_rgba8();
     let flat_img = flat_scene
-        .render(front, None, 96, Quality::Interactive, &cancel)
+        .render(front, None, [96; 2], Quality::Interactive, &cancel)
         .unwrap()
         .to_rgba8();
     let base_img = textured_scene
@@ -1615,7 +1636,7 @@ fn pbr_glb_renders_diffuse_normal_metallic_roughness_emissive_alpha_and_modes() 
                 ..front
             },
             None,
-            96,
+            [96; 2],
             Quality::Interactive,
             &cancel,
         )
@@ -1628,7 +1649,7 @@ fn pbr_glb_renders_diffuse_normal_metallic_roughness_emissive_alpha_and_modes() 
                 ..front
             },
             None,
-            96,
+            [96; 2],
             Quality::Interactive,
             &cancel,
         )
@@ -1641,7 +1662,7 @@ fn pbr_glb_renders_diffuse_normal_metallic_roughness_emissive_alpha_and_modes() 
                 ..front
             },
             None,
-            96,
+            [96; 2],
             Quality::Interactive,
             &cancel,
         )
@@ -1719,7 +1740,7 @@ fn pbr_glb_renders_diffuse_normal_metallic_roughness_emissive_alpha_and_modes() 
                 ..front
             },
             None,
-            96,
+            [96; 2],
             Quality::Interactive,
             &cancel,
         )
@@ -1732,7 +1753,7 @@ fn pbr_glb_renders_diffuse_normal_metallic_roughness_emissive_alpha_and_modes() 
                 ..front
             },
             None,
-            96,
+            [96; 2],
             Quality::Interactive,
             &cancel,
         )
@@ -1785,12 +1806,12 @@ fn pbr_glb_renders_diffuse_normal_metallic_roughness_emissive_alpha_and_modes() 
     fixture.write("dielectric.glb", &dielectric_glb);
     let metal_img = Scene::open(&fixture.0.join("metal.glb"), Format::Glb, &cancel)
         .unwrap()
-        .render(front, None, 96, Quality::Interactive, &cancel)
+        .render(front, None, [96; 2], Quality::Interactive, &cancel)
         .unwrap()
         .to_rgba8();
     let dielectric_img = Scene::open(&fixture.0.join("dielectric.glb"), Format::Glb, &cancel)
         .unwrap()
-        .render(front, None, 96, Quality::Interactive, &cancel)
+        .render(front, None, [96; 2], Quality::Interactive, &cancel)
         .unwrap()
         .to_rgba8();
     assert_ne!(metal_img, dielectric_img);
@@ -1826,7 +1847,7 @@ fn pbr_glb_renders_diffuse_normal_metallic_roughness_emissive_alpha_and_modes() 
                 ..front
             },
             None,
-            96,
+            [96; 2],
             Quality::Interactive,
             &cancel,
         )
@@ -1870,7 +1891,7 @@ fn pbr_glb_renders_diffuse_normal_metallic_roughness_emissive_alpha_and_modes() 
     fixture.write("mask.glb", &mask_glb);
     let mask_img = Scene::open(&fixture.0.join("mask.glb"), Format::Glb, &cancel)
         .unwrap()
-        .render(front, None, 96, Quality::Interactive, &cancel)
+        .render(front, None, [96; 2], Quality::Interactive, &cancel)
         .unwrap()
         .to_rgba8();
     let mask_left = &mask_img[(48 * 96 + 34) * 4..(48 * 96 + 34) * 4 + 4];
@@ -1949,7 +1970,7 @@ fn pbr_glb_renders_diffuse_normal_metallic_roughness_emissive_alpha_and_modes() 
     fixture.write("blend.glb", &blend_glb);
     let blend_img = Scene::open(&fixture.0.join("blend.glb"), Format::Glb, &cancel)
         .unwrap()
-        .render(front, None, 96, Quality::Interactive, &cancel)
+        .render(front, None, [96; 2], Quality::Interactive, &cancel)
         .unwrap()
         .to_rgba8();
     let blend_center = &blend_img[(48 * 96 + 48) * 4..(48 * 96 + 48) * 4 + 4];
@@ -2038,7 +2059,7 @@ fn pbr_obj_mtl_loads_local_maps_rejects_traversal_and_handles_corrupt_and_manage
     fixture.write("sub/mat.mtl", mtl_local);
     let local_img = Scene::open(&fixture.0.join("sub/card.obj"), Format::Obj, &cancel)
         .unwrap()
-        .render(front, None, 96, Quality::Interactive, &cancel)
+        .render(front, None, [96; 2], Quality::Interactive, &cancel)
         .unwrap()
         .to_rgba8();
     let local_center = &local_img[(48 * 96 + 48) * 4..(48 * 96 + 48) * 4 + 4];
@@ -2051,7 +2072,7 @@ fn pbr_obj_mtl_loads_local_maps_rejects_traversal_and_handles_corrupt_and_manage
     fixture.write("sub/mat.mtl", mtl_traversal);
     let traversal_img = Scene::open(&fixture.0.join("sub/card.obj"), Format::Obj, &cancel)
         .unwrap()
-        .render(front, None, 96, Quality::Interactive, &cancel)
+        .render(front, None, [96; 2], Quality::Interactive, &cancel)
         .unwrap()
         .to_rgba8();
     let traversal_center = &traversal_img[(48 * 96 + 48) * 4..(48 * 96 + 48) * 4 + 4];
@@ -2064,13 +2085,13 @@ fn pbr_obj_mtl_loads_local_maps_rejects_traversal_and_handles_corrupt_and_manage
     fixture.write("sub/mat.mtl", mtl_corrupt);
     let corrupt_img = Scene::open(&fixture.0.join("sub/card.obj"), Format::Obj, &cancel)
         .unwrap()
-        .render(front, None, 96, Quality::Interactive, &cancel)
+        .render(front, None, [96; 2], Quality::Interactive, &cancel)
         .unwrap()
         .to_rgba8();
     fixture.write("sub/mat.mtl", mtl_missing);
     let missing_img = Scene::open(&fixture.0.join("sub/card.obj"), Format::Obj, &cancel)
         .unwrap()
-        .render(front, None, 96, Quality::Interactive, &cancel)
+        .render(front, None, [96; 2], Quality::Interactive, &cancel)
         .unwrap()
         .to_rgba8();
     assert_eq!(corrupt_img, missing_img);
@@ -2082,7 +2103,7 @@ fn pbr_obj_mtl_loads_local_maps_rejects_traversal_and_handles_corrupt_and_manage
         fixture.write("sub/mat.mtl", b"newmtl card\nKd 1 1 1\nmap_Kd escape.png\n");
         let symlink_img = Scene::open(&fixture.0.join("sub/card.obj"), Format::Obj, &cancel)
             .unwrap()
-            .render(front, None, 96, Quality::Interactive, &cancel)
+            .render(front, None, [96; 2], Quality::Interactive, &cancel)
             .unwrap()
             .to_rgba8();
         assert_eq!(symlink_img, missing_img);
@@ -2116,7 +2137,7 @@ fn pbr_obj_mtl_loads_local_maps_rejects_traversal_and_handles_corrupt_and_manage
             .expect("compound OBJ should materialize a preview folder");
         let rendered = Scene::open(&preview, Format::Obj, &cancel)
             .unwrap()
-            .render(front, None, 96, Quality::Interactive, &cancel)
+            .render(front, None, [96; 2], Quality::Interactive, &cancel)
             .unwrap()
             .to_rgba8();
         catalog.close().await.unwrap();
