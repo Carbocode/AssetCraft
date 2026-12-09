@@ -159,6 +159,19 @@ pub(super) fn read_only_tools() -> Vec<Value> {
             Effect::ReadOnly,
         ),
         tool(
+            "read_blender_preview",
+            "Read Blender Preview",
+            "Return the saved scene thumbnail from a Blender project as a PNG image. The source must be inside an authorized --automation-read-root.",
+            object(
+                json!({
+                    "catalog": cat.clone(),
+                    "asset_id": string("Blender project asset UUID.")
+                }),
+                &["asset_id"],
+            ),
+            Effect::ReadOnly,
+        ),
+        tool(
             "export_palette",
             "Export Asset Palette",
             "Format an asset's extracted dominant color palette as GIMP Palette (.gpl), CSS variables, Tailwind @theme, or Craft Swatches JSON.",

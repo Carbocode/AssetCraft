@@ -53,6 +53,30 @@ fn animated_webp() -> Vec<u8> {
     webp
 }
 
+fn animated_png() -> Vec<u8> {
+    use std::io::Write;
+
+    let payloads = COLORS.map(|[r, g, b]| {
+        let scanline = [0, r, g, b, 255, r, g, b, 255];
+        let mut output = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        output.write_all(&scanline.repeat(2)).unwrap();
+        output.finish().unwrap()
+    });
+    let frames = payloads
+        .each_ref()
+        .map(|data| craft::image_codecs::apng::Frame {
+            width: 2,
+            height: 2,
+            x: 0,
+            y: 0,
+            delay_num: 1,
+            delay_den: 10,
+            over: false,
+            data,
+        });
+    craft::image_codecs::apng::encode(2, 2, 0, &frames, 4096).unwrap()
+}
+
 fn import_preview(kind: LibraryKind, source: &Path) -> (PathBuf, (Uuid, PathBuf)) {
     let folder = source.with_extension(format!(
         "{}-{kind:?}.assetcraft",
@@ -128,6 +152,7 @@ fn animated_previews_step_inside_the_player_panel() {
     for (name, bytes) in [
         ("animation.gif", animated_gif()),
         ("animation.webp", animated_webp()),
+        ("animation.png", animated_png()),
     ] {
         let source = files.path().join(name);
         std::fs::write(&source, &bytes).unwrap();
@@ -191,14 +216,10 @@ fn animated_previews_step_inside_the_player_panel() {
 
 #[test]
 fn text_preview_copies_original_for_files_and_both_library_kinds() {
+    use craft::egui::accesskit::Role;
     use craft::egui::{Key, OutputCommand};
 
     let files = tempfile::tempdir().unwrap();
-    let path = files.path().join("notes.md");
-    let text = "# Città\n\nUna nota.\n";
-    std::fs::write(&path, text).unwrap();
-    let linked = import_preview(LibraryKind::Linked, &path);
-    let managed = import_preview(LibraryKind::Managed, &path);
     let ctx = craft::egui::Context::default();
     let spec = InstallSpec::new(
         Default::default(),
@@ -210,52 +231,98 @@ fn text_preview_copies_original_for_files_and_both_library_kinds() {
     let mut desktop = crate::Desktop::new(&ctx);
     let viewer = &mut desktop.viewer;
 
-    for (path, catalog) in [
-        (path, None),
-        (linked.0, Some(linked.1)),
-        (managed.0, Some(managed.1)),
+    for (name, text, label, role) in [
+        ("notes.md", "# Città\n\nUna nota.\n", "Città", Role::Heading),
+        (
+            "notes.csv",
+            "Title,City\n\"One, two\",Rome\n",
+            "City",
+            Role::ColumnHeader,
+        ),
+        (
+            "notes.tsv",
+            "Title\tCity\nOne\tRome\n",
+            "City",
+            Role::ColumnHeader,
+        ),
     ] {
-        viewer.open(path, "notes.md", Some(Format::Text), catalog);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while viewer.receive().is_none() {
-            assert!(Instant::now() < deadline, "text preview timed out");
-            std::thread::sleep(Duration::from_millis(1));
+        let path = files.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        let linked = import_preview(LibraryKind::Linked, &path);
+        let managed = import_preview(LibraryKind::Managed, &path);
+        for (path, catalog) in [
+            (path, None),
+            (linked.0, Some(linked.1)),
+            (managed.0, Some(managed.1)),
+        ] {
+            viewer.open(path, name, Some(Format::Text), catalog);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while viewer.receive().is_none() {
+                assert!(
+                    Instant::now() < deadline,
+                    "text preview timed out for {name}"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let output = render(&ctx, viewer, vec![]);
+            assert!(
+                output
+                    .platform_output
+                    .accesskit_update
+                    .as_ref()
+                    .unwrap()
+                    .nodes
+                    .iter()
+                    .any(|(_, node)| node.role() == role && node.label() == Some(label)),
+                "the default preview must render {name}"
+            );
+            let click = |pos, pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let source = control(&output, "Source");
+            render(
+                &ctx,
+                viewer,
+                vec![Event::PointerMoved(source), click(source, true)],
+            );
+            let output = render(&ctx, viewer, vec![click(source, false)]);
+            let tree = output.platform_output.accesskit_update.as_ref().unwrap();
+            assert!(
+                tree.nodes
+                    .iter()
+                    .any(|(_, node)| node.label() == Some("Text preview") && node.is_read_only())
+            );
+            let editor = control(&output, "Text preview");
+            render(
+                &ctx,
+                viewer,
+                vec![Event::PointerMoved(editor), click(editor, true)],
+            );
+            render(&ctx, viewer, vec![click(editor, false)]);
+            let output = render(
+                &ctx,
+                viewer,
+                vec![
+                    Event::Key {
+                        key: Key::A,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::COMMAND,
+                    },
+                    Event::Copy,
+                ],
+            );
+            assert!(
+                output
+                    .platform_output
+                    .commands
+                    .contains(&OutputCommand::CopyText(text.into())),
+                "Source must copy the original {name}"
+            );
         }
-        let output = render(&ctx, viewer, vec![]);
-        let tree = output.platform_output.accesskit_update.as_ref().unwrap();
-        assert!(
-            tree.nodes
-                .iter()
-                .any(|(_, node)| node.label() == Some("Text preview") && node.is_read_only())
-        );
-        let editor = control(&output, "Text preview");
-        let click = |pressed| Event::PointerButton {
-            pos: editor,
-            button: PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        };
-        render(&ctx, viewer, vec![Event::PointerMoved(editor), click(true)]);
-        render(&ctx, viewer, vec![click(false)]);
-        let output = render(
-            &ctx,
-            viewer,
-            vec![
-                Event::Key {
-                    key: Key::A,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: Modifiers::COMMAND,
-                },
-                Event::Copy,
-            ],
-        );
-        assert!(
-            output
-                .platform_output
-                .commands
-                .contains(&OutputCommand::CopyText(text.into()))
-        );
     }
 }

@@ -948,7 +948,88 @@ fn sample(plane: &Plane, x: u32, y: u32) -> u32 {
         .map_or(0, u32::from)
 }
 
-fn poster(frame: &VideoFrame, rotation: u8, edge: u32) -> Result<Image, ThumbError> {
+pub(super) fn image_pixels(image: &Image) -> craft::egui::ColorImage {
+    let (w, h) = image.dimensions();
+    let rgba = image.converted(ChannelLayout::Rgba, craft::image_codecs::SampleType::U8);
+    craft::egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.data())
+}
+
+pub(super) fn player_pixels(
+    frame: &VideoFrame,
+    rotation: u8,
+    edge: u32,
+) -> Result<craft::egui::ColorImage, ThumbError> {
+    let (width, height) = (frame.width(), frame.height());
+    if !size_allowed(width, height) {
+        return Err(ThumbError::Unsupported);
+    }
+    let planes = frame.planes();
+    if rotation != 0
+        || frame.family() != ColorFamily::YCbCr
+        || frame.alpha().is_some()
+        || planes.iter().any(|plane| plane.bit_depth() != 8)
+    {
+        return poster(frame, rotation, edge).map(|image| image_pixels(&image));
+    }
+
+    // Normalize each possible 8-bit code once. The conversion is linear, so luma
+    // and both chroma contributions can be added in fixed point in the pixel loop.
+    let range = if frame.color.full_range {
+        Range::Full
+    } else {
+        Range::Limited
+    };
+    let matrix = Matrix::from_code(frame.color.matrix).unwrap_or_default();
+    let fixed = |v: f32| (v * (255.0 * 256.0)).round() as i32;
+    let y_table: [i32; 256] =
+        std::array::from_fn(|i| fixed(normalize_y(i as u32, 8, range).unwrap_or_default()) + 128);
+    let chroma: [[i32; 4]; 256] = std::array::from_fn(|i| {
+        let c = normalize_c(i as u32, 8, range).unwrap_or_default();
+        let cb = ycbcr_to_rgb(0.0, c, 0.0, matrix);
+        let cr = ycbcr_to_rgb(0.0, 0.0, c, matrix);
+        [fixed(cr[0]), fixed(cr[1]), fixed(cb[1]), fixed(cb[2])]
+    });
+
+    let longest = width.max(height);
+    let scale = edge.min(longest);
+    let w = (width * scale / longest).max(1);
+    let h = (height * scale / longest).max(1);
+    let sub = frame.subsampling();
+    let columns: Vec<_> = (0..w)
+        .map(|x| {
+            let x = x * width / w;
+            (x as usize, (x >> sub.x) as usize)
+        })
+        .collect();
+    let mut pixels = Vec::with_capacity((w * h) as usize);
+    let byte = |v: i32| (v >> 8).clamp(0, 255) as u8;
+    for y in 0..h {
+        let row = y * height / h;
+        let luma = planes[0].row_u8(row).ok_or(ThumbError::Unsupported)?;
+        let cb = planes[1]
+            .row_u8(row >> sub.y)
+            .ok_or(ThumbError::Unsupported)?;
+        let cr = planes[2]
+            .row_u8(row >> sub.y)
+            .ok_or(ThumbError::Unsupported)?;
+        for &(x, cx) in &columns {
+            let y = y_table[luma[x] as usize];
+            let u = chroma[cb[cx] as usize];
+            let v = chroma[cr[cx] as usize];
+            pixels.push(craft::egui::Color32::from_rgb(
+                byte(y + v[0]),
+                byte(y + u[2] + v[1]),
+                byte(y + u[3]),
+            ));
+        }
+    }
+    Ok(craft::egui::ColorImage::new(
+        [w as usize, h as usize],
+        pixels,
+    ))
+}
+
+pub(super) fn poster(frame: &VideoFrame, rotation: u8, edge: u32) -> Result<Image, ThumbError> {
     let (width, height) = (frame.width(), frame.height());
     if !size_allowed(width, height) {
         return Err(ThumbError::Unsupported);

@@ -1,18 +1,20 @@
-use std::io::Read;
+use std::{collections::HashMap, io::Read};
 
 use assetcraft::Format;
 use craft::behavior::PixelSize;
 use craft::browse::thumbs::ThumbError;
 use craft::host::queue::Cancel;
-use craft::image_codecs::{Image, Limits};
+use craft::image_codecs::{AnimationFrame, Image, Limits};
 use craft::svg::tree::draw::tiny_skia::{
-    FillRule, Paint, Path as ShapePath, PathBuilder, Pixmap, PixmapPaint, Rect, Transform,
+    FillRule, LineCap, LineJoin, Mask, Paint, Path as ShapePath, PathBuilder, Pixmap, PixmapPaint,
+    Rect, Stroke, Transform,
 };
 use serde_json::Value as Json;
 
 use crate::desktop_documents::{StillPreview, failed, rgba, straight_rgba, zip_preview};
 
 const INPUT_BYTES: usize = 64 << 20;
+const LOTTIE_JSON_BYTES: usize = 8 << 20;
 
 pub fn render(
     format: Format,
@@ -138,9 +140,27 @@ fn lottie(
     edge: u32,
     cancel: &Cancel,
 ) -> Result<StillPreview, ThumbError> {
-    use craft::lottie::parse_document;
+    let (document, count) = lottie_source(bytes, format)?;
+    let Some(document) = document else {
+        let mut preview = metadata_only("The selected animation is missing from this package");
+        preview.property("Animations", count.to_string());
+        return Ok(preview);
+    };
+    lottie_document(&document, count, edge, cancel)
+}
+
+fn lottie_source(bytes: &[u8], format: Format) -> Result<(Option<Json>, usize), ThumbError> {
+    let parse = |bytes: &[u8]| {
+        if bytes.len() > LOTTIE_JSON_BYTES {
+            return Err(failed("Animation JSON exceeds the preview limit"));
+        }
+        craft::lottie::parse_document(bytes).map_err(failed)
+    };
     if format == Format::Lottie {
-        return lottie_document(bytes, 1, edge, cancel);
+        return Ok((Some(parse(bytes)?), 1));
+    }
+    if bytes.len() > INPUT_BYTES {
+        return Err(failed("The animation package exceeds the preview limit"));
     }
     let mut archive = craft::zip::Archive::open(
         bytes,
@@ -150,49 +170,52 @@ fn lottie(
         },
     )
     .map_err(failed)?;
-    if archive.has_duplicate_names() {
-        return Err(failed("The animation package contains duplicate entries"));
+    if archive.has_duplicate_names() || archive.has_overlapping_files().map_err(failed)? {
+        return Err(failed(
+            "The animation package has duplicate or overlapping entries",
+        ));
     }
     let manifest = archive
         .read("manifest.json", 1 << 20)
         .map_err(failed)?
         .ok_or_else(|| failed("Missing dotLottie manifest"))?;
-    let manifest = parse_document(&manifest).map_err(failed)?;
+    let manifest = parse(&manifest)?;
     let entries = manifest
         .get("animations")
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| failed("Missing dotLottie animation list"))?;
-    let id = entries
-        .first()
-        .and_then(|entry| entry.get("id"))
-        .and_then(serde_json::Value::as_str)
-        .filter(|id| !id.is_empty() && !id.contains(['/', '\\']) && !matches!(*id, "." | ".."))
+    let ids = entries.iter().filter_map(|entry| entry["id"].as_str());
+    let requested = manifest["initial"]["animation"]
+        .as_str()
+        .or_else(|| manifest["activeAnimationId"].as_str());
+    let id = requested
+        .and_then(|requested| ids.clone().find(|&id| id == requested))
+        .or_else(|| ids.clone().next())
+        .filter(|id| {
+            !id.is_empty()
+                && id.len() <= 255
+                && !id.contains(['/', '\\', '\0'])
+                && !matches!(*id, "." | "..")
+        })
         .ok_or_else(|| failed("Invalid dotLottie animation ID"))?;
     for directory in ["a", "animations"] {
         if let Some(animation) = archive
-            .read(&format!("{directory}/{id}.json"), 8 << 20)
+            .read(&format!("{directory}/{id}.json"), LOTTIE_JSON_BYTES as u64)
             .map_err(failed)?
         {
-            return lottie_document(&animation, entries.len(), edge, cancel);
+            return Ok((Some(parse(&animation)?), entries.len()));
         }
     }
-    // Keep the manifest's useful metadata even when an animation entry is missing.
-    let mut preview = metadata_only("The first animation is missing from this package");
-    preview.property("Animations", entries.len().to_string());
-    Ok(preview)
+    Ok((None, entries.len()))
 }
 
 fn lottie_document(
-    bytes: &[u8],
+    document: &Json,
     count: usize,
     edge: u32,
     cancel: &Cancel,
 ) -> Result<StillPreview, ThumbError> {
-    if bytes.len() > 8 << 20 {
-        return Err(failed("Animation JSON exceeds the preview limit"));
-    }
-    let document = craft::lottie::parse_document(bytes).map_err(failed)?;
-    let header = craft::lottie::Header::read(&document).map_err(failed)?;
+    let header = craft::lottie::Header::read(document).map_err(failed)?;
     let mut preview = metadata_only("Lottie rendering is unavailable");
     if header.width >= 1.0
         && header.height >= 1.0
@@ -216,109 +239,458 @@ fn lottie_document(
     if let Some(layers) = document.get("layers").and_then(serde_json::Value::as_array) {
         preview.property("Layers", layers.len().to_string());
     }
-    if let Some(image) = lottie_poster(&document, &header, edge, cancel)? {
-        preview.image = Ok(image);
+    let (width, height) = lottie_dimensions(&header, edge)?;
+    let mut compositing_pixels_left = 64_000_000;
+    let (pixmap, visible) = lottie_frame(
+        document,
+        &header,
+        (width, height),
+        header.in_point,
+        &mut compositing_pixels_left,
+        cancel,
+    )?;
+    if visible {
+        preview.image = straight_rgba(width, height, pixmap.take());
         preview.properties.retain(|(key, _)| *key != "Preview");
         preview.property("Preview", "First frame · supported vector shapes");
     }
     Ok(preview)
 }
 
-fn lottie_poster(
-    document: &Json,
+fn lottie_dimensions(
     header: &craft::lottie::Header<'_>,
     edge: u32,
-    cancel: &Cancel,
-) -> Result<Option<Image>, ThumbError> {
-    let Some(layers) = document["layers"].as_array() else {
-        return Ok(None);
-    };
+) -> Result<(u32, u32), ThumbError> {
+    if header.width < 1.0 || header.height < 1.0 {
+        return Err(failed("Invalid animation canvas"));
+    }
     let scale = f64::from(edge) / header.width.max(header.height);
     let width = (header.width * scale).round().max(1.0) as u32;
     let height = (header.height * scale).round().max(1.0) as u32;
+    Ok((width, height))
+}
+
+pub(crate) fn lottie_frames(
+    bytes: &[u8],
+    format: Format,
+    edge: u32,
+    max_alloc: u64,
+    max_frames: usize,
+    cancel: &Cancel,
+) -> Result<Vec<AnimationFrame>, ThumbError> {
+    if cancel.is_cancelled() {
+        return Err(ThumbError::Cancelled);
+    }
+    let (document, _) = lottie_source(bytes, format)?;
+    let document = document.ok_or(ThumbError::Unsupported)?;
+    let header = craft::lottie::Header::read(&document).map_err(failed)?;
+    let source_frames = header.out_point - header.in_point;
+    let duration = source_frames / header.frame_rate;
+    if duration <= 0.0 || duration > 3_600.0 || !duration.is_finite() {
+        return Err(failed("Animation duration exceeds the preview limit"));
+    }
+    // Sample longer clips across their full duration. DetailImage presents frames at no
+    // less than 20 ms, so sampling faster would slow the animation.
+    let count = (source_frames.ceil().min((duration * 50.0).floor().max(1.0)) as usize)
+        .min(max_frames)
+        .min(360);
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let (width, height) = lottie_dimensions(&header, edge.clamp(1, 768))?;
+    let frame_pixels = max_alloc / (4 * count as u64);
+    if frame_pixels == 0 {
+        return Err(failed("Animation exceeds the preview memory limit"));
+    }
+    let actual_pixels = u64::from(width) * u64::from(height);
+    let size = if actual_pixels <= frame_pixels {
+        (width, height)
+    } else {
+        let scale = (frame_pixels as f64 / actual_pixels as f64).sqrt();
+        (
+            (f64::from(width) * scale)
+                .floor()
+                .max(1.0)
+                .min(frame_pixels as f64) as u32,
+            (f64::from(height) * scale)
+                .floor()
+                .max(1.0)
+                .min(frame_pixels as f64) as u32,
+        )
+    };
+    let mut frames = Vec::with_capacity(count);
+    let mut visual = false;
+    let mut compositing_pixels_left = 300_000_000;
+    let step = source_frames / count as f64;
+    let step_ms = duration * 1_000.0 / count as f64;
+    for i in 0..count {
+        let frame = header.in_point + i as f64 * step;
+        let (pixmap, visible) = lottie_frame(
+            &document,
+            &header,
+            size,
+            frame,
+            &mut compositing_pixels_left,
+            cancel,
+        )?;
+        visual |= visible;
+        let delay_ms = ((i + 1) as f64 * step_ms).round() - (i as f64 * step_ms).round();
+        frames.push(AnimationFrame {
+            image: straight_rgba(size.0, size.1, pixmap.take())?,
+            delay_ms: delay_ms as u32,
+        });
+    }
+    if visual {
+        Ok(frames)
+    } else {
+        Err(ThumbError::Unsupported)
+    }
+}
+
+fn lottie_frame(
+    document: &Json,
+    header: &craft::lottie::Header<'_>,
+    (width, height): (u32, u32),
+    frame: f64,
+    compositing_pixels_left: &mut u64,
+    cancel: &Cancel,
+) -> Result<(Pixmap, bool), ThumbError> {
+    if cancel.is_cancelled() {
+        return Err(ThumbError::Cancelled);
+    }
     let mut pixmap =
         Pixmap::new(width, height).ok_or_else(|| failed("Invalid animation canvas"))?;
-    let frame = header.in_point;
-    let mut segments_left = 2048;
-    let mut compositing_pixels_left = 64_000_000;
-    for layer in layers.iter().rev().take(2048) {
-        if cancel.is_cancelled() {
+    let Some(layers) = document["layers"].as_array() else {
+        return Ok((pixmap, false));
+    };
+    let scale = (f64::from(width) / header.width).min(f64::from(height) / header.height);
+    let assets = document["assets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(2048)
+        .filter_map(|asset| {
+            Some((
+                asset["id"].as_str()?,
+                asset["layers"].as_array()?.as_slice(),
+            ))
+        })
+        .collect();
+    let mut work = LottieWork {
+        segments_left: 2048,
+        groups: vec![LottieGroup::new(1.0, None)],
+    };
+    lottie_layers(
+        layers,
+        &LottieComposition {
+            assets,
+            frame_rate: header.frame_rate,
+            cancel,
+        },
+        frame,
+        LottieScope {
+            transform: Transform::from_scale(scale as f32, scale as f32),
+            group: 0,
+        },
+        0,
+        &mut work,
+    )?;
+    composite_lottie_group(
+        0,
+        &work.groups,
+        &mut pixmap,
+        compositing_pixels_left,
+        cancel,
+    )?;
+    let visible = pixmap
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|pixel| pixel[3] != 0);
+    Ok((pixmap, visible))
+}
+
+struct LottieComposition<'a> {
+    assets: HashMap<&'a str, &'a [Json]>,
+    frame_rate: f64,
+    cancel: &'a Cancel,
+}
+
+fn lottie_layers(
+    layers: &[Json],
+    composition: &LottieComposition<'_>,
+    frame: f64,
+    scope: LottieScope,
+    depth: usize,
+    work: &mut LottieWork,
+) -> Result<(), ThumbError> {
+    if depth >= 16 || work.segments_left == 0 {
+        return Ok(());
+    }
+    let by_index: HashMap<_, _> = layers
+        .iter()
+        .take(2048)
+        .filter_map(|layer| Some((layer["ind"].as_i64()?, layer)))
+        .collect();
+    for layer in layers.iter().take(2048) {
+        if composition.cancel.is_cancelled() {
             return Err(ThumbError::Cancelled);
         }
+        let Some(left) = work.segments_left.checked_sub(1) else {
+            break;
+        };
+        work.segments_left = left;
         if layer["hd"] == true
             || layer["ddd"].as_i64().is_some_and(|value| value != 0)
-            || layer.get("parent").is_some()
             || layer["hasMask"] == true
+            || layer["masksProperties"]
+                .as_array()
+                .is_some_and(|masks| !masks.is_empty())
             || layer["tt"].as_i64().is_some_and(|value| value != 0)
+            || layer["td"].as_i64().is_some_and(|value| value != 0)
             || layer["ip"].as_f64().is_some_and(|start| frame < start)
             || layer["op"].as_f64().is_some_and(|end| frame >= end)
         {
             continue;
         }
+        let (pose, opacity) = lottie_pose(&layer["ks"], frame);
+        if opacity <= 0.0 {
+            continue;
+        }
+        let Some(transform) = lottie_parent_pose(layer, &by_index, frame, pose) else {
+            continue;
+        };
+        let transform = transform.post_concat(scope.transform);
         if let Some(shapes) = layer["shapes"].as_array() {
-            let (pose, opacity) = lottie_pose(&layer["ks"], frame);
-            if opacity <= 0.0 {
-                continue;
-            }
-            let mut work = LottieWork {
-                segments_left,
-                groups: vec![LottieGroup::new(opacity)],
+            let group = work.group(scope.group, opacity, None);
+            lottie_shapes(shapes, frame, LottieScope { transform, group }, 0, work);
+        } else if layer["ty"] == 0
+            && let Some(layers) = layer["refId"]
+                .as_str()
+                .and_then(|id| composition.assets.get(id))
+        {
+            let clip = lottie_layer_rect(layer, "w", "h")
+                .and_then(|rect| PathBuilder::from_rect(rect).transform(transform));
+            let group = work.group(scope.group, opacity, clip);
+            let stretch = layer["sr"].as_f64().filter(|v| *v != 0.0).unwrap_or(1.0);
+            let start = layer["st"].as_f64().unwrap_or(0.0);
+            let local = (frame - start) / stretch;
+            let remapped = lottie_scalar(&layer["tm"], local, f32::NAN);
+            let local_frame = if remapped.is_finite() {
+                f64::from(remapped) * composition.frame_rate
+            } else {
+                local
             };
-            lottie_shapes(
-                shapes,
-                frame,
-                LottieScope {
-                    transform: pose.post_scale(scale as f32, scale as f32),
-                    group: 0,
-                },
-                0,
-                &mut work,
-            );
-            segments_left = work.segments_left;
-            composite_lottie_group(
-                0,
-                &work.groups,
-                &mut pixmap,
-                &mut compositing_pixels_left,
-                cancel,
+            lottie_layers(
+                layers,
+                composition,
+                local_frame,
+                LottieScope { transform, group },
+                depth + 1,
+                work,
             )?;
+        } else if layer["ty"] == 1
+            && let Some(color) = layer["sc"].as_str()
+            && let Some(rect) = lottie_layer_rect(layer, "sw", "sh")
+            && let Some(path) = PathBuilder::from_rect(rect).transform(transform)
+        {
+            let [r, g, b] =
+                craft::lottie::hex_color(color).map(|component| (component * 255.0).round() as u8);
+            let paint = lottie_paint([r, g, b], opacity);
+            work.groups[scope.group]
+                .draws
+                .push(LottieDraw::Fill(path, paint, FillRule::Winding));
         }
     }
-    if !pixmap
-        .data()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .any(|pixel| pixel[3] != 0)
-    {
-        return Ok(None);
-    }
-    straight_rgba(width, height, pixmap.take()).map(Some)
+    Ok(())
 }
 
-fn lottie_value(value: &Json, frame: f64) -> Option<&Json> {
-    match craft::lottie::read_prop(value).value {
-        craft::lottie::PropValue::Static(value) => Some(value),
-        craft::lottie::PropValue::Keys(keys) => keys
-            .iter()
-            .rev()
-            .find(|key| key.t <= frame)
-            .or_else(|| keys.first())
-            .and_then(|key| key.s),
-        craft::lottie::PropValue::None => None,
+fn lottie_layer_rect(layer: &Json, width: &str, height: &str) -> Option<Rect> {
+    Rect::from_xywh(
+        0.0,
+        0.0,
+        layer[width].as_f64()? as f32,
+        layer[height].as_f64()? as f32,
+    )
+}
+
+fn lottie_parent_pose<'a>(
+    mut layer: &'a Json,
+    layers: &HashMap<i64, &'a Json>,
+    frame: f64,
+    mut transform: Transform,
+) -> Option<Transform> {
+    for _ in 0..24 {
+        let Some(parent) = layer["parent"].as_i64() else {
+            return Some(transform);
+        };
+        layer = layers.get(&parent)?;
+        transform = transform.post_concat(lottie_pose(&layer["ks"], frame).0);
     }
+    None
+}
+
+struct LottieSample<'a> {
+    start: &'a Json,
+    end: Option<LottieSegment<'a>>,
+}
+
+struct LottieSegment<'a> {
+    end: &'a Json,
+    out_ease: &'a Json,
+    in_ease: &'a Json,
+    progress: f64,
+    spatial_out: &'a Json,
+    spatial_in: &'a Json,
+}
+
+impl<'a> LottieSample<'a> {
+    fn at(property: &'a Json, frame: f64) -> Option<Self> {
+        let value = if property.is_object() {
+            property.get("k")?
+        } else {
+            property
+        };
+        if !craft::lottie::is_animated(property) {
+            return Some(Self {
+                start: value,
+                end: None,
+            });
+        }
+        let keys = value.as_array()?;
+        let timestamp = |key: &Json| key["t"].as_f64().unwrap_or(0.0);
+        let index = keys
+            .partition_point(|key| timestamp(key) <= frame)
+            .saturating_sub(1);
+        let start = keys.get(index)?;
+        let value = start.get("s").or_else(|| {
+            let previous = keys.get(index.checked_sub(1)?)?;
+            previous.get("e").or_else(|| previous.get("s"))
+        })?;
+        let end = keys.get(index + 1).and_then(|end| {
+            let first = timestamp(start);
+            let span = timestamp(end) - first;
+            if start["h"] == 1 || span <= 0.0 || frame <= first {
+                return None;
+            }
+            Some(LottieSegment {
+                end: end.get("s").or_else(|| start.get("e"))?,
+                out_ease: &start["o"],
+                in_ease: start.get("i").unwrap_or(&end["i"]),
+                progress: ((frame - first) / span).clamp(0.0, 1.0),
+                spatial_out: &start["to"],
+                spatial_in: &start["ti"],
+            })
+        });
+        Some(Self { start: value, end })
+    }
+
+    fn number(&self, dimension: usize, fallback: f32, spatial: bool) -> f32 {
+        let read = |value: &Json| {
+            if dimension == 0 {
+                value.as_f64().or_else(|| value[0].as_f64())
+            } else {
+                value[dimension].as_f64()
+            }
+        };
+        let Some(start) = read(self.start) else {
+            return fallback;
+        };
+        let Some((segment, end)) = self
+            .end
+            .as_ref()
+            .and_then(|segment| Some((segment, read(segment.end)?)))
+        else {
+            return start as f32;
+        };
+        if spatial && segment.spatial_out.is_array() && segment.spatial_in.is_array() {
+            let out = segment.spatial_out[dimension].as_f64().unwrap_or(0.0);
+            let incoming = segment.spatial_in[dimension].as_f64().unwrap_or(0.0);
+            return cubic(start, start + out, end + incoming, end, segment.eased(0)) as f32;
+        }
+        (start + (end - start) * segment.eased(dimension)) as f32
+    }
+}
+
+impl LottieSegment<'_> {
+    fn eased(&self, dimension: usize) -> f64 {
+        let ease = craft::lottie::Tangents::read(self.out_ease, self.in_ease, dimension);
+        if ease.is_linear() {
+            return self.progress;
+        }
+        let mut low = 0.0;
+        let mut high = 1.0;
+        for _ in 0..15 {
+            let t = (low + high) * 0.5;
+            if cubic(0.0, ease.ox, ease.ix, 1.0, t) < self.progress {
+                low = t;
+            } else {
+                high = t;
+            }
+        }
+        cubic(0.0, ease.oy, ease.iy, 1.0, (low + high) * 0.5)
+    }
+}
+
+fn cubic(a: f64, b: f64, c: f64, d: f64, t: f64) -> f64 {
+    let u = 1.0 - t;
+    u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d
 }
 
 fn lottie_scalar(value: &Json, frame: f64, fallback: f32) -> f32 {
-    lottie_value(value, frame)
-        .and_then(|value| value.as_f64().or_else(|| value[0].as_f64()))
-        .map_or(fallback, |value| value as f32)
+    LottieSample::at(value, frame).map_or(fallback, |sample| sample.number(0, fallback, false))
 }
 
 fn lottie_pair(value: &Json, frame: f64, fallback: [f32; 2]) -> [f32; 2] {
-    lottie_value(value, frame).map_or(fallback, |value| {
-        [0, 1].map(|i| value[i].as_f64().map_or(fallback[i], |value| value as f32))
+    if value["s"] == true || value["s"] == 1 {
+        return [
+            lottie_scalar(&value["x"], frame, fallback[0]),
+            lottie_scalar(&value["y"], frame, fallback[1]),
+        ];
+    }
+    LottieSample::at(value, frame).map_or(fallback, |sample| {
+        [0, 1].map(|i| sample.number(i, fallback[i], true))
     })
+}
+
+fn lottie_path(item: &Json, frame: f64, max_segments: usize) -> Option<craft::lottie::Bezier> {
+    let value = LottieSample::at(&item["ks"], frame)?;
+    let path = |value: &Json| {
+        let object = value.as_array().and_then(|a| a.first()).unwrap_or(value);
+        let vertices = object["v"].as_array()?;
+        if vertices.is_empty()
+            || vertices.len() > max_segments
+            || ["i", "o"].iter().any(|key| {
+                object[*key]
+                    .as_array()
+                    .is_some_and(|tangents| tangents.len() > max_segments)
+            })
+        {
+            return None;
+        }
+        craft::lottie::Bezier::from_json(object, item["closed"] == true)
+    };
+    let mut start = path(value.start)?;
+    if let Some(segment) = value.end
+        && let Some(end) = path(segment.end)
+        && start.closed == end.closed
+        && start.vertices.len() == end.vertices.len()
+    {
+        let t = segment.eased(0);
+        for (start, end) in [
+            (&mut start.vertices, end.vertices),
+            (&mut start.in_tangents, end.in_tangents),
+            (&mut start.out_tangents, end.out_tangents),
+        ] {
+            for (p, q) in start.iter_mut().zip(end) {
+                for (a, b) in p.iter_mut().zip(q) {
+                    *a += (b - *a) * t;
+                }
+            }
+        }
+    }
+    Some(start)
 }
 
 fn lottie_pose(pose: &Json, frame: f64) -> (Transform, f32) {
@@ -346,6 +718,18 @@ struct LottieWork {
     groups: Vec<LottieGroup>,
 }
 
+impl LottieWork {
+    fn group(&mut self, parent: usize, opacity: f32, clip: Option<ShapePath>) -> usize {
+        if opacity >= 1.0 && clip.is_none() {
+            return parent;
+        }
+        let group = self.groups.len();
+        self.groups.push(LottieGroup::new(opacity, clip));
+        self.groups[parent].draws.push(LottieDraw::Group(group));
+        group
+    }
+}
+
 struct LottiePath {
     shape: ShapePath,
     group: usize,
@@ -353,13 +737,15 @@ struct LottiePath {
 
 struct LottieGroup {
     opacity: f32,
+    clip: Option<ShapePath>,
     draws: Vec<LottieDraw>,
 }
 
 impl LottieGroup {
-    fn new(opacity: f32) -> Self {
+    fn new(opacity: f32, clip: Option<ShapePath>) -> Self {
         Self {
             opacity,
+            clip,
             draws: Vec::new(),
         }
     }
@@ -367,6 +753,7 @@ impl LottieGroup {
 
 enum LottieDraw {
     Fill(ShapePath, Paint<'static>, FillRule),
+    Stroke(ShapePath, Paint<'static>, Stroke),
     Group(usize),
 }
 
@@ -382,10 +769,11 @@ fn composite_lottie_group(
         return Ok(());
     }
     // Paint the group's contents, including child groups, before applying its opacity.
-    let mut layer = if group.opacity < 1.0 {
+    let mut layer = if group.opacity < 1.0 || group.clip.is_some() {
         let (width, height) = (destination.width(), destination.height());
+        let surfaces = 1 + u64::from(group.clip.is_some());
         *pixels_left = pixels_left
-            .checked_sub(u64::from(width) * u64::from(height))
+            .checked_sub(u64::from(width) * u64::from(height) * surfaces)
             .ok_or_else(|| failed("Lottie groups exceed the compositing budget"))?;
         Some(Pixmap::new(width, height).ok_or_else(|| failed("Invalid animation group canvas"))?)
     } else {
@@ -398,7 +786,12 @@ fn composite_lottie_group(
         }
         match draw {
             LottieDraw::Fill(path, paint, rule) => {
+                lottie_raster_budget(path, target, 0.0, pixels_left)?;
                 target.fill_path(path, paint, *rule, Transform::identity(), None);
+            }
+            LottieDraw::Stroke(path, paint, stroke) => {
+                lottie_raster_budget(path, target, stroke.width, pixels_left)?;
+                target.stroke_path(path, paint, stroke, Transform::identity(), None);
             }
             LottieDraw::Group(child) => {
                 composite_lottie_group(*child, groups, target, pixels_left, cancel)?;
@@ -406,6 +799,16 @@ fn composite_lottie_group(
         }
     }
     if let Some(layer) = layer {
+        let mask = group
+            .clip
+            .as_ref()
+            .map(|path| {
+                let mut mask = Mask::new(layer.width(), layer.height())
+                    .ok_or_else(|| failed("Invalid Lottie clip size"))?;
+                mask.fill_path(path, FillRule::Winding, true, Transform::identity());
+                Ok(mask)
+            })
+            .transpose()?;
         destination.draw_pixmap(
             0,
             0,
@@ -415,10 +818,62 @@ fn composite_lottie_group(
                 ..PixmapPaint::default()
             },
             Transform::identity(),
-            None,
+            mask.as_ref(),
         );
     }
     Ok(())
+}
+
+fn lottie_raster_budget(
+    path: &ShapePath,
+    output: &Pixmap,
+    padding: f32,
+    left: &mut u64,
+) -> Result<(), ThumbError> {
+    let bounds = path.bounds();
+    let extent = |start: f32, end: f32, limit: u32| {
+        let edge = |value: f32| value.clamp(0.0, limit as f32);
+        (edge(end.ceil() + padding) - edge(start.floor() - padding)) as u64
+    };
+    let width = extent(bounds.left(), bounds.right(), output.width());
+    let height = extent(bounds.top(), bounds.bottom(), output.height());
+    *left = left
+        .checked_sub(width * height)
+        .ok_or_else(|| failed("Lottie shapes exceed the preview rendering budget"))?;
+    Ok(())
+}
+
+fn lottie_paint([r, g, b]: [u8; 3], opacity: f32) -> Paint<'static> {
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(r, g, b, (opacity.clamp(0.0, 1.0) * 255.0).round() as u8);
+    paint
+}
+
+fn lottie_stroke(item: &Json, frame: f64, transform: Transform) -> Option<Stroke> {
+    let scale = (transform.sx * transform.sy - transform.kx * transform.ky)
+        .abs()
+        .sqrt();
+    let width = lottie_scalar(&item["w"], frame, 0.0) * scale;
+    if !width.is_finite() || !(0.0..=1536.0).contains(&width) || width == 0.0 {
+        return None;
+    }
+    let line_cap = match item["lc"].as_u64() {
+        Some(2) => LineCap::Round,
+        Some(3) => LineCap::Square,
+        _ => LineCap::Butt,
+    };
+    let line_join = match item["lj"].as_u64() {
+        Some(2) => LineJoin::Round,
+        Some(3) => LineJoin::Bevel,
+        _ => LineJoin::Miter,
+    };
+    Some(Stroke {
+        width,
+        miter_limit: lottie_scalar(&item["ml"], frame, 4.0).clamp(1.0, 100.0),
+        line_cap,
+        line_join,
+        ..Stroke::default()
+    })
 }
 
 fn lottie_shapes(
@@ -457,19 +912,27 @@ fn lottie_shapes(
                     paths.extend(path.finish().and_then(transformed));
                 }
             }
-            Some("fl") => {
-                let Some(rgb) = lottie_value(&item["c"], frame) else {
+            Some(kind @ ("fl" | "st")) => {
+                let Some(rgb) = LottieSample::at(&item["c"], frame) else {
                     continue;
+                };
+                let stroke = if kind == "st" {
+                    let Some(stroke) = lottie_stroke(item, frame, scope.transform) else {
+                        continue;
+                    };
+                    Some(stroke)
+                } else {
+                    None
                 };
                 let segments = paths.iter().map(|path| path.shape.verbs().len()).sum();
                 let Some(left) = work.segments_left.checked_sub(segments) else {
                     break;
                 };
                 work.segments_left = left;
-                let [r, g, b] = [0, 1, 2].map(|i| {
-                    (rgb[i].as_f64().unwrap_or(0.0).clamp(0.0, 1.0) * 255.0).round() as u8
-                });
+                let rgb = [0, 1, 2]
+                    .map(|i| (rgb.number(i, 0.0, false).clamp(0.0, 1.0) * 255.0).round() as u8);
                 let alpha = lottie_scalar(&item["o"], frame, 100.0).clamp(0.0, 100.0) / 100.0;
+                let paint = lottie_paint(rgb, alpha);
                 let rule = if item["r"] == 2 {
                     FillRule::EvenOdd
                 } else {
@@ -481,18 +944,17 @@ fn lottie_shapes(
                         combined.push_path(&path.shape);
                     }
                     if let Some(path) = combined.finish() {
-                        let mut paint = Paint::default();
-                        paint.set_color_rgba8(r, g, b, (alpha * 255.0).round() as u8);
-                        work.groups[run[0].group]
-                            .draws
-                            .push(LottieDraw::Fill(path, paint, rule));
+                        let draw = if let Some(stroke) = &stroke {
+                            LottieDraw::Stroke(path, paint.clone(), stroke.clone())
+                        } else {
+                            LottieDraw::Fill(path, paint.clone(), rule)
+                        };
+                        work.groups[run[0].group].draws.push(draw);
                     }
                 }
             }
             Some("sh") => {
-                if let Some(path) = lottie_value(&item["ks"], frame)
-                    .and_then(|value| craft::lottie::Bezier::from_json(value, false))
-                    && path.vertices.len() <= work.segments_left
+                if let Some(path) = lottie_path(item, frame, work.segments_left)
                     && let Some(&[x, y]) = path.vertices.first()
                 {
                     work.segments_left -= path.vertices.len();
@@ -531,16 +993,7 @@ fn lottie_shapes(
                     if alpha <= 0.0 {
                         continue;
                     }
-                    let group = if alpha < 1.0 {
-                        let group = work.groups.len();
-                        work.groups.push(LottieGroup::new(alpha));
-                        work.groups[scope.group]
-                            .draws
-                            .push(LottieDraw::Group(group));
-                        group
-                    } else {
-                        scope.group
-                    };
+                    let group = work.group(scope.group, alpha, None);
                     paths.extend(lottie_shapes(
                         children,
                         frame,
@@ -766,5 +1219,125 @@ fn blend_xcf(
             }
             dest[3] = alpha + dest[3] * (1.0 - alpha);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn moving_shape() -> Json {
+        serde_json::json!({
+            "w": 64, "h": 64, "fr": 12, "ip": 0, "op": 12,
+            "layers": [{
+                "ty": 4, "ip": 1, "op": 12,
+                "ks": { "p": { "a": 1, "k": [
+                    {"t": 0, "s": [10, 32], "o": {"x": 0.3, "y": 0}, "i": {"x": 0.7, "y": 1}},
+                    {"t": 10, "s": [50, 32]}
+                ] } },
+                "shapes": [
+                    {"ty": "el", "p": {"k": [0, 0]}, "s": {"k": [12, 12]}},
+                    {"ty": "fl", "c": {"k": [0.2, 0.6, 1, 1]}, "o": {"k": 100}}
+                ]
+            }]
+        })
+    }
+
+    fn alpha(image: &Image, x: usize, y: usize) -> u8 {
+        let (width, _) = image.dimensions();
+        image.to_rgba8()[(y * width as usize + x) * 4 + 3]
+    }
+
+    #[test]
+    fn lottie_frames_sample_motion_and_keep_transparent_intro() {
+        let bytes = serde_json::to_vec(&moving_shape()).unwrap();
+        let frames =
+            lottie_frames(&bytes, Format::Lottie, 64, 1 << 20, 12, &Cancel::new()).unwrap();
+        assert_eq!(frames.len(), 12);
+        assert_eq!(frames.iter().map(|frame| frame.delay_ms).sum::<u32>(), 1000);
+        assert!(
+            frames[0]
+                .image
+                .to_rgba8()
+                .chunks_exact(4)
+                .all(|pixel| pixel[3] == 0)
+        );
+        assert_eq!(alpha(&frames[5].image, 30, 32), 255);
+        assert_eq!(alpha(&frames[5].image, 10, 32), 0);
+        assert_eq!(alpha(&frames[10].image, 50, 32), 255);
+    }
+
+    #[test]
+    fn dotlottie_renders_manifest_selection_in_both_package_layouts() {
+        let mut selected = moving_shape();
+        selected["layers"][0]["ip"] = 0.into();
+        let selected = serde_json::to_vec(&selected).unwrap();
+        for (directory, manifest) in [
+            (
+                "animations",
+                serde_json::json!({
+                    "version": "1", "activeAnimationId": "selected",
+                    "animations": [{"id": "default"}, {"id": "selected"}]
+                }),
+            ),
+            (
+                "a",
+                serde_json::json!({
+                    "version": "2", "initial": {"animation": "selected"},
+                    "animations": [{"id": "default"}, {"id": "selected"}]
+                }),
+            ),
+        ] {
+            let bytes = craft::lottie::zip::try_store_with_compression(
+                &[
+                    (
+                        "manifest.json".into(),
+                        serde_json::to_vec(&manifest).unwrap(),
+                    ),
+                    (format!("{directory}/default.json"), b"{}".to_vec()),
+                    (format!("{directory}/selected.json"), selected.clone()),
+                ],
+                craft::lottie::zip::Compression::Deflated,
+            )
+            .unwrap();
+            let frames =
+                lottie_frames(&bytes, Format::DotLottie, 128, 4096, 4, &Cancel::new()).unwrap();
+            assert_eq!(frames.len(), 4);
+            assert!(
+                frames
+                    .iter()
+                    .map(|frame| frame.image.to_rgba8().len())
+                    .sum::<usize>()
+                    <= 4096
+            );
+            assert_eq!(frames.iter().map(|frame| frame.delay_ms).sum::<u32>(), 1000);
+            let poster = lottie(&bytes, Format::DotLottie, 64, &Cancel::new()).unwrap();
+            assert_eq!(alpha(&poster.image.unwrap(), 10, 32), 255);
+        }
+    }
+
+    #[test]
+    fn lottie_precomp_clips_parented_layers() {
+        let inner = serde_json::json!({
+            "id": "content",
+            "layers": [
+                {"ind": 1, "ty": 3, "ks": {"p": {"k": [12, 0]}}},
+                {"ind": 2, "parent": 1, "ty": 1, "sw": 30, "sh": 20, "sc": "#55aaff"}
+            ]
+        });
+        let document = serde_json::json!({
+            "w": 64, "h": 64, "fr": 12, "ip": 0, "op": 2,
+            "assets": [inner],
+            "layers": [{
+                "ty": 0, "refId": "content", "w": 20, "h": 20,
+                "ks": {"p": {"k": [16, 16]}}
+            }]
+        });
+        let bytes = serde_json::to_vec(&document).unwrap();
+        let frames = lottie_frames(&bytes, Format::Lottie, 64, 1 << 20, 2, &Cancel::new()).unwrap();
+        let image = &frames[0].image;
+        assert_eq!(alpha(image, 20, 20), 0);
+        assert_eq!(alpha(image, 30, 20), 255);
+        assert_eq!(alpha(image, 40, 20), 0);
     }
 }

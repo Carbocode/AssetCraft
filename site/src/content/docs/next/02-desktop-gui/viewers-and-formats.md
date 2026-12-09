@@ -14,11 +14,12 @@ AssetCraft ships dedicated, pure-Rust viewers powered by `storytold/craft-libs` 
 
 - **Formats:** PNG, JPEG, WebP, GIF, TIFF, BMP, ICO, TGA, QOI, AVIF, HEIF, JPEG XL, Cineon, JPEG-LS variants, and Camera RAW (depends on file/decoder preview payload).
 - **Controls:** Smooth zoom and pan, fit-to-window vs actual size, and pinned **point comments**.
-- **Animations:** The full preview for animated GIF and WebP uses the same player panel as video, with the animation, timeline, and controls together. Use the timeline to seek and the buttons to play or pause, restart, loop, or step between frames. Zoom and pan remain available in the image. Animated tiles also play a bounded preview on hover in the Library and File Browser grids.
+- **Animations:** Animated GIF, WebP, and PNG (`.png` and `.apng`) use the shared player panel with a timeline, play and pause, restart, loop, and frame stepping. Zoom and pan are available in the image. Hover over animated tiles for a short preview in the Library and File Browser grids. Animated PNG playback supports up to 500 frames within the preview memory limit.
 
 ## Vector, Print & Layered Design Files
 
-- **Formats:** SVG (sharp vector rendering with system fonts), PDF (interactive multi-page reader + native text extraction), EPS (embedded previews & ImageMagick RGB payloads), XCF (approximate visible-layer composite), PSD, PSB, ORA, KRA, Sketch embedded previews, Lottie / dotLottie first-frame vector shapes, After Effects metadata, and native Craft formats (`.pcraft`, `.vcraft`, `.dcraft`).
+- **Formats:** SVG (sharp vector rendering with system fonts), PDF (interactive multi-page reader + native text extraction), EPS (embedded previews & ImageMagick RGB payloads), XCF (approximate visible-layer composite), PSD, PSB, ORA, KRA, Sketch embedded previews, After Effects metadata, and native Craft formats (`.pcraft`, `.vcraft`, `.dcraft`).
+- **Lottie:** Open Lottie JSON or dotLottie packages (`.lottie` or `.dotlottie`) in the shared animation player. Packages open their chosen animation. Playback covers supported vector shapes, solid fills and strokes, nested compositions, and keyframed transforms and paths. Rendering is sampled and scaled to fit the preview budget.
 - **PDF Reader:** Pure-Rust multi-page PDF reader with identical support across Linked libraries, Managed libraries, and the File Browser:
   - **Page navigation:** Previous/Next page buttons, `Page X / N` indicator, direct page jump input, and keyboard shortcuts (`PageUp`/`PageDown` and `Left`/`Right` arrows when not in a text input).
   - **Zoom & rotation:** Use the footer for **Fit width**, **Fit page**, and step zoom (`25%`–`400%`). The top toolbar rotates the page 90° clockwise or counter-clockwise.
@@ -30,7 +31,8 @@ AssetCraft ships dedicated, pure-Rust viewers powered by `storytold/craft-libs` 
 
 - **Formats:** Plain text (`.txt`, `.text`), Markdown, logs, CSV and TSV, JSON, XML, YAML, TOML, common configuration and source files, and extensionless files named `README`, `LICENSE`, `COPYING`, `CHANGELOG`, `Makefile`, or `Dockerfile`.
 - **Thumbnails:** The grid and Inspector show the first A4 page with margins, line wrapping, and syntax highlighting for recognized extensions.
-- **Open and copy:** Double-click a text asset in a Linked or Managed library or in the file browser. The read-only viewer has line numbers and syntax highlighting for recognized extensions. Click or drag in the minimap to navigate the document. The Inspector can be toggled while reading. Select text and use `Ctrl+C` (`Cmd+C` on macOS), or use **Copy all** in the context menu.
+- **Rendered view:** Markdown opens formatted with headings, lists, quotes, code, and tables. CSV and TSV open as scrollable tables, with the first record used for column headings. Use **Source** to open the original text.
+- **Source view:** The read-only editor has line numbers and syntax highlighting for recognized extensions. Click or drag in the minimap to navigate the document. The Inspector can be toggled while reading. Select text and use `Ctrl+C` (`Cmd+C` on macOS), or use **Copy all** in the context menu.
 - **Zoom:** Use the **Text zoom** slider in the footer to set the text size from `50%` to `300%`.
 - **Encoding and length:** Supports UTF-8 and UTF-16 with a byte order mark. The viewer indicates when it shows only the first 128 KiB. Formats such as SVG and Lottie still open in their dedicated viewers.
 
@@ -44,7 +46,7 @@ AssetCraft ships dedicated, pure-Rust viewers powered by `storytold/craft-libs` 
 - **Containers:** MP4, QuickTime (`.mov`), WebM, Matroska (`.mkv`), AVI, MXF, and MPEG transport streams.
 - **Codecs:** H.264, HEVC, AV1, VP8, VP9, ProRes, DNx, Motion JPEG, and MPEG-2 (pure Rust, zero external FFmpeg).
 - **Controls:** Play/pause, seeking, looping, frame stepping, synchronized native audio output via CPAL (packet range reads for MP4/QuickTime; Matroska/WebM audio playback up to 128 MiB), **timed comments** with clickable timeline markers (`MM:SS` / `HH:MM:SS`), and bounded **grid hover previews** (toggleable in the Library actions menu).
-- Playback controls become available as soon as the video is indexed. The player decodes a first keyframe when available and shows decoded frames as it catches up on high-resolution clips.
+- Playback controls become available as soon as the video is indexed. The player shows the first keyframe when available. During playback it sizes frames to the preview area and uses parallel decoding for supported high-resolution videos. Pausing or stepping requests a higher-resolution still.
 
 ## Fonts
 
@@ -54,6 +56,7 @@ AssetCraft ships dedicated, pure-Rust viewers powered by `storytold/craft-libs` 
 
 ## 3D, CAD, Textures & Materials
 
+- **Blender projects:** `.blend` and `.blender` files with a saved scene thumbnail show it in the grid, Inspector, and full image viewer. Save the project with a file preview in Blender to include the image.
 - **3D Meshes:** GLB, glTF, OBJ/MTL, STL, PLY, 3MF, FBX, COLLADA (`.dae`), Alembic (`.abc`), and local static USD meshes.
   - **Full PBR Material Shading:** Pure-Rust GGX/Cook-Torrance PBR rendering supporting diffuse/albedo textures (embedded or local companion files strictly contained inside the model folder), tangent-space normal maps, metallic/roughness and specular maps, ambient occlusion, emissive color & maps, and alpha transparency (`OPAQUE`, `MASK` cutoff, and depth-sorted `BLEND`). Grid thumbnails also render textured diffuse & emissive materials.
   - **Viewport:** The 3D canvas uses the available width and height while preserving the model’s proportions. Select a filled axis marker in the upper-right orientation control to align the view, or select a hollow marker to view it from the opposite direction. The buttons below group the 3D controls.

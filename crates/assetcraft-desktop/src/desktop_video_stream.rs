@@ -2,9 +2,9 @@
 use std::{collections::VecDeque, io, path::Path, sync::Arc};
 
 use super::{
-    ByteSource, Cancel, CodecId, CodecParams, File, Format, Image, MAX_SAMPLE_BYTES,
-    ReadSeekSource, ThumbError, TrackDecoder, VideoFrame, avi, decode_keyframe, failed, isobmff,
-    matroska, mpegts, mxf, open_movie, playback_decoder, playback_packet_safe, poster, supported,
+    ByteSource, Cancel, CodecId, CodecParams, File, Format, MAX_SAMPLE_BYTES, ReadSeekSource,
+    ThumbError, TrackDecoder, VideoFrame, avi, decode_keyframe, failed, isobmff, matroska, mpegts,
+    mxf, open_movie, playback_decoder, playback_packet_safe, supported,
 };
 use assetcraft::local_file;
 
@@ -18,14 +18,14 @@ const STILL_EDGE: u32 = 2160;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Quality {
-    Playback,
+    Playback(u32),
     Still,
 }
 
 impl Quality {
     fn edge(self) -> u32 {
         match self {
-            Self::Playback => PLAYBACK_EDGE,
+            Self::Playback(edge) => edge.clamp(1, PLAYBACK_EDGE),
             Self::Still => STILL_EDGE,
         }
     }
@@ -61,18 +61,34 @@ pub struct Video {
     cursor: usize,
     decoder: Option<TrackDecoder>,
     entry: u32,
-    ready: VecDeque<VideoFrame>,
-    current: Option<VideoFrame>,
+    ready: VecDeque<Arc<VideoFrame>>,
+    current: Option<Arc<VideoFrame>>,
     presented: Option<(i64, Quality)>,
     large: bool,
     draft: bool,
     drained: bool,
 }
 
-pub enum FrameUpdate {
+pub enum FrameUpdate<T> {
     Pending,
-    Progress(Box<Image>),
-    Ready(Option<Box<Image>>),
+    Progress(Box<T>),
+    Ready(Option<Box<T>>),
+}
+
+pub(crate) struct PlaybackPicture {
+    frame: Arc<VideoFrame>,
+    rotation: u8,
+    edge: u32,
+}
+
+impl PlaybackPicture {
+    pub fn pixels(&self) -> Result<craft::egui::ColorImage, ThumbError> {
+        super::player_pixels(&self.frame, self.rotation, self.edge)
+    }
+
+    pub fn timestamp(&self, fallback: i64) -> i64 {
+        self.frame.pts.unwrap_or(fallback)
+    }
 }
 
 impl Video {
@@ -143,6 +159,27 @@ impl Video {
         timeline.sort_unstable();
         timeline.dedup();
         sorted_keys.sort_unstable();
+        // A later presentation frame may precede the selected keyframe in packet
+        // order. Start early enough to decode it too, so playback can continue
+        // forward after the seek without losing an earlier packet.
+        let mut preceding_key = None;
+        for (index, sample) in samples.iter().enumerate() {
+            if sample.key {
+                preceding_key = Some(index);
+            }
+            if let Some(key) = preceding_key
+                && let Some(bucket) = sorted_keys
+                    .partition_point(|&(pts, _)| pts <= sample.ns)
+                    .checked_sub(1)
+            {
+                sorted_keys[bucket].1 = sorted_keys[bucket].1.min(key);
+            }
+        }
+        let mut earliest = usize::MAX;
+        for (_, index) in sorted_keys.iter_mut().rev() {
+            earliest = earliest.min(*index);
+            *index = earliest;
+        }
         let Some(&last) = timeline.last() else {
             return Err(ThumbError::Unsupported);
         };
@@ -198,14 +235,50 @@ impl Video {
         self.audio_offset
     }
 
-    /// Decode to the frame being presented at `target`. Seeks rebuild codec state from a keyframe.
-    pub fn frame(
+    /// Decode the frame shown at `target`, reusing the reference pictures when possible.
+    pub fn frame<T>(
         &mut self,
         target: i64,
         seek: bool,
         quality: Quality,
         cancel: &Cancel,
-    ) -> Result<FrameUpdate, ThumbError> {
+        render: fn(&VideoFrame, u8, u32) -> Result<T, ThumbError>,
+    ) -> Result<FrameUpdate<T>, ThumbError> {
+        self.frame_with(target, seek, quality, cancel, |picture, rotation, edge| {
+            render(picture, rotation, edge)
+        })
+    }
+
+    pub fn playback_picture(
+        &mut self,
+        target: i64,
+        seek: bool,
+        edge: u32,
+        cancel: &Cancel,
+    ) -> Result<FrameUpdate<PlaybackPicture>, ThumbError> {
+        self.frame_with(
+            target,
+            seek,
+            Quality::Playback(edge),
+            cancel,
+            |frame, rotation, edge| {
+                Ok(PlaybackPicture {
+                    frame: Arc::clone(frame),
+                    rotation,
+                    edge,
+                })
+            },
+        )
+    }
+
+    fn frame_with<T>(
+        &mut self,
+        target: i64,
+        seek: bool,
+        quality: Quality,
+        cancel: &Cancel,
+        render: impl Fn(&Arc<VideoFrame>, u8, u32) -> Result<T, ThumbError>,
+    ) -> Result<FrameUpdate<T>, ThumbError> {
         let target = target.clamp(self.timeline[0], self.duration.saturating_sub(1));
         let expected = self.timeline[self
             .timeline
@@ -224,37 +297,38 @@ impl Video {
         {
             let index = self.sorted_keys[at].1;
             let sample = self.samples[index];
-            if sample.size <= MAX_SAMPLE_BYTES {
+            if sample.ns == expected && sample.size <= MAX_SAMPLE_BYTES {
                 let src = frame_source(&self.stream, cancel);
                 let params = self.container.params(self.track, sample.entry);
                 if let Ok(bytes) = self.container.packet(&src, self.track, index)
                     && let Ok(frame) = decode_keyframe(&params, &bytes, expected)
-                    && let Ok(image) = poster(&frame, self.rotation, quality.edge())
+                    && let Ok(image) = render(&Arc::new(frame), self.rotation, quality.edge())
                 {
                     self.presented = Some((expected, quality));
                     return Ok(FrameUpdate::Ready(Some(Box::new(image))));
                 }
             }
         }
-        let draft = if self.decoder.is_some() && !seek {
-            self.draft
-        } else {
-            self.large && quality == Quality::Playback
-        };
-        if seek
-            || self.decoder.is_none()
+        let draft = self.large && matches!(quality, Quality::Playback(_));
+        let key = self.sorted_keys[self
+            .sorted_keys
+            .partition_point(|&(pts, _)| pts <= target)
+            .saturating_sub(1)]
+        .1;
+        let current = self.current.as_ref().and_then(|frame| frame.pts);
+        if seek {
+            self.presented = None;
+        }
+        // Keep usable reference pictures for forward steps in the same GOP.
+        // A later keyframe lets a late decoder catch up without replaying the previous GOP.
+        if self.decoder.is_none()
             || self.draft != draft
-            || self
-                .current
-                .as_ref()
-                .and_then(|frame| frame.pts)
-                .is_some_and(|at| target < at)
+            || current.is_some_and(|at| target < at)
+            || (seek && current.is_none())
+            || (key > self.cursor
+                && (seek || current.is_some_and(|at| target.saturating_sub(at) > 500_000_000)))
         {
-            let key = self
-                .sorted_keys
-                .partition_point(|&(pts, _)| pts <= target)
-                .saturating_sub(1);
-            self.cursor = self.sorted_keys[key].1;
+            self.cursor = key;
             self.decoder = None;
             self.ready.clear();
             self.current = None;
@@ -265,7 +339,7 @@ impl Video {
         let src = frame_source(&self.stream, cancel);
         let mut batches = 0;
         let packet_budget = match quality {
-            Quality::Playback => MAX_PACKETS_PER_PLAYBACK_UPDATE,
+            Quality::Playback(_) => MAX_PACKETS_PER_PLAYBACK_UPDATE,
             Quality::Still => MAX_PACKETS_PER_UPDATE,
         };
         let complete = loop {
@@ -307,7 +381,17 @@ impl Video {
                     ));
                 }
                 if fresh {
-                    let mut decoder = playback_decoder(&params, if self.large { 4 } else { 1 })?;
+                    let threads = if self.large {
+                        // Parallel codec jobs retain full-resolution reference pictures.
+                        // Scale the pool down above UHD to stay within the codec's store budget.
+                        let pixels = u64::from(params.width.unwrap_or(1))
+                            * u64::from(params.height.unwrap_or(1));
+                        let limit = (16 * 3840 * 2160 / pixels.max(1)).clamp(1, 16) as usize;
+                        std::thread::available_parallelism().map_or(1, |n| n.get().min(limit))
+                    } else {
+                        1
+                    };
+                    let mut decoder = playback_decoder(&params, threads)?;
                     decoder.set_draft(draft);
                     self.decoder = Some(decoder);
                     self.entry = sample.entry;
@@ -328,7 +412,7 @@ impl Video {
             if self.ready.len().saturating_add(frames.len()) > MAX_BUFFERED_FRAMES * 2 {
                 return Err(failed("Too many buffered video frames"));
             }
-            self.ready.extend(frames);
+            self.ready.extend(frames.into_iter().map(Arc::new));
             self.ready.make_contiguous().sort_by_key(|frame| frame.pts);
         };
         let frame = self.current.as_ref().or_else(|| self.ready.front());
@@ -347,7 +431,7 @@ impl Video {
                 FrameUpdate::Pending
             });
         }
-        let image = poster(frame, self.rotation, quality.edge())?;
+        let image = render(frame, self.rotation, quality.edge())?;
         self.presented = Some((ns, quality));
         Ok(if complete {
             FrameUpdate::Ready(Some(Box::new(image)))

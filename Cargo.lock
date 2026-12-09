@@ -514,6 +514,7 @@ dependencies = [
  "rten",
  "rten-onnx",
  "rten-tensor",
+ "ruzstd 0.9.1",
  "serde",
  "serde_json",
  "sha2",
@@ -540,6 +541,7 @@ dependencies = [
  "flate2",
  "futures-executor",
  "harfrust 0.13.3",
+ "image",
  "ktx2",
  "notify",
  "objc2-foundation 0.3.2",
@@ -2349,12 +2351,14 @@ dependencies = [
  "craft-color",
  "craft-color-transform",
  "craft-color-ui",
+ "craft-csv",
  "craft-designcraft-format",
  "craft-dialogs",
  "craft-draw",
  "craft-dwg",
  "craft-dxf",
  "craft-eps",
+ "craft-flow",
  "craft-font-catalog",
  "craft-font-manager",
  "craft-host",
@@ -2364,6 +2368,7 @@ dependencies = [
  "craft-ipc",
  "craft-keymap",
  "craft-lottie",
+ "craft-markdown",
  "craft-materialx",
  "craft-mcp-server",
  "craft-media",
@@ -2581,6 +2586,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-csv"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs.git?rev=90e14375a4a461fb42eba802846250b2473366f7#90e14375a4a461fb42eba802846250b2473366f7"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "craft-dds"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs.git?rev=90e14375a4a461fb42eba802846250b2473366f7#90e14375a4a461fb42eba802846250b2473366f7"
@@ -2700,6 +2713,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-flow"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs.git?rev=90e14375a4a461fb42eba802846250b2473366f7#90e14375a4a461fb42eba802846250b2473366f7"
+dependencies = [
+ "craft-wordmodel",
+ "image",
+ "log",
+]
+
+[[package]]
 name = "craft-font-catalog"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs.git?rev=90e14375a4a461fb42eba802846250b2473366f7#90e14375a4a461fb42eba802846250b2473366f7"
@@ -2791,6 +2814,11 @@ dependencies = [
  "toml",
  "web-time",
 ]
+
+[[package]]
+name = "craft-html"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs.git?rev=90e14375a4a461fb42eba802846250b2473366f7#90e14375a4a461fb42eba802846250b2473366f7"
 
 [[package]]
 name = "craft-i18n"
@@ -2927,12 +2955,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-markdown"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs.git?rev=90e14375a4a461fb42eba802846250b2473366f7#90e14375a4a461fb42eba802846250b2473366f7"
+dependencies = [
+ "craft-flow",
+ "craft-html",
+ "craft-wordmodel",
+]
+
+[[package]]
 name = "craft-materialx"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs.git?rev=90e14375a4a461fb42eba802846250b2473366f7#90e14375a4a461fb42eba802846250b2473366f7"
 dependencies = [
  "craft-xml",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "craft-math"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs.git?rev=90e14375a4a461fb42eba802846250b2473366f7#90e14375a4a461fb42eba802846250b2473366f7"
+dependencies = [
+ "craft-xml",
+ "roxmltree 0.21.2",
+ "serde",
 ]
 
 [[package]]
@@ -3521,6 +3569,8 @@ source = "git+https://github.com/storytold/craft-libs.git?rev=90e14375a4a461fb42
 dependencies = [
  "craft-jpeg",
  "craft-media",
+ "rav1e",
+ "rayon",
  "thiserror 2.0.21",
 ]
 
@@ -3562,6 +3612,20 @@ version = "0.1.0"
 source = "git+https://github.com/storytold/winprint.rs?rev=64e7afd4d1483512385012c340ecaaaf0f3beb7f#64e7afd4d1483512385012c340ecaaaf0f3beb7f"
 dependencies = [
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "craft-wordmodel"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs.git?rev=90e14375a4a461fb42eba802846250b2473366f7#90e14375a4a461fb42eba802846250b2473366f7"
+dependencies = [
+ "base64 0.23.1",
+ "craft-math",
+ "log",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "unicode-segmentation",
 ]
 
 [[package]]

@@ -37,7 +37,9 @@ The extended-format integration test generates original palette, audio, animatio
 
 The interactive-viewer integration tests generate original ProRes luminance frames, an OBJ tetrahedron and an HDR light map. The fixtures are covered by this repository's Apache-2.0 licence.
 
-The animated-viewer test in `crates/assetcraft-desktop/src/desktop_viewer/tests.rs` generates original solid-colour GIF and WebP frames with Craft Image Codecs. These fixtures are covered by this repository's Apache-2.0 licence.
+Animated PNG playback uses the `image` 0.25.10 crate under Apache-2.0. Blender thumbnails in Zstandard-compressed projects use `ruzstd` 0.9.1 under MIT. [Image source and licence](https://docs.rs/crate/image/0.25.10/source/) · [ruzstd source and licence](https://docs.rs/crate/ruzstd/0.9.1/source/)
+
+The animated-viewer test in `crates/assetcraft-desktop/src/desktop_viewer/tests.rs` generates original solid-colour GIF, PNG and WebP frames with Craft Image Codecs. The Blender MCP test generates an original single-pixel thumbnail. These fixtures are covered by this repository's Apache-2.0 licence.
 
 WOFF2 preview uses the MIT-licensed `wuff` 0.2.10 decoder that Craft also uses. Its licence and copyright notices are in `NOTICE`. [Exact upstream source](https://github.com/nicoburns/wuff/tree/0bb77cb3448100b8f560abf796014c8b85d75e23)
 

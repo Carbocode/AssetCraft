@@ -1,6 +1,7 @@
 #![deny(unsafe_code)]
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod desktop_apng;
 mod desktop_audio;
 mod desktop_background_jobs;
 mod desktop_clipboard;

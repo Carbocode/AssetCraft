@@ -1,6 +1,6 @@
 use crate::desktop_documents::{self, StillPreview};
 use crate::desktop_text_page::TextPage;
-use crate::{desktop_models, desktop_video};
+use crate::{desktop_apng, desktop_models, desktop_video};
 use assetcraft::{Format, local_file, text_preview::TextPreview};
 use craft::behavior::{IconId, PixelSize};
 use craft::browse::thumbs::{
@@ -29,7 +29,7 @@ use craft::ui::primitives::{ContentPainterCx, IconSpec, PaintShape, TextRun};
 use craft::ui::style::UiTokens;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::io::{BufReader, Cursor, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -184,6 +184,7 @@ impl ThumbDecoder for ImageDecoder {
         }
         let preview = match source {
             AssetSource::Media(file, format) => decode_media(file, format, edge, cancel),
+            AssetSource::Blender(file) => decode_blender(file),
             AssetSource::Text => {
                 return self.decode_text_page(path, source_path, name, stat, cancel);
             }
@@ -306,6 +307,23 @@ fn decode_media(file: File, format: Format, edge: u32, cancel: &Cancel) -> Still
     }
 }
 
+fn decode_blender(file: File) -> StillPreview {
+    match assetcraft::blender_preview::thumbnail(file) {
+        Ok(Some(image)) => {
+            let (width, height) = image.dimensions();
+            let mut preview = StillPreview::new(Ok(image));
+            preview.dimensions = Some(PixelSize::new(width, height));
+            preview
+        }
+        Ok(None) => {
+            let mut preview = StillPreview::new(Err(ThumbError::Unsupported));
+            preview.property("Preview", "No preview was saved in this Blender file");
+            preview
+        }
+        Err(error) => StillPreview::new(Err(desktop_documents::failed(error))),
+    }
+}
+
 pub fn decode_preview(
     path: &Path,
     format: Format,
@@ -319,9 +337,32 @@ pub fn decode_preview(
                 animation: Ok(Vec::new()),
             });
         }
+        AssetSource::Blender(file) => {
+            let image = assetcraft::blender_preview::thumbnail(file)
+                .map_err(desktop_documents::failed)?
+                .ok_or_else(|| {
+                    desktop_documents::failed("No preview was saved in this Blender file")
+                })?;
+            return Ok(ImagePreview {
+                image,
+                animation: Ok(Vec::new()),
+            });
+        }
         AssetSource::Image(bytes, format) => (bytes, format),
         AssetSource::Text => return Err(ThumbError::Unsupported),
     };
+    if matches!(format, Format::Lottie | Format::DotLottie) {
+        match crate::desktop_extra::lottie_frames(&bytes, format, 768, 96 << 20, 360, cancel) {
+            Ok(frames) if !frames.is_empty() => {
+                return Ok(ImagePreview {
+                    image: frames[0].image.clone(),
+                    animation: Ok(frames),
+                });
+            }
+            Err(ThumbError::Cancelled) => return Err(ThumbError::Cancelled),
+            _ => {}
+        }
+    }
     let Some(codec) = format.codec() else {
         let preview = decode_still(path, bytes, format, desktop_documents::VIEWER_EDGE, cancel);
         if cancel.is_cancelled() {
@@ -353,6 +394,15 @@ pub fn decode_preview(
         ..DecodeOptions::default()
     };
     let animation = match format {
+        Format::Png => desktop_apng::decode(Cursor::new(&bytes), options.limits, 501, cancel)
+            .and_then(|frames| {
+                if frames.len() > 500 {
+                    return Err(CodecError::LimitExceeded(
+                        "Animated PNG preview frame limit".into(),
+                    ));
+                }
+                Ok(frames)
+            }),
         Format::Gif => has_unretained_source_data(&bytes).and_then(|animated| {
             if animated {
                 decode_gif_frames(&bytes, &options)
@@ -485,6 +535,7 @@ fn hdr_for_display(image: &Image, cancel: &Cancel) -> Result<Image, ThumbError> 
 
 enum AssetSource {
     Media(File, Format),
+    Blender(File),
     Image(Vec<u8>, Format),
     Text,
 }
@@ -522,6 +573,10 @@ fn read_asset_source(
     if let Some(format) = quick_format.filter(|format| format.is_video() || format.is_audio()) {
         file.seek(SeekFrom::Start(0)).map_err(file_error)?;
         return Ok((AssetSource::Media(file, format), stat));
+    }
+    if quick_format == Some(Format::Blend) {
+        file.seek(SeekFrom::Start(0)).map_err(file_error)?;
+        return Ok((AssetSource::Blender(file), stat));
     }
     if quick_format == Some(Format::Text)
         && (known_format.is_some()
@@ -1308,7 +1363,10 @@ fn paint_stack_count(cx: &ContentPainterCx<'_>, room: Rect, anchor: Pos2, count:
 
 pub(crate) fn is_hover_preview_candidate(path: &Path, format: Option<Format>) -> bool {
     if let Some(format) = format {
-        return matches!(format, Format::Gif | Format::WebP) || format.is_video();
+        return matches!(
+            format,
+            Format::Gif | Format::WebP | Format::Png | Format::Lottie | Format::DotLottie
+        ) || format.is_video();
     }
     let extension = path
         .extension()
@@ -1319,6 +1377,10 @@ pub(crate) fn is_hover_preview_candidate(path: &Path, format: Option<Format>) ->
         extension.as_str(),
         "gif"
             | "webp"
+            | "png"
+            | "apng"
+            | "lottie"
+            | "dotlottie"
             | "mp4"
             | "mov"
             | "webm"
@@ -1430,6 +1492,20 @@ fn decode_hover_frames(
         .map(|preview| decoder.materialized_bundle(preview, cancel))
         .transpose()?;
     let source_path = working.as_ref().map_or(path, |entry| entry.1.as_path());
+    let png_name = source_path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("png") || ext.eq_ignore_ascii_case("apng"));
+    if format == Some(Format::Png) || (format.is_none() && png_name) {
+        let reader =
+            BufReader::new(local_file::open_read(source_path).map_err(desktop_documents::failed)?);
+        let limits = Limits {
+            max_alloc: 32 << 20,
+            ..LIMITS
+        };
+        let raw = desktop_apng::decode(reader, limits, HOVER_MAX_FRAMES, cancel)
+            .map_err(desktop_documents::failed)?;
+        return collect_bounded_animation(raw, cancel);
+    }
     let (source, _) = read_asset_source(source_path, format, cancel)?;
     match source {
         AssetSource::Media(_file, format) if format.is_video() => {
@@ -1448,11 +1524,18 @@ fn decode_hover_frames(
                     return Err(ThumbError::Cancelled);
                 }
                 let ts = marks[idx];
+                let mut seek = true;
                 let decoded = loop {
                     if cancel.is_cancelled() {
                         return Err(ThumbError::Cancelled);
                     }
-                    match video.frame(ts, true, Quality::Playback, cancel)? {
+                    match video.frame(
+                        ts,
+                        std::mem::take(&mut seek),
+                        Quality::Playback(HOVER_MAX_EDGE),
+                        cancel,
+                        crate::desktop_video::poster,
+                    )? {
                         FrameUpdate::Ready(frame) => break frame,
                         FrameUpdate::Pending | FrameUpdate::Progress(_) => {}
                     }
@@ -1511,6 +1594,17 @@ fn decode_hover_frames(
                 .map_err(|e| ThumbError::Failed(e.to_string()))?;
             collect_bounded_animation(raw, cancel)
         }
+        AssetSource::Image(bytes, format @ (Format::Lottie | Format::DotLottie)) => {
+            let raw = crate::desktop_extra::lottie_frames(
+                &bytes,
+                format,
+                192,
+                HOVER_MAX_MEMORY_BYTES as u64,
+                HOVER_MAX_FRAMES,
+                cancel,
+            )?;
+            collect_bounded_animation(raw, cancel)
+        }
         _ => Ok(Vec::new()),
     }
 }
@@ -1520,7 +1614,11 @@ fn hover_preview_bounds_and_pointer_leave_reset_state() {
     assert!(is_hover_preview_candidate(Path::new("clip.mp4"), None));
     assert!(is_hover_preview_candidate(Path::new("loop.GIF"), None));
     assert!(is_hover_preview_candidate(Path::new("anim.webp"), None));
-    assert!(!is_hover_preview_candidate(Path::new("still.png"), None));
+    assert!(is_hover_preview_candidate(
+        Path::new("animation.apng"),
+        None
+    ));
+    assert!(!is_hover_preview_candidate(Path::new("still.jpg"), None));
     assert!(is_hover_preview_candidate(
         Path::new("opaque"),
         Some(Format::Mp4)

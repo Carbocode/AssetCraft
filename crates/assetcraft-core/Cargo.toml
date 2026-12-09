@@ -21,6 +21,7 @@ chrono.workspace = true
 codecsls = "0.1.0"
 craft.workspace = true
 flate2.workspace = true
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 futures-executor.workspace = true
 half.workspace = true
 kurbo = "0.13"

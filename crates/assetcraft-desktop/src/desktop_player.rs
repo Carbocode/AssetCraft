@@ -1,6 +1,10 @@
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicI64, Ordering},
+        mpsc::{self, Receiver},
+    },
     time::Instant,
 };
 
@@ -12,7 +16,7 @@ use craft::egui::{
 use craft::host::queue::{JobQueue, Priority, QueueOptions};
 use craft::host::{Host, Wake};
 use craft::i18n::Word;
-use craft::image_codecs::Image;
+
 use craft::theme::{ControlSize, Srgba};
 use craft::ui::contract::{Bind, Props, Show, Sizing};
 use craft::ui::runtime::{
@@ -28,7 +32,7 @@ use crate::{
     desktop_sound::{self, Sound},
     desktop_thumbnails::decode_preview,
     desktop_transport::{PlaybackPanel, Transport},
-    desktop_video::stream::{FrameUpdate, Quality, Video},
+    desktop_video::stream::{FrameUpdate, PlaybackPicture, Quality, Video},
     desktop_viewer::show_asset_loading,
 };
 
@@ -42,17 +46,45 @@ struct Clip {
     waveform: Option<Waveform>,
 }
 
+struct BufferedPlayback {
+    frames: Receiver<(i64, ColorImage)>,
+    next: Option<(i64, ColorImage)>,
+    clock: Arc<AtomicI64>,
+    edge: u32,
+}
+
+impl BufferedPlayback {
+    fn due(&mut self, now: i64) -> Option<ColorImage> {
+        self.clock.store(now, Ordering::Relaxed);
+        let mut latest = None;
+        loop {
+            let frame = self.next.take().or_else(|| self.frames.try_recv().ok());
+            match frame {
+                Some((pts, image)) if pts <= now => latest = Some(image),
+                later => {
+                    self.next = later;
+                    return latest;
+                }
+            }
+        }
+    }
+}
+
 enum Update {
+    Playback(Result<(), ThumbError>),
     Opened {
         clip: Option<Clip>,
-        frame: Option<Box<Image>>,
+        frame: Option<Box<ColorImage>>,
         error: Option<String>,
     },
-    Frame(Result<FrameUpdate, ThumbError>),
+    Frame(Result<FrameUpdate<ColorImage>, ThumbError>),
 }
 
 pub struct Player {
     jobs: JobQueue<u64, Update>,
+    playback: Option<BufferedPlayback>,
+    awaiting_picture: bool,
+    wake: Wake,
     key: u64,
     pending: Option<u64>,
     clip: Option<Clip>,
@@ -83,6 +115,9 @@ impl Player {
                     ..Default::default()
                 },
             ),
+            playback: None,
+            awaiting_picture: false,
+            wake: wake.clone(),
             sound: Sound::new(host, wake),
             key: 0,
             pending: None,
@@ -154,7 +189,9 @@ impl Player {
                     let frame = (!format.is_audio() && !cancel.is_cancelled())
                         .then(|| decode_preview(&path, format, cancel).ok())
                         .flatten()
-                        .map(|preview| Box::new(preview.image));
+                        .map(|preview| {
+                            Box::new(crate::desktop_video::image_pixels(&preview.image))
+                        });
                     Update::Opened {
                         clip: None,
                         frame,
@@ -209,7 +246,7 @@ impl Player {
                     self.clip = clip;
                     self.error = error;
                     if let Some(frame) = frame {
-                        self.set_pixels(*frame);
+                        self.pixels = Some(*frame);
                     }
                     announcement = Some(if self.clip.is_some() {
                         Word::plain("Player ready")
@@ -217,14 +254,16 @@ impl Player {
                         Word::plain("Playback unavailable")
                     });
                 }
-                Update::Frame(Ok(FrameUpdate::Ready(Some(frame)))) => self.set_pixels(*frame),
+                Update::Frame(Ok(FrameUpdate::Ready(Some(frame)))) => self.pixels = Some(*frame),
                 Update::Frame(Ok(FrameUpdate::Progress(frame))) => {
                     self.last_request = None;
-                    self.set_pixels(*frame);
+                    self.pixels = Some(*frame);
                 }
                 Update::Frame(Ok(FrameUpdate::Ready(None))) => {}
                 Update::Frame(Ok(FrameUpdate::Pending)) => self.last_request = None,
-                Update::Frame(Err(error)) => {
+                Update::Playback(Ok(())) => {}
+                Update::Playback(Err(error)) | Update::Frame(Err(error)) => {
+                    self.playback = None;
                     self.error = Some(error_text(error));
                     self.transport.pause();
                     self.sound.stop();
@@ -235,25 +274,88 @@ impl Player {
         announcement
     }
 
-    fn set_pixels(&mut self, image: Image) {
-        let (w, h) = image.dimensions();
-        self.pixels = Some(ColorImage::from_rgba_unmultiplied(
-            [w as usize, h as usize],
-            &image.to_rgba8(),
-        ));
-        if self.transport.waiting()
-            && self
-                .clip
-                .as_ref()
-                .is_some_and(|clip| clip.session.is_some() && clip.audio_offset.is_none())
-        {
-            self.transport.begin(Instant::now());
-        }
-    }
-
     fn stop_decode(&mut self) {
+        self.playback = None;
         self.jobs.reprioritize(|_, _| None);
         self.pending = None;
+    }
+
+    fn start_playback(&mut self, session: Session, timestamp: i64, edge: u32) {
+        self.seek = false;
+        let (sender, frames) = mpsc::sync_channel(3);
+        let clock = Arc::new(AtomicI64::new(timestamp));
+        self.playback = Some(BufferedPlayback {
+            frames,
+            next: None,
+            clock: Arc::clone(&clock),
+            edge,
+        });
+        let wake = self.wake.clone();
+        let key = self.next_key();
+        self.jobs.submit(key, Priority::VISIBLE, move |cancel| {
+            let result = std::thread::scope(|scope| {
+                // A decoded picture can contain full-resolution codec planes. Keep
+                // only one waiting while conversion and the next decode overlap.
+                let (pictures, incoming) = mpsc::sync_channel::<(i64, Box<PlaybackPicture>)>(1);
+                let convert = std::thread::Builder::new()
+                    .name("Video preview pixels".into())
+                    .spawn_scoped(scope, move || {
+                        for (pts, picture) in incoming {
+                            if cancel.is_cancelled() {
+                                break;
+                            }
+                            if sender.send((pts, picture.pixels()?)).is_err() {
+                                break;
+                            }
+                            wake.wake();
+                        }
+                        Ok::<_, ThumbError>(())
+                    })
+                    .map_err(|error| ThumbError::Failed(error.to_string()))?;
+                let decode = (|| {
+                    let mut video = session
+                        .lock()
+                        .map_err(|_| ThumbError::Failed("Video decoder is unavailable".into()))?;
+                    let marks = video.timeline();
+                    let mut i = marks
+                        .partition_point(|&ns| ns <= timestamp)
+                        .saturating_sub(1);
+                    let mut seek = true;
+                    while let Some(&target) = marks.get(i) {
+                        let update = video.playback_picture(
+                            target,
+                            std::mem::take(&mut seek),
+                            edge,
+                            cancel,
+                        )?;
+                        let complete = matches!(update, FrameUpdate::Ready(_));
+                        if let FrameUpdate::Ready(Some(picture)) | FrameUpdate::Progress(picture) =
+                            update
+                        {
+                            let pts = picture.timestamp(target);
+                            if pts >= timestamp && pictures.send((pts, picture)).is_err() {
+                                break;
+                            }
+                        }
+                        if complete {
+                            // Drop late presentation targets, keeping every packet needed for prediction.
+                            i = (i + 1).max(
+                                marks
+                                    .partition_point(|&ns| ns <= clock.load(Ordering::Relaxed))
+                                    .saturating_sub(1),
+                            );
+                        }
+                    }
+                    Ok(())
+                })();
+                drop(pictures);
+                convert
+                    .join()
+                    .map_err(|_| ThumbError::Failed("Video frame conversion stopped".into()))??;
+                decode
+            });
+            Update::Playback(result)
+        });
     }
 
     pub fn close(&mut self) {
@@ -270,9 +372,15 @@ impl Player {
         self.audio_error = None;
         self.pixels = None;
         self.texture = None;
+        self.awaiting_picture = false;
     }
 
     fn sound_toggle(&mut self) {
+        if self.awaiting_picture && self.transport.playing() {
+            self.sound.stop();
+            return;
+        }
+        self.awaiting_picture = false;
         if self.transport.playing()
             && let Some(offset) = self.clip.as_ref().and_then(|clip| clip.audio_offset)
             && let Some((path, format)) = self.source.clone()
@@ -359,7 +467,7 @@ impl Player {
         comments: &mut PointComments,
         writable: bool,
     ) -> (Option<Id>, Option<CommentEdit>) {
-        let real = !craft::ui::runtime::measure::active(ui.ctx());
+        let real = !craft::ui::runtime::measure::active(ui.ctx()) && !ui.is_sizing_pass();
         let duration = self.clip.as_ref().map_or(0, |clip| clip.duration);
         let has_audio = audio
             || self
@@ -380,6 +488,8 @@ impl Player {
             real && self.transport.advance_at_frames(ui, duration, &marks)
         };
         if wrapped && !audio {
+            self.transport.defer_start();
+            self.awaiting_picture = true;
             self.seek = true;
             self.stop_decode();
         }
@@ -400,6 +510,21 @@ impl Player {
             }
             return (None, None);
         };
+        if real && let Some(stream) = &mut self.playback {
+            let frame = stream.due(self.transport.position);
+            let ready = frame.is_some() || stream.next.is_some();
+            if let Some(frame) = frame {
+                self.pixels = Some(frame);
+            }
+            if self.awaiting_picture && ready {
+                self.awaiting_picture = false;
+                if has_audio {
+                    self.sound_toggle();
+                } else {
+                    self.transport.begin(Instant::now());
+                }
+            }
+        }
         if real && let Some(pixels) = self.pixels.take() {
             if let Some(texture) = &mut self.texture {
                 texture.set(pixels, TextureOptions::LINEAR);
@@ -429,7 +554,9 @@ impl Player {
         if media.height() > 10.0 {
             if audio {
                 let plot = media.shrink2(egui::vec2(8.0, 6.0));
-                let hit = ui.interact(plot, ui.scope_id().with("audio-waveform"), Sense::click());
+                let hit = real.then(|| {
+                    ui.interact(plot, ui.scope_id().with("audio-waveform"), Sense::click())
+                });
                 let peaks = self.clip.as_ref().and_then(|clip| clip.waveform.as_deref());
                 if let Some(peaks) = peaks {
                     let progress =
@@ -442,7 +569,7 @@ impl Player {
                         color(colors.accent.strong),
                         color(colors.text.faint),
                     );
-                    if hit.clicked()
+                    if let Some(hit) = hit.filter(|hit| hit.clicked())
                         && let Some(pointer) = hit.interact_pointer_pos()
                     {
                         let part = ((pointer.x - plot.left()) / plot.width()).clamp(0.0, 1.0);
@@ -472,8 +599,11 @@ impl Player {
                     Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
                     Color32::WHITE,
                 );
-                let hit = ui.interact(media, ui.scope_id().with("video-surface"), Sense::click());
-                toggle = hit.clicked();
+                if real {
+                    toggle = ui
+                        .interact(media, ui.scope_id().with("video-surface"), Sense::click())
+                        .clicked();
+                }
             } else if self.error.is_some() {
                 ui.painter().text(
                     media.center(),
@@ -567,7 +697,8 @@ impl Player {
                         self.seek |= self.transport.position >= duration;
                     }
                     self.transport.play(duration);
-                    if !has_audio && self.texture.is_none() && self.clip.is_some() {
+                    if !audio && self.clip.is_some() {
+                        self.awaiting_picture = true;
                         self.transport.defer_start();
                     }
                     ui.ctx().request_repaint();
@@ -583,39 +714,55 @@ impl Player {
             }
         }
 
-        if !audio
-            && real
-            && self.pending.is_none()
-            && let Some(&timestamp) = marks.get(
-                marks
-                    .partition_point(|&ns| ns <= self.transport.position)
-                    .saturating_sub(1),
-            )
-            && (self.seek || self.last_request != Some((timestamp, self.quality())))
-            && let Some(session) = self.clip.as_ref().and_then(|clip| clip.session.clone())
-        {
-            let seek = std::mem::take(&mut self.seek);
-            self.last_request = Some((timestamp, self.quality()));
-            let key = self.next_key();
-            let quality = self.quality();
-            self.jobs.submit(key, Priority::VISIBLE, move |cancel| {
-                Update::Frame(
-                    session
-                        .lock()
-                        .map_err(|_| ThumbError::Failed("Video decoder is unavailable".into()))
-                        .and_then(|mut video| video.frame(timestamp, seek, quality, cancel)),
+        let edge = ((media.width().max(media.height()) * ui.ctx().pixels_per_point()).ceil()
+            as u32)
+            .clamp(1, 1440);
+        if real && !audio {
+            if self
+                .playback
+                .as_ref()
+                .is_some_and(|stream| !self.transport.playing() || stream.edge != edge)
+            {
+                self.stop_decode();
+                self.last_request = None;
+            }
+            if self.playback.is_none()
+                && self.pending.is_none()
+                && let Some(&timestamp) = marks.get(
+                    marks
+                        .partition_point(|&ns| ns <= self.transport.position)
+                        .saturating_sub(1),
                 )
-            });
+                && let Some(session) = self.clip.as_ref().and_then(|clip| clip.session.clone())
+            {
+                if self.transport.playing() {
+                    self.start_playback(session, timestamp, edge);
+                } else if self.seek || self.last_request != Some((timestamp, Quality::Still)) {
+                    let seek = std::mem::take(&mut self.seek);
+                    self.last_request = Some((timestamp, Quality::Still));
+                    let key = self.next_key();
+                    self.jobs.submit(key, Priority::VISIBLE, move |cancel| {
+                        Update::Frame(
+                            session
+                                .lock()
+                                .map_err(|_| {
+                                    ThumbError::Failed("Video decoder is unavailable".into())
+                                })
+                                .and_then(|mut video| {
+                                    video.frame(
+                                        timestamp,
+                                        seek,
+                                        Quality::Still,
+                                        cancel,
+                                        crate::desktop_video::player_pixels,
+                                    )
+                                }),
+                        )
+                    });
+                }
+            }
         }
         (Some(scrub.id), comment_edit)
-    }
-
-    fn quality(&self) -> Quality {
-        if self.transport.playing() {
-            Quality::Playback
-        } else {
-            Quality::Still
-        }
     }
 }
 
@@ -665,5 +812,35 @@ fn error_text(error: ThumbError) -> String {
         ThumbError::Failed(error) => error,
         ThumbError::Missing => String::from("Original unavailable"),
         _ => String::from("Playback unavailable for this codec or file variant"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presentation_retains_future_frames_and_drops_only_superseded_frames() {
+        let (sender, frames) = mpsc::sync_channel(3);
+        let mut stream = BufferedPlayback {
+            frames,
+            next: None,
+            clock: Arc::new(AtomicI64::new(0)),
+            edge: 1,
+        };
+        for pts in [12, 31, 83] {
+            sender
+                .send((
+                    pts,
+                    ColorImage::filled([1, 1], Color32::from_gray(pts as u8)),
+                ))
+                .unwrap();
+        }
+        assert!(stream.due(0).is_none());
+        assert_eq!(stream.due(32).unwrap().pixels[0].r(), 31);
+        assert!(stream.due(82).is_none());
+        assert_eq!(stream.due(83).unwrap().pixels[0].r(), 83);
+        assert!(stream.due(90).is_none());
+        assert_eq!(stream.clock.load(Ordering::Relaxed), 90);
     }
 }

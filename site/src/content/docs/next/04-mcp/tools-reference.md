@@ -1,6 +1,6 @@
 ---
 title: MCP Tools Reference (37 Tools)
-description: Complete parameter and behavior reference for all 13 read-only and 24 opt-in non-destructive write tools in assetcraft-cli mcp.
+description: Complete parameter and behavior reference for all 14 read-only and 24 opt-in non-destructive write tools in assetcraft-cli mcp.
 section: MCP Server
 order: 13
 version: next
@@ -12,7 +12,7 @@ All tools accept an optional `catalog` parameter (absolute path to a Linked `.sq
 
 ---
 
-## Read-Only Tools (13 — Always Enabled, `Effect::ReadOnly`)
+## Read-Only Tools (14 — Always Enabled, `Effect::ReadOnly`)
 
 | Tool | Required args | Description & key optional parameters |
 | --- | --- | --- |
@@ -24,6 +24,7 @@ All tools accept an optional `catalog` parameter (absolute path to a Linked `.sq
 | `find_similar` | *(either `asset_id` or `image_path`)* | Finds visually similar assets from an indexed `asset_id` or an external `image_path` (must reside inside `--automation-read-root`). Optional: `model`, `device`, `limit` (default `20`, max `100`). |
 | `get_asset` | `asset_id` | Returns complete metadata, EXIF, extracted C2PA/AI `provenance`, per-asset `license`, dominant OkLab palette, tags, categories, notes, source URL, native/OCR text, point & timed comments (including `timestamp_ms` and formatted `timestamp`), and Craft Link `moniker`. |
 | `read_text_preview` | `asset_id` | Reads the first 128 KiB of a text asset from a Linked or Managed library and returns `text` and `truncated`. Authorize the directory that holds the source with `--automation-read-root`, including when the catalog is pinned with `--catalog`. |
+| `read_blender_preview` | `asset_id` | Returns the saved thumbnail of a Blender project as PNG image content. Works with Linked and Managed libraries. Authorize the directory that holds the source with `--automation-read-root`. |
 | `export_palette` | `asset_id`, `format` | Formats the asset's extracted palette as `gpl`, `css`, `tailwind`, or `json`. |
 | `find_duplicates` | *(none)* | Returns exact SHA-256 and perceptual 64-bit dHash duplicate groups. Optional: `max_hamming` (default `6`). |
 | `suggest_tags` | `asset_id` | Suggests zero-shot tags using installed local semantic models. For 3D assets it uses the stored visual views produced by Desktop with the same model. Optional: `model`, `device`, `library_only` (default `false`), `limit` (default `8`, max `32`). |

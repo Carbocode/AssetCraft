@@ -561,6 +561,11 @@ impl Tools for AssetCraftTools {
     }
 
     fn call(&mut self, name: &str, args: &Value) -> Value {
+        if name == "read_blender_preview" {
+            return self
+                .tool_read_blender_preview(args)
+                .unwrap_or_else(|err| text_result(err, true));
+        }
         match self.dispatch(name, args) {
             Ok(payload) => match serde_json::to_string_pretty(&payload) {
                 Ok(text) => text_result(text, false),

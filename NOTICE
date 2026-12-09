@@ -13,6 +13,8 @@ Copyrights in the rustix project are retained by their contributors.
 
 AssetCraft uses CPAL 0.18.2 under the Apache License, Version 2.0.
 
+AssetCraft uses image 0.25.10 for animated PNG under the Apache License, Version 2.0.
+
 AssetCraft uses Arboard 3.7.0 through eframe for the system clipboard.
 
 MIT License
@@ -597,7 +599,7 @@ Source repository: https://github.com/pdeljanov/Symphonia
 The exact source of each symphonia package in Cargo.lock is available at
 https://crates.io/api/v1/crates/<package>/0.6.1/download
 
-MIT licence for ruzstd 0.7.3:
+MIT licence for ruzstd 0.7.3 and 0.9.1:
 
 MIT License
 

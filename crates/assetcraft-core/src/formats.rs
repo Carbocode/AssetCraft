@@ -131,6 +131,7 @@ asset_formats! {
         Lottie => ("lottie", "Lottie"),
         DotLottie => ("dotlottie", "dotLottie"),
         Sketch => ("sketch", "Sketch"),
+        Blend => ("blend", "Blender"),
         Aep => ("aep", "After Effects"),
         Aepx => ("aepx", "After Effects XML"),
         Ktx => ("ktx", "KTX"),
@@ -398,6 +399,12 @@ impl Format {
         use craft::eps::Kind;
         let extension = path.extension().and_then(|value| value.to_str());
         let named = |ext: &str| extension.is_some_and(|name| name.eq_ignore_ascii_case(ext));
+        if crate::blender_preview::has_header(bytes)
+            || ((named("blend") || named("blender"))
+                && crate::blender_preview::has_compressed_header(bytes))
+        {
+            return Some(Self::Blend);
+        }
         if let Some(signature) = craft::eps::sniff(bytes) {
             return match signature.kind {
                 Kind::Pdf => Some(Self::Pdf),
@@ -457,7 +464,9 @@ impl Format {
             (Self::ThreeMf, "[Content_Types].xml")
         } else if extension.eq_ignore_ascii_case("sketch") {
             (Self::Sketch, "document.json")
-        } else if extension.eq_ignore_ascii_case("lottie") {
+        } else if extension.eq_ignore_ascii_case("lottie")
+            || extension.eq_ignore_ascii_case("dotlottie")
+        {
             (Self::DotLottie, "manifest.json")
         } else {
             return None;

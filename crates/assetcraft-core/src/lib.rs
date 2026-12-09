@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod blender_preview;
 mod eagle_import;
 pub mod extensions;
 mod formats;

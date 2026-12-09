@@ -16,10 +16,15 @@ use craft::host::queue::{Cancel, JobQueue, Priority, QueueOptions};
 use craft::host::{Host, Wake};
 use craft::i18n::Word;
 use craft::theme::{ControlSize, Srgba, TypeRole, ensure_contrast, variant::Tone};
-use craft::ui::contract::{Bind, Props, Show};
+use craft::ui::buttons::ToggleButton;
+use craft::ui::contract::{Bind, Props, Show, ShowContainer};
 use craft::ui::display::{Shade, Text};
+use craft::ui::layout_components::Row;
 use craft::ui::notices::Notice;
-use craft::ui::runtime::env::{Env, Label};
+use craft::ui::runtime::{
+    env::{Env, Label},
+    focus,
+};
 use craft::ui::value_drag::{Slider, SliderScale};
 use unicode_width::UnicodeWidthStr;
 
@@ -27,6 +32,9 @@ use crate::desktop_text_syntax::{self, Syntax, SyntaxSpan, TONES, line_body};
 #[path = "desktop_text_minimap.rs"]
 mod minimap;
 use minimap::Minimap;
+#[path = "desktop_text_render.rs"]
+mod rendered;
+use rendered::Rendered;
 
 struct Line {
     bytes: Range<usize>,
@@ -38,10 +46,11 @@ struct Document {
     lines: Vec<Line>,
     columns: usize,
     minimap: Minimap,
+    rendered: Option<Rendered>,
 }
 
 impl Document {
-    fn open(path: &Path, cancel: &Cancel) -> io::Result<Self> {
+    fn open(path: &Path, name: &Path, cancel: &Cancel) -> io::Result<Self> {
         let preview = TextPreview::open(path)?;
         let mut lines = Vec::new();
         let mut columns = 0;
@@ -66,11 +75,13 @@ impl Document {
             });
         }
         let minimap = Minimap::new(&preview.text);
+        let rendered = Rendered::parse(&preview.text, name, cancel);
         Ok(Self {
             preview,
             lines,
             columns,
             minimap,
+            rendered,
         })
     }
 }
@@ -454,6 +465,8 @@ pub(super) struct TextViewer {
     preview: Option<io::Result<Document>>,
     editor: Editor,
     zoom: f64,
+    source: bool,
+    mode_controls: [Option<Id>; 2],
 }
 
 enum Update {
@@ -477,6 +490,8 @@ impl TextViewer {
             preview: None,
             editor: Editor::default(),
             zoom: 1.0,
+            source: false,
+            mode_controls: [None; 2],
         }
     }
 
@@ -485,12 +500,14 @@ impl TextViewer {
         self.key = self.key.wrapping_add(1);
         self.preview = None;
         self.editor = Editor::default();
+        self.source = false;
+        self.mode_controls = [None; 2];
     }
 
     pub(super) fn open(&mut self, path: PathBuf, display_name: PathBuf) {
         self.jobs
             .submit(self.key, Priority::VISIBLE, move |cancel| {
-                Update::Opened(Document::open(&path, cancel), display_name)
+                Update::Opened(Document::open(&path, &display_name, cancel), display_name)
             });
     }
 
@@ -540,6 +557,11 @@ impl TextViewer {
         self.editor
             .field
             .is_some_and(|id| ctx.memory(|memory| memory.has_focus(id)))
+            || self
+                .mode_controls
+                .iter()
+                .flatten()
+                .any(|id| focus::has(ctx, *id))
     }
 
     pub(super) fn zoom_controls(&mut self, ui: &mut Ui) -> Id {
@@ -577,6 +599,39 @@ impl TextViewer {
             Some(Ok(document))
                 if !craft::ui::runtime::measure::active(ui.ctx()) && !ui.is_sizing_pass() =>
             {
+                if let Some(rendered) = &document.rendered {
+                    ui.push_id(("text-preview-mode", self.key), |ui| {
+                        Frame::new()
+                            .inner_margin(Margin::symmetric(crate::panel_padding(ui), 0))
+                            .show(ui, |ui| {
+                                Row::new().show(ui, |ui, _| {
+                                    let choices = [(false, "Rendered"), (true, "Source")];
+                                    for ((source, label), focus_id) in
+                                        choices.into_iter().zip(&mut self.mode_controls)
+                                    {
+                                        let mut selected = self.source == source;
+                                        let response = ToggleButton::new(
+                                            Word::plain(label),
+                                            Bind::bound(&mut selected),
+                                        )
+                                        .size(ControlSize::Sm)
+                                        .show(ui);
+                                        *focus_id = Some(response.response.id);
+                                        if selected {
+                                            self.source = source;
+                                        }
+                                    }
+                                });
+                            });
+                    });
+                    if !self.source {
+                        self.editor.field = None;
+                        ui.push_id(("text-rendered", self.key), |ui| {
+                            rendered.show(ui, self.zoom as f32, document.preview.truncated);
+                        });
+                        return;
+                    }
+                }
                 self.editor.show(ui, document, self.key, self.zoom);
             }
             Some(Ok(_)) => {}

@@ -587,21 +587,43 @@ fn video_playback_keeps_presentation_order_after_seeking_backwards() {
         FrameUpdate::Ready(Some(image)) => image,
         _ => panic!("expected a newly decoded frame"),
     };
-    let opening = ready(stream.frame(0, true, Quality::Still, &cancel).unwrap());
+    let opening = ready(
+        stream
+            .frame(0, true, Quality::Still, &cancel, desktop_video::poster)
+            .unwrap(),
+    );
     let middle = ready(
         stream
-            .frame(42_000_000, false, Quality::Playback, &cancel)
+            .frame(
+                42_000_000,
+                false,
+                Quality::Playback(1440),
+                &cancel,
+                desktop_video::poster,
+            )
             .unwrap(),
     );
     let last = ready(
         stream
-            .frame(121_000_000, false, Quality::Playback, &cancel)
+            .frame(
+                121_000_000,
+                false,
+                Quality::Playback(1440),
+                &cancel,
+                desktop_video::poster,
+            )
             .unwrap(),
     );
     assert!(opening.dimensions().0 > last.dimensions().0);
     let paused = ready(
         stream
-            .frame(121_000_000, false, Quality::Still, &cancel)
+            .frame(
+                121_000_000,
+                false,
+                Quality::Still,
+                &cancel,
+                desktop_video::poster,
+            )
             .unwrap(),
     );
     assert_eq!(paused.dimensions(), opening.dimensions());
@@ -609,10 +631,100 @@ fn video_playback_keeps_presentation_order_after_seeking_backwards() {
     assert!(middle.to_rgba8()[0] < last.to_rgba8()[0]);
     let returned = ready(
         stream
-            .frame(30_000_000, true, Quality::Still, &cancel)
+            .frame(
+                30_000_000,
+                true,
+                Quality::Still,
+                &cancel,
+                desktop_video::poster,
+            )
             .unwrap(),
     );
     assert_eq!(returned.to_rgba8(), opening.to_rgba8());
+    let target = marks[1];
+    let FrameUpdate::Ready(Some(display)) =
+        stream.playback_picture(target, true, 321, &cancel).unwrap()
+    else {
+        panic!("no display frame");
+    };
+    assert_eq!(display.timestamp(-1), target);
+    let reference = ready(
+        stream
+            .frame(
+                target,
+                true,
+                Quality::Playback(321),
+                &cancel,
+                desktop_video::poster,
+            )
+            .unwrap(),
+    );
+    // The converter may still own this picture while the decoder advances.
+    let later = stream
+        .playback_picture(marks[2], false, 321, &cancel)
+        .unwrap();
+    assert!(matches!(later, FrameUpdate::Ready(Some(_))));
+    let display = display.pixels().unwrap();
+    assert_eq!(display.size[0], 321);
+    assert_eq!(display.size[1], reference.dimensions().1 as usize);
+    for (pixel, expected) in display
+        .pixels
+        .iter()
+        .zip(reference.to_rgba8().chunks_exact(4))
+    {
+        assert!(
+            pixel
+                .to_array()
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| a.abs_diff(*b) <= 1)
+        );
+    }
+}
+
+#[test]
+fn eight_bit_player_texture_preserves_chroma_range_and_odd_dimensions() {
+    use craft::video::frame::{ColorFamily, Plane, Samples, Subsampling, VideoFrame};
+
+    let plane = |w, h, stride, bytes| Plane::new(w, h, stride, 8, Samples::U8(bytes)).unwrap();
+    let mut frame = VideoFrame::new(
+        5,
+        3,
+        ColorFamily::YCbCr,
+        Subsampling::S420,
+        vec![
+            plane(
+                5,
+                3,
+                6,
+                vec![
+                    5, 23, 45, 70, 90, 0, 115, 140, 155, 175, 195, 0, 210, 221, 229, 240, 253, 0,
+                ],
+            ),
+            plane(3, 2, 4, vec![16, 55, 128, 0, 202, 234, 73, 0]),
+            plane(3, 2, 4, vec![215, 15, 140, 0, 49, 189, 121, 0]),
+        ],
+        None,
+    )
+    .unwrap();
+    for full_range in [false, true] {
+        frame.color.full_range = full_range;
+        for matrix in [1, 5, 9] {
+            frame.color.matrix = matrix;
+            let texture = desktop_video::player_pixels(&frame, 0, 4).unwrap();
+            let reference = desktop_video::poster(&frame, 0, 4).unwrap();
+            assert_eq!(texture.size, [4, 2]);
+            for (pixel, expected) in texture.pixels.iter().zip(reference.data().chunks_exact(4)) {
+                assert!(
+                    pixel
+                        .to_array()
+                        .iter()
+                        .zip(expected)
+                        .all(|(a, b)| a.abs_diff(*b) <= 1)
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -1183,23 +1295,40 @@ fn video_seek_resumes_after_exhausting_its_packet_budget() {
     let cancel = Cancel::new();
     let mut video = Video::open(&fixture.0.join("long-gop.mov"), Format::Mov, &cancel).unwrap();
     let target = 8_000_000_000;
-    let FrameUpdate::Ready(Some(opening)) = video.frame(0, false, Quality::Still, &cancel).unwrap()
+    let FrameUpdate::Ready(Some(opening)) = video
+        .frame(0, false, Quality::Still, &cancel, desktop_video::poster)
+        .unwrap()
     else {
         panic!("the first keyframe was unavailable");
     };
     let FrameUpdate::Progress(progress) = video
-        .frame(target, false, Quality::Playback, &cancel)
+        .frame(
+            target,
+            false,
+            Quality::Playback(1440),
+            &cancel,
+            desktop_video::poster,
+        )
         .unwrap()
     else {
         panic!("playback held back decoded frames while catching up");
     };
     assert!(opening.to_rgba8()[0] < progress.to_rgba8()[0]);
     assert!(matches!(
-        video.frame(target, true, Quality::Still, &cancel).unwrap(),
+        video
+            .frame(target, true, Quality::Still, &cancel, desktop_video::poster)
+            .unwrap(),
         FrameUpdate::Pending
     ));
-    let FrameUpdate::Ready(Some(image)) =
-        video.frame(target, false, Quality::Still, &cancel).unwrap()
+    let FrameUpdate::Ready(Some(image)) = video
+        .frame(
+            target,
+            false,
+            Quality::Still,
+            &cancel,
+            desktop_video::poster,
+        )
+        .unwrap()
     else {
         panic!("seek did not resume at the previous decoder cursor");
     };
