@@ -10,6 +10,8 @@ version: next
 
 Once a Linked or Managed library is open, the sidebar displays its standard views (**All assets**, **Random**, **Recently added**, **Favorites**, **Untagged**, **All Tags**, **Trash**), followed by **Smart Folders** and **Categories**.
 
+Use the **Navigation** and **Inspector** toggles at opposite ends of the top bar to show or hide each sidebar. A highlighted button indicates an open panel.
+
 ## Importing Files & Watched Folders
 
 - Click **Add files** in the toolbar, drag and drop files directly from your OS file manager into the window, use **Add to active library** from the File Browser, or press **`Ctrl/Cmd + V`** to paste files or raw images directly from the OS clipboard (including screenshots or files copied from the File Browser).

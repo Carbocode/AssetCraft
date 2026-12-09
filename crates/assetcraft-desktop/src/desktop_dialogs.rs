@@ -1546,6 +1546,7 @@ impl Desktop {
         let mut resume_paused_bg: Option<u64> = None;
         let mut dismiss_paused_bg: Option<u64> = None;
         let mut dismiss_report: Option<usize> = None;
+        let mut copied_report = false;
         let mut cancel_transfer = false;
         let shown = Dialog::prompt(Word::plain("Jobs"))
             .opened(Bind::bound(&mut open))
@@ -1731,10 +1732,25 @@ impl Desktop {
                                         &status.details,
                                         &mut |ui| {
                                             if chrome_icon("close", "Dismiss notification")
+                                                .size(ControlSize::Sm)
                                                 .show(ui)
                                                 .clicked()
                                             {
                                                 dismiss_report = Some(index);
+                                            }
+                                            if chrome_icon("copy", "Copy job report")
+                                                .size(ControlSize::Sm)
+                                                .show(ui)
+                                                .clicked()
+                                            {
+                                                let mut report =
+                                                    format!("{title}\n{}", status.summary);
+                                                if !status.details.is_empty() {
+                                                    report.push('\n');
+                                                    report.push_str(&status.details.join("\n"));
+                                                }
+                                                ui.ctx().copy_text(report);
+                                                copied_report = true;
                                             }
                                         },
                                     );
@@ -1754,6 +1770,9 @@ impl Desktop {
         }
         if let Some(id) = dismiss_paused_bg {
             self.background_jobs.dismiss_paused(id);
+        }
+        if copied_report {
+            self.announcement = Some(Word::plain("Job report copied").english.to_owned());
         }
         if let Some(index) = dismiss_report
             && index < self.job_reports.len()

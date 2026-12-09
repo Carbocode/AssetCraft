@@ -4953,27 +4953,33 @@ impl Desktop {
     }
 
     fn sidebar_button(&mut self, ui: &mut Ui, sidebar: Sidebar) {
-        let compact = match sidebar {
-            Sidebar::Navigation => &mut self.navigation_hidden,
-            Sidebar::Inspector => &mut self.inspector_hidden,
+        let (hidden, icon, label, show, hide) = match sidebar {
+            Sidebar::Navigation => (
+                &mut self.navigation_hidden,
+                "panel_left",
+                "Navigation",
+                "Show navigation",
+                "Hide navigation",
+            ),
+            Sidebar::Inspector => (
+                &mut self.inspector_hidden,
+                "panel_right",
+                "Inspector",
+                "Show inspector",
+                "Hide inspector",
+            ),
         };
-        let label = match (sidebar, *compact) {
-            (Sidebar::Navigation, false) => "Hide navigation",
-            (Sidebar::Navigation, true) => "Show navigation",
-            (Sidebar::Inspector, false) => "Hide inspector",
-            (Sidebar::Inspector, true) => "Show inspector",
-        };
-        let icon = match sidebar {
-            Sidebar::Navigation => "panel_left",
-            Sidebar::Inspector => "panel_right",
-        };
-        let mut button = chrome_icon(icon, label);
+        let open = !*hidden;
+        let mut button = chrome_icon(icon, label)
+            .selected(open)
+            .expanded(open)
+            .tooltip(Word::plain(if open { hide } else { show }));
         if self.sidebar_focus == Some(sidebar) {
             button = button.request_focus(FocusRequest::Take);
             self.sidebar_focus = None;
         }
         if button.show(ui).clicked() {
-            *compact = !*compact;
+            *hidden = open;
             self.sidebar_focus = Some(sidebar);
             ui.ctx().request_repaint();
         }
@@ -8702,6 +8708,7 @@ impl Desktop {
         let queued = self.queued_catalog_jobs.len() + self.background_jobs.queued().len();
         if Button::new(Word::plain("Jobs"))
             .icon(IconSpec::svg(IconId::new("layers")))
+            .size(ControlSize::Sm)
             .show(ui)
             .clicked()
             && !craft::ui::runtime::measure::active(ui.ctx())
@@ -10749,6 +10756,90 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod file_workspace_render_tests {
     use super::*;
+
+    #[test]
+    fn jobs_dialog_copies_selected_details_and_complete_reports() {
+        use craft::egui::{
+            Event, Key, Modifiers, OutputCommand, PointerButton, Pos2, RawInput, Rect, vec2,
+        };
+        use craft::ui::{runtime::InstallSpec, shell::embed};
+
+        let ctx = Context::default();
+        let spec = InstallSpec::new(
+            Default::default(),
+            Arc::new(craft::window::system::NoWindows),
+        );
+        let fonts = craft::ui::fonts::UiFonts::new(&craft::ui::fonts::I18nScripts);
+        embed::install(&ctx, spec, &fonts).expect("install Craft UI");
+        ctx.enable_accesskit();
+        let mut desktop = Desktop::new(&ctx);
+        desktop.job_history_open = true;
+        desktop.record_job(
+            "Importing assets".into(),
+            Status {
+                tone: Tone::Warn,
+                summary: "One file skipped".into(),
+                details: vec!["The file is unavailable.".into()],
+            },
+        );
+
+        let mut render = |events| {
+            embed::before_input(&ctx, |_| desktop.frame_input());
+            let mut output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1050.0, 800.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| ShellApp::ui(&mut desktop, ui),
+            );
+            output.textures_delta.clear();
+            output.platform_output
+        };
+        render(vec![]);
+        let tree = render(vec![]).accesskit_update.unwrap();
+        let position = |label| {
+            let bounds = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label))
+                .and_then(|(_, node)| node.bounds())
+                .unwrap_or_else(|| panic!("missing {label}"));
+            Pos2::new(
+                ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                ((bounds.y0 + bounds.y1) / 2.0) as f32,
+            )
+        };
+        let click = |pos, pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        let details = position("Job details");
+        render(vec![Event::PointerMoved(details), click(details, true)]);
+        render(vec![click(details, false)]);
+        render(vec![Event::Key {
+            key: Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        }]);
+        let selection = render(vec![Event::Copy]);
+        assert!(
+            selection
+                .commands
+                .contains(&OutputCommand::CopyText("The file is unavailable.".into(),))
+        );
+
+        let copy = position("Copy job report");
+        render(vec![Event::PointerMoved(copy), click(copy, true)]);
+        let report = render(vec![click(copy, false)]);
+        assert!(report.commands.contains(&OutputCommand::CopyText(
+            "Importing assets\nOne file skipped\nThe file is unavailable.".into(),
+        )));
+    }
 
     #[test]
     fn file_workspace_widgets_have_distinct_ids() {
