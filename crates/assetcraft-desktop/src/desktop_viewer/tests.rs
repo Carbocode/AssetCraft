@@ -62,12 +62,12 @@ fn import_preview(kind: LibraryKind, source: &Path) -> (PathBuf, (Uuid, PathBuf)
     let path = folder.join("catalog.sqlite");
     block_on(async {
         let mut catalog =
-            Catalog::create_with_kind(&path, "Animations", &Appearance::default(), kind)
+            Catalog::create_with_kind(&path, "Preview fixtures", &Appearance::default(), kind)
                 .await
                 .unwrap();
         let added = catalog.add(&[source.to_owned()]).await.unwrap();
         let [Added::Imported(asset)] = added.as_slice() else {
-            panic!("expected animation import for {kind:?}");
+            panic!("expected fixture import for {kind:?}");
         };
         catalog.close().await.unwrap();
         (asset.path.clone(), (asset.id, path))
@@ -104,7 +104,7 @@ fn control(output: &FullOutput, label: &str) -> Pos2 {
                 .then(|| node.bounds())
                 .flatten()
         })
-        .unwrap_or_else(|| panic!("missing playback control {label}"));
+        .unwrap_or_else(|| panic!("missing preview control {label}"));
     Pos2::new(
         ((bounds.x0 + bounds.x1) / 2.0) as f32,
         ((bounds.y0 + bounds.y1) / 2.0) as f32,
@@ -186,5 +186,62 @@ fn animated_previews_step_inside_the_player_panel() {
             };
             assert_ne!(image.current().pixels.pixels[0], first_pixel, "{name}");
         }
+    }
+}
+
+#[test]
+fn text_preview_copies_original_for_files_and_both_library_kinds() {
+    use craft::egui::OutputCommand;
+
+    let files = tempfile::tempdir().unwrap();
+    let path = files.path().join("notes.md");
+    let text = "# Città\n\nUna nota.\n";
+    std::fs::write(&path, text).unwrap();
+    let linked = import_preview(LibraryKind::Linked, &path);
+    let managed = import_preview(LibraryKind::Managed, &path);
+    let ctx = craft::egui::Context::default();
+    let spec = InstallSpec::new(
+        Default::default(),
+        Arc::new(craft::window::system::NoWindows),
+    );
+    let fonts = craft::ui::fonts::UiFonts::new(&craft::ui::fonts::I18nScripts);
+    embed::install(&ctx, spec, &fonts).unwrap();
+    ctx.enable_accesskit();
+    let mut desktop = crate::Desktop::new(&ctx);
+    let viewer = &mut desktop.viewer;
+
+    for (path, catalog) in [
+        (path, None),
+        (linked.0, Some(linked.1)),
+        (managed.0, Some(managed.1)),
+    ] {
+        viewer.open(path, Some(Format::Text), catalog);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while viewer.receive().is_none() {
+            assert!(Instant::now() < deadline, "text preview timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let output = render(&ctx, viewer, vec![]);
+        let tree = output.platform_output.accesskit_update.as_ref().unwrap();
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Text preview") && node.is_read_only())
+        );
+        let copy = control(&output, "Copy text");
+        let click = |pressed| Event::PointerButton {
+            pos: copy,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        render(&ctx, viewer, vec![Event::PointerMoved(copy), click(true)]);
+        let output = render(&ctx, viewer, vec![click(false)]);
+        assert!(
+            output
+                .platform_output
+                .commands
+                .contains(&OutputCommand::CopyText(text.into()))
+        );
     }
 }

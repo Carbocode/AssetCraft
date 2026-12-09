@@ -146,6 +146,19 @@ pub(super) fn read_only_tools() -> Vec<Value> {
             Effect::ReadOnly,
         ),
         tool(
+            "read_text_preview",
+            "Read Text Preview",
+            "Read a text asset as UTF-8. Returns the preview and a truncation flag for files over 128 KiB. The source must be inside an authorized --automation-read-root.",
+            object(
+                json!({
+                    "catalog": cat.clone(),
+                    "asset_id": string("Text asset UUID.")
+                }),
+                &["asset_id"],
+            ),
+            Effect::ReadOnly,
+        ),
+        tool(
             "export_palette",
             "Export Asset Palette",
             "Format an asset's extracted dominant color palette as GIMP Palette (.gpl), CSS variables, Tailwind @theme, or Craft Swatches JSON.",

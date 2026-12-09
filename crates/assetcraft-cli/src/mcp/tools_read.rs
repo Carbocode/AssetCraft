@@ -547,6 +547,37 @@ impl AssetCraftTools {
         })
     }
 
+    pub(super) fn tool_read_text_preview(&self, args: &Value) -> Result<Value, String> {
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), false)?;
+        let asset_id = parse_required_uuid(args, "asset_id")?;
+        let asset = block_on(async move {
+            let mut catalog = catalog_ref.open_read_only().await?;
+            let found = catalog.asset(asset_id).await.map_err(|err| err.to_string());
+            let closed = catalog.close().await.map_err(|err| err.to_string());
+            let (asset, _) = found?.ok_or_else(|| format!("Asset `{asset_id}` not found"))?;
+            closed?;
+            Ok::<_, String>(asset)
+        })?;
+        if asset.format != assetcraft::Format::Text {
+            return Err("The asset is not a plain-text document".to_owned());
+        }
+        let path = asset
+            .path
+            .canonicalize()
+            .map_err(|err| format!("Text source is not accessible: {err}"))?;
+        let root = Self::best_matching_root(&path, &self.config.read_roots).ok_or_else(|| {
+            "Access denied: text source is outside the authorized --automation-read-root boundaries.".to_owned()
+        })?;
+        let file = root.open_read_file(&path).map_err(|err| err.to_string())?;
+        let preview =
+            assetcraft::text_preview::TextPreview::read(file).map_err(|err| err.to_string())?;
+        Ok(json!({
+            "asset_id": asset_id,
+            "text": preview.text,
+            "truncated": preview.truncated,
+        }))
+    }
+
     pub(super) fn tool_export_palette(&self, args: &Value) -> Result<Value, String> {
         let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), false)?;
         let asset_id = parse_required_uuid(args, "asset_id")?;

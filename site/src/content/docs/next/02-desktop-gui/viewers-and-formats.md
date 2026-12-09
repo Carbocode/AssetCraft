@@ -1,6 +1,6 @@
 ---
 title: Viewers & Supported Formats
-description: Complete overview of AssetCraft's pure-Rust native viewers for images, RAW, layered design files, video, audio, fonts, 3D, CAD, and textures.
+description: Complete overview of AssetCraft's native viewers for images, design files, text documents, video, audio, fonts, 3D, CAD, and textures.
 section: Desktop GUI
 order: 6
 version: next
@@ -25,6 +25,12 @@ AssetCraft ships dedicated, pure-Rust viewers powered by `storytold/craft-libs` 
   - **In-document text search:** Press `Ctrl+F` (`Cmd+F` on macOS) or click the search button to open the compact Find bar for case-insensitive search across all pages, with match counts and Previous/Next match navigation that jumps directly to matching pages.
   - **Copy page text:** Copy the extracted text of the current page to the clipboard with one click.
   - **Responsive background rendering:** Pages render off the UI thread with bounded pixel limits and an LRU page cache while preserving first-page PDF thumbnails in the grid.
+
+## Text Files
+
+- **Formats:** Plain text (`.txt`, `.text`), Markdown, logs, CSV and TSV, JSON, XML, YAML, TOML, common configuration and source files, and extensionless files named `README`, `LICENSE`, `COPYING`, `CHANGELOG`, `Makefile`, or `Dockerfile`.
+- **Open and copy:** Double-click a text asset in a Linked or Managed library or in the file browser. The preview shows the source as read-only, selectable text. Use **Copy text** to copy the entire preview.
+- **Encoding and length:** Supports UTF-8 and UTF-16 with a byte order mark. The viewer indicates when it shows only the first 128 KiB. Formats such as SVG and Lottie still open in their dedicated viewers.
 
 ## Audio
 

@@ -136,6 +136,7 @@ asset_formats! {
         Ktx => ("ktx", "KTX"),
         Ktx2 => ("ktx2", "KTX2"),
         Basis => ("basis", "Basis Universal"),
+        Text => ("text", "Text"),
     }
 }
 
@@ -150,6 +151,14 @@ impl Format {
             .or_else(|| Self::lottie_json(path, bytes))
             .or_else(|| Self::from_prefix(path, bytes, image_codecs::detect(bytes)?))
             .or_else(|| Self::bundle(path, bytes, Cursor::new(bytes)))
+            .or_else(|| Self::text(path, bytes, bytes.len() as u64))
+    }
+
+    pub(crate) fn text(path: &Path, bytes: &[u8], length: u64) -> Option<Self> {
+        let head = bytes.get(..craft::sniff::HEAD).unwrap_or(bytes);
+        (crate::text_preview::has_text_name(path)
+            && crate::text_preview::decode(head, length > head.len() as u64).is_some())
+        .then_some(Self::Text)
     }
 
     pub fn is_video(self) -> bool {
@@ -423,7 +432,8 @@ impl Format {
             [b'8', b'B', b'P', b'S', 0, 1, ..] => Some(Self::Psd),
             [b'8', b'B', b'P', b'S', 0, 2, ..] => Some(Self::Psb),
             bytes if bytes.len() >= 12 => match &bytes[..4] {
-                [0, 1, 0, 0] | b"true" => Some(Self::Ttf),
+                [0, 1, 0, 0] => Some(Self::Ttf),
+                b"true" if bytes[4..10].contains(&0) => Some(Self::Ttf),
                 b"OTTO" => Some(Self::Otf),
                 b"ttcf" => Some(Self::Ttc),
                 b"wOFF" => Some(Self::Woff),

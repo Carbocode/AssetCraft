@@ -50,6 +50,10 @@ use desktop_font_viewer::FontViewer;
 mod desktop_pdf_viewer;
 use desktop_pdf_viewer::PdfViewer;
 
+#[path = "desktop_text_viewer.rs"]
+mod desktop_text_viewer;
+use desktop_text_viewer::TextViewer;
+
 pub(crate) fn show_asset_loading(ui: &mut Ui, room: Rect, label: Word) {
     use craft::theme::Srgba;
     use craft::ui::display::Spinner;
@@ -293,6 +297,7 @@ pub struct Viewer {
     player: Player,
     font: FontViewer,
     pdf: PdfViewer,
+    text: TextViewer,
     queue: JobQueue<u64, Result<DetailImage, ThumbError>>,
     comment_queue: JobQueue<u64, Result<Vec<PointComment>, Error>>,
 }
@@ -307,6 +312,7 @@ impl Viewer {
             player: Player::new(host, wake.clone()),
             font: FontViewer::new(host, wake.clone()),
             pdf: PdfViewer::new(host, wake.clone()),
+            text: TextViewer::new(host, wake.clone()),
             queue: JobQueue::new(
                 host.jobs_shared().clone(),
                 wake.clone(),
@@ -389,6 +395,10 @@ impl Viewer {
             self.pdf.open(path);
             return;
         }
+        if format == Format::Text {
+            self.text.open(path);
+            return;
+        }
         self.queue
             .submit(generation, Priority::VISIBLE, move |cancel| {
                 let preview = decode_preview(&path, format, cancel)?;
@@ -445,6 +455,7 @@ impl Viewer {
         self.player.close();
         self.font.close();
         self.pdf.close();
+        self.text.close();
         self.queue.reprioritize(|_, _| None);
         self.comment_queue.reprioritize(|_, _| None);
         self.working_bundle = None;
@@ -538,6 +549,7 @@ impl Viewer {
         announcement = self.player.receive().or(announcement);
         announcement = self.font.receive().or(announcement);
         announcement = self.pdf.receive().or(announcement);
+        announcement = self.text.receive().or(announcement);
         while let Some(finished) = self.queue.try_recv() {
             let Some(open) = self
                 .open
@@ -630,6 +642,7 @@ impl Viewer {
             || open.comments.editing()
             || open.comments.saving
             || (open.format.is_some_and(Format::is_font) && self.font.control_focused(ctx))
+            || (open.format == Some(Format::Text) && self.text.focused(ctx))
             || (open
                 .format
                 .is_some_and(|format| format.is_audio() || format.is_video())
@@ -690,7 +703,7 @@ impl Viewer {
                         && !format.is_video()
                         && !format.is_audio()
                         && !format.is_font()
-                        && format != Format::Pdf
+                        && !matches!(format, Format::Pdf | Format::Text)
                 })
                 && crate::chrome_icon("note", tool_label)
                     .selected(open.comments.placing)
@@ -781,6 +794,10 @@ impl Viewer {
             }
             if format == Format::Pdf {
                 self.pdf.show(ui);
+                return None;
+            }
+            if format == Format::Text {
+                self.text.show(ui);
                 return None;
             }
         }

@@ -129,6 +129,83 @@ impl Drop for McpClient {
     }
 }
 
+#[test]
+fn text_preview_reads_linked_and_managed_assets_within_read_roots() {
+    let files = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let root = files.path().canonicalize().unwrap();
+    let path = root.join("notes.md");
+    let body = "# Città\n\nUna nota.\n";
+    fs::write(&path, body).unwrap();
+    let external = outside.path().join("external.txt");
+    fs::write(&external, "Outside the authorized directory").unwrap();
+    for kind in [LibraryKind::Linked, LibraryKind::Managed] {
+        let package = root.join("Preview.assetcraft");
+        let catalog_path = if kind == LibraryKind::Managed {
+            fs::create_dir(&package).unwrap();
+            package.join("catalog.sqlite")
+        } else {
+            root.join("linked.sqlite")
+        };
+        let asset = block_on(async {
+            let mut catalog = Catalog::create_with_kind(
+                &catalog_path,
+                "Text previews",
+                &Appearance::default(),
+                kind,
+            )
+            .await
+            .unwrap();
+            let added = catalog.add(std::slice::from_ref(&path)).await.unwrap();
+            let [assetcraft::Added::Imported(asset)] = added.as_slice() else {
+                panic!("expected text import for {kind:?}");
+            };
+            catalog.close().await.unwrap();
+            asset.clone()
+        });
+        let args = json!({"asset_id": asset.id});
+        let catalog = catalog_path.to_str().unwrap();
+        let mut mcp = McpClient::spawn(&root, &["mcp", "--catalog", catalog]);
+        mcp.initialize();
+        let (error, denied) = mcp.call_tool("read_text_preview", args.clone());
+        assert!(
+            error && denied.to_string().contains("--automation-read-root"),
+            "{denied}"
+        );
+        drop(mcp);
+
+        let mut mcp = McpClient::spawn(
+            &root,
+            &[
+                "mcp",
+                "--catalog",
+                catalog,
+                "--automation-read-root",
+                root.to_str().unwrap(),
+            ],
+        );
+        mcp.initialize();
+        let (error, preview) = mcp.call_tool("read_text_preview", args.clone());
+        assert!(!error, "{kind:?}: {preview}");
+        assert_eq!(preview["text"], body);
+        assert_eq!(preview["truncated"], false);
+
+        #[cfg(unix)]
+        {
+            let saved = asset.path.with_extension("saved");
+            fs::rename(&asset.path, &saved).unwrap();
+            std::os::unix::fs::symlink(&external, &asset.path).unwrap();
+            let (error, denied) = mcp.call_tool("read_text_preview", args);
+            assert!(
+                error && denied.to_string().contains("--automation-read-root"),
+                "{denied}"
+            );
+            fs::remove_file(&asset.path).unwrap();
+            fs::rename(saved, &asset.path).unwrap();
+        }
+    }
+}
+
 fn setup_library(dir: &Path, kind: LibraryKind) -> (PathBuf, Uuid, Uuid) {
     let catalog_path = if kind == LibraryKind::Managed {
         let pkg = dir.join("ManagedLib.assetcraft");

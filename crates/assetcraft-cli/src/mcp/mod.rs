@@ -501,6 +501,7 @@ impl AssetCraftTools {
             "search_assets" => self.tool_search_assets(args),
             "find_similar" => self.tool_find_similar(args),
             "get_asset" => self.tool_get_asset(args),
+            "read_text_preview" => self.tool_read_text_preview(args),
             "export_palette" => self.tool_export_palette(args),
             "find_duplicates" => self.tool_find_duplicates(args),
             "suggest_tags" => self.tool_suggest_tags(args),

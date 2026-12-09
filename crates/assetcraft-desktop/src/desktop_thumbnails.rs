@@ -828,6 +828,10 @@ impl Previews {
         path: &Path,
         surface: PreviewSurface,
     ) -> bool {
+        if self.is_text(path) {
+            paint_type_icon(cx, rect, IconSpec::svg(IconId::new("text")));
+            return true;
+        }
         if surface == PreviewSurface::Grid && self.paint_hover_if_active(cx, rect, path) {
             return true;
         }
@@ -837,6 +841,24 @@ impl Previews {
             rect,
             &state,
             &ThumbPaint::default().fit(ThumbFit::Contain).checker(false),
+        )
+    }
+
+    fn is_text(&self, path: &Path) -> bool {
+        let known = self
+            .decoder
+            .originals
+            .lock()
+            .ok()
+            .and_then(|originals| originals.get(path)?.format);
+        known.map_or_else(
+            || {
+                assetcraft::text_preview::has_text_name(path)
+                    && !path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            },
+            |format| format == Format::Text,
         )
     }
 
@@ -951,7 +973,11 @@ impl Previews {
             };
             let center = rect.center() + vec2(x, y) * offset;
             let slot = Rect::from_center_size(center, size).shrink(gap);
-            let texture = path.and_then(|path| self.state(cx, slot, path, surface).shown());
+            let texture = path.and_then(|path| {
+                (!self.is_text(path))
+                    .then(|| self.state(cx, slot, path, surface).shown())
+                    .flatten()
+            });
             let aspect = path
                 .and_then(|path| self.dimensions(path))
                 .map(|size| vec2(size.width as f32, size.height as f32))
@@ -1006,6 +1032,9 @@ impl Previews {
                 );
                 let glyph = match item {
                     SelectionPreview::Folder => IconSpec::svg(IconId::new("folder")),
+                    SelectionPreview::File(path) if self.is_text(path) => {
+                        IconSpec::svg(IconId::new("text"))
+                    }
                     SelectionPreview::File(path) => file_icon(path),
                     SelectionPreview::Unavailable => IconSpec::svg(IconId::new("file")),
                 };
@@ -1073,6 +1102,10 @@ pub fn paint_folder_tile(cx: &ContentPainterCx<'_>, rect: Rect) {
 /// Paints the type glyph for a file whose preview is unavailable: a category icon for a known extension, the generic
 /// file glyph otherwise.
 pub fn paint_file_icon(cx: &ContentPainterCx<'_>, rect: Rect, path: &Path) {
+    paint_type_icon(cx, rect, file_icon(path));
+}
+
+fn paint_type_icon(cx: &ContentPainterCx<'_>, rect: Rect, glyph: IconSpec<'_>) {
     if rect.width() <= 0.0 || rect.height() <= 0.0 {
         return;
     }
@@ -1080,7 +1113,7 @@ pub fn paint_file_icon(cx: &ContentPainterCx<'_>, rect: Rect, path: &Path) {
     let side = (rect.width().min(rect.height()) * 0.55)
         .clamp(style.tokens.size.icon.sm, style.tokens.size.icon.lg * 2.0);
     let icon = Rect::from_center_size(rect.center(), vec2(side, side));
-    cx.with_draw(|draw| draw.icon(icon, &file_icon(path)));
+    cx.with_draw(|draw| draw.icon(icon, &glyph));
 }
 
 fn file_icon(path: &Path) -> IconSpec<'static> {

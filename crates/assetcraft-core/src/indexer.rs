@@ -100,6 +100,9 @@ pub struct ExtractedIndex {
 
 pub fn extract_asset_index(path: &Path, format: Format) -> std::io::Result<ExtractedIndex> {
     let mut out = ExtractedIndex::default();
+    if format == Format::Text {
+        return Ok(out);
+    }
     let Some(bytes) = read_bounded(path, MAX_INDEX_FILE_BYTES)? else {
         return Ok(out);
     };

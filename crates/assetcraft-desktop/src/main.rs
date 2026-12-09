@@ -5802,7 +5802,9 @@ impl Desktop {
             return;
         };
         let row = &self.rows[at];
-        let dedicated_viewer = row.asset.format.is_font() || row.asset.format.is_audio();
+        let dedicated_viewer = row.asset.format.is_font()
+            || row.asset.format.is_audio()
+            || row.asset.format == Format::Text;
         if row.available && !(dedicated_viewer && self.viewer.asset().is_some()) {
             self.inspector_preview(ui, self.preview_paths(&assets), assets.len());
         }
