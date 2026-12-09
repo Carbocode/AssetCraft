@@ -132,14 +132,7 @@ impl Player {
                         None,
                     ));
                 }
-                let mut video = Video::open(&path, format, cancel)?;
-                let first = loop {
-                    if let FrameUpdate::Ready(frame) =
-                        video.frame(0, false, Quality::Still, cancel)?
-                    {
-                        break frame.ok_or(ThumbError::Unsupported)?;
-                    }
-                };
+                let video = Video::open(&path, format, cancel)?;
                 Ok::<_, ThumbError>((
                     Clip {
                         marks: video.timeline(),
@@ -148,7 +141,7 @@ impl Player {
                         waveform: None,
                         session: Some(Arc::new(Mutex::new(video))),
                     },
-                    Some(first),
+                    None,
                 ))
             })();
             match opened {
@@ -225,6 +218,10 @@ impl Player {
                     });
                 }
                 Update::Frame(Ok(FrameUpdate::Ready(Some(frame)))) => self.set_pixels(*frame),
+                Update::Frame(Ok(FrameUpdate::Progress(frame))) => {
+                    self.last_request = None;
+                    self.set_pixels(*frame);
+                }
                 Update::Frame(Ok(FrameUpdate::Ready(None))) => {}
                 Update::Frame(Ok(FrameUpdate::Pending)) => self.last_request = None,
                 Update::Frame(Err(error)) => {
@@ -244,6 +241,14 @@ impl Player {
             [w as usize, h as usize],
             &image.to_rgba8(),
         ));
+        if self.transport.waiting()
+            && self
+                .clip
+                .as_ref()
+                .is_some_and(|clip| clip.session.is_some() && clip.audio_offset.is_none())
+        {
+            self.transport.begin(Instant::now());
+        }
     }
 
     fn stop_decode(&mut self) {
@@ -562,6 +567,9 @@ impl Player {
                         self.seek |= self.transport.position >= duration;
                     }
                     self.transport.play(duration);
+                    if !has_audio && self.texture.is_none() && self.clip.is_some() {
+                        self.transport.defer_start();
+                    }
                     ui.ctx().request_repaint();
                 }
             }

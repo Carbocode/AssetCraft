@@ -342,9 +342,16 @@ impl Viewer {
         self.open.as_ref().map(|open| open.path.as_path())
     }
 
+    pub fn shows_text(&self) -> bool {
+        self.open
+            .as_ref()
+            .is_some_and(|open| open.format == Some(Format::Text))
+    }
+
     pub fn open(
         &mut self,
         path: PathBuf,
+        display_name: &str,
         format: Option<Format>,
         catalog: Option<(Uuid, PathBuf)>,
     ) {
@@ -396,7 +403,7 @@ impl Viewer {
             return;
         }
         if format == Format::Text {
-            self.text.open(path);
+            self.text.open(path, PathBuf::from(display_name));
             return;
         }
         self.queue

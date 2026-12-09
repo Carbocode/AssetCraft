@@ -1,6 +1,44 @@
 use super::*;
 
 impl Desktop {
+    pub(super) fn missing_recent_catalogs_dialog(&mut self, ui: &mut Ui) {
+        let count = self.missing_recent_catalogs.len();
+        if count == 0 {
+            return;
+        }
+        let idle = self.catalog_idle();
+        let mut open = true;
+        let shown = Dialog::prompt(Word::plain("Missing recent libraries"))
+            .id_salt("missing-recent-catalogs")
+            .opened(Bind::bound(&mut open))
+            .buttons([
+                FooterButton::new(Word::plain("Remove references"), DialogRole::Accept)
+                    .enabled(idle),
+                FooterButton::new(Word::plain("Keep references"), DialogRole::Cancel),
+            ])
+            .show(ui, |ui, _| {
+                Text::new(if count == 1 {
+                    "One recent library is missing its catalog file.".to_owned()
+                } else {
+                    format!("{count} recent libraries are missing their catalog files.")
+                })
+                .show(ui);
+                Text::new(Word::plain(
+                    "Remove the missing entries from the library list?",
+                ))
+                .show(ui);
+            });
+        if shown.output.closed.is_some() {
+            let paths = std::mem::take(&mut self.missing_recent_catalogs);
+            if shown.output.picked == Some(0) && idle {
+                self.submit(
+                    Operation::ForgetMissingLibraries(paths),
+                    Word::plain("Removing missing library references…"),
+                );
+            }
+        }
+    }
+
     pub(super) fn import_options_dialog(&mut self, ui: &mut Ui) {
         let Some(draft) = &self.import_draft else {
             return;

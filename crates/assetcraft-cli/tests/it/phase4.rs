@@ -163,7 +163,7 @@ fn text_preview_reads_linked_and_managed_assets_within_read_roots() {
             catalog.close().await.unwrap();
             asset.clone()
         });
-        let args = json!({"asset_id": asset.id});
+        let args = json!({"asset_id": asset.id.to_string()});
         let catalog = catalog_path.to_str().unwrap();
         let mut mcp = McpClient::spawn(&root, &["mcp", "--catalog", catalog]);
         mcp.initialize();

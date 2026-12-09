@@ -835,6 +835,13 @@ pub struct VisualFrame {
 /// for SVG, Video keyframes, 3D models, PSD/XCF/RAW, CAD, and Lottie).
 pub trait VisualFrameProvider: Send + Sync {
     fn supports_format(&self, format: Format) -> bool;
+
+    /// A prefix carried by the segment references of a new rendition of this format.
+    /// Versioned renditions are refreshed as needed and bypass cross-asset byte-hash reuse.
+    fn rendition_prefix(&self, _format: Format) -> Option<&'static str> {
+        None
+    }
+
     fn extract_frames(
         &self,
         path: &Path,
@@ -2302,6 +2309,42 @@ pub const BUILTIN_TAG_VOCABULARY: &[&str] = &[
     "vehicle",
     "technology",
     "hardware",
+    "helmet",
+    "hat",
+    "goggles",
+    "mask",
+    "armor",
+    "protective gear",
+    "clothing",
+    "shoe",
+    "backpack",
+    "jewelry",
+    "chair",
+    "table",
+    "furniture",
+    "lamp",
+    "vase",
+    "bottle",
+    "cup",
+    "shelf",
+    "door",
+    "window",
+    "building",
+    "bridge",
+    "car",
+    "motorcycle",
+    "bicycle",
+    "airplane",
+    "boat",
+    "robot",
+    "machine",
+    "sculpture",
+    "statue",
+    "character",
+    "creature",
+    "tree",
+    "plant",
+    "rock",
     "3d",
     "render",
     "mesh",

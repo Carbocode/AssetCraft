@@ -279,6 +279,21 @@ impl Catalog {
         let model_id = engine.model_id();
         let mut report = SemanticEmbedReport::default();
 
+        let rendition = visual_provider.rendition_prefix(asset.format);
+        let has_visual = if has_visual && let Some(prefix) = rendition {
+            sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM asset_embedding
+                  WHERE asset_id = ? AND model_id = ? AND modality = 'visual'
+                    AND segment_ref GLOB ?)",
+            )
+            .bind(id.as_bytes().as_slice())
+            .bind(model_id)
+            .bind(format!("{prefix}*"))
+            .fetch_one(&mut self.db)
+            .await?
+        } else {
+            has_visual
+        };
         let need_visual = visual_provider.supports_format(asset.format) && !has_visual;
         let need_audio =
             engine.supports_audio() && audio_provider.supports_format(asset.format) && !has_audio;
@@ -294,7 +309,9 @@ impl Catalog {
         let mut visual_sha256: Option<[u8; 32]> = None;
         let mut mark_visual_stage = false;
         if need_visual {
-            let cached = if let Some(ref sha) = current_sha256 {
+            let cached = if rendition.is_none()
+                && let Some(ref sha) = current_sha256
+            {
                 self.find_cached_embeddings_by_sha256(model_id, EmbeddingModality::Visual, sha)
                     .await?
             } else {
@@ -307,7 +324,7 @@ impl Catalog {
                 report.visual_embedded += 1;
                 report.reused_by_hash += 1;
             } else {
-                match visual_provider.extract_frames(&asset.path, asset.format) {
+                match self.extract_visual_frames(&asset, visual_provider).await {
                     Ok(frames) if !frames.is_empty() => {
                         // Verify file bytes did not change between hashing and decoding so we
                         // never publish an embedding under a mismatched content digest.
@@ -917,7 +934,8 @@ impl Catalog {
             };
 
             if need_visual {
-                let cached = if let Some(ref sha) = current_sha256 {
+                let reuse_by_hash = visual_provider.rendition_prefix(asset.format).is_none();
+                let cached = if reuse_by_hash && let Some(ref sha) = current_sha256 {
                     self.find_cached_embeddings_by_sha256(model_id, EmbeddingModality::Visual, sha)
                         .await?
                 } else {
@@ -927,18 +945,19 @@ impl Catalog {
                     item.visual_segments = cached;
                     item.visual_sha256 = current_sha256;
                     item.mark_visual_stage = true;
-                } else if let Some(ref sha) = current_sha256
+                } else if reuse_by_hash
+                    && let Some(ref sha) = current_sha256
                     && let Some(&leader_slot) = sha_visual_pending.get(sha)
                 {
                     item.visual_sha256 = current_sha256;
                     sha_visual_followers.push((slot_idx, leader_slot));
                 } else {
-                    match visual_provider.extract_frames(&asset.path, asset.format) {
+                    match self.extract_visual_frames(&asset, visual_provider).await {
                         Ok(frames) if !frames.is_empty() => {
                             let post_sha = hash_file_sha256(&asset.path);
                             if current_sha256.is_some() && post_sha == current_sha256 {
                                 item.visual_sha256 = post_sha;
-                                if let Some(sha) = post_sha {
+                                if reuse_by_hash && let Some(sha) = post_sha {
                                     sha_visual_pending.insert(sha, slot_idx);
                                 }
                                 for (idx, frame) in frames.into_iter().enumerate() {
@@ -1185,6 +1204,27 @@ impl Catalog {
         }
         tx.commit().await?;
         Ok((committed_assets, failed_ids))
+    }
+
+    async fn extract_visual_frames(
+        &mut self,
+        asset: &Asset,
+        provider: &dyn VisualFrameProvider,
+    ) -> Result<Vec<crate::semantic::VisualFrame>, SemanticError> {
+        if asset.managed_compound && provider.rendition_prefix(asset.format).is_some() {
+            let directory = tempfile::tempdir()?;
+            let source = self
+                .materialize_managed_preview(asset.id, &directory.path().join("preview"))
+                .await
+                .map_err(|error| match error {
+                    Error::Io(error) => SemanticError::Io(error),
+                    error => SemanticError::Engine(error.to_string()),
+                })?
+                .ok_or_else(|| SemanticError::Engine("Managed preview is unavailable".into()))?;
+            provider.extract_frames(&source, asset.format)
+        } else {
+            provider.extract_frames(&asset.path, asset.format)
+        }
     }
 
     /// Reset semantic embeddings and stage markers (either for one `model_id` or all models).
@@ -1598,8 +1638,8 @@ impl Catalog {
         Ok(vectors)
     }
 
-    /// Score precomputed tag vectors against an asset's stored embedding (preferring visual,
-    /// falling back to text) while excluding tags already applied to the asset.
+    /// Score precomputed tag vectors against an asset's visual views or its best available
+    /// modality while excluding tags already applied to the asset.
     pub async fn suggest_tags_with_vocab(
         &mut self,
         asset_id: Uuid,
@@ -1611,57 +1651,9 @@ impl Catalog {
         if vocab.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let row = sqlx::query(
-            "SELECT vector, scale
-             FROM asset_embedding
-             WHERE asset_id = ? AND model_id = ?
-             ORDER BY CASE modality WHEN 'visual' THEN 0 WHEN 'audio' THEN 1 WHEN 'text' THEN 2 ELSE 3 END,
-                      segment_index ASC
-             LIMIT 1",
-        )
-        .bind(asset_id.as_bytes().as_slice())
-        .bind(model_id)
-        .fetch_optional(&mut self.db)
-        .await?;
-
-        let Some(row) = row else {
-            return Ok(Vec::new());
-        };
-        let asset_vec: Vec<u8> = row.try_get("vector")?;
-        let asset_scale: f64 = row.try_get("scale")?;
-
-        let existing: Vec<String> =
-            sqlx::query_scalar("SELECT tag FROM asset_tag WHERE asset_id = ?")
-                .bind(asset_id.as_bytes().as_slice())
-                .fetch_all(&mut self.db)
-                .await?;
-        let existing_lower: HashSet<String> = existing
-            .into_iter()
-            .map(|t| t.to_ascii_lowercase())
-            .collect();
-
-        let mut suggestions = Vec::new();
-        for item in vocab {
-            if existing_lower.contains(&item.tag.to_ascii_lowercase()) {
-                continue;
-            }
-            let score = cosine_similarity_f32_i8(&item.vector_unit, &asset_vec, asset_scale as f32);
-            if score >= min_score {
-                suggestions.push(TagSuggestion {
-                    tag: item.tag.clone(),
-                    score,
-                    is_library_tag: item.is_library_tag,
-                });
-            }
-        }
-        suggestions.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| b.is_library_tag.cmp(&a.is_library_tag))
-                .then_with(|| a.tag.cmp(&b.tag))
-        });
-        suggestions.truncate(limit);
-        Ok(suggestions)
+        let (is_model, vectors) = self.stored_tag_vectors(asset_id, model_id).await?;
+        self.rank_tag_vectors(asset_id, is_model, &vectors, vocab, min_score, limit)
+            .await
     }
 
     /// Convenience one-shot zero-shot tag suggestion for an asset (ensuring its embedding exists).
@@ -1709,29 +1701,11 @@ impl Catalog {
             return Ok(Vec::new());
         }
 
-        let stored = sqlx::query(
-            "SELECT vector, scale
-             FROM asset_embedding
-             WHERE asset_id = ? AND model_id = ?
-             ORDER BY CASE modality WHEN 'visual' THEN 0 WHEN 'audio' THEN 1 WHEN 'text' THEN 2 ELSE 3 END,
-                      segment_index ASC
-             LIMIT 1",
-        )
-        .bind(asset_id.as_bytes().as_slice())
-        .bind(engine.model_id())
-        .fetch_optional(&mut self.db)
-        .await
-        .map_err(|err| SemanticError::Engine(err.to_string()))?;
-
-        let (asset_vec, asset_scale): (Vec<u8>, f32) = if let Some(row) = stored {
-            let v: Vec<u8> = row
-                .try_get("vector")
-                .map_err(|err| SemanticError::Engine(err.to_string()))?;
-            let s: f64 = row
-                .try_get("scale")
-                .map_err(|err| SemanticError::Engine(err.to_string()))?;
-            (v, s as f32)
-        } else {
+        let (is_model, mut vectors) = self
+            .stored_tag_vectors(asset_id, engine.model_id())
+            .await
+            .map_err(|error| SemanticError::Engine(error.to_string()))?;
+        if vectors.is_empty() {
             let row = sqlx::query(
                 "SELECT a.*,
                         COALESCE(d.notes, '') AS notes,
@@ -1751,6 +1725,9 @@ impl Catalog {
             };
             let asset = read_asset(&row, self.managed_root.as_deref())
                 .map_err(|err| SemanticError::Engine(err.to_string()))?;
+            if asset.format.is_model() {
+                return Ok(Vec::new());
+            }
             let notes: String = row
                 .try_get("notes")
                 .map_err(|err| SemanticError::Engine(err.to_string()))?;
@@ -1804,28 +1781,100 @@ impl Catalog {
             let Some(vec) = transient else {
                 return Ok(Vec::new());
             };
-            let q = QuantizedEmbedding::from_f32(&vec);
-            (q.bytes, q.scale)
+            vectors.push(QuantizedEmbedding::from_f32(&vec));
+        }
+
+        self.rank_tag_vectors(
+            asset_id,
+            is_model,
+            &vectors,
+            &vocab,
+            engine.min_similarity_threshold(),
+            limit,
+        )
+        .await
+        .map_err(|error| SemanticError::Engine(error.to_string()))
+    }
+
+    async fn stored_tag_vectors(
+        &mut self,
+        asset_id: Uuid,
+        model_id: &str,
+    ) -> Result<(bool, Vec<QuantizedEmbedding>), Error> {
+        let rows = sqlx::query(
+            "SELECT e.vector, e.scale, e.modality, a.format
+             FROM asset_embedding e JOIN asset a ON a.id = e.asset_id
+             WHERE e.asset_id = ? AND e.model_id = ?
+             ORDER BY CASE e.modality WHEN 'visual' THEN 0 WHEN 'audio' THEN 1 WHEN 'text' THEN 2 ELSE 3 END,
+                      e.segment_index ASC
+             LIMIT 16",
+        )
+        .bind(asset_id.as_bytes().as_slice())
+        .bind(model_id)
+        .fetch_all(&mut self.db)
+        .await?;
+        let Some(first) = rows.first() else {
+            return Ok((false, Vec::new()));
         };
+        let is_model = Format::from_id(first.try_get("format")?).is_some_and(Format::is_model);
+        let preferred: &str = first.try_get("modality")?;
+        let mut vectors = Vec::new();
+        if is_model && preferred != "visual" {
+            return Ok((true, vectors));
+        }
+        for row in &rows {
+            if row.try_get::<&str, _>("modality")? != preferred {
+                break;
+            }
+            vectors.push(QuantizedEmbedding {
+                bytes: row.try_get("vector")?,
+                scale: row.try_get::<f64, _>("scale")? as f32,
+            });
+            if preferred != "visual" {
+                break;
+            }
+        }
+        Ok((is_model, vectors))
+    }
+
+    async fn rank_tag_vectors(
+        &mut self,
+        asset_id: Uuid,
+        is_model: bool,
+        vectors: &[QuantizedEmbedding],
+        vocab: &[PrecomputedTagVector],
+        min_score: f32,
+        limit: usize,
+    ) -> Result<Vec<TagSuggestion>, Error> {
+        if vectors.is_empty() {
+            return Ok(Vec::new());
+        }
 
         let existing: Vec<String> =
             sqlx::query_scalar("SELECT tag FROM asset_tag WHERE asset_id = ?")
                 .bind(asset_id.as_bytes().as_slice())
                 .fetch_all(&mut self.db)
-                .await
-                .map_err(|err| SemanticError::Engine(err.to_string()))?;
+                .await?;
         let existing_lower: HashSet<String> = existing
             .into_iter()
             .map(|t| t.to_ascii_lowercase())
             .collect();
 
-        let min_score = engine.min_similarity_threshold();
         let mut suggestions = Vec::new();
-        for item in &vocab {
-            if existing_lower.contains(&item.tag.to_ascii_lowercase()) {
+        for item in vocab {
+            let tag = item.tag.to_ascii_lowercase();
+            let generic_model_tag = is_model
+                && !item.is_library_tag
+                && matches!(tag.as_str(), "3d" | "mesh" | "render");
+            if generic_model_tag || existing_lower.contains(&tag) {
                 continue;
             }
-            let score = cosine_similarity_f32_i8(&item.vector_unit, &asset_vec, asset_scale);
+            let score = vectors
+                .iter()
+                .map(|vector| {
+                    cosine_similarity_f32_i8(&item.vector_unit, &vector.bytes, vector.scale)
+                })
+                .fold(f32::NEG_INFINITY, f32::max);
             if score >= min_score {
                 suggestions.push(TagSuggestion {
                     tag: item.tag.clone(),

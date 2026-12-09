@@ -2,10 +2,10 @@ use crate::common::{CATALOG, Fixture};
 use assetcraft::{
     Added, Appearance, AssetView, AudioPcmProvider, AudioSegment, Catalog, ColorFilter,
     ComputeDevicePreference, EmbeddingModality, Format, LibraryKind, MetadataEdit,
-    QuantizedEmbedding, SearchMode, SemanticEngine, SemanticError, SemanticThresholds,
-    SmartFolderRules, VisualFrame, VisualFrameProvider, chunk_text_segments,
-    compute_gemma4_log_mel_16k, cosine_similarity_f32_i8, cosine_similarity_i8_pair, l2_normalize,
-    probe_compute_devices, select_compute_device,
+    NoopAudioProvider, PrecomputedTagVector, QuantizedEmbedding, SearchMode, SemanticEngine,
+    SemanticError, SemanticThresholds, SmartFolderRules, VisualFrame, VisualFrameProvider,
+    chunk_text_segments, compute_gemma4_log_mel_16k, cosine_similarity_f32_i8,
+    cosine_similarity_i8_pair, l2_normalize, probe_compute_devices, select_compute_device,
 };
 use futures_executor::block_on;
 use std::fs;
@@ -623,6 +623,163 @@ impl VisualFrameProvider for MultiFrameVisualProvider {
             make_frame([10, 240, 10], "t=0:05"),
             make_frame([10, 10, 240], "t=0:10"),
         ])
+    }
+}
+
+struct ModelVisualProvider {
+    prefix: Option<&'static str>,
+}
+
+impl VisualFrameProvider for ModelVisualProvider {
+    fn supports_format(&self, format: Format) -> bool {
+        format == Format::Obj
+    }
+
+    fn rendition_prefix(&self, _format: Format) -> Option<&'static str> {
+        self.prefix
+    }
+
+    fn extract_frames(
+        &self,
+        path: &std::path::Path,
+        _format: Format,
+    ) -> Result<Vec<VisualFrame>, SemanticError> {
+        let frame = |rgb: [u8; 3], segment_ref| VisualFrame {
+            rgb: rgb.repeat(16),
+            width: 4,
+            height: 4,
+            segment_ref,
+        };
+        if let Some(prefix) = self.prefix {
+            assert!(path.parent().unwrap().join("shell.mtl").is_file());
+            Ok(vec![
+                frame([245, 0, 0], format!("{prefix}1")),
+                frame([0, 0, 245], format!("{prefix}2")),
+            ])
+        } else {
+            Ok(vec![frame([245, 0, 0], String::new())])
+        }
+    }
+}
+
+#[test]
+fn model_tag_suggestions_refresh_previous_views_and_score_the_subject() {
+    for kind in [LibraryKind::Linked, LibraryKind::Managed] {
+        let fixture = Fixture::new();
+        let source_folder = fixture.0.join("source");
+        fs::create_dir(&source_folder).unwrap();
+        let source = source_folder.join("scene.obj");
+        fs::write(
+            &source,
+            "mtllib shell.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl shell\nf 1 2 3\n",
+        )
+        .unwrap();
+        fs::write(source_folder.join("shell.mtl"), "newmtl shell\nKd 0 0 1\n").unwrap();
+        let catalog_path = if kind == LibraryKind::Managed {
+            let package = fixture.0.join("Model.assetcraft");
+            fs::create_dir(&package).unwrap();
+            package.join(CATALOG)
+        } else {
+            fixture.0.join(CATALOG)
+        };
+        block_on(async {
+            let mut catalog = Catalog::create_with_kind(
+                &catalog_path,
+                "Model tags",
+                &Appearance::default(),
+                kind,
+            )
+            .await
+            .unwrap();
+            let assets = catalog.add(&[source]).await.unwrap();
+            let [Added::Imported(asset)] = assets.as_slice() else {
+                panic!("expected a model: {assets:?}");
+            };
+            if kind == LibraryKind::Managed {
+                assert!(asset.managed_compound);
+                fs::remove_dir_all(&source_folder).unwrap();
+            }
+            let id = asset.id;
+            let engine = MockSemanticEngine::new("model-tag-test");
+            let vocab = [
+                PrecomputedTagVector {
+                    tag: "helmet".into(),
+                    is_library_tag: false,
+                    vector_unit: vec![0.0, 0.0, 1.0, 0.0],
+                },
+                PrecomputedTagVector {
+                    tag: "3d".into(),
+                    is_library_tag: false,
+                    vector_unit: vec![1.0, 0.0, 0.0, 0.0],
+                },
+                PrecomputedTagVector {
+                    tag: "mesh".into(),
+                    is_library_tag: true,
+                    vector_unit: vec![1.0, 0.0, 0.0, 0.0],
+                },
+            ];
+            assert!(
+                catalog
+                    .suggest_tags_for_asset(id, &engine, true, 8)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            catalog
+                .embed_asset_with_providers(
+                    id,
+                    &engine,
+                    &ModelVisualProvider { prefix: None },
+                    &NoopAudioProvider,
+                )
+                .await
+                .unwrap();
+            let old = catalog
+                .suggest_tags_with_vocab(id, engine.model_id(), &vocab, 0.5, 8)
+                .await
+                .unwrap();
+            assert_eq!(
+                old.iter().map(|tag| tag.tag.as_str()).collect::<Vec<_>>(),
+                ["mesh"]
+            );
+
+            let provider = ModelVisualProvider {
+                prefix: Some("model-view-v1/"),
+            };
+            catalog
+                .embed_asset_with_providers(id, &engine, &provider, &NoopAudioProvider)
+                .await
+                .unwrap();
+            catalog
+                .embed_asset_with_providers(id, &engine, &provider, &NoopAudioProvider)
+                .await
+                .unwrap();
+            assert_eq!(
+                engine.visual_calls(),
+                3,
+                "two fresh views and one legacy view"
+            );
+            let ranked = catalog
+                .suggest_tags_with_vocab(id, engine.model_id(), &vocab, 0.5, 8)
+                .await
+                .unwrap();
+            assert!(ranked.iter().any(|tag| tag.tag == "helmet"));
+            assert!(
+                ranked
+                    .iter()
+                    .any(|tag| tag.tag == "mesh" && tag.is_library_tag)
+            );
+            assert_eq!(ranked.len(), 2);
+            let read_only = catalog
+                .suggest_tags_for_asset_read_only(id, &engine, true, 8)
+                .await
+                .unwrap();
+            assert!(
+                read_only.iter().any(|tag| tag.tag == "ocean"),
+                "{read_only:?}"
+            );
+            catalog.close().await.unwrap();
+        });
     }
 }
 

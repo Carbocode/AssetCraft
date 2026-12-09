@@ -29,7 +29,8 @@ AssetCraft ships dedicated, pure-Rust viewers powered by `storytold/craft-libs` 
 ## Text Files
 
 - **Formats:** Plain text (`.txt`, `.text`), Markdown, logs, CSV and TSV, JSON, XML, YAML, TOML, common configuration and source files, and extensionless files named `README`, `LICENSE`, `COPYING`, `CHANGELOG`, `Makefile`, or `Dockerfile`.
-- **Open and copy:** Double-click a text asset in a Linked or Managed library or in the file browser. The preview shows the source as read-only, selectable text. Use **Copy text** to copy the entire preview.
+- **Grid:** Text thumbnails show the beginning of the file when content is available.
+- **Open and copy:** Double-click a text asset in a Linked or Managed library or in the file browser. The read-only viewer has line numbers and syntax highlighting for recognized extensions. Click or drag in the minimap on the right to navigate the document. Select text and use `Ctrl+C` (`Cmd+C` on macOS), or use **Copy all** in the context menu. The Inspector returns when you close the text preview.
 - **Encoding and length:** Supports UTF-8 and UTF-16 with a byte order mark. The viewer indicates when it shows only the first 128 KiB. Formats such as SVG and Lottie still open in their dedicated viewers.
 
 ## Audio
@@ -42,6 +43,7 @@ AssetCraft ships dedicated, pure-Rust viewers powered by `storytold/craft-libs` 
 - **Containers:** MP4, QuickTime (`.mov`), WebM, Matroska (`.mkv`), AVI, MXF, and MPEG transport streams.
 - **Codecs:** H.264, HEVC, AV1, VP8, VP9, ProRes, DNx, Motion JPEG, and MPEG-2 (pure Rust, zero external FFmpeg).
 - **Controls:** Play/pause, seeking, looping, frame stepping, synchronized native audio output via CPAL (packet range reads for MP4/QuickTime; Matroska/WebM audio playback up to 128 MiB), **timed comments** with clickable timeline markers (`MM:SS` / `HH:MM:SS`), and bounded **grid hover previews** (toggleable in the Library actions menu).
+- Playback controls become available as soon as the video is indexed. The player decodes a first keyframe when available and shows decoded frames as it catches up on high-resolution clips.
 
 ## Fonts
 

@@ -1,4 +1,8 @@
-use crate::{desktop_audio, desktop_thumbnails, desktop_video};
+use crate::{
+    desktop_audio,
+    desktop_scene_render::{Orbit, Quality, Scene},
+    desktop_thumbnails, desktop_video,
+};
 use assetcraft::{
     AudioPcmProvider, AudioSegment, Catalog, ComputeDeviceInfo, ComputeDevicePreference,
     CoreVisualFrameProvider, DEFAULT_EG2_SOFT_TOKENS, Format, GEMMA4_AUDIO_MAX_SAMPLES,
@@ -10,6 +14,7 @@ use assetcraft::{
     local_file, rgba_to_rgb8_white_bg, select_compute_device, semantic_audio_addon_status,
     semantic_model_status,
 };
+use craft::browse::thumbs::ThumbError;
 use craft::egui::Context;
 use craft::host::queue::Cancel;
 use futures_executor::block_on;
@@ -22,6 +27,7 @@ use uuid::Uuid;
 
 const DESKTOP_SEMANTIC_PREVIEW_EDGE: u32 = 512;
 const VIDEO_KEYFRAMES_PER_ASSET: usize = 3;
+const MODEL_VIEW_PREFIX: &str = "model-view-v1/";
 
 /// Rich desktop multimodal provider reusing AssetCraft's native preview renderers for
 /// SVG, video keyframes (up to 3 spaced keyframes), 3D models, PSD/XCF/RAW, CAD, Lottie,
@@ -34,6 +40,10 @@ impl VisualFrameProvider for DesktopMediaProvider {
         is_rich_visual_format(format)
     }
 
+    fn rendition_prefix(&self, format: Format) -> Option<&'static str> {
+        format.is_model().then_some(MODEL_VIEW_PREFIX)
+    }
+
     fn extract_frames(
         &self,
         path: &Path,
@@ -43,6 +53,41 @@ impl VisualFrameProvider for DesktopMediaProvider {
             return CoreVisualFrameProvider.extract_frames(path, format);
         }
         let cancel = Cancel::new();
+        if format.is_model() {
+            let scene = Scene::open(path, format, &cancel).map_err(|error| match error {
+                ThumbError::Failed(message) => SemanticError::Engine(message),
+                ThumbError::Missing => std::io::Error::from(std::io::ErrorKind::NotFound).into(),
+                other => SemanticError::Engine(format!("{other:?}")),
+            })?;
+            let mut frames = Vec::with_capacity(3);
+            for (index, (azimuth, elevation)) in [(30.0, 15.0), (150.0, 29.0), (270.0, 19.0)]
+                .into_iter()
+                .enumerate()
+            {
+                let view = Orbit {
+                    azimuth,
+                    elevation,
+                    grid: false,
+                    ..Orbit::default()
+                };
+                if let Ok(image) = scene.render(view, None, [320; 2], Quality::Interactive, &cancel)
+                {
+                    let (rgb, width, height) = rgba_to_rgb8_white_bg(
+                        &image.to_rgba8(),
+                        image.width(),
+                        image.height(),
+                        DESKTOP_SEMANTIC_PREVIEW_EDGE,
+                    );
+                    frames.push(VisualFrame {
+                        rgb,
+                        width,
+                        height,
+                        segment_ref: format!("{MODEL_VIEW_PREFIX}{}", index + 1),
+                    });
+                }
+            }
+            return Ok(frames);
+        }
         if format.is_video() {
             let file = local_file::open_read(path)?;
             let keyframes = desktop_video::sample_keyframes(

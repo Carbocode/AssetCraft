@@ -1,6 +1,10 @@
 use crate::Format;
 use crate::local_file;
-use craft::image_codecs::{DecodeOptions, Format as ImageCodec, Limits, decode_as_with};
+use codecsls::jpegls::{Decoder as JpegLsDecoder, Interleave};
+use craft::image_codecs::{
+    ChannelLayout, CodecError, DecodeOptions, Format as ImageCodec, Image, Limits, SampleType,
+    decode_as_with,
+};
 use ocrs::{ImageSource, OcrEngine as OcrsBackend, OcrEngineParams};
 use rten::Model;
 use sha2::{Digest, Sha256};
@@ -445,8 +449,14 @@ pub fn extract_text_from_asset(
         limits: DECODE_LIMITS,
         ..DecodeOptions::default()
     };
-    let image =
-        decode_as_with(codec, &bytes, &opts).map_err(|err| OcrError::Decode(err.to_string()))?;
+    let image = match decode_as_with(codec, &bytes, &opts) {
+        Ok(image) => image,
+        Err(error @ CodecError::Unsupported { .. }) if codec == ImageCodec::JpegLs => {
+            decode_interleaved_jpeg_ls(&bytes)?
+                .ok_or_else(|| OcrError::Decode(error.to_string()))?
+        }
+        Err(error) => return Err(OcrError::Decode(error.to_string())),
+    };
     let w = image.width();
     let h = image.height();
     if w == 0 || h == 0 {
@@ -456,6 +466,49 @@ pub fn extract_text_from_asset(
     let (rgb, out_w, out_h) = rgba_to_rgb8_white_bg(&rgba, w, h, MAX_RASTER_EDGE);
     let text = engine.recognize_rgb8(&rgb, out_w, out_h)?;
     Ok(Some(text))
+}
+
+fn decode_interleaved_jpeg_ls(bytes: &[u8]) -> Result<Option<Image>, OcrError> {
+    let decode_error = |error| OcrError::Decode(format!("JPEG-LS: {error}"));
+    let decoder = JpegLsDecoder::new(bytes).map_err(decode_error)?;
+    let frame = decoder.frame();
+    if decoder.interleave() == Interleave::None || frame.components != 3 {
+        return Ok(None);
+    }
+    let sample = if frame.bits_per_sample <= 8 {
+        SampleType::U8
+    } else {
+        SampleType::U16
+    };
+    DECODE_LIMITS
+        .check(frame.width, frame.height, ChannelLayout::Rgb, sample)
+        .map_err(|error| OcrError::Decode(error.to_string()))?;
+    let mut pixels = decoder.decode().map_err(decode_error)?;
+    let source_max = (1_u32 << frame.bits_per_sample) - 1;
+    match sample {
+        SampleType::U8 if frame.bits_per_sample < 8 => {
+            for value in &mut pixels {
+                *value = ((u32::from(*value) * 255 + source_max / 2) / source_max) as u8;
+            }
+        }
+        SampleType::U16 => {
+            for pair in pixels.chunks_exact_mut(2) {
+                let value = u32::from(u16::from_le_bytes([pair[0], pair[1]]));
+                let normalized = ((value * 65_535 + source_max / 2) / source_max) as u16;
+                pair.copy_from_slice(&normalized.to_ne_bytes());
+            }
+        }
+        _ => {}
+    }
+    Image::from_raw(
+        frame.width,
+        frame.height,
+        ChannelLayout::Rgb,
+        sample,
+        pixels,
+    )
+    .map(Some)
+    .map_err(|error| OcrError::Decode(error.to_string()))
 }
 
 fn extract_text_from_scanned_pdf(

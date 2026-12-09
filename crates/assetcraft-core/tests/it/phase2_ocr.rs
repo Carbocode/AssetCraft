@@ -3,6 +3,7 @@ use assetcraft::{
     Added, Appearance, AssetView, Catalog, DEFAULT_BACKGROUND_PDF_MAX_PAGES, LibraryKind,
     OcrEngine, OcrError, SmartFolderRules,
 };
+use codecsls::jpegls::{FrameInfo, Interleave, encode_interleaved};
 use futures_executor::block_on;
 use sqlx::Connection;
 use std::fs;
@@ -795,7 +796,82 @@ fn ocr_does_not_overwrite_a_newer_committed_result() {
 }
 
 #[test]
-fn interleaved_jpeg_ls_is_reported_without_holding_up_readable_assets() {
+fn ocr_reads_line_and_sample_interleaved_jpeg_ls() {
+    block_on(async {
+        for kind in [LibraryKind::Linked, LibraryKind::Managed] {
+            let dir = Fixture::new();
+            let package = dir.0.join("Ocr.assetcraft");
+            fs::create_dir(&package).unwrap();
+            let catalog_path = if kind == LibraryKind::Managed {
+                package.join(CATALOG)
+            } else {
+                dir.0.join(CATALOG)
+            };
+
+            let line_path = dir.0.join("line-interleaved.jls");
+            let sample_path = dir.0.join("sample-interleaved.jls");
+            let frame = FrameInfo {
+                width: 16,
+                height: 12,
+                bits_per_sample: 8,
+                components: 3,
+            };
+            let pixels = [240, 20, 100].repeat(frame.width as usize * frame.height as usize);
+            fs::write(
+                &line_path,
+                encode_interleaved(frame, Interleave::Line, &pixels).unwrap(),
+            )
+            .unwrap();
+
+            let frame = FrameInfo {
+                bits_per_sample: 12,
+                ..frame
+            };
+            let pixels: Vec<_> = std::iter::repeat_n(
+                [3000u16, 300, 1800],
+                frame.width as usize * frame.height as usize,
+            )
+            .flatten()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+            fs::write(
+                &sample_path,
+                encode_interleaved(frame, Interleave::Sample, &pixels).unwrap(),
+            )
+            .unwrap();
+
+            let mut catalog =
+                Catalog::create_with_kind(&catalog_path, "OCR test", &Appearance::default(), kind)
+                    .await
+                    .unwrap();
+            let added = catalog.add(&[line_path, sample_path]).await.unwrap();
+            let [Added::Imported(line), Added::Imported(sample)] = added.as_slice() else {
+                panic!("expected both JPEG-LS fixtures to be imported: {added:?}");
+            };
+            let engine = MockOcrEngine::new();
+            let report = catalog
+                .ocr_batch_report(&engine, 8, DEFAULT_BACKGROUND_PDF_MAX_PAGES, false)
+                .await
+                .unwrap();
+            assert_eq!((report.processed, report.skipped), (2, 0));
+            assert_eq!(report.first_skip, None);
+            assert_eq!(catalog.ocr_pending_count().await.unwrap(), 0);
+            assert_eq!(engine.call_count(), 2);
+            assert_eq!(
+                catalog.asset_text(line.id).await.unwrap().ocr_text,
+                "Invoice Alpha 16x12"
+            );
+            assert_eq!(
+                catalog.asset_text(sample.id).await.unwrap().ocr_text,
+                "Updated Banner 16x12"
+            );
+            catalog.close().await.unwrap();
+        }
+    });
+}
+
+#[test]
+fn malformed_interleaved_jpeg_ls_is_reported_without_holding_up_readable_assets() {
     block_on(async {
         for kind in [LibraryKind::Linked, LibraryKind::Managed] {
             let dir = Fixture::new();
@@ -808,8 +884,7 @@ fn interleaved_jpeg_ls_is_reported_without_holding_up_readable_assets() {
             };
             let readable = dir.0.join("readable.png");
             fs::write(&readable, make_solid_png(16, 12, [240, 20, 20, 255])).unwrap();
-            // The input reaches a three-component SOS that declares line/sample interleaving.
-            // No compressed data is needed to exercise the reader's unsupported-scan path.
+            // These streams declare line/sample interleaving but have no compressed samples.
             let mut paths = vec![readable];
             for ilv in [1, 2] {
                 let path = dir.0.join(format!("interleaved-{ilv}.jls"));
@@ -846,7 +921,7 @@ fn interleaved_jpeg_ls_is_reported_without_holding_up_readable_assets() {
             assert_eq!(report.processed, 1);
             assert_eq!(report.skipped, 2);
             let detail = report.first_skip.unwrap();
-            assert!(detail.contains("interleaved-") && detail.contains("ILV 1 and 2"));
+            assert!(detail.contains("interleaved-") && detail.contains("JPEG-LS"));
             assert!(detail.contains("Could not decode OCR input"));
             assert!(skip_ids.contains(&line.id) && skip_ids.contains(&sample.id));
             assert_eq!(catalog.ocr_pending_count().await.unwrap(), 2);

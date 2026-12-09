@@ -140,7 +140,7 @@ fn animated_previews_step_inside_the_player_panel() {
             (linked.0, Some(linked.1)),
             (managed.0, Some(managed.1)),
         ] {
-            viewer.open(path, format, catalog);
+            viewer.open(path, name, format, catalog);
             let deadline = Instant::now() + Duration::from_secs(5);
             while matches!(viewer.open.as_ref().unwrap().state, ImageState::Loading) {
                 assert!(Instant::now() < deadline, "preview timed out for {name}");
@@ -191,7 +191,7 @@ fn animated_previews_step_inside_the_player_panel() {
 
 #[test]
 fn text_preview_copies_original_for_files_and_both_library_kinds() {
-    use craft::egui::OutputCommand;
+    use craft::egui::{Key, OutputCommand};
 
     let files = tempfile::tempdir().unwrap();
     let path = files.path().join("notes.md");
@@ -215,7 +215,7 @@ fn text_preview_copies_original_for_files_and_both_library_kinds() {
         (linked.0, Some(linked.1)),
         (managed.0, Some(managed.1)),
     ] {
-        viewer.open(path, Some(Format::Text), catalog);
+        viewer.open(path, "notes.md", Some(Format::Text), catalog);
         let deadline = Instant::now() + Duration::from_secs(5);
         while viewer.receive().is_none() {
             assert!(Instant::now() < deadline, "text preview timed out");
@@ -228,15 +228,29 @@ fn text_preview_copies_original_for_files_and_both_library_kinds() {
                 .iter()
                 .any(|(_, node)| node.label() == Some("Text preview") && node.is_read_only())
         );
-        let copy = control(&output, "Copy text");
+        let editor = control(&output, "Text preview");
         let click = |pressed| Event::PointerButton {
-            pos: copy,
+            pos: editor,
             button: PointerButton::Primary,
             pressed,
             modifiers: Modifiers::NONE,
         };
-        render(&ctx, viewer, vec![Event::PointerMoved(copy), click(true)]);
-        let output = render(&ctx, viewer, vec![click(false)]);
+        render(&ctx, viewer, vec![Event::PointerMoved(editor), click(true)]);
+        render(&ctx, viewer, vec![click(false)]);
+        let output = render(
+            &ctx,
+            viewer,
+            vec![
+                Event::Key {
+                    key: Key::A,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::COMMAND,
+                },
+                Event::Copy,
+            ],
+        );
         assert!(
             output
                 .platform_output

@@ -7,6 +7,8 @@
 
 ## Third-party attribution
 
+The text viewer uses Syntect 5.3.0 under MIT for syntax scopes and its bundled Sublime Text syntax definitions. [Published source and licence](https://docs.rs/crate/syntect/5.3.0/source/) · [Default syntax definitions](https://github.com/sublimehq/Packages)
+
 AssetCraft uses `windows` 0.62.2 under Apache-2.0 for Windows Shell COM calls. [Published crate source and licence files](https://docs.rs/crate/windows/0.62.2/source/)
 
 The eframe system clipboard uses `arboard` 3.7.0 (MIT or Apache-2.0), `smithay-clipboard` 0.7.2 (MIT), and on Windows `clipboard-win` 5.5.0 and `error-code` 3.4.0 (both BSL-1.0). Their notices are in `NOTICE`. [Arboard](https://docs.rs/crate/arboard/3.7.0/source/) · [Smithay Clipboard](https://docs.rs/crate/smithay-clipboard/0.7.2/source/) · [clipboard-win](https://docs.rs/crate/clipboard-win/5.5.0/source/) · [error-code](https://docs.rs/crate/error-code/3.4.0/source/)
@@ -72,6 +74,8 @@ The WebP images under `docs/screenshots/` use window captures of AssetCraft v0.2
 Directory watching uses notify 8.2.0 under CC0-1.0. Native transfers use objc2-foundation 0.3.2 under MIT or Apache-2.0 and atomicwrites 0.4.4 under MIT. [notify](https://docs.rs/crate/notify/8.2.0/source/) · [objc2-foundation](https://docs.rs/crate/objc2-foundation/0.3.2/source/) · [atomicwrites](https://docs.rs/crate/atomicwrites/0.4.4/source/)
 
 Local OCR uses `ocrs` 0.14.0 and `rten` 0.28.0 (and its companion `rten-*` crates) under MIT OR Apache-2.0, and on-demand model downloads use `ureq` 3.5.2 under MIT OR Apache-2.0. [ocrs](https://docs.rs/crate/ocrs/0.14.0/source/) · [rten](https://docs.rs/crate/rten/0.28.0/source/) · [ureq](https://docs.rs/crate/ureq/3.5.2/source/)
+
+OCR decoding of line- and sample-interleaved RGB JPEG-LS uses `codecsls` 0.1.0, copyright (c) 2026 Nassim Kaddouri, under MIT OR Apache-2.0. The OCR regression tests encode their fixtures from original RGB arrays. [Published crate and licence files](https://docs.rs/crate/codecsls/0.1.0/source/)
 
 Local semantic search tokenization uses Hugging Face `tokenizers` 0.21.4 (pure-Rust `fancy-regex` backend) under Apache-2.0. Optional on-demand semantic models (`google/siglip2-base-patch16-224` and `google/embeddinggemma-2` ONNX exports by `onnx-community`) are licensed under Apache-2.0. Pure-Rust GPU acceleration for local semantic search uses `burn` 0.22.1, `cubecl` 0.11.4, `wgpu` 30.0.2, `half` 2.7.1, and `rten-onnx` 0.28.0 under MIT OR Apache-2.0. [tokenizers](https://docs.rs/crate/tokenizers/0.21.4/source/) · [burn](https://docs.rs/crate/burn/0.22.1/source/) · [wgpu](https://docs.rs/crate/wgpu/30.0.2/source/) · [half](https://docs.rs/crate/half/2.7.1/source/) · [SigLIP 2](https://huggingface.co/google/siglip2-base-patch16-224) · [EmbeddingGemma 2](https://huggingface.co/google/embeddinggemma-2)
 

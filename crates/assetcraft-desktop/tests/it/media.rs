@@ -1156,6 +1156,8 @@ fn video_seek_resumes_after_exhausting_its_packet_budget() {
     let mut encoder = Encoder::new(Profile::Standard, 32, 32);
     frame.y.fill(200);
     let dark = encoder.encode(&frame).unwrap();
+    frame.y.fill(460);
+    let mid = encoder.encode(&frame).unwrap();
     frame.y.fill(800);
     let light = encoder.encode(&frame).unwrap();
     for i in 0..405 {
@@ -1163,7 +1165,13 @@ fn video_seek_resumes_after_exhausting_its_packet_budget() {
             .write_sample(
                 track,
                 WriteSample {
-                    data: if i < 400 { &dark } else { &light },
+                    data: if i < 4 {
+                        &dark
+                    } else if i < 400 {
+                        &mid
+                    } else {
+                        &light
+                    },
                     duration: 20,
                     composition_offset: 0,
                     is_sync: i == 0,
@@ -1175,6 +1183,17 @@ fn video_seek_resumes_after_exhausting_its_packet_budget() {
     let cancel = Cancel::new();
     let mut video = Video::open(&fixture.0.join("long-gop.mov"), Format::Mov, &cancel).unwrap();
     let target = 8_000_000_000;
+    let FrameUpdate::Ready(Some(opening)) = video.frame(0, false, Quality::Still, &cancel).unwrap()
+    else {
+        panic!("the first keyframe was unavailable");
+    };
+    let FrameUpdate::Progress(progress) = video
+        .frame(target, false, Quality::Playback, &cancel)
+        .unwrap()
+    else {
+        panic!("playback held back decoded frames while catching up");
+    };
+    assert!(opening.to_rgba8()[0] < progress.to_rgba8()[0]);
     assert!(matches!(
         video.frame(target, true, Quality::Still, &cancel).unwrap(),
         FrameUpdate::Pending
@@ -1185,6 +1204,7 @@ fn video_seek_resumes_after_exhausting_its_packet_budget() {
         panic!("seek did not resume at the previous decoder cursor");
     };
     assert!(image.to_rgba8()[0] > 150);
+    assert!(progress.to_rgba8()[0] < image.to_rgba8()[0]);
 }
 
 fn make_multipage_test_pdf(pages: &[(u32, u32, [f32; 3], &str)]) -> Vec<u8> {

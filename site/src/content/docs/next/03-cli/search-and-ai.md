@@ -12,7 +12,7 @@ All AI CLI subcommands run 100% locally and never download model weights unless 
 
 ## Local OCR (`ocr`)
 
-Extract searchable text from raster images and scanned PDFs using pure-Rust `ocrs` + `rten`:
+Extract searchable text from raster images, including RGB JPEG-LS with interleaved scans, and scanned PDFs using pure-Rust `ocrs` + `rten`:
 
 ```sh
 assetcraft-cli ocr ./studio.sqlite --download-models
@@ -67,6 +67,8 @@ assetcraft-cli suggest-tags ./studio.sqlite <asset-uuid> --library-only --model 
 ```
 
 Pass `--library-only` to restrict suggestions strictly to tags already present in the library.
+
+For 3D assets, the CLI ranks tags against visual embeddings for the selected semantic model. Generate those embeddings in AssetCraft Desktop before requesting suggestions at the command line.
 
 ## Duplicates, Smart Folders & FTS Rebuild
 

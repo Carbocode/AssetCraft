@@ -3,13 +3,14 @@ use std::{collections::VecDeque, io, path::Path, sync::Arc};
 
 use super::{
     ByteSource, Cancel, CodecId, CodecParams, File, Format, Image, MAX_SAMPLE_BYTES,
-    ReadSeekSource, ThumbError, TrackDecoder, VideoFrame, avi, failed, isobmff, matroska, mpegts,
-    mxf, open_movie, playback_decoder, playback_packet_safe, poster, supported,
+    ReadSeekSource, ThumbError, TrackDecoder, VideoFrame, avi, decode_keyframe, failed, isobmff,
+    matroska, mpegts, mxf, open_movie, playback_decoder, playback_packet_safe, poster, supported,
 };
 use assetcraft::local_file;
 
 const VIDEO_READ_BYTES: usize = 1 << 30;
 const MAX_PACKETS_PER_UPDATE: usize = 360;
+const MAX_PACKETS_PER_PLAYBACK_UPDATE: usize = 8;
 const MAX_BUFFERED_FRAMES: usize = 32;
 const DEFAULT_FRAME_NS: i64 = 33_333_333;
 const PLAYBACK_EDGE: u32 = 1440;
@@ -70,6 +71,7 @@ pub struct Video {
 
 pub enum FrameUpdate {
     Pending,
+    Progress(Box<Image>),
     Ready(Option<Box<Image>>),
 }
 
@@ -209,6 +211,31 @@ impl Video {
             .timeline
             .partition_point(|pts| *pts <= target)
             .saturating_sub(1)];
+        // A clip whose first presentation frame is a keyframe can show it without
+        // waiting for the playback decoder to fill its reorder buffer.
+        if !seek
+            && quality == Quality::Still
+            && self.decoder.is_none()
+            && self.presented.is_none()
+            && expected == self.timeline[0]
+            && let Ok(at) = self
+                .sorted_keys
+                .binary_search_by_key(&expected, |&(pts, _)| pts)
+        {
+            let index = self.sorted_keys[at].1;
+            let sample = self.samples[index];
+            if sample.size <= MAX_SAMPLE_BYTES {
+                let src = frame_source(&self.stream, cancel);
+                let params = self.container.params(self.track, sample.entry);
+                if let Ok(bytes) = self.container.packet(&src, self.track, index)
+                    && let Ok(frame) = decode_keyframe(&params, &bytes, expected)
+                    && let Ok(image) = poster(&frame, self.rotation, quality.edge())
+                {
+                    self.presented = Some((expected, quality));
+                    return Ok(FrameUpdate::Ready(Some(Box::new(image))));
+                }
+            }
+        }
         let draft = if self.decoder.is_some() && !seek {
             self.draft
         } else {
@@ -237,7 +264,11 @@ impl Video {
         }
         let src = frame_source(&self.stream, cancel);
         let mut batches = 0;
-        loop {
+        let packet_budget = match quality {
+            Quality::Playback => MAX_PACKETS_PER_PLAYBACK_UPDATE,
+            Quality::Still => MAX_PACKETS_PER_UPDATE,
+        };
+        let complete = loop {
             if cancel.is_cancelled() {
                 return Err(ThumbError::Cancelled);
             }
@@ -253,14 +284,14 @@ impl Video {
                     self.current = next;
                 }
             }
-            if (self.current.as_ref().and_then(|frame| frame.pts) == Some(expected)
-                && !self.ready.is_empty())
-                || self.drained
-            {
-                break;
+            if self.current.as_ref().and_then(|frame| frame.pts) == Some(expected) || self.drained {
+                break true;
             }
-            if batches == MAX_PACKETS_PER_UPDATE {
-                return Ok(FrameUpdate::Pending);
+            if batches == packet_budget {
+                if quality == Quality::Still {
+                    return Ok(FrameUpdate::Pending);
+                }
+                break false;
             }
             batches += 1;
             let frames = if let Some(sample) = self.samples.get(self.cursor).copied() {
@@ -299,19 +330,30 @@ impl Video {
             }
             self.ready.extend(frames);
             self.ready.make_contiguous().sort_by_key(|frame| frame.pts);
-        }
-        let frame = self
-            .current
-            .as_ref()
-            .or_else(|| self.ready.front())
-            .ok_or_else(|| failed("No video frame at this position"))?;
+        };
+        let frame = self.current.as_ref().or_else(|| self.ready.front());
+        let Some(frame) = frame else {
+            return if complete {
+                Err(failed("No video frame at this position"))
+            } else {
+                Ok(FrameUpdate::Pending)
+            };
+        };
         let ns = frame.pts.unwrap_or(target);
         if self.presented == Some((ns, quality)) {
-            return Ok(FrameUpdate::Ready(None));
+            return Ok(if complete {
+                FrameUpdate::Ready(None)
+            } else {
+                FrameUpdate::Pending
+            });
         }
         let image = poster(frame, self.rotation, quality.edge())?;
         self.presented = Some((ns, quality));
-        Ok(FrameUpdate::Ready(Some(Box::new(image))))
+        Ok(if complete {
+            FrameUpdate::Ready(Some(Box::new(image)))
+        } else {
+            FrameUpdate::Progress(Box::new(image))
+        })
     }
 }
 

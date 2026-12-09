@@ -572,7 +572,7 @@ impl AssetCraftTools {
         let preview =
             assetcraft::text_preview::TextPreview::read(file).map_err(|err| err.to_string())?;
         Ok(json!({
-            "asset_id": asset_id,
+            "asset_id": asset_id.to_string(),
             "text": preview.text,
             "truncated": preview.truncated,
         }))

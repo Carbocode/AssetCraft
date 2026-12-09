@@ -18,6 +18,7 @@ serde = []
 burn.workspace = true
 cap-primitives.workspace = true
 chrono.workspace = true
+codecsls = "0.1.0"
 craft.workspace = true
 flate2.workspace = true
 futures-executor.workspace = true

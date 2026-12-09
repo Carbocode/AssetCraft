@@ -1,24 +1,494 @@
-use std::{io, path::PathBuf};
+use std::{
+    collections::HashMap,
+    io,
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use assetcraft::text_preview::TextPreview;
 use craft::egui::{
-    Color32, Context, Frame, Id, Margin, ScrollArea, Stroke, TextEdit, TextStyle, Ui,
+    self, Align2, Color32, Context, CursorIcon, FontId, Frame, Id, Key, Margin, Modifiers, Rect,
+    ScrollArea, Sense, Stroke, TextStyle, Ui, UiBuilder, Vec2,
+    epaint::text::{Galley, LayoutJob, TextFormat, cursor::CCursor},
 };
-use craft::host::queue::{JobQueue, Priority, QueueOptions};
+use craft::host::queue::{Cancel, JobQueue, Priority, QueueOptions};
 use craft::host::{Host, Wake};
 use craft::i18n::Word;
-use craft::theme::{ControlSize, Srgba, TypeRole, variant::Tone};
-use craft::ui::buttons::Button;
-use craft::ui::contract::{Props, Show};
+use craft::theme::{Srgba, TypeRole, ensure_contrast, variant::Tone};
+use craft::ui::contract::Show;
 use craft::ui::display::{Shade, Text};
 use craft::ui::notices::Notice;
 use craft::ui::runtime::env::{Env, Label};
+use unicode_width::UnicodeWidthStr;
+
+#[path = "desktop_text_syntax.rs"]
+mod syntax;
+use syntax::{Syntax, TONES};
+#[path = "desktop_text_minimap.rs"]
+mod minimap;
+use minimap::Minimap;
+
+struct Line {
+    bytes: Range<usize>,
+    spans: Vec<SyntaxSpan>,
+}
+
+type SyntaxSpan = (Range<usize>, usize);
+
+struct Document {
+    preview: TextPreview,
+    lines: Vec<Line>,
+    columns: usize,
+    minimap: Minimap,
+}
+
+impl Document {
+    fn open(path: &Path, cancel: &Cancel) -> io::Result<Self> {
+        let preview = TextPreview::open(path)?;
+        let mut lines = Vec::new();
+        let mut columns = 0;
+        let mut offset = 0;
+        for line in preview.text.split_inclusive('\n') {
+            if cancel.is_cancelled() {
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            let display = line_body(line);
+            columns = columns
+                .max(display.width() + display.bytes().filter(|&ch| ch == b'\t').count() * 4);
+            lines.push(Line {
+                bytes: offset..offset + display.len(),
+                spans: Vec::new(),
+            });
+            offset += line.len();
+        }
+        if lines.is_empty() || preview.text.ends_with('\n') {
+            lines.push(Line {
+                bytes: offset..offset,
+                spans: Vec::new(),
+            });
+        }
+        let minimap = Minimap::new(&preview.text);
+        Ok(Self {
+            preview,
+            lines,
+            columns,
+            minimap,
+        })
+    }
+}
+
+fn line_body(line: &str) -> &str {
+    line.strip_suffix('\n')
+        .map_or(line, |line| line.strip_suffix('\r').unwrap_or(line))
+}
+
+fn highlight(text: &str, name: &Path, cancel: &Cancel) -> Vec<Vec<SyntaxSpan>> {
+    let Some(mut syntax) = Syntax::for_path(name) else {
+        return Vec::new();
+    };
+    text.split_inclusive('\n')
+        .take_while(|_| !cancel.is_cancelled())
+        .map(|line| {
+            // Avoid running complex grammars on very long single-line documents.
+            if line.len() > 8192 {
+                syntax.reset();
+                return Vec::new();
+            }
+            syntax.spans(line, line_body(line).len())
+        })
+        .collect()
+}
+
+#[derive(Clone, PartialEq)]
+struct TextLook {
+    font: FontId,
+    palette: [Color32; TONES],
+    scale: f32,
+}
+
+#[derive(Default)]
+struct Editor {
+    field: Option<Id>,
+    anchor: usize,
+    caret: usize,
+    look: Option<TextLook>,
+    rows: HashMap<usize, Arc<Galley>>,
+    scroll_to_row: Option<f32>,
+}
+
+impl Editor {
+    fn show(&mut self, ui: &mut Ui, document: &Document, key: u64) {
+        let env = Env::of(ui);
+        let colors = &env.tokens.color;
+        let color = |value| Color32::from(Srgba::from(value));
+        let surface = colors.surface.panel;
+        let palette = [
+            colors.text.normal,
+            colors.text.muted,
+            colors.data.green,
+            colors.data.red,
+            colors.data.magenta,
+            colors.data.blue,
+            colors.accent.text,
+        ]
+        .map(|ink| color(ensure_contrast(ink, surface, 4.5)));
+        let font = TextStyle::Monospace.resolve(ui.style());
+        let look = TextLook {
+            font: font.clone(),
+            palette,
+            scale: ui.ctx().pixels_per_point(),
+        };
+        if self.look.as_ref() != Some(&look) {
+            self.rows.clear();
+            self.look = Some(look);
+        }
+        let row_height = ui.fonts_mut(|fonts| fonts.row_height(&font)) + 3.0;
+        let digit_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font, '0'));
+        let pad = env.tokens.space.pad.control;
+        let gutter =
+            (document.lines.len().to_string().len().max(2) as f32 * digit_width) + 2.0 * pad;
+        let padding = Margin::same(crate::panel_padding(ui));
+        let label = Label::from(Word::plain("Text preview")).resolved(&env.words);
+        let ink = color(ensure_contrast(
+            colors.text.muted,
+            colors.surface.canvas,
+            4.5,
+        ));
+        let divider = Stroke::new(1.0, color(colors.line.border));
+        let text = &document.preview.text;
+        ui.push_id(("text-preview", key), |ui| {
+            Frame::new().inner_margin(padding).show(ui, |ui| {
+                let footer = if document.preview.truncated {
+                    env.tokens.size.control.sm
+                } else {
+                    0.0
+                };
+                let scroll_height = (ui.available_height() - footer).max(0.0);
+                Frame::new()
+                    .fill(color(surface))
+                    .stroke(divider)
+                    .corner_radius(crate::UiTokens::corner(env.tokens.shape.radius.panel))
+                    .show(ui, |ui| {
+                        let room = ui.available_rect_before_wrap();
+                        if !room.is_positive() || scroll_height <= 0.0 {
+                            return;
+                        }
+                        ui.set_min_size(egui::vec2(room.width(), scroll_height));
+                        let minimap_width = if room.width() >= 320.0 {
+                            (room.width() * 0.14).clamp(68.0, 144.0)
+                        } else {
+                            0.0
+                        };
+                        let editor = Rect::from_min_max(
+                            room.min,
+                            egui::pos2(room.right() - minimap_width, room.top() + scroll_height),
+                        );
+                        let mut scroll = ScrollArea::both()
+                            .auto_shrink([false; 2])
+                            .max_width(editor.width())
+                            .max_height(editor.height());
+                        if let Some(first_row) = self.scroll_to_row.take() {
+                            scroll = scroll.vertical_scroll_offset(first_row * row_height);
+                        }
+                        let output = ui
+                            .scope_builder(
+                                UiBuilder::new().id_salt("editor-scroll").max_rect(editor),
+                                |ui| {
+                                    ui.shrink_clip_rect(editor);
+                                    scroll.show_viewport(ui, |ui, viewport| {
+                                        let origin = ui.max_rect().min;
+                                        let height =
+                                            document.lines.len() as f32 * row_height + pad * 2.0;
+                                        let width = gutter
+                                            + pad * 2.0
+                                            + document.columns as f32 * digit_width;
+                                        ui.set_min_size(egui::vec2(width, height));
+                                        let visible = viewport.translate(origin.to_vec2());
+                                        let first =
+                                            ((viewport.top() - pad) / row_height).floor().max(0.0)
+                                                as usize;
+                                        let end = (((viewport.bottom() - pad) / row_height).ceil()
+                                            as usize
+                                            + 1)
+                                        .min(document.lines.len());
+                                        let range = first.min(end)..end;
+                                        self.rows.retain(|row, _| range.contains(row));
+                                        for row in range.clone() {
+                                            self.rows.entry(row).or_insert_with(|| {
+                                                let line = &document.lines[row];
+                                                let value = &text[line.bytes.clone()];
+                                                let mut job = LayoutJob::default();
+                                                let mut append = |value: &str, tone: usize| {
+                                                    job.append(
+                                                        value,
+                                                        0.0,
+                                                        TextFormat::simple(
+                                                            font.clone(),
+                                                            palette[tone],
+                                                        ),
+                                                    );
+                                                };
+                                                if line.spans.is_empty() {
+                                                    append(value, 0);
+                                                } else {
+                                                    for (range, tone) in &line.spans {
+                                                        append(&value[range.clone()], *tone);
+                                                    }
+                                                }
+                                                ui.fonts_mut(|fonts| fonts.layout_job(job))
+                                            });
+                                        }
+                                        let text_left = origin.x + gutter + pad;
+                                        let text_top = origin.y + pad;
+                                        let hit = Rect::from_min_max(
+                                            visible.min + egui::vec2(gutter, 0.0),
+                                            visible.max,
+                                        );
+                                        let response = ui
+                                            .interact(
+                                                hit,
+                                                ui.make_persistent_id("select-text"),
+                                                Sense::click_and_drag(),
+                                            )
+                                            .on_hover_cursor(CursorIcon::Text);
+                                        self.field = Some(response.id);
+                                        let (pressed, shift) = ui.input(|input| {
+                                            (input.pointer.primary_pressed(), input.modifiers.shift)
+                                        });
+                                        if let Some(pointer) = response.interact_pointer_pos()
+                                            && (pressed
+                                                || response
+                                                    .dragged_by(egui::PointerButton::Primary))
+                                        {
+                                            let row = (((pointer.y - text_top) / row_height)
+                                                .floor()
+                                                .max(0.0)
+                                                as usize)
+                                                .clamp(
+                                                    range.start,
+                                                    range.end.saturating_sub(1).max(range.start),
+                                                );
+                                            if let Some(galley) = self.rows.get(&row) {
+                                                let line = &document.lines[row];
+                                                let column = galley
+                                                    .cursor_from_pos(Vec2::new(
+                                                        pointer.x - text_left,
+                                                        0.0,
+                                                    ))
+                                                    .index;
+                                                let offset = text[line.bytes.clone()]
+                                                    .char_indices()
+                                                    .nth(column.into())
+                                                    .map_or(line.bytes.end, |(pos, _)| {
+                                                        line.bytes.start + pos
+                                                    });
+                                                if pressed {
+                                                    response.request_focus();
+                                                    if !shift {
+                                                        self.anchor = offset;
+                                                    }
+                                                }
+                                                self.caret = offset;
+                                            }
+                                        }
+                                        if response.has_focus() {
+                                            self.keyboard(ui, text);
+                                        }
+                                        let selected = self.anchor.min(self.caret)
+                                            ..self.anchor.max(self.caret);
+                                        response.context_menu(|ui| {
+                                            if ui
+                                                .add_enabled(
+                                                    !selected.is_empty(),
+                                                    egui::Button::new("Copy"),
+                                                )
+                                                .clicked()
+                                            {
+                                                ui.ctx()
+                                                    .copy_text(text[selected.clone()].to_owned());
+                                                ui.close();
+                                            }
+                                            if ui.button("Copy all").clicked() {
+                                                ui.ctx().copy_text(text.clone());
+                                                ui.close();
+                                            }
+                                        });
+                                        response.widget_info(|| {
+                                            egui::WidgetInfo::labeled(
+                                                egui::Role::TextInput,
+                                                true,
+                                                label.as_str(),
+                                            )
+                                        });
+                                        ui.ctx().accesskit_node_builder(response.id, |node| {
+                                            node.set_label(label.as_str());
+                                            node.set_role(
+                                                egui::accesskit::Role::MultilineTextInput,
+                                            );
+                                            node.set_read_only();
+                                            node.set_value(text.as_str());
+                                        });
+                                        let gutter_rect = Rect::from_min_max(
+                                            visible.min,
+                                            egui::pos2(visible.left() + gutter, visible.bottom()),
+                                        );
+                                        let painter = ui.painter_at(visible);
+                                        let code_painter = painter
+                                            .with_clip_rect(hit.intersect(painter.clip_rect()));
+                                        for row in range {
+                                            let galley = &self.rows[&row];
+                                            let line = &document.lines[row];
+                                            let y = text_top + row as f32 * row_height;
+                                            let row_y = y + (row_height - galley.size().y) * 0.5;
+                                            let position = |offset: usize| {
+                                                let offset =
+                                                    offset.clamp(line.bytes.start, line.bytes.end);
+                                                let cursor = CCursor::new(
+                                                    text[line.bytes.start..offset].chars().count(),
+                                                );
+                                                text_left + galley.pos_from_cursor(cursor).left()
+                                            };
+                                            if !selected.is_empty()
+                                                && selected.start <= line.bytes.end
+                                                && selected.end > line.bytes.start
+                                            {
+                                                let start = position(selected.start);
+                                                let end = position(selected.end)
+                                                    + if selected.end > line.bytes.end {
+                                                        digit_width
+                                                    } else {
+                                                        0.0
+                                                    };
+                                                code_painter.rect_filled(
+                                                    Rect::from_min_max(
+                                                        egui::pos2(start, y),
+                                                        egui::pos2(end, y + row_height),
+                                                    ),
+                                                    0.0,
+                                                    color(colors.data.selection),
+                                                );
+                                            } else if response.has_focus()
+                                                && selected.is_empty()
+                                                && line.bytes.contains(&self.caret)
+                                            {
+                                                let x = position(self.caret);
+                                                code_painter.vline(
+                                                    x,
+                                                    y..=y + row_height,
+                                                    Stroke::new(1.0, palette[0]),
+                                                );
+                                            }
+                                            code_painter.galley(
+                                                egui::pos2(text_left, row_y),
+                                                Arc::clone(galley),
+                                                palette[0],
+                                            );
+                                            painter.text(
+                                                egui::pos2(
+                                                    gutter_rect.right() - pad,
+                                                    y + row_height * 0.5,
+                                                ),
+                                                Align2::RIGHT_CENTER,
+                                                row + 1,
+                                                font.clone(),
+                                                ink,
+                                            );
+                                        }
+                                        // The gutter stays fixed while code scrolls horizontally.
+                                        painter.vline(
+                                            gutter_rect.right(),
+                                            gutter_rect.y_range(),
+                                            divider,
+                                        );
+                                    })
+                                },
+                            )
+                            .inner;
+                        if minimap_width > 0.0 {
+                            let rect = Rect::from_min_max(
+                                editor.right_top(),
+                                egui::pos2(room.right(), editor.bottom()),
+                            );
+                            let first = output.state.clamped_offset().y / row_height;
+                            let rows = first..first + output.inner_rect.height() / row_height;
+                            if let Some(row) = document.minimap.show(ui, rect, palette, rows) {
+                                self.scroll_to_row = Some(row);
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                    });
+                if document.preview.truncated {
+                    Text::new(Word::plain("Showing the first 128 KiB"))
+                        .role(TypeRole::Caption)
+                        .shade(Shade::Muted)
+                        .show(ui);
+                }
+            });
+        });
+    }
+
+    fn keyboard(&mut self, ui: &Ui, text: &str) {
+        let (select_all, copy, movement, extend) = ui.input_mut(|input| {
+            let select_all = input.consume_key(Modifiers::COMMAND, Key::A);
+            let mut copy = input.consume_key(Modifiers::COMMAND, Key::C);
+            input.events.retain(|event| {
+                let event_is_copy = matches!(event, egui::Event::Copy);
+                copy |= event_is_copy;
+                !event_is_copy
+            });
+            let extend = input.modifiers.shift;
+            let arrow_modifiers = if extend {
+                Modifiers::SHIFT
+            } else {
+                Modifiers::NONE
+            };
+            let movement = if input.consume_key(arrow_modifiers, Key::ArrowLeft) {
+                -1
+            } else if input.consume_key(arrow_modifiers, Key::ArrowRight) {
+                1
+            } else {
+                0
+            };
+            (select_all, copy, movement, extend)
+        });
+        if select_all {
+            self.anchor = 0;
+            self.caret = text.len();
+        } else if movement != 0 {
+            self.caret = if !extend && self.anchor != self.caret {
+                if movement < 0 {
+                    self.anchor.min(self.caret)
+                } else {
+                    self.anchor.max(self.caret)
+                }
+            } else if movement < 0 {
+                text.floor_char_boundary(self.caret.saturating_sub(1))
+            } else {
+                text.ceil_char_boundary((self.caret + 1).min(text.len()))
+            };
+            if !extend {
+                self.anchor = self.caret;
+            }
+        }
+        if copy && self.anchor != self.caret {
+            ui.ctx().copy_text(
+                text[self.anchor.min(self.caret)..self.anchor.max(self.caret)].to_owned(),
+            );
+        }
+    }
+}
 
 pub(super) struct TextViewer {
-    jobs: JobQueue<u64, io::Result<TextPreview>>,
+    jobs: JobQueue<u64, Update>,
     key: u64,
-    preview: Option<io::Result<TextPreview>>,
-    field: Option<Id>,
+    preview: Option<io::Result<Document>>,
+    editor: Editor,
+}
+
+enum Update {
+    Opened(io::Result<Document>, PathBuf),
+    Highlighted(Vec<Vec<SyntaxSpan>>, Option<Minimap>),
 }
 
 impl TextViewer {
@@ -35,7 +505,7 @@ impl TextViewer {
             ),
             key: 0,
             preview: None,
-            field: None,
+            editor: Editor::default(),
         }
     }
 
@@ -43,110 +513,82 @@ impl TextViewer {
         self.jobs.reprioritize(|_, _| None);
         self.key = self.key.wrapping_add(1);
         self.preview = None;
-        self.field = None;
+        self.editor = Editor::default();
     }
 
-    pub(super) fn open(&mut self, path: PathBuf) {
-        self.jobs.submit(self.key, Priority::VISIBLE, move |_| {
-            TextPreview::open(&path)
-        });
+    pub(super) fn open(&mut self, path: PathBuf, display_name: PathBuf) {
+        self.jobs
+            .submit(self.key, Priority::VISIBLE, move |cancel| {
+                Update::Opened(Document::open(&path, cancel), display_name)
+            });
     }
 
     pub(super) fn receive(&mut self) -> Option<Word> {
         let mut announcement = None;
         while let Some(job) = self.jobs.try_recv() {
-            if job.key == self.key {
-                announcement = Some(Word::plain(if job.result.is_ok() {
-                    "Text preview ready"
-                } else {
-                    "Could not open text preview"
-                }));
-                self.preview = Some(job.result);
+            if job.key != self.key {
+                continue;
+            }
+            match job.result {
+                Update::Opened(opened, name) => {
+                    announcement = Some(Word::plain(if let Ok(document) = &opened {
+                        let text = document.preview.text.clone();
+                        self.jobs
+                            .submit(self.key, Priority::VISIBLE, move |cancel| {
+                                let highlights = highlight(&text, &name, cancel);
+                                let minimap = (!highlights.is_empty() && !cancel.is_cancelled())
+                                    .then(|| {
+                                        let mut minimap = Minimap::new(&text);
+                                        minimap.apply_highlights(&text, &highlights);
+                                        minimap
+                                    });
+                                Update::Highlighted(highlights, minimap)
+                            });
+                        "Text preview ready"
+                    } else {
+                        "Could not open text preview"
+                    }));
+                    self.preview = Some(opened);
+                }
+                Update::Highlighted(highlights, Some(minimap)) => {
+                    if let Some(Ok(document)) = &mut self.preview {
+                        document.minimap = minimap;
+                        for (line, spans) in document.lines.iter_mut().zip(highlights) {
+                            line.spans = spans;
+                        }
+                        self.editor.rows.clear();
+                    }
+                }
+                Update::Highlighted(_, None) => {}
             }
         }
         announcement
     }
 
     pub(super) fn focused(&self, ctx: &Context) -> bool {
-        self.field
+        self.editor
+            .field
             .is_some_and(|id| ctx.memory(|memory| memory.has_focus(id)))
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui) {
-        let Some(preview) = &self.preview else {
-            super::show_asset_loading(
+        match &self.preview {
+            None => super::show_asset_loading(
                 ui,
                 ui.available_rect_before_wrap(),
                 Word::plain("Loading text…"),
-            );
-            return;
-        };
-        let preview = match preview {
-            Ok(preview) => preview,
-            Err(error) => {
+            ),
+            Some(Err(error)) => {
                 Notice::new(Tone::Bad, Word::plain("Could not open text preview"))
                     .lines([error.to_string()])
                     .show(ui);
-                return;
             }
-        };
-        if preview.text.is_empty() {
-            Text::new(Word::plain("Empty file"))
-                .shade(Shade::Muted)
-                .show(ui);
-            return;
+            Some(Ok(document))
+                if !craft::ui::runtime::measure::active(ui.ctx()) && !ui.is_sizing_pass() =>
+            {
+                self.editor.show(ui, document, self.key);
+            }
+            Some(Ok(_)) => {}
         }
-        if craft::ui::runtime::measure::active(ui.ctx()) || ui.is_sizing_pass() {
-            return;
-        }
-        let env = Env::of(ui);
-        let colors = &env.tokens.color;
-        let color = |value| Color32::from(Srgba::from(value));
-        let padding = Margin::same(crate::panel_padding(ui));
-        let label = Label::from(Word::plain("Text preview")).resolved(&env.words);
-        ui.push_id(("text-preview", self.key), |ui| {
-            Frame::new().inner_margin(padding).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if Button::new(Word::plain("Copy text"))
-                        .size(ControlSize::Sm)
-                        .show(ui)
-                        .clicked()
-                    {
-                        ui.ctx().copy_text(preview.text.clone());
-                    }
-                    if preview.truncated {
-                        Text::new(Word::plain("Showing the first 128 KiB"))
-                            .role(TypeRole::Caption)
-                            .shade(Shade::Muted)
-                            .show(ui);
-                    }
-                });
-                ui.add_space(env.tokens.space.gap.item);
-                Frame::new()
-                    .fill(color(colors.surface.panel))
-                    .stroke(Stroke::new(1.0, color(colors.line.border)))
-                    .corner_radius(crate::UiTokens::corner(env.tokens.shape.radius.panel))
-                    .show(ui, |ui| {
-                        ScrollArea::vertical()
-                            .auto_shrink([false; 2])
-                            .show(ui, |ui| {
-                                let mut text = preview.text.as_str();
-                                let response = ui.add(
-                                    TextEdit::multiline(&mut text)
-                                        .id_salt("text-content")
-                                        .font(TextStyle::Monospace)
-                                        .text_color(color(colors.text.normal))
-                                        .desired_width(f32::INFINITY)
-                                        .desired_rows(1)
-                                        .frame(Frame::new().inner_margin(padding)),
-                                );
-                                ui.ctx().accesskit_node_builder(response.id, |node| {
-                                    node.set_label(label.as_str())
-                                });
-                                self.field = Some(response.id);
-                            });
-                    });
-            });
-        });
     }
 }

@@ -236,6 +236,7 @@ enum Operation {
     SetCategoryAppearance(PathBuf, Uuid, Appearance),
     SetLibraryAppearance(PathBuf, Appearance),
     ForgetLibrary(PathBuf),
+    ForgetMissingLibraries(Vec<PathBuf>),
     DeleteLibrary(PathBuf),
     ConvertLibrary(PathBuf, PathBuf, bool),
     EmptyTrash(PathBuf, LibraryKind, Browse),
@@ -1471,6 +1472,7 @@ enum Update {
         bool,
         Result<Vec<RecentLibrary>, craft::settings::SettingsError>,
     ),
+    MissingLibrariesForgotten(Result<Vec<RecentLibrary>, craft::settings::SettingsError>),
     Edited(
         &'static str,
         Result<(Vec<Row>, Organization, assetcraft::SearchMode), Error>,
@@ -2237,6 +2239,8 @@ struct Desktop {
     dialogs: DialogHost,
     queue: JobQueue<Option<&'static str>, Result<Update, Error>>,
     catalog_queue: JobQueue<(), Result<Update, Error>>,
+    startup_recents_check: JobQueue<(), Vec<PathBuf>>,
+    missing_recent_catalogs: Vec<PathBuf>,
     catalog_job: Option<CatalogJob>,
     queued_catalog_jobs: VecDeque<(CatalogJob, Operation)>,
     background_jobs: BackgroundJobManager,
@@ -2404,8 +2408,20 @@ impl Desktop {
             ..QueueOptions::default()
         };
         let queue = JobQueue::new(host.jobs_shared().clone(), wake.clone(), options.clone());
+        let startup_recents_check =
+            JobQueue::new(host.jobs_shared().clone(), wake.clone(), options.clone());
         let catalog_queue = JobQueue::new(host.jobs_shared().clone(), wake.clone(), options);
         let viewer = Viewer::new(&host, wake);
+        let recents = desktop_recents::load();
+        if !recents.is_empty() {
+            let paths: Vec<_> = recents
+                .iter()
+                .map(|entry| entry.path().to_path_buf())
+                .collect();
+            startup_recents_check.submit((), Priority::VISIBLE, move |_| {
+                desktop_recents::missing_catalogs(&paths)
+            });
+        }
         let semantic_profile = desktop_recents::semantic_profile();
         let semantic_perf = desktop_recents::semantic_perf();
         let semantic_compute = desktop_recents::semantic_compute();
@@ -2422,6 +2438,8 @@ impl Desktop {
             dialogs: DialogHost::new(),
             queue,
             catalog_queue,
+            startup_recents_check,
+            missing_recent_catalogs: Vec::new(),
             catalog_job: None,
             queued_catalog_jobs: VecDeque::new(),
             background_jobs,
@@ -2479,7 +2497,7 @@ impl Desktop {
             import_draft: None,
             trash_import_originals: false,
             library_list_open: true,
-            recents: desktop_recents::load(),
+            recents,
             browsing_files: true,
             files: FileBrowser::new(),
             query: String::new(),
@@ -3160,6 +3178,7 @@ impl Desktop {
             return true;
         }
         self.files.modal_open()
+            || !self.missing_recent_catalogs.is_empty()
             || self.library_draft.is_some()
             || self.upgrade.is_some()
             || self.alert.is_some()
@@ -4025,7 +4044,8 @@ impl Desktop {
                 {
                     self.files.file_selection = Selection::single(index);
                     self.files.open_file = Some(index);
-                    self.viewer.open(entry.path.clone(), format, None);
+                    self.viewer
+                        .open(entry.path.clone(), &entry.name, format, None);
                     self.announcement = Some(entry.name.clone());
                 }
             }
@@ -4262,6 +4282,14 @@ impl Desktop {
                     "Library removed".to_owned()
                 });
                 self.receive_recents(recents);
+            }
+            Ok(Update::MissingLibrariesForgotten(recents)) => {
+                self.receive_recents(recents);
+                if let SidebarSelection::Library(path) = &self.sidebar_selection
+                    && !self.recents.iter().any(|entry| entry.path() == path)
+                {
+                    self.sidebar_selection = SidebarSelection::None;
+                }
             }
             Ok(Update::TagCreated(_created, organization)) => {
                 self.organization = organization;
@@ -4896,6 +4924,7 @@ impl Desktop {
         for row in &rows {
             self.previews.observe_source(
                 &row.preview_path,
+                &row.asset.display_name,
                 row.file
                     .as_ref()
                     .map(|file| craft::browse::thumbs::FileStat {
@@ -7335,7 +7364,7 @@ impl Desktop {
         let available = ui.available_rect_before_wrap();
         let env = Env::of(ui);
         let control = env.tokens.size.control.md;
-        let icon_side = env.tokens.size.icon.sm;
+        let icon_side = (env.tokens.size.icon.md * 1.25).min(control);
         let spacing = ui.spacing().item_spacing.x;
         let viewed = if self.browsing_files {
             None
@@ -7372,7 +7401,9 @@ impl Desktop {
             },
         );
 
-        let inspector_left = (available.right() - control).max(nav_right);
+        let show_inspector_toggle = !self.viewer.shows_text();
+        let inspector_width = if show_inspector_toggle { control } else { 0.0 };
+        let inspector_left = (available.right() - inspector_width).max(nav_right);
         let toolbar_left = (nav_right + spacing).min(inspector_left);
         let toolbar_right = (inspector_left - spacing).max(toolbar_left);
         let rect = Rect::from_min_max(
@@ -7422,17 +7453,19 @@ impl Desktop {
         } else {
             self.workspace_toolbar(ui, rect);
         }
-        let inspector_rect = Rect::from_min_max(
-            craft::egui::pos2(inspector_left, available.top()),
-            available.max,
-        );
-        ui.scope_builder(
-            UiBuilder::new()
-                .id_salt("inspector-header")
-                .max_rect(inspector_rect)
-                .layout(Layout::right_to_left(Align::Center)),
-            |ui| self.sidebar_button(ui, Sidebar::Inspector),
-        );
+        if show_inspector_toggle {
+            let inspector_rect = Rect::from_min_max(
+                craft::egui::pos2(inspector_left, available.top()),
+                available.max,
+            );
+            ui.scope_builder(
+                UiBuilder::new()
+                    .id_salt("inspector-header")
+                    .max_rect(inspector_rect)
+                    .layout(Layout::right_to_left(Align::Center)),
+                |ui| self.sidebar_button(ui, Sidebar::Inspector),
+            );
+        }
     }
 
     fn asset_navigation(&self, id: Uuid) -> Option<(usize, usize)> {
@@ -7499,6 +7532,7 @@ impl Desktop {
         };
         self.viewer.open(
             path,
+            &row.asset.display_name,
             Some(row.asset.format),
             Some((row.asset.id, library.path.clone())),
         );
@@ -8521,7 +8555,7 @@ impl Desktop {
 
     fn workspace(&mut self, ui: &mut Ui, files: bool) {
         let navigation_hidden = self.navigation_hidden;
-        let inspector_hidden = self.inspector_hidden;
+        let inspector_hidden = self.inspector_hidden || self.viewer.shows_text();
         let room = ui.available_rect_before_wrap();
         let left = room.left() + sidebar_width(ui, navigation_hidden);
         let right = room.right() - sidebar_width(ui, inspector_hidden);
@@ -10453,6 +10487,16 @@ impl ShellApp for Desktop {
     fn logic(&mut self, ctx: &Context) {
         self.receive_work();
         self.receive_catalog_work();
+        if self.catalog_idle()
+            && !self.any_modal_open()
+            && let Some(check) = self.startup_recents_check.try_recv()
+        {
+            self.missing_recent_catalogs = check
+                .result
+                .into_iter()
+                .filter(|path| self.recents.iter().any(|entry| entry.path() == path))
+                .collect();
+        }
         let path = self
             .files
             .directory
@@ -10615,7 +10659,7 @@ impl ShellApp for Desktop {
         let viewing = file_viewing || (opened && self.viewed_position().is_some());
         let width = ui.ctx().content_rect().width()
             - sidebar_width(ui, self.navigation_hidden)
-            - sidebar_width(ui, self.inspector_hidden);
+            - sidebar_width(ui, self.inspector_hidden || self.viewer.shows_text());
         let env = Env::of(ui);
         let pad = f32::from(panel_padding(ui));
         let inset = env.tokens.space.gap.inline;
@@ -10696,6 +10740,7 @@ impl ShellApp for Desktop {
         self.move_recovery_dialog(ui);
         self.upgrade_dialog(ui);
         self.alert_dialog(ui);
+        self.missing_recent_catalogs_dialog(ui);
         self.category_delete_dialog(ui);
         self.smart_folder_dialog(ui);
         self.smart_folder_delete_dialog(ui);

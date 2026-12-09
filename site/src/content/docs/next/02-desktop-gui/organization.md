@@ -12,6 +12,8 @@ Once a Linked or Managed library is open, the sidebar displays its standard view
 
 Use the **Navigation** and **Inspector** toggles at opposite ends of the top bar to show or hide each sidebar. A highlighted button indicates an open panel.
 
+At startup, AssetCraft checks the catalog files of recent libraries. If any are missing, choose **Remove references** to remove those entries from the library list, or **Keep references** to leave them available for later, for example when a drive is disconnected.
+
 ## Importing Files & Watched Folders
 
 - Click **Add files** in the toolbar, drag and drop files directly from your OS file manager into the window, use **Add to active library** from the File Browser, or press **`Ctrl/Cmd + V`** to paste files or raw images directly from the OS clipboard (including screenshots or files copied from the File Browser).

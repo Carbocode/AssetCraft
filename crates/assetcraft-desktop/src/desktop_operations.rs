@@ -844,6 +844,9 @@ impl Operation {
                 let recents = desktop_recents::forget(&path);
                 Ok(Update::LibraryForgotten(path, false, recents))
             }
+            Self::ForgetMissingLibraries(paths) => Ok(Update::MissingLibrariesForgotten(
+                desktop_recents::forget_missing(&paths),
+            )),
             Self::DeleteLibrary(path) => {
                 Catalog::validate_for_trash(&path).await?;
                 let target = library_package_folder(&path).unwrap_or(&path);
