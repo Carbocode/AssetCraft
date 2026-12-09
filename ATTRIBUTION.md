@@ -9,6 +9,8 @@
 
 AssetCraft uses `windows` 0.62.2 under Apache-2.0 for Windows Shell COM calls. [Published crate source and licence files](https://docs.rs/crate/windows/0.62.2/source/)
 
+The eframe system clipboard uses `arboard` 3.7.0 (MIT or Apache-2.0), `smithay-clipboard` 0.7.2 (MIT), and on Windows `clipboard-win` 5.5.0 and `error-code` 3.4.0 (both BSL-1.0). Their notices are in `NOTICE`. [Arboard](https://docs.rs/crate/arboard/3.7.0/source/) · [Smithay Clipboard](https://docs.rs/crate/smithay-clipboard/0.7.2/source/) · [clipboard-win](https://docs.rs/crate/clipboard-win/5.5.0/source/) · [error-code](https://docs.rs/crate/error-code/3.4.0/source/)
+
 `jpeg-encoder` 0.6.1 is included through Craft Image Codecs under `(MIT OR Apache-2.0) AND IJG`. Copyright (c) 2021 Volker Ströbel. This software is based in part on the work of the Independent JPEG Group. [Published crate source and licence files](https://docs.rs/crate/jpeg-encoder/0.6.1/source/)
 
 `tempfile` 3.27.0 stages new catalogs for publication. AssetCraft uses it under Apache-2.0. [Published crate source and licence files](https://docs.rs/crate/tempfile/3.27.0/source/)

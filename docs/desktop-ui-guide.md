@@ -7,7 +7,7 @@ Use this guide when changing an AssetCraft window, dialog, control, or viewer. R
 - Keep toolbar and status-bar controls completely inside their allotted strip. Vertically center the row against the full strip height, then select control sizes that fit. Check the control bounds and visible padding at compact window sizes.
 - Use toggle controls for persistent on/off states such as Navigation and the Inspector. Keep the control name and ID stable, show the current state visually, and expose that state to assistive technology. Preserve focus when the layout changes.
 - Reuse the complete player panel for moving media. Video, animated GIF, and animated WebP place the preview, timeline, and controls inside one bordered panel. Keep image zoom and pan available for animated images.
-- Give selectable diagnostics a standard keyboard copy path. When users need the full report, provide an explicit copy action that includes its title, status, and details.
+- Give selectable diagnostics a standard keyboard copy path. When users need the full report, provide an explicit copy action that includes its title, status, and details. Verify clipboard fixes by pasting into a separate process on a supported desktop. A generated egui output command verifies the widget interaction alone.
 
 ## Operation results
 

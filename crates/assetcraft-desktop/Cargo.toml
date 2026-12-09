@@ -68,7 +68,7 @@ craft = { workspace = true, features = [
     "video-mjpeg",
     "video-mpeg2-decode",
 ] }
-eframe.workspace = true
+eframe = { workspace = true, features = ["clipboard"] }
 flate2.workspace = true
 futures-executor.workspace = true
 harfrust.workspace = true
