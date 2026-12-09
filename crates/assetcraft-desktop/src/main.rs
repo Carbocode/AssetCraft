@@ -5996,7 +5996,14 @@ impl Desktop {
                 properties.push(("Font style", meta.font_subfamily.clone()));
             }
         }
-        properties.extend(self.previews.properties(&row.preview_path));
+        // Prefer catalog metadata for fields that the preview can also supply.
+        let catalog_fields: HashSet<_> = properties.iter().map(|(name, _)| *name).collect();
+        properties.extend(
+            self.previews
+                .properties(&row.preview_path)
+                .into_iter()
+                .filter(|(name, _)| !catalog_fields.contains(name)),
+        );
         if let Some(file) = &row.file {
             let size = file_size(file.bytes);
             properties.push(("File size", size));
@@ -10213,8 +10220,20 @@ fn property_table(ui: &mut Ui, title: &'static str, properties: &[(&'static str,
         ColumnSpec::new(NAME, Word::plain("Property"), ColumnWidth::Content).at_most(0.42),
         ColumnSpec::new(VALUE, Word::plain("Value"), ColumnWidth::fill(1.0)),
     ];
-    let source = keyed(properties, |(name, _)| *name).with_text(|(name, _)| Cow::Borrowed(*name));
+    // A preview can report several details under the same field name.
+    let mut occurrences = HashMap::new();
+    let rows: Vec<_> = properties
+        .iter()
+        .map(|(name, value)| {
+            let occurrence = occurrences.entry(*name).or_insert(0usize);
+            let row = ((*name, *occurrence), value);
+            *occurrence += 1;
+            row
+        })
+        .collect();
+    let source = keyed(&rows, |(key, _)| *key).with_text(|((name, _), _)| Cow::Borrowed(*name));
     Table::new(Word::plain("File properties"), columns)
+        .id_salt(title)
         .header(false)
         .select(SelectMode::None)
         .natural_height(true)
@@ -10223,7 +10242,7 @@ fn property_table(ui: &mut Ui, title: &'static str, properties: &[(&'static str,
         .sizing(Sizing::FillWidth)
         .striped(true)
         .show_items(ui, &source, &mut |_, cx| {
-            let (name, value) = &properties[cx.at];
+            let ((name, _), value) = rows[cx.at];
             ListRow::new(Word::plain(name))
                 .cells(cx.cells())
                 .striped(cx.row.striped)
@@ -10922,6 +10941,66 @@ mod file_workspace_render_tests {
                 .for_each(|shape| collect_widget_id_errors(shape, errors)),
             _ => {}
         }
+    }
+
+    #[test]
+    fn inspector_property_rows_have_distinct_ids() {
+        use craft::egui::{CentralPanel, Pos2, RawInput, Rect, Shape, vec2};
+        use craft::ui::{runtime::InstallSpec, shell::embed};
+
+        fn contains_text(shape: &Shape, text: &str) -> bool {
+            match shape {
+                Shape::Text(shape) => shape.galley.text() == text,
+                Shape::Vec(shapes) => shapes.iter().any(|shape| contains_text(shape, text)),
+                _ => false,
+            }
+        }
+
+        let ctx = Context::default();
+        let spec = InstallSpec::new(
+            Default::default(),
+            Arc::new(craft::window::system::NoWindows),
+        );
+        let fonts = craft::ui::fonts::UiFonts::new(&craft::ui::fonts::I18nScripts);
+        embed::install(&ctx, spec, &fonts).expect("install Craft UI");
+        let mut output = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(430.0, 680.0))),
+                ..Default::default()
+            },
+            |ui| {
+                CentralPanel::default().show(ui, |ui| {
+                    property_table(
+                        ui,
+                        "Properties",
+                        &[
+                            ("Preview detail", "Missing layer data".into()),
+                            ("Preview detail", "Missing color profile".into()),
+                        ],
+                    );
+                    property_table(
+                        ui,
+                        "Metadata",
+                        &[("Preview detail", "Additional metadata".into())],
+                    );
+                });
+            },
+        );
+        output.textures_delta.clear();
+        let has_text = |text| {
+            output
+                .shapes
+                .iter()
+                .any(|shape| contains_text(&shape.shape, text))
+        };
+        assert!(has_text("Missing layer data"));
+        assert!(has_text("Missing color profile"));
+        assert!(has_text("Additional metadata"));
+        let mut errors = Vec::new();
+        for shape in &output.shapes {
+            collect_widget_id_errors(&shape.shape, &mut errors);
+        }
+        assert!(errors.is_empty(), "{errors:?}");
     }
 
     #[test]

@@ -17,6 +17,7 @@ Show completion, failure, and cancellation messages in the window’s notificati
 ## Widget identity and regression checks
 
 - Scope dialogs and custom interactive regions by purpose. Give each repeated card, row, and control an ID derived from its stable model or item key. Keep IDs stable when labels, selection, ordering, or layout change.
+- When combining catalog and preview properties, merge equivalent fields before building the table. Give each table its own scope and supply one unique key per row.
 - Give custom clickable surfaces their own scoped interaction ID. Register raw egui interactions only during the interactive pass. During a Craft measurement or egui sizing pass, lay out the contents without registering the same hit target at provisional bounds.
 - Treat egui’s **First use**, **Second use**, and **Double use** widget ID diagnostics as regressions. Reproduce the affected screen with the underlying workspace mounted, then verify the affected views after opening, resizing, changing selection, and reopening where applicable.
 - For layout and focus regressions, assert the relationship that matters, such as a button centered within the status bar or playback controls inside the same border as the preview. Exercise the normal app rendering path and inspect both the visible output and the accessibility tree when reviewing a screenshot.

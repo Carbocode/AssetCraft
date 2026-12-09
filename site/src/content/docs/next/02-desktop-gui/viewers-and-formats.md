@@ -41,6 +41,7 @@ AssetCraft ships dedicated, pure-Rust viewers powered by `storytold/craft-libs` 
 
 - **Formats:** TTF, OTF, TTC, WOFF, and WOFF2.
 - **Controls:** Live antialiased glyph outlines (`skrifa` + `harfrust`), switch between an **editable specimen** and **Glyphs** character map, adjust point size, pick collection faces, named styles, and drag **variable font axes** in real time.
+- **Inspector:** Font family and style each appear once, using catalog metadata when available and preview metadata otherwise.
 
 ## 3D, CAD, Textures & Materials
 
