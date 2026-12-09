@@ -7606,7 +7606,8 @@ impl Desktop {
         let auto_ocr = self.auto_ocr;
         let hover_preview = self.hover_preview;
         let semantic_perf = self.semantic_perf;
-        let semantic_loaded = self.background_jobs.shared_semantic_engine().is_loaded();
+        let semantic_loaded =
+            self.background_jobs.shared_semantic_engine().memory_state() == Some(true);
         let shown = Section::new(Word::plain("Library"))
             .id_salt("sidebar-library")
             .controls(|ui, _| {
@@ -8999,7 +9000,7 @@ impl Desktop {
 
     fn ai_status_pill(&mut self, ui: &mut Ui) {
         let installed = assetcraft::semantic_model_status(self.semantic_profile).installed;
-        let ram_loaded = self.background_jobs.shared_semantic_engine().is_loaded();
+        let memory_state = self.background_jobs.shared_semantic_engine().memory_state();
         let indexing = self.background_jobs.active_semantic_progress();
         let label = if let Some((done, total)) = indexing {
             format!("AI · {done}/{total}")
@@ -9028,14 +9029,11 @@ impl Desktop {
             self.semantic_profile.display_name(),
             self.semantic_perf.label(),
             compute_tag,
-            if ram_loaded {
-                if compute_info.is_gpu {
-                    "Loaded in VRAM/RAM"
-                } else {
-                    "Loaded in RAM"
-                }
-            } else {
-                "Unloaded (0 MB)"
+            match memory_state {
+                Some(true) if compute_info.is_gpu => "Loaded in VRAM/RAM",
+                Some(true) => "Loaded in RAM",
+                Some(false) => "Unloaded (0 MB)",
+                None => "Model in use",
             }
         );
         let trigger = Button::new(label)
@@ -9098,7 +9096,7 @@ impl Desktop {
                 {
                     open_models = true;
                 }
-                if ram_loaded
+                if memory_state == Some(true)
                     && MenuItem::new(Word::plain("Unload AI from RAM"))
                         .show(ui)
                         .ran

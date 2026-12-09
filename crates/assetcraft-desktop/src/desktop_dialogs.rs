@@ -1965,7 +1965,7 @@ impl Desktop {
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "Platform cache directory".to_owned());
-        let ram_loaded = self.background_jobs.shared_semantic_engine().is_loaded();
+        let memory_state = self.background_jobs.shared_semantic_engine().memory_state();
         let active_compute_info = self
             .background_jobs
             .shared_semantic_engine()
@@ -2287,14 +2287,11 @@ impl Desktop {
                         .show(ui);
                 }
 
-                let mem_state = if ram_loaded {
-                    if active_compute_info.is_gpu {
-                        "Loaded in VRAM/RAM"
-                    } else {
-                        "Loaded in RAM"
-                    }
-                } else {
-                    "Unloaded (0 MB)"
+                let mem_state = match memory_state {
+                    Some(true) if active_compute_info.is_gpu => "Loaded in VRAM/RAM",
+                    Some(true) => "Loaded in RAM",
+                    Some(false) => "Unloaded (0 MB)",
+                    None => "Model in use",
                 };
                 Text::new(format!("Engine memory: {mem_state} · SHA-256 verified"))
                     .role(TypeRole::Caption)
@@ -2317,7 +2314,7 @@ impl Desktop {
                         {
                             pick_offline = true;
                         }
-                        if ram_loaded
+                        if memory_state == Some(true)
                             && Button::new(Word::plain(if active_compute_info.is_gpu {
                                 "Unload from VRAM/RAM"
                             } else {

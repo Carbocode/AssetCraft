@@ -177,6 +177,24 @@ struct LoadedSemanticSlot {
     last_used: Instant,
 }
 
+impl LoadedSemanticSlot {
+    fn reuse(
+        &mut self,
+        profile: SemanticModelProfile,
+        eg2_soft_tokens: usize,
+        compute: ComputeDevicePreference,
+    ) -> Option<Arc<LocalSemanticEngine>> {
+        if self.profile != profile
+            || self.eg2_soft_tokens != eg2_soft_tokens
+            || self.compute != compute
+        {
+            return None;
+        }
+        self.last_used = Instant::now();
+        Some(Arc::clone(&self.engine))
+    }
+}
+
 struct CachedTagVocab {
     catalog_path: PathBuf,
     model_id: String,
@@ -214,13 +232,11 @@ impl SharedSemanticEngine {
         compute: ComputeDevicePreference,
     ) -> Result<Arc<LocalSemanticEngine>, String> {
         if let Ok(mut guard) = self.slot.lock()
-            && let Some(slot) = guard.as_mut()
-            && slot.profile == profile
-            && slot.eg2_soft_tokens == eg2_soft_tokens
-            && slot.compute == compute
+            && let Some(engine) = guard
+                .as_mut()
+                .and_then(|slot| slot.reuse(profile, eg2_soft_tokens, compute))
         {
-            slot.last_used = Instant::now();
-            return Ok(Arc::clone(&slot.engine));
+            return Ok(engine);
         }
 
         let loaded = Arc::new(
@@ -229,16 +245,22 @@ impl SharedSemanticEngine {
                 .with_eg2_max_soft_tokens(eg2_soft_tokens),
         );
         if let Ok(mut guard) = self.slot.lock() {
-            if let Some(prev) = guard.take() {
-                prev.engine.unload();
+            if let Some(engine) = guard
+                .as_mut()
+                .and_then(|slot| slot.reuse(profile, eg2_soft_tokens, compute))
+            {
+                return Ok(engine);
             }
-            *guard = Some(LoadedSemanticSlot {
+            let previous = guard.replace(LoadedSemanticSlot {
                 profile,
                 eg2_soft_tokens,
                 compute,
                 engine: Arc::clone(&loaded),
                 last_used: Instant::now(),
             });
+            drop(guard);
+            // An in-flight operation keeps its copy alive until it finishes.
+            drop(previous);
         }
         Ok(loaded)
     }
@@ -264,23 +286,20 @@ impl SharedSemanticEngine {
         }
     }
 
-    pub(super) fn is_loaded(&self) -> bool {
-        self.slot
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|s| s.engine.is_loaded()))
-            .unwrap_or(false)
+    pub(super) fn memory_state(&self) -> Option<bool> {
+        match self.slot.try_lock().ok()?.as_ref() {
+            Some(slot) => slot.engine.try_is_loaded(),
+            None => Some(false),
+        }
     }
 
     pub(super) fn unload(&self) {
-        if let Ok(mut guard) = self.slot.lock()
-            && let Some(slot) = guard.take()
-        {
-            slot.engine.unload();
-        }
+        let retired = self.slot.lock().ok().and_then(|mut slot| slot.take());
         if let Ok(mut guard) = self.vocab_cache.lock() {
             *guard = None;
         }
+        // Active workers own their engine, so clearing the cache never waits for inference.
+        drop(retired);
     }
 
     pub(super) fn invalidate_vocab_cache(&self) {
@@ -290,12 +309,14 @@ impl SharedSemanticEngine {
     }
 
     pub(super) fn maybe_unload_idle(&self, timeout: Duration) {
-        if let Ok(mut guard) = self.slot.lock()
+        if let Ok(mut guard) = self.slot.try_lock()
             && let Some(slot) = guard.as_ref()
             && slot.last_used.elapsed() >= timeout
-            && let Some(removed) = guard.take()
+            && Arc::strong_count(&slot.engine) == 1
         {
-            removed.engine.unload();
+            let retired = guard.take();
+            drop(guard);
+            drop(retired);
         }
     }
 

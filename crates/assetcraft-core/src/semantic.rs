@@ -1042,6 +1042,16 @@ impl RtenSemanticEngine {
         v || t || a
     }
 
+    /// Returns the loaded state without waiting for model loading or inference.
+    /// A busy model slot makes the state unavailable until a later read.
+    pub fn try_is_loaded(&self) -> Option<bool> {
+        Some(
+            self.vision.try_lock().ok()?.is_some()
+                || self.text.try_lock().ok()?.is_some()
+                || self.audio.try_lock().ok()?.is_some(),
+        )
+    }
+
     fn resolve_audio_addon_dir(&self) -> Option<PathBuf> {
         if self.profile != SemanticModelProfile::MaxEmbeddingGemma2 {
             return None;
@@ -2330,3 +2340,34 @@ pub const BUILTIN_TAG_VOCABULARY: &[&str] = &[
     "animation",
     "map",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc, thread, time::Duration};
+
+    #[test]
+    fn memory_status_does_not_wait_for_a_model_in_use() {
+        let engine = RtenSemanticEngine {
+            profile: SemanticModelProfile::MaxEmbeddingGemma2,
+            model_dir: PathBuf::new(),
+            eg2_max_soft_tokens: DEFAULT_EG2_SOFT_TOKENS,
+            vision: Mutex::new(None),
+            text: Mutex::new(None),
+            audio: Mutex::new(None),
+            tokenizer: Mutex::new(None),
+        };
+        thread::scope(|scope| {
+            let vision = engine.vision.lock().unwrap();
+            let (send, receive) = mpsc::channel();
+            let engine = &engine;
+            scope.spawn(move || {
+                send.send(engine.try_is_loaded()).unwrap();
+            });
+            let while_busy = receive.recv_timeout(Duration::from_secs(2));
+            drop(vision);
+            assert_eq!(while_busy.unwrap(), None);
+            assert_eq!(engine.try_is_loaded(), Some(false));
+        });
+    }
+}

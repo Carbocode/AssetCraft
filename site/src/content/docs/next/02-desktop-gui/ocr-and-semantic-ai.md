@@ -42,6 +42,8 @@ Model installation, offline import, and cache removal results appear as notifica
 
 ## Background Jobs & Performance Profiles
 
+Library browsing remains available while the semantic model loads and indexes in the background. The AI status can show **Model in use** while the engine is busy.
+
 Click **Jobs** beside **AI Setup** in the bottom status bar to pause, resume, cancel, or dismiss active indexing, OCR, and semantic embedding tasks. Use **Copy job report** beside a recent job to copy its title, status, and details. A shared AI scheduler guarantees interactive searches always take priority over background work, with four profiles:
 
 - **Off** — No automatic background semantic indexing.

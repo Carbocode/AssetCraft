@@ -1924,6 +1924,15 @@ impl BurnSemanticEngine {
         gv || gt || self.cpu_fallback.is_loaded()
     }
 
+    /// Returns the loaded state when it can be read without waiting on inference.
+    pub fn try_is_loaded(&self) -> Option<bool> {
+        if self.vision.try_lock().ok()?.is_some() || self.text.try_lock().ok()?.is_some() {
+            Some(true)
+        } else {
+            self.cpu_fallback.try_is_loaded()
+        }
+    }
+
     fn device(&self) -> Device {
         Device::from(WgpuDevice::from_id(self.device_id))
     }
@@ -2395,6 +2404,14 @@ impl LocalSemanticEngine {
         match self {
             Self::Gpu(g) => g.is_loaded(),
             Self::Cpu(c) => c.is_loaded(),
+        }
+    }
+
+    /// Returns the loaded state when it can be read without waiting on inference.
+    pub fn try_is_loaded(&self) -> Option<bool> {
+        match self {
+            Self::Gpu(g) => g.try_is_loaded(),
+            Self::Cpu(c) => c.try_is_loaded(),
         }
     }
 }
