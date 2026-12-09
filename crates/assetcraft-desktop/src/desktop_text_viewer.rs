@@ -22,9 +22,7 @@ use craft::ui::notices::Notice;
 use craft::ui::runtime::env::{Env, Label};
 use unicode_width::UnicodeWidthStr;
 
-#[path = "desktop_text_syntax.rs"]
-mod syntax;
-use syntax::{Syntax, TONES};
+use crate::desktop_text_syntax::{self, Syntax, SyntaxSpan, TONES, line_body};
 #[path = "desktop_text_minimap.rs"]
 mod minimap;
 use minimap::Minimap;
@@ -33,8 +31,6 @@ struct Line {
     bytes: Range<usize>,
     spans: Vec<SyntaxSpan>,
 }
-
-type SyntaxSpan = (Range<usize>, usize);
 
 struct Document {
     preview: TextPreview,
@@ -78,25 +74,13 @@ impl Document {
     }
 }
 
-fn line_body(line: &str) -> &str {
-    line.strip_suffix('\n')
-        .map_or(line, |line| line.strip_suffix('\r').unwrap_or(line))
-}
-
 fn highlight(text: &str, name: &Path, cancel: &Cancel) -> Vec<Vec<SyntaxSpan>> {
     let Some(mut syntax) = Syntax::for_path(name) else {
         return Vec::new();
     };
     text.split_inclusive('\n')
         .take_while(|_| !cancel.is_cancelled())
-        .map(|line| {
-            // Avoid running complex grammars on very long single-line documents.
-            if line.len() > 8192 {
-                syntax.reset();
-                return Vec::new();
-            }
-            syntax.spans(line, line_body(line).len())
-        })
+        .map(|line| syntax.spans(line, line_body(line).len()))
         .collect()
 }
 
@@ -123,16 +107,7 @@ impl Editor {
         let colors = &env.tokens.color;
         let color = |value| Color32::from(Srgba::from(value));
         let surface = colors.surface.panel;
-        let palette = [
-            colors.text.normal,
-            colors.text.muted,
-            colors.data.green,
-            colors.data.red,
-            colors.data.magenta,
-            colors.data.blue,
-            colors.accent.text,
-        ]
-        .map(|ink| color(ensure_contrast(ink, surface, 4.5)));
+        let palette = desktop_text_syntax::palette(colors);
         let font = TextStyle::Monospace.resolve(ui.style());
         let look = TextLook {
             font: font.clone(),
@@ -219,23 +194,13 @@ impl Editor {
                                                 let line = &document.lines[row];
                                                 let value = &text[line.bytes.clone()];
                                                 let mut job = LayoutJob::default();
-                                                let mut append = |value: &str, tone: usize| {
-                                                    job.append(
-                                                        value,
-                                                        0.0,
-                                                        TextFormat::simple(
-                                                            font.clone(),
-                                                            palette[tone],
-                                                        ),
-                                                    );
-                                                };
-                                                if line.spans.is_empty() {
-                                                    append(value, 0);
-                                                } else {
-                                                    for (range, tone) in &line.spans {
-                                                        append(&value[range.clone()], *tone);
-                                                    }
-                                                }
+                                                desktop_text_syntax::append_line(
+                                                    &mut job,
+                                                    value,
+                                                    &line.spans,
+                                                    &TextFormat::simple(font.clone(), palette[0]),
+                                                    &palette,
+                                                );
                                                 ui.fonts_mut(|fonts| fonts.layout_job(job))
                                             });
                                         }

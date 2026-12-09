@@ -342,12 +342,6 @@ impl Viewer {
         self.open.as_ref().map(|open| open.path.as_path())
     }
 
-    pub fn shows_text(&self) -> bool {
-        self.open
-            .as_ref()
-            .is_some_and(|open| open.format == Some(Format::Text))
-    }
-
     pub fn open(
         &mut self,
         path: PathBuf,

@@ -1,4 +1,5 @@
 use crate::desktop_documents::{self, StillPreview};
+use crate::desktop_text_page::TextPage;
 use crate::{desktop_models, desktop_video};
 use assetcraft::{Format, local_file, text_preview::TextPreview};
 use craft::behavior::{IconId, PixelSize};
@@ -127,7 +128,7 @@ struct Original {
     managed: Option<ManagedPreview>,
     dimensions: Option<PixelSize>,
     properties: Vec<(&'static str, String)>,
-    text_excerpt: Option<Arc<[String]>>,
+    text_page: Option<Arc<TextPage>>,
 }
 
 impl ThumbDecoder for ImageDecoder {
@@ -148,14 +149,18 @@ impl ThumbDecoder for ImageDecoder {
 
     fn decode(&self, request: &DecodeRequest, cancel: &Cancel) -> Result<DecodedThumb, ThumbError> {
         let path = &request.key.path;
-        let (format, managed) = self
+        let (format, managed, display_name) = self
             .originals
             .lock()
             .ok()
             .and_then(|originals| {
-                originals
-                    .get(path)
-                    .map(|original| (original.format, original.managed.clone()))
+                originals.get(path).map(|original| {
+                    (
+                        original.format,
+                        original.managed.clone(),
+                        original.display_name.clone(),
+                    )
+                })
             })
             .unwrap_or_default();
         let working = managed
@@ -164,12 +169,13 @@ impl ThumbDecoder for ImageDecoder {
         let source_path = working
             .as_ref()
             .map_or(path.as_path(), |entry| entry.1.as_path());
+        let name = display_name.as_deref().map_or(path.as_path(), Path::new);
         let stat = FileStat {
             len: request.len,
             modified: request.modified,
         };
         if format == Some(Format::Text) {
-            return self.decode_excerpt(path, source_path, stat, cancel);
+            return self.decode_text_page(path, source_path, name, stat, cancel);
         }
         let (source, opened_stat) = read_asset_source(source_path, format, cancel)?;
         let edge = request.side.clamp(1, desktop_documents::VIEWER_EDGE);
@@ -179,7 +185,7 @@ impl ThumbDecoder for ImageDecoder {
         let preview = match source {
             AssetSource::Media(file, format) => decode_media(file, format, edge, cancel),
             AssetSource::Text => {
-                return self.decode_excerpt(path, source_path, stat, cancel);
+                return self.decode_text_page(path, source_path, name, stat, cancel);
             }
             AssetSource::Image(bytes, format) => {
                 decode_still(source_path, bytes, format, edge, cancel)
@@ -231,31 +237,29 @@ impl ThumbDecoder for ImageDecoder {
 }
 
 impl ImageDecoder {
-    fn decode_excerpt(
+    fn decode_text_page(
         &self,
         path: &Path,
         source: &Path,
+        name: &Path,
         stat: FileStat,
         cancel: &Cancel,
     ) -> Result<DecodedThumb, ThumbError> {
-        let preview = TextPreview::open(source).ok();
+        let page = TextPreview::open(source)
+            .ok()
+            .filter(|_| !cancel.is_cancelled())
+            .map(|preview| Arc::new(TextPage::first(&preview.text, name)));
         if cancel.is_cancelled() || self.stat(path)? != stat {
             return Err(ThumbError::Cancelled);
         }
-        let excerpt: Vec<_> = preview
-            .iter()
-            .flat_map(|preview| preview.text.lines())
-            .skip_while(|line| line.trim().is_empty())
-            .take(7)
-            .map(|line| line.trim_end().chars().take(80).collect::<String>())
-            .collect();
         if let Ok(mut originals) = self.originals.lock()
             && let Some(original) = originals.get_mut(path)
             && original.stat == Some(stat)
+            && original.display_name.as_deref().map_or(path, Path::new) == name
         {
-            original.text_excerpt = Some(excerpt.into());
+            original.text_page = page;
         }
-        // The themed text excerpt is painted directly instead of uploading an image texture.
+        // The A4 page is painted with the active theme when it is visible.
         Err(ThumbError::Unsupported)
     }
 }
@@ -843,16 +847,22 @@ impl Previews {
             managed: managed.clone(),
             dimensions: None,
             properties: Vec::new(),
-            text_excerpt: None,
+            text_page: None,
         });
+        let name_changed =
+            display_name.is_some_and(|name| original.display_name.as_deref() != Some(name));
         if let Some(name) = display_name {
             original.catalog_row = true;
-            if original.display_name.as_deref() != Some(name) {
+            if name_changed {
                 original.display_name = Some(Arc::from(name));
             }
         }
         let format = format.or(original.format);
-        if original.stat != stat || original.format != format || original.managed != managed {
+        if original.stat != stat
+            || original.format != format
+            || original.managed != managed
+            || (name_changed && format == Some(Format::Text))
+        {
             *original = Original {
                 catalog_row: original.catalog_row,
                 display_name: original.display_name.take(),
@@ -861,7 +871,7 @@ impl Previews {
                 managed,
                 dimensions: None,
                 properties: Vec::new(),
-                text_excerpt: None,
+                text_page: None,
             };
             self.files.invalidate(path);
         }
@@ -898,15 +908,12 @@ impl Previews {
         path: &Path,
         surface: PreviewSurface,
     ) -> bool {
-        let excerpt = self.text_excerpt(path);
-        if let Some(lines) = excerpt.as_deref().filter(|lines| !lines.is_empty()) {
-            paint_text_excerpt(cx, rect, lines);
+        if let Some(page) = self.text_page(path) {
+            page.paint(cx, rect);
             return true;
         }
-        if self.is_text(path) || excerpt.is_some() {
-            if excerpt.is_none() {
-                self.state(cx, rect, path, surface);
-            }
+        if self.is_text(path) {
+            self.state(cx, rect, path, surface);
             self.paint_fallback_icon(cx, rect, path, true);
             return true;
         }
@@ -963,13 +970,13 @@ impl Previews {
         }
     }
 
-    fn text_excerpt(&self, path: &Path) -> Option<Arc<[String]>> {
+    fn text_page(&self, path: &Path) -> Option<Arc<TextPage>> {
         self.decoder
             .originals
             .lock()
             .ok()?
             .get(path)?
-            .text_excerpt
+            .text_page
             .clone()
     }
 
@@ -1224,54 +1231,6 @@ pub fn paint_folder_tile(cx: &ContentPainterCx<'_>, rect: Rect) {
 /// file glyph otherwise.
 pub fn paint_file_icon(cx: &ContentPainterCx<'_>, rect: Rect, path: &Path) {
     paint_type_icon(cx, rect, file_icon(path));
-}
-
-fn paint_text_excerpt(cx: &ContentPainterCx<'_>, rect: Rect, lines: &[String]) {
-    use craft::egui::{Align2, FontId, pos2};
-
-    let style = cx.style_cx();
-    let colors = &style.tokens.color;
-    let color = |value| Color32::from(Srgba::from(value));
-    let inset = style.tokens.space.gap.tight;
-    let page = rect.shrink(inset);
-    if page.width() < 24.0 || page.height() < 18.0 {
-        paint_type_icon(cx, rect, IconSpec::svg(IconId::new("text")));
-        return;
-    }
-    let painter = cx
-        .painter
-        .with_clip_rect(page.intersect(cx.painter.clip_rect()));
-    painter.rect(
-        page,
-        UiTokens::corner(style.tokens.shape.radius.panel),
-        color(colors.surface.panel),
-        Stroke::new(1.0, color(colors.line.border)),
-        craft::egui::StrokeKind::Inside,
-    );
-    let size = (page.height() * 0.102).clamp(7.0, 15.0);
-    let font = FontId::monospace(size);
-    let margin = inset + size * 0.44;
-    let available = (page.width() - 2.0 * margin).max(0.0);
-    let columns = (available / (size * 0.68)) as usize;
-    let ink = color(craft::theme::ensure_contrast(
-        colors.text.normal,
-        colors.surface.panel,
-        4.5,
-    ));
-    for (row, line) in lines.iter().enumerate() {
-        let y = page.top() + margin + row as f32 * size * 1.35;
-        if y + size > page.bottom() - margin {
-            break;
-        }
-        let line: String = line.chars().take(columns).collect();
-        painter.text(
-            pos2(page.left() + margin, y),
-            Align2::LEFT_TOP,
-            line,
-            font.clone(),
-            ink,
-        );
-    }
 }
 
 fn paint_type_icon(cx: &ContentPainterCx<'_>, rect: Rect, glyph: IconSpec<'_>) {
@@ -1668,7 +1627,7 @@ fn compound_thumbnail_reads_materialized_dependencies_without_an_originals_folde
             }),
             dimensions: None,
             properties: Vec::new(),
-            text_excerpt: None,
+            text_page: None,
         },
     );
     assert_eq!(decoder.stat(&preview_key).unwrap(), stat);

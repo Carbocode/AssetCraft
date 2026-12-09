@@ -30,6 +30,8 @@ mod desktop_scene_render;
 mod desktop_scene_viewer;
 mod desktop_semantic;
 mod desktop_sound;
+mod desktop_text_page;
+mod desktop_text_syntax;
 mod desktop_textures;
 mod desktop_thumbnails;
 mod desktop_transport;
@@ -5831,9 +5833,7 @@ impl Desktop {
             return;
         };
         let row = &self.rows[at];
-        let dedicated_viewer = row.asset.format.is_font()
-            || row.asset.format.is_audio()
-            || row.asset.format == Format::Text;
+        let dedicated_viewer = row.asset.format.is_font() || row.asset.format.is_audio();
         if row.available && !(dedicated_viewer && self.viewer.asset().is_some()) {
             self.inspector_preview(ui, self.preview_paths(&assets), assets.len());
         }
@@ -7401,9 +7401,7 @@ impl Desktop {
             },
         );
 
-        let show_inspector_toggle = !self.viewer.shows_text();
-        let inspector_width = if show_inspector_toggle { control } else { 0.0 };
-        let inspector_left = (available.right() - inspector_width).max(nav_right);
+        let inspector_left = (available.right() - control).max(nav_right);
         let toolbar_left = (nav_right + spacing).min(inspector_left);
         let toolbar_right = (inspector_left - spacing).max(toolbar_left);
         let rect = Rect::from_min_max(
@@ -7453,19 +7451,17 @@ impl Desktop {
         } else {
             self.workspace_toolbar(ui, rect);
         }
-        if show_inspector_toggle {
-            let inspector_rect = Rect::from_min_max(
-                craft::egui::pos2(inspector_left, available.top()),
-                available.max,
-            );
-            ui.scope_builder(
-                UiBuilder::new()
-                    .id_salt("inspector-header")
-                    .max_rect(inspector_rect)
-                    .layout(Layout::right_to_left(Align::Center)),
-                |ui| self.sidebar_button(ui, Sidebar::Inspector),
-            );
-        }
+        let inspector_rect = Rect::from_min_max(
+            craft::egui::pos2(inspector_left, available.top()),
+            available.max,
+        );
+        ui.scope_builder(
+            UiBuilder::new()
+                .id_salt("inspector-header")
+                .max_rect(inspector_rect)
+                .layout(Layout::right_to_left(Align::Center)),
+            |ui| self.sidebar_button(ui, Sidebar::Inspector),
+        );
     }
 
     fn asset_navigation(&self, id: Uuid) -> Option<(usize, usize)> {
@@ -8555,7 +8551,7 @@ impl Desktop {
 
     fn workspace(&mut self, ui: &mut Ui, files: bool) {
         let navigation_hidden = self.navigation_hidden;
-        let inspector_hidden = self.inspector_hidden || self.viewer.shows_text();
+        let inspector_hidden = self.inspector_hidden;
         let room = ui.available_rect_before_wrap();
         let left = room.left() + sidebar_width(ui, navigation_hidden);
         let right = room.right() - sidebar_width(ui, inspector_hidden);
@@ -10659,7 +10655,7 @@ impl ShellApp for Desktop {
         let viewing = file_viewing || (opened && self.viewed_position().is_some());
         let width = ui.ctx().content_rect().width()
             - sidebar_width(ui, self.navigation_hidden)
-            - sidebar_width(ui, self.inspector_hidden || self.viewer.shows_text());
+            - sidebar_width(ui, self.inspector_hidden);
         let env = Env::of(ui);
         let pad = f32::from(panel_padding(ui));
         let inset = env.tokens.space.gap.inline;

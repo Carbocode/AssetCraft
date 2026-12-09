@@ -29,8 +29,8 @@ AssetCraft ships dedicated, pure-Rust viewers powered by `storytold/craft-libs` 
 ## Text Files
 
 - **Formats:** Plain text (`.txt`, `.text`), Markdown, logs, CSV and TSV, JSON, XML, YAML, TOML, common configuration and source files, and extensionless files named `README`, `LICENSE`, `COPYING`, `CHANGELOG`, `Makefile`, or `Dockerfile`.
-- **Grid:** Text thumbnails show the beginning of the file when content is available.
-- **Open and copy:** Double-click a text asset in a Linked or Managed library or in the file browser. The read-only viewer has line numbers and syntax highlighting for recognized extensions. Click or drag in the minimap on the right to navigate the document. Select text and use `Ctrl+C` (`Cmd+C` on macOS), or use **Copy all** in the context menu. The Inspector returns when you close the text preview.
+- **Thumbnails:** The grid and Inspector show the first A4 page with margins, line wrapping, and syntax highlighting for recognized extensions.
+- **Open and copy:** Double-click a text asset in a Linked or Managed library or in the file browser. The read-only viewer has line numbers and syntax highlighting for recognized extensions. Click or drag in the minimap to navigate the document. The Inspector can be toggled while reading. Select text and use `Ctrl+C` (`Cmd+C` on macOS), or use **Copy all** in the context menu.
 - **Encoding and length:** Supports UTF-8 and UTF-16 with a byte order mark. The viewer indicates when it shows only the first 128 KiB. Formats such as SVG and Lottie still open in their dedicated viewers.
 
 ## Audio
