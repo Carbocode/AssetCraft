@@ -84,6 +84,7 @@ use craft::ui::runtime::drag::{self, OsFiles};
 use craft::ui::runtime::env::{Env, RootEnv, WindowKey};
 use craft::ui::runtime::focus::FocusRequest;
 use craft::ui::runtime::frame::FrameInput;
+use craft::ui::runtime::toast::{self, Toast};
 use craft::ui::sections::{DialogRole, FooterButton, Section};
 use craft::ui::shell::app::{AppSpec, ShellApp, run};
 use craft::ui::shell::embed::CloseDecision;
@@ -2665,12 +2666,10 @@ impl Desktop {
                     Ok(()) => {
                         self.background_jobs.shared_semantic_engine().unload();
                         if let Some(d) = self.semantic_download_dialog.as_mut() {
-                            d.finish_audio_addon_download(Some(
-                                "Audio encoder add-on installed (ready for audio search)"
-                                    .to_owned(),
-                            ));
+                            d.finish_audio_addon_download();
                         }
-                        self.set_status(
+                        notify_model_result(
+                            ctx,
                             Tone::Good,
                             "EmbeddingGemma 2 audio encoder add-on installed".to_owned(),
                             Vec::new(),
@@ -2690,9 +2689,10 @@ impl Desktop {
                     }
                     Err(err) => {
                         if let Some(d) = self.semantic_download_dialog.as_mut() {
-                            d.finish_audio_addon_download(None);
+                            d.finish_audio_addon_download();
                         }
-                        self.set_status(
+                        notify_model_result(
+                            ctx,
                             Tone::Warn,
                             "Audio encoder add-on download did not complete".to_owned(),
                             vec![err],
@@ -2705,13 +2705,17 @@ impl Desktop {
                     Ok(()) => {
                         self.background_jobs.shared_semantic_engine().unload();
                         self.set_semantic_profile(imported_profile);
-                        if let Some(d) = self.semantic_download_dialog.as_mut() {
-                            let _ = d.finish_offline_import();
+                        let note = self.semantic_download_dialog.as_mut().and_then(|d| {
+                            let note = d.finish_offline_import();
                             d.refresh_library_stats();
-                        }
-                        self.set_status(
+                            note
+                        });
+                        notify_model_result(
+                            ctx,
                             Tone::Good,
-                            "Semantic models imported from offline folder".to_owned(),
+                            note.unwrap_or_else(|| {
+                                "Semantic models imported from offline folder".to_owned()
+                            }),
                             Vec::new(),
                         );
                     }
@@ -2719,7 +2723,12 @@ impl Desktop {
                         if let Some(d) = self.semantic_download_dialog.as_mut() {
                             let _ = d.finish_offline_import();
                         }
-                        self.failure(err);
+                        notify_model_result(
+                            ctx,
+                            Tone::Bad,
+                            "Could not import offline models",
+                            vec![err],
+                        );
                     }
                 }
             } else {
@@ -2732,7 +2741,8 @@ impl Desktop {
                     Ok(()) => {
                         self.background_jobs.shared_semantic_engine().unload();
                         self.set_semantic_profile(downloaded_profile);
-                        self.set_status(
+                        notify_model_result(
+                            ctx,
                             Tone::Good,
                             format!(
                                 "{} semantic models installed",
@@ -2743,7 +2753,8 @@ impl Desktop {
                         self.run_pending_semantic_action(pending);
                     }
                     Err(err) => {
-                        self.set_status(
+                        notify_model_result(
+                            ctx,
                             Tone::Warn,
                             "Semantic model download did not complete".to_owned(),
                             vec![err],
@@ -10374,6 +10385,19 @@ fn category_path(categories: &[Category], category: &Category) -> String {
     names.join(" / ")
 }
 
+fn notify_model_result(
+    ctx: &Context,
+    tone: Tone,
+    summary: impl Into<craft::ui::runtime::env::Label>,
+    details: Vec<String>,
+) {
+    toast::post(
+        ctx,
+        &WindowKey::main(),
+        Toast::new(summary).tone(tone).lines(details),
+    );
+}
+
 fn chrome_icon(icon: &'static str, label: &'static str) -> IconButton<'static> {
     chrome_icon_with(IconSpec::svg(IconId::new(icon)), label)
 }
@@ -10886,22 +10910,60 @@ mod file_workspace_render_tests {
         )));
     }
 
-    #[test]
-    fn file_workspace_widgets_have_distinct_ids() {
-        use craft::egui::{RawInput, Rect, Shape, vec2};
+    fn collect_widget_id_errors(shape: &craft::egui::Shape, errors: &mut Vec<String>) {
+        use craft::egui::Shape;
+        match shape {
+            Shape::Text(text)
+                if text.galley.text().contains("use of ")
+                    && text.galley.text().contains(" ID ") =>
+            {
+                errors.push(format!("{} at {:?}", text.galley.text(), text.pos));
+            }
+            Shape::Vec(shapes) => shapes
+                .iter()
+                .for_each(|shape| collect_widget_id_errors(shape, errors)),
+            _ => {}
+        }
+    }
 
-        fn check(shape: &Shape, errors: &mut Vec<String>) {
-            match shape {
-                Shape::Text(text)
-                    if text.galley.text().contains("use of ")
-                        && text.galley.text().contains(" ID ") =>
-                {
-                    errors.push(format!("{} at {:?}", text.galley.text(), text.pos));
+    #[test]
+    fn semantic_model_dialog_widgets_have_distinct_ids() {
+        use craft::egui::{Pos2, RawInput, Rect, vec2};
+        use craft::ui::{runtime::InstallSpec, shell::embed};
+
+        let ctx = Context::default();
+        let spec = InstallSpec::new(
+            Default::default(),
+            Arc::new(craft::window::system::NoWindows),
+        );
+        let fonts = craft::ui::fonts::UiFonts::new(&craft::ui::fonts::I18nScripts);
+        embed::install(&ctx, spec, &fonts).expect("install Craft UI");
+        let mut desktop = Desktop::new(&ctx);
+
+        for profile in assetcraft::SemanticModelProfile::ALL {
+            desktop.semantic_download_dialog = Some(SemanticModelDialog::new(profile, None, None));
+            for size in [vec2(1050.0, 800.0), vec2(760.0, 580.0)] {
+                embed::before_input(&ctx, |_| desktop.frame_input());
+                let mut output = ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                        ..Default::default()
+                    },
+                    |ui| ShellApp::ui(&mut desktop, ui),
+                );
+                output.textures_delta.clear();
+                let mut errors = Vec::new();
+                for shape in &output.shapes {
+                    collect_widget_id_errors(&shape.shape, &mut errors);
                 }
-                Shape::Vec(shapes) => shapes.iter().for_each(|shape| check(shape, errors)),
-                _ => {}
+                assert!(errors.is_empty(), "{profile:?} at {size:?}: {errors:?}");
             }
         }
+    }
+
+    #[test]
+    fn file_workspace_widgets_have_distinct_ids() {
+        use craft::egui::{RawInput, Rect, vec2};
 
         use craft::ui::runtime::InstallSpec;
         use craft::ui::shell::embed;
@@ -10993,7 +11055,7 @@ mod file_workspace_render_tests {
                 output
                     .shapes
                     .iter()
-                    .for_each(|shape| check(&shape.shape, &mut errors));
+                    .for_each(|shape| collect_widget_id_errors(&shape.shape, &mut errors));
                 assert!(
                     errors.is_empty(),
                     "{} {display:?}: {errors:?}",

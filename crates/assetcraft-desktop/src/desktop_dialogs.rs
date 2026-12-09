@@ -2002,6 +2002,7 @@ impl Desktop {
         };
 
         let shown = Dialog::prompt(Word::plain("Local Semantic AI Models"))
+            .id_salt("semantic-model-dialog")
             .opened(Bind::bound(&mut open))
             .buttons(buttons)
             .show(ui, |ui, _| {
@@ -2060,7 +2061,7 @@ impl Desktop {
                     } else {
                         visuals.widgets.noninteractive.bg_stroke
                     };
-                    let card_resp = craft::egui::Frame::new()
+                    let card = craft::egui::Frame::new()
                         .fill(fill)
                         .stroke(stroke)
                         .corner_radius(craft::egui::CornerRadius::same(6))
@@ -2092,10 +2093,18 @@ impl Desktop {
                                 .role(TypeRole::Caption)
                                 .shade(Shade::Muted)
                                 .show(ui);
-                        })
-                        .response
-                        .interact(craft::egui::Sense::click());
-                    if !downloading && card_resp.clicked() {
+                        });
+                    if !downloading
+                        && !craft::ui::runtime::measure::active(ui.ctx())
+                        && !ui.is_sizing_pass()
+                        && ui
+                            .interact(
+                                card.response.rect,
+                                ui.make_persistent_id(("semantic-model-profile", profile.model_id())),
+                                craft::egui::Sense::click(),
+                            )
+                            .clicked()
+                    {
                         new_profile = profile;
                     }
                     ui.add_space(gap_tight);
@@ -2298,14 +2307,6 @@ impl Desktop {
                     .show(ui)
                     .on_hover_text(install_dir.clone());
 
-                if let Some(note) = &dialog.status_note {
-                    ui.add_space(gap_tight);
-                    Text::new(note.clone())
-                        .role(TypeRole::Caption)
-                        .tone(Tone::Good)
-                        .show(ui);
-                }
-
                 if !downloading {
                     ui.add_space(gap_row);
                     ui.horizontal_wrapped(|ui| {
@@ -2370,7 +2371,6 @@ impl Desktop {
 
         if new_profile != selected {
             dialog.selected_profile = new_profile;
-            dialog.status_note = None;
             dialog.refresh_library_stats();
         }
         if new_perf != self.semantic_perf {
@@ -2381,18 +2381,33 @@ impl Desktop {
         }
         if unload_now {
             self.background_jobs.shared_semantic_engine().unload();
-            self.set_status(
+            notify_model_result(
+                ui.ctx(),
                 Tone::Good,
-                "Semantic AI models unloaded from memory".to_owned(),
+                "Semantic AI models unloaded from memory",
                 Vec::new(),
             );
         }
         if delete_cache {
             let shared = self.background_jobs.shared_semantic_engine();
-            if let Some(d) = self.semantic_download_dialog.as_mut()
-                && let Err(err) = d.delete_selected_cache(&shared)
-            {
-                self.failure(err);
+            if let Some(d) = self.semantic_download_dialog.as_mut() {
+                match d.delete_selected_cache(&shared) {
+                    Ok(()) => notify_model_result(
+                        ui.ctx(),
+                        Tone::Good,
+                        format!(
+                            "Removed cached {} models",
+                            d.selected_profile.display_name()
+                        ),
+                        Vec::new(),
+                    ),
+                    Err(err) => notify_model_result(
+                        ui.ctx(),
+                        Tone::Bad,
+                        "Could not remove cached models",
+                        vec![err],
+                    ),
+                }
             }
         }
         if download_audio_addon && let Some(d) = self.semantic_download_dialog.as_mut() {
@@ -2402,8 +2417,21 @@ impl Desktop {
             let shared = self.background_jobs.shared_semantic_engine();
             if let Some(d) = self.semantic_download_dialog.as_mut() {
                 match d.delete_audio_addon(&shared) {
-                    Ok(()) => d.refresh_library_stats(),
-                    Err(err) => self.failure(err),
+                    Ok(()) => {
+                        d.refresh_library_stats();
+                        notify_model_result(
+                            ui.ctx(),
+                            Tone::Good,
+                            "Removed EmbeddingGemma 2 audio encoder add-on",
+                            Vec::new(),
+                        );
+                    }
+                    Err(err) => notify_model_result(
+                        ui.ctx(),
+                        Tone::Bad,
+                        "Could not remove the audio encoder add-on",
+                        vec![err],
+                    ),
                 }
             }
         }

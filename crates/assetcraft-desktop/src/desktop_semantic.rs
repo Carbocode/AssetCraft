@@ -388,7 +388,6 @@ pub(super) struct SemanticModelDialog {
     started: bool,
     audio_addon_download: bool,
     offline_import: bool,
-    pub(super) status_note: Option<String>,
 }
 
 impl SemanticModelDialog {
@@ -411,7 +410,6 @@ impl SemanticModelDialog {
             started: false,
             audio_addon_download: false,
             offline_import: false,
-            status_note: None,
         };
         dialog.refresh_library_stats();
         dialog
@@ -506,15 +504,12 @@ impl SemanticModelDialog {
         self.active_profile
     }
 
-    pub(super) fn finish_audio_addon_download(&mut self, note: Option<String>) {
+    pub(super) fn finish_audio_addon_download(&mut self) {
         self.started = false;
         self.audio_addon_download = false;
         self.offline_import = false;
         if let Ok(mut guard) = self.state.lock() {
             *guard = SemanticDownloadSnapshot::default();
-        }
-        if let Some(msg) = note {
-            self.status_note = Some(msg);
         }
     }
 
@@ -525,11 +520,7 @@ impl SemanticModelDialog {
         if let Ok(mut guard) = self.state.lock() {
             *guard = SemanticDownloadSnapshot::default();
         }
-        let note = self.import_note.lock().ok().and_then(|mut g| g.take());
-        if let Some(ref msg) = note {
-            self.status_note = Some(msg.clone());
-        }
-        note
+        self.import_note.lock().ok().and_then(|mut g| g.take())
     }
 
     pub(super) fn snapshot(&self) -> SemanticDownloadSnapshot {
@@ -544,7 +535,6 @@ impl SemanticModelDialog {
         self.audio_addon_download = false;
         self.offline_import = false;
         self.active_profile = self.selected_profile;
-        self.status_note = None;
         self.cancel.store(false, Ordering::Relaxed);
         let profile = self.selected_profile;
         let approx = semantic_model_status(profile).total_download_bytes;
@@ -615,7 +605,6 @@ impl SemanticModelDialog {
         self.audio_addon_download = true;
         self.offline_import = false;
         self.active_profile = self.selected_profile;
-        self.status_note = None;
         self.cancel.store(false, Ordering::Relaxed);
         let approx = semantic_audio_addon_status().total_download_bytes;
         if let Ok(mut guard) = self.state.lock() {
@@ -685,7 +674,6 @@ impl SemanticModelDialog {
         self.audio_addon_download = false;
         self.offline_import = true;
         self.active_profile = self.selected_profile;
-        self.status_note = None;
         self.cancel.store(false, Ordering::Relaxed);
         if let Ok(mut guard) = self.import_note.lock() {
             *guard = None;
@@ -762,14 +750,7 @@ impl SemanticModelDialog {
         shared_engine: &SharedSemanticEngine,
     ) -> Result<(), String> {
         shared_engine.unload();
-        delete_semantic_models(self.selected_profile)
-            .map(|_| {
-                self.status_note = Some(format!(
-                    "Removed cached {} models",
-                    self.selected_profile.display_name()
-                ));
-            })
-            .map_err(|err| err.to_string())
+        delete_semantic_models(self.selected_profile).map_err(|err| err.to_string())
     }
 
     pub(super) fn delete_audio_addon(
@@ -777,11 +758,7 @@ impl SemanticModelDialog {
         shared_engine: &SharedSemanticEngine,
     ) -> Result<(), String> {
         shared_engine.unload();
-        delete_semantic_audio_addon()
-            .map(|_| {
-                self.status_note = Some("Removed EmbeddingGemma 2 audio encoder add-on".to_owned());
-            })
-            .map_err(|err| err.to_string())
+        delete_semantic_audio_addon().map_err(|err| err.to_string())
     }
 
     pub(super) fn cancel(&self) {

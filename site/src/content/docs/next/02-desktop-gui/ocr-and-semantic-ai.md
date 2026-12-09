@@ -38,6 +38,8 @@ AssetCraft supports two Apache-2.0 local embedding profiles:
 - **Search by image…:** Click the image-search icon in the toolbar (or **Filters → Search by image…**) to match any external image file against your library without importing it.
 - **Suggested tags:** The Inspector surfaces clickable zero-shot **Suggested tags** chips drawn from your existing library tags and a curated creative vocabulary (plus an opt-in batch action for untagged assets).
 
+Model installation, offline import, and cache removal results appear as notifications outside the model dialog. The dialog keeps the current model state and progress visible.
+
 ## Background Jobs & Performance Profiles
 
 Click **Jobs** beside **AI Setup** in the bottom status bar to pause, resume, cancel, or dismiss active indexing, OCR, and semantic embedding tasks. Use **Copy job report** beside a recent job to copy its title, status, and details. A shared AI scheduler guarantees interactive searches always take priority over background work, with four profiles:
