@@ -46,6 +46,10 @@ pub(crate) struct Texture {
 }
 
 impl Texture {
+    pub(crate) fn rgba8(&self) -> ([u32; 2], &[u8]) {
+        ([self.width, self.height], &self.rgba)
+    }
+
     fn decode(bytes: &[u8], max_edge: u32, budget_left: &mut usize) -> Option<Self> {
         let max_edge = max_edge.clamp(1, VIEWER_TEXTURE_EDGE);
         let options = DecodeOptions {
@@ -132,8 +136,8 @@ impl Texture {
         }
         let u = wrap_coord(u, tex.wrap[0]);
         let v = wrap_coord(v, tex.wrap[1]);
-        let w = self.width as usize;
-        let h = self.height as usize;
+        let ([w, h], rgba) = self.rgba8();
+        let (w, h) = (w as usize, h as usize);
         let fx = (u * w as f32 - 0.5).clamp(0.0, (w - 1) as f32);
         let fy = (v * h as f32 - 0.5).clamp(0.0, (h - 1) as f32);
         let x0 = fx as usize;
@@ -152,12 +156,7 @@ impl Texture {
         let ty = fy - y0 as f32;
         let fetch = |x: usize, y: usize| -> [f32; 4] {
             let off = (y * w + x) * 4;
-            decode([
-                self.rgba[off],
-                self.rgba[off + 1],
-                self.rgba[off + 2],
-                self.rgba[off + 3],
-            ])
+            decode([rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]])
         };
         let c00 = fetch(x0, y0);
         let c10 = fetch(x1, y0);

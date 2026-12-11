@@ -21,7 +21,7 @@ jobs:
     needs: preview-git-sources
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@4ec2a14646b538253fd5ebe109bf463a3d31b061
     with:
-      os: '["ubuntu-24.04","macos-15","windows-2025"]'
+      os: '["ubuntu-24.04","ubuntu-24.04-arm","macos-15-intel","macos-15","windows-2025","windows-11-arm"]'
       packages: libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev libgtk-3-dev libasound2-dev libpipewire-0.3-dev libclang-dev
       craft-fonts-ref: ""
       targets: ""
@@ -31,30 +31,35 @@ jobs:
       command: |
         set -euo pipefail
         case "$RUNNER_OS/$RUNNER_ARCH" in
-          Linux/X64) platform=linux-x86_64; extension= ;;
-          macOS/ARM64) platform=macos-aarch64; extension= ;;
-          Windows/X64) platform=windows-x86_64; extension=.exe ;;
+          Linux/X64) platform=linux-x86_64; target=x86_64-unknown-linux-gnu ;;
+          Linux/ARM64) platform=linux-aarch64; target=aarch64-unknown-linux-gnu ;;
+          macOS/X64) platform=macos-x86_64; target=x86_64-apple-darwin ;;
+          macOS/ARM64) platform=macos-aarch64; target=aarch64-apple-darwin ;;
+          Windows/X64) platform=windows-x86_64; target=x86_64-pc-windows-msvc; pe_format=coff-x86-64 ;;
+          Windows/ARM64) platform=windows-aarch64; target=aarch64-pc-windows-msvc; pe_format=coff-arm64 ;;
           *) echo "Unsupported runner $RUNNER_OS/$RUNNER_ARCH" >&2; exit 1 ;;
         esac
-        build_dir=release
+        extension=
         if [[ "$RUNNER_OS" == Windows ]]; then
-          target=x86_64-pc-windows-msvc
-          RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-feature=+crt-static" \
-            cargo build --release --locked --workspace --bins --target "$target"
-          build_dir="$target/release"
-        else
-          cargo build --release --locked --workspace --bins
+          extension=.exe
+          export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-feature=+crt-static"
         fi
+        rustup target add "$target"
+        cargo build --release --locked --workspace --bins --target "$target"
         mkdir -p target/release-preview/{staging,packages}
         cd target/release-preview
         cp ../../LICENSE ../../NOTICE ../../ATTRIBUTION.md ../../README.md staging/
-        cp "../$build_dir/assetcraft-cli$extension" "../$build_dir/assetcraft-desktop$extension" staging/
+        cp "../$target/release/assetcraft-cli$extension" "../$target/release/assetcraft-desktop$extension" staging/
         "./staging/assetcraft-cli$extension" --help
         if [[ "$RUNNER_OS" == Windows ]]; then
-          powershell.exe -NoProfile -NonInteractive -Command \
-            '$ErrorActionPreference = "Stop"; Compress-Archive -Path staging/* -DestinationPath packages/assetcraft-windows-x86_64.zip -Force; Expand-Archive -Path packages/assetcraft-windows-x86_64.zip -DestinationPath extracted -Force'
+          RELEASE_ZIP="packages/assetcraft-$platform.zip" pwsh -NoLogo -NoProfile -NonInteractive -Command \
+            '$ErrorActionPreference = "Stop"; Compress-Archive -Path staging/* -DestinationPath $env:RELEASE_ZIP -Force; Expand-Archive -Path $env:RELEASE_ZIP -DestinationPath extracted -Force'
           for executable in extracted/assetcraft-{cli,desktop}.exe; do
             imports=$(llvm-objdump -p "$executable")
+            if ! grep -Eq "file format $pe_format[[:space:]]*$" <<<"$imports"; then
+              echo "$executable does not match the $target target" >&2
+              exit 1
+            fi
             if grep -Ei 'DLL Name:[[:space:]]*(vcruntime|msvcp|concrt|vcomp)' <<<"$imports"; then
               echo "$executable requires a Visual C++ runtime DLL" >&2
               exit 1
@@ -70,8 +75,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, windows-2025]
+        include:
+          - {os: ubuntu-24.04, platform: linux-x86_64}
+          - {os: ubuntu-24.04-arm, platform: linux-aarch64}
+          - {os: macos-15-intel, platform: macos-x86_64}
+          - {os: macos-15, platform: macos-aarch64}
+          - {os: windows-2025, platform: windows-x86_64}
+          - {os: windows-11-arm, platform: windows-aarch64}
     runs-on: ${{ matrix.os }}
+    env:
+      PLATFORM: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -95,22 +108,22 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends rpm desktop-file-utils
-          bash packaging/linux/package.sh "$VERSION" portable/assetcraft-linux-x86_64.tar.gz installers
-          sudo apt-get install -y "$PWD/installers/assetcraft-linux-x86_64.deb"
+          bash packaging/linux/package.sh "$VERSION" "portable/assetcraft-$PLATFORM.tar.gz" installers
+          sudo apt-get install -y "$PWD/installers/assetcraft-$PLATFORM.deb"
           assetcraft-cli --help
           desktop-file-validate /usr/share/applications/assetcraft.desktop
-          sudo apt-get install -y --reinstall "$PWD/installers/assetcraft-linux-x86_64.deb"
+          sudo apt-get install -y --reinstall "$PWD/installers/assetcraft-$PLATFORM.deb"
           assetcraft-cli --help
           sudo apt-get remove -y assetcraft
           test ! -e /usr/bin/assetcraft-desktop
           test ! -e /usr/bin/assetcraft-cli
           test ! -e /usr/share/applications/assetcraft.desktop
-          docker run --rm -v "$PWD/installers:/packages:ro" registry.fedoraproject.org/fedora:45 bash -euxc '
-            dnf install -y /packages/assetcraft-linux-x86_64.rpm
+          docker run --rm -e PLATFORM -v "$PWD/installers:/packages:ro" registry.fedoraproject.org/fedora:45 bash -euxc '
+            dnf install -y "/packages/assetcraft-$PLATFORM.rpm"
             assetcraft-cli --help
             test -x /usr/bin/assetcraft-desktop
             test -f /usr/share/applications/assetcraft.desktop
-            dnf reinstall -y /packages/assetcraft-linux-x86_64.rpm
+            dnf reinstall -y "/packages/assetcraft-$PLATFORM.rpm"
             assetcraft-cli --help
             dnf remove -y assetcraft
             test ! -e /usr/bin/assetcraft-desktop
@@ -118,7 +131,7 @@ jobs:
             test ! -e /usr/share/applications/assetcraft.desktop
           '
       - name: Build and verify the Arch Linux package
-        if: runner.os == 'Linux'
+        if: matrix.platform == 'linux-x86_64'
         env:
           VERSION: ${{ steps.version.outputs.value }}
         run: |
@@ -135,11 +148,11 @@ jobs:
           VERSION: ${{ steps.version.outputs.value }}
         run: |
           set -euo pipefail
-          bash packaging/macos/package.sh "$VERSION" portable/assetcraft-macos-aarch64.tar.gz installers
+          bash packaging/macos/package.sh "$VERSION" "portable/assetcraft-$PLATFORM.tar.gz" installers
           work=$(mktemp -d)
           mkdir "$work/mount"
           trap 'rm -rf "$work"' EXIT
-          hdiutil attach -nobrowse -readonly -mountpoint "$work/mount" installers/assetcraft-macos-aarch64.dmg
+          hdiutil attach -nobrowse -readonly -mountpoint "$work/mount" "installers/assetcraft-$PLATFORM.dmg"
           trap 'hdiutil detach "$work/mount" >/dev/null && rm -rf "$work"' EXIT
           test "$(readlink "$work/mount/Applications")" = /Applications
           ditto "$work/mount/AssetCraft.app" "$work/AssetCraft.app"
@@ -151,7 +164,7 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.value }}
         run: |
-          ./packaging/windows/package.ps1 -Version $env:VERSION -Archive portable/assetcraft-windows-x86_64.zip -Output installers
+          ./packaging/windows/package.ps1 -Version $env:VERSION -Archive "portable/assetcraft-${env:PLATFORM}.zip" -Output installers
       - name: Checksum the installers
         shell: bash
         working-directory: installers
@@ -201,9 +214,13 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          assets=(assetcraft-linux-x86_64.tar.gz assetcraft-macos-aarch64.tar.gz assetcraft-windows-x86_64.zip)
+          assets=(
+            assetcraft-linux-{x86_64,aarch64}.tar.gz
+            assetcraft-macos-{x86_64,aarch64}.tar.gz
+            assetcraft-windows-{x86_64,aarch64}.zip
+          )
           sha256sum "${assets[@]}" > SHA256SUMS
           gh release create "$TAG" --verify-tag --title "AssetCraft $TAG" \
             --generate-notes \
-            --notes 'Unsigned builds for Linux x64, macOS Apple Silicon, and Windows x64. Each archive contains the desktop app, CLI, and license notices. Extract the archive before running a binary. SHA256SUMS covers the application archives.' \
+            --notes 'Unsigned x86-64 and ARM64 builds for Linux, macOS, and Windows. Each archive contains the desktop app, CLI, and license notices. Extract the archive before running a binary. SHA256SUMS covers the application archives.' \
             "${assets[@]}" SHA256SUMS

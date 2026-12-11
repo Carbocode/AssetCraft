@@ -6,6 +6,18 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
+$architecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+switch ($architecture) {
+    X64 {
+        $wixArchitecture = 'x64'
+        $archiveArchitecture = 'x86_64'
+    }
+    Arm64 {
+        $wixArchitecture = 'arm64'
+        $archiveArchitecture = 'aarch64'
+    }
+    default { throw "Unsupported package architecture: $architecture" }
+}
 $repo = (Resolve-Path "$PSScriptRoot/../..").Path
 $work = (New-Item -ItemType Directory -Path (Join-Path ([System.IO.Path]::GetTempPath()) ([guid]::NewGuid()))).FullName
 try {
@@ -14,10 +26,10 @@ try {
     magick "$repo/assets/icon.png" -define 'icon:auto-resize=256,128,64,48,32,16' "$work/assetcraft.ico"
     dotnet tool install wix --version 5.0.2 --tool-path "$work/tools"
     $wix = "$work/tools/wix.exe"
-    $installer = "$outputPath/assetcraft-windows-x86_64.msi"
+    $installer = "$outputPath/assetcraft-windows-$archiveArchitecture.msi"
     function Build-Installer($PackageVersion, $Destination) {
         $buildArguments = @(
-            'build', "$PSScriptRoot/assetcraft.wxs", '-arch', 'x64',
+            'build', "$PSScriptRoot/assetcraft.wxs", '-arch', $wixArchitecture,
             '-d', "Version=$PackageVersion", '-d', "Staging=$work/staging",
             '-d', "IconPath=$work/assetcraft.ico", '-out', $Destination
         )

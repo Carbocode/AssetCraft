@@ -1,0 +1,59 @@
+[package]
+name = "assetcraft-hwvideo"
+description = "Cross-platform native hardware video decoding (NVDEC/VA-API on Linux, VideoToolbox on macOS, Media Foundation/D3D11 on Windows) with automatic Craft CPU fallback"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[dependencies]
+craft = { workspace = true, features = [
+    "media-isobmff",
+    "media-matroska",
+    "video-h264-decode",
+    "video-hevc-decode",
+    "video-vp9-decode",
+    "video-av1-decode",
+    "video-vp8-decode",
+    "video-prores",
+    "video-dnx",
+    "video-mjpeg",
+    "video-mpeg2-decode",
+    "video-threads",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libloading.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-foundation.workspace = true
+objc2-core-media.workspace = true
+objc2-core-video.workspace = true
+objc2-video-toolbox.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+] }
+
+[dev-dependencies]
+craft = { workspace = true, features = ["video-h264-encode", "video-vp9-encode"] }
+
+[[test]]
+name = "integration"
+path = "tests/it/main.rs"

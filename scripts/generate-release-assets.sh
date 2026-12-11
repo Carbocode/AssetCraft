@@ -110,6 +110,9 @@ repo = Path(sys.argv[1])
 version = sys.argv[2]
 tag = sys.argv[3]
 base = f"https://github.com/Carbocode/AssetCraft/releases/download/{tag}"
+docs_root = repo / "site" / "src" / "content" / "docs"
+release_file = repo / "site" / "src" / "data" / "release.json"
+previous_release = json.loads(release_file.read_text(encoding="utf-8")) if release_file.exists() else {}
 
 release_data = {
     "version": version,
@@ -122,11 +125,16 @@ release_data = {
         "checksums": f"{base}/SHA256SUMS",
     },
 }
-(repo / "site" / "src" / "data" / "release.json").write_text(
-    json.dumps(release_data, indent=2) + "\n", encoding="utf-8"
-)
+# Earlier release snapshots keep the downloads they originally shipped.
+existing_downloads = previous_release.get("downloads", {}) if previous_release.get("tag") == tag else {}
+if not (docs_root / tag).exists() or "linuxArm64" in existing_downloads:
+    release_data["downloads"].update({
+        "linuxArm64": f"{base}/assetcraft-linux-aarch64.tar.gz",
+        "macosX86_64": f"{base}/assetcraft-macos-x86_64.tar.gz",
+        "windowsArm64": f"{base}/assetcraft-windows-aarch64.zip",
+    })
+release_file.write_text(json.dumps(release_data, indent=2) + "\n", encoding="utf-8")
 
-docs_root = repo / "site" / "src" / "content" / "docs"
 versions_file = repo / "site" / "src" / "data" / "docs-versions.json"
 if versions_file.is_file():
     versions_data = json.loads(versions_file.read_text(encoding="utf-8"))
@@ -148,6 +156,7 @@ if versions_file.is_file():
                 content = content.replace("AssetCraft Next (Unreleased / main) Documentation", f"AssetCraft {tag} Documentation")
                 content = content.replace("**AssetCraft (`main` / unreleased)**", f"**AssetCraft {tag}**")
                 content = content.replace("/docs/next/", f"/docs/{tag}/")
+                content = content.replace("https://github.com/Carbocode/AssetCraft/releases/latest", release_data["releaseUrl"])
             elif prev_latest:
                 content = content.replace(prev_latest, tag)
             md.write_text(content, encoding="utf-8")

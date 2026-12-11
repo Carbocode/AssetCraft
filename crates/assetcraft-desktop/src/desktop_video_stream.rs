@@ -2,9 +2,9 @@
 use std::{collections::VecDeque, io, path::Path, sync::Arc};
 
 use super::{
-    ByteSource, Cancel, CodecId, CodecParams, File, Format, MAX_SAMPLE_BYTES, ReadSeekSource,
-    ThumbError, TrackDecoder, VideoFrame, avi, decode_keyframe, failed, isobmff, matroska, mpegts,
-    mxf, open_movie, playback_decoder, playback_packet_safe, supported,
+    ByteSource, Cancel, CodecId, CodecParams, File, Format, HybridVideoDecoder, MAX_SAMPLE_BYTES,
+    ReadSeekSource, ThumbError, VideoFrame, avi, decode_keyframe, failed, isobmff, matroska,
+    mpegts, mxf, open_movie, playback_decoder, playback_packet_safe, supported,
 };
 use assetcraft::local_file;
 
@@ -59,7 +59,7 @@ pub struct Video {
     duration: i64,
     audio_offset: Option<i64>,
     cursor: usize,
-    decoder: Option<TrackDecoder>,
+    decoder: Option<HybridVideoDecoder>,
     entry: u32,
     ready: VecDeque<Arc<VideoFrame>>,
     current: Option<Arc<VideoFrame>>,
