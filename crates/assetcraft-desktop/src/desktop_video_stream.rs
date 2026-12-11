@@ -76,9 +76,9 @@ pub enum FrameUpdate<T> {
 }
 
 pub(crate) struct PlaybackPicture {
-    frame: Arc<VideoFrame>,
-    rotation: u8,
-    edge: u32,
+    pub(crate) frame: Arc<VideoFrame>,
+    pub(crate) rotation: u8,
+    pub(crate) edge: u32,
 }
 
 impl PlaybackPicture {

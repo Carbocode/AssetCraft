@@ -44,6 +44,7 @@ mod desktop_trash;
 mod desktop_trash_windows;
 mod desktop_undo;
 mod desktop_video;
+mod desktop_video_gpu;
 mod desktop_viewer;
 mod desktop_watch_folders;
 
