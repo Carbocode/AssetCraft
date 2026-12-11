@@ -329,7 +329,13 @@ impl Video {
                 && (seek || current.is_some_and(|at| target.saturating_sub(at) > 500_000_000)))
         {
             self.cursor = key;
-            self.decoder = None;
+            if self.draft != draft {
+                self.decoder = None;
+            } else if let Some(decoder) = &mut self.decoder
+                && decoder.reset().is_err()
+            {
+                self.decoder = None;
+            }
             self.ready.clear();
             self.current = None;
             self.presented = None;

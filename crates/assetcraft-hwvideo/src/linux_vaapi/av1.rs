@@ -234,6 +234,11 @@ pub struct Av1VaapiDecoder {
 }
 
 impl Av1VaapiDecoder {
+    pub fn reset(&mut self) {
+        self.refs = [None; 8];
+        self.pending = None;
+    }
+
     pub fn new(spec: &StreamSpec) -> Result<Self, String> {
         if !matches!(spec.bit_depth, 8 | 10) {
             return Err(format!(

@@ -45,19 +45,31 @@ pub fn nv12_to_video_frame(surface: &BiplanarSurface<'_>) -> Result<VideoFrame, 
     let top_u = usize::try_from(top).map_err(|_| "crop top overflow")?;
 
     let y_len = w.checked_mul(h).ok_or("luma plane size overflow")?;
-    let mut y_out = Vec::with_capacity(y_len);
-    for row in 0..h {
-        let src_row = top_u
-            .checked_add(row)
-            .and_then(|r| r.checked_mul(surface.y_stride))
-            .and_then(|o| o.checked_add(left_u))
+    let mut y_out = vec![0u8; y_len];
+    if left_u == 0 && surface.y_stride == w {
+        let start = top_u
+            .checked_mul(surface.y_stride)
             .ok_or("NV12 luma offset overflow")?;
-        let end = src_row.checked_add(w).ok_or("NV12 luma end overflow")?;
+        let end = start.checked_add(y_len).ok_or("NV12 luma end overflow")?;
         let slice = surface
             .y_plane
-            .get(src_row..end)
+            .get(start..end)
             .ok_or("NV12 luma buffer shorter than declared dimensions")?;
-        y_out.extend_from_slice(slice);
+        y_out.copy_from_slice(slice);
+    } else {
+        for (row, dst_row) in y_out.chunks_exact_mut(w).enumerate() {
+            let src_row = top_u
+                .checked_add(row)
+                .and_then(|r| r.checked_mul(surface.y_stride))
+                .and_then(|o| o.checked_add(left_u))
+                .ok_or("NV12 luma offset overflow")?;
+            let end = src_row.checked_add(w).ok_or("NV12 luma end overflow")?;
+            let slice = surface
+                .y_plane
+                .get(src_row..end)
+                .ok_or("NV12 luma buffer shorter than declared dimensions")?;
+            dst_row.copy_from_slice(slice);
+        }
     }
 
     let cw = width.div_ceil(2);
@@ -67,16 +79,20 @@ pub fn nv12_to_video_frame(surface: &BiplanarSurface<'_>) -> Result<VideoFrame, 
     let c_left = left_u / 2;
     let c_top = top_u / 2;
     let c_len = cw_u.checked_mul(ch_u).ok_or("chroma plane size overflow")?;
-    let mut cb_out = Vec::with_capacity(c_len);
-    let mut cr_out = Vec::with_capacity(c_len);
+    let mut cb_out = vec![0u8; c_len];
+    let mut cr_out = vec![0u8; c_len];
+    let bytes_needed = cw_u.checked_mul(2).ok_or("NV12 chroma row overflow")?;
 
-    for row in 0..ch_u {
+    for (row, (cb_row, cr_row)) in cb_out
+        .chunks_exact_mut(cw_u)
+        .zip(cr_out.chunks_exact_mut(cw_u))
+        .enumerate()
+    {
         let src_row = c_top
             .checked_add(row)
             .and_then(|r| r.checked_mul(surface.uv_stride))
             .and_then(|o| o.checked_add(c_left.checked_mul(2)?))
             .ok_or("NV12 chroma offset overflow")?;
-        let bytes_needed = cw_u.checked_mul(2).ok_or("NV12 chroma row overflow")?;
         let end = src_row
             .checked_add(bytes_needed)
             .ok_or("NV12 chroma end overflow")?;
@@ -84,9 +100,13 @@ pub fn nv12_to_video_frame(surface: &BiplanarSurface<'_>) -> Result<VideoFrame, 
             .uv_plane
             .get(src_row..end)
             .ok_or("NV12 chroma buffer shorter than declared dimensions")?;
-        for pair in slice.chunks_exact(2) {
-            cb_out.push(pair[0]);
-            cr_out.push(pair[1]);
+        for ((pair, cb), cr) in slice
+            .chunks_exact(2)
+            .zip(cb_row.iter_mut())
+            .zip(cr_row.iter_mut())
+        {
+            *cb = pair[0];
+            *cr = pair[1];
         }
     }
 
@@ -119,23 +139,23 @@ pub fn p010_to_video_frame(surface: &BiplanarSurface<'_>) -> Result<VideoFrame, 
     let top_u = usize::try_from(top).map_err(|_| "crop top overflow")?;
 
     let y_len = w.checked_mul(h).ok_or("P010 luma size overflow")?;
-    let mut y_out = Vec::with_capacity(y_len);
-    for row in 0..h {
+    let mut y_out = vec![0u16; y_len];
+    let y_bytes_needed = w.checked_mul(2).ok_or("P010 luma row overflow")?;
+    for (row, dst_row) in y_out.chunks_exact_mut(w).enumerate() {
         let src_row = top_u
             .checked_add(row)
             .and_then(|r| r.checked_mul(surface.y_stride))
             .and_then(|o| o.checked_add(left_u.checked_mul(2)?))
             .ok_or("P010 luma offset overflow")?;
-        let bytes_needed = w.checked_mul(2).ok_or("P010 luma row overflow")?;
         let end = src_row
-            .checked_add(bytes_needed)
+            .checked_add(y_bytes_needed)
             .ok_or("P010 luma end overflow")?;
         let slice = surface
             .y_plane
             .get(src_row..end)
             .ok_or("P010 luma buffer shorter than declared dimensions")?;
-        for sample in slice.chunks_exact(2) {
-            y_out.push(u16::from_le_bytes([sample[0], sample[1]]) >> 6);
+        for (sample, dst) in slice.chunks_exact(2).zip(dst_row.iter_mut()) {
+            *dst = u16::from_le_bytes([sample[0], sample[1]]) >> 6;
         }
     }
 
@@ -146,26 +166,34 @@ pub fn p010_to_video_frame(surface: &BiplanarSurface<'_>) -> Result<VideoFrame, 
     let c_left = left_u / 2;
     let c_top = top_u / 2;
     let c_len = cw_u.checked_mul(ch_u).ok_or("chroma plane size overflow")?;
-    let mut cb_out = Vec::with_capacity(c_len);
-    let mut cr_out = Vec::with_capacity(c_len);
+    let mut cb_out = vec![0u16; c_len];
+    let mut cr_out = vec![0u16; c_len];
+    let uv_bytes_needed = cw_u.checked_mul(4).ok_or("P010 chroma row overflow")?;
 
-    for row in 0..ch_u {
+    for (row, (cb_row, cr_row)) in cb_out
+        .chunks_exact_mut(cw_u)
+        .zip(cr_out.chunks_exact_mut(cw_u))
+        .enumerate()
+    {
         let src_row = c_top
             .checked_add(row)
             .and_then(|r| r.checked_mul(surface.uv_stride))
             .and_then(|o| o.checked_add(c_left.checked_mul(4)?))
             .ok_or("P010 chroma offset overflow")?;
-        let bytes_needed = cw_u.checked_mul(4).ok_or("P010 chroma row overflow")?;
         let end = src_row
-            .checked_add(bytes_needed)
+            .checked_add(uv_bytes_needed)
             .ok_or("P010 chroma end overflow")?;
         let slice = surface
             .uv_plane
             .get(src_row..end)
             .ok_or("P010 chroma buffer shorter than declared dimensions")?;
-        for pair in slice.chunks_exact(4) {
-            cb_out.push(u16::from_le_bytes([pair[0], pair[1]]) >> 6);
-            cr_out.push(u16::from_le_bytes([pair[2], pair[3]]) >> 6);
+        for ((pair, cb), cr) in slice
+            .chunks_exact(4)
+            .zip(cb_row.iter_mut())
+            .zip(cr_row.iter_mut())
+        {
+            *cb = u16::from_le_bytes([pair[0], pair[1]]) >> 6;
+            *cr = u16::from_le_bytes([pair[2], pair[3]]) >> 6;
         }
     }
 
@@ -214,4 +242,12 @@ fn normalize_crop(
         return Err("cropped frame dimensions must be non-zero".into());
     }
     Ok((left, top, width, height))
+}
+
+/// Zero-copy native-endian byte view of a `u16` sample slice for direct GPU texture upload.
+pub fn u16_slice_as_ne_bytes(samples: &[u16]) -> &[u8] {
+    let byte_len = std::mem::size_of_val(samples);
+    // SAFETY: `u16` has no padding or uninitialized bytes and `u8` has alignment 1;
+    // the returned slice borrows `samples` for the same lifetime.
+    unsafe { std::slice::from_raw_parts(samples.as_ptr().cast::<u8>(), byte_len) }
 }
