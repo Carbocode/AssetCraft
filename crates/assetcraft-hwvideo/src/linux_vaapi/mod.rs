@@ -1,9 +1,11 @@
 //! Linux VA-API runtime hardware video decoder (`libva.so.2` + `libva-drm.so.2` via `libloading`).
 //!
-//! Works on AMD (`radeonsi`) and Intel (`iHD`/`i965`) GPUs with zero build-time `libva-devel`
-//! headers and zero `bindgen`.
+//! Supports H.264, HEVC, VP9, and AV1 on AMD (`radeonsi`) and Intel (`iHD`/`i965`) GPUs with zero
+//! build-time `libva-devel` headers and zero `bindgen`.
 
+mod av1;
 mod h264;
+mod hevc;
 mod va;
 mod vp9;
 
@@ -20,7 +22,9 @@ pub struct VaapiDecoder {
 
 enum VaapiCodec {
     H264(Box<h264::H264VaapiDecoder>),
+    Hevc(Box<hevc::HevcVaapiDecoder>),
     Vp9(Box<vp9::Vp9VaapiDecoder>),
+    Av1(Box<av1::Av1VaapiDecoder>),
 }
 
 impl VaapiDecoder {
@@ -29,13 +33,15 @@ impl VaapiDecoder {
             HwCodec::H264 => Ok(Self {
                 inner: VaapiCodec::H264(Box::new(h264::H264VaapiDecoder::new(spec)?)),
             }),
+            HwCodec::Hevc => Ok(Self {
+                inner: VaapiCodec::Hevc(Box::new(hevc::HevcVaapiDecoder::new(spec)?)),
+            }),
             HwCodec::Vp9 => Ok(Self {
                 inner: VaapiCodec::Vp9(Box::new(vp9::Vp9VaapiDecoder::new(spec)?)),
             }),
-            other => Err(format!(
-                "VA-API stateless decode for {} not yet implemented; falling back to CPU",
-                other.label()
-            )),
+            HwCodec::Av1 => Ok(Self {
+                inner: VaapiCodec::Av1(Box::new(av1::Av1VaapiDecoder::new(spec)?)),
+            }),
         }
     }
 }
@@ -48,14 +54,17 @@ impl HwDecoder for VaapiDecoder {
     fn decode(&mut self, packet: &[u8], pts: i64) -> Result<Vec<VideoFrame>, String> {
         match &mut self.inner {
             VaapiCodec::H264(dec) => dec.decode_packet(packet, pts),
+            VaapiCodec::Hevc(dec) => dec.decode_packet(packet, pts),
             VaapiCodec::Vp9(dec) => dec.decode_packet(packet, pts),
+            VaapiCodec::Av1(dec) => dec.decode_packet(packet, pts),
         }
     }
 
     fn flush(&mut self) -> Result<Vec<VideoFrame>, String> {
         match &mut self.inner {
             VaapiCodec::H264(dec) => dec.flush(),
-            VaapiCodec::Vp9(_) => Ok(Vec::new()),
+            VaapiCodec::Hevc(dec) => dec.flush(),
+            VaapiCodec::Vp9(_) | VaapiCodec::Av1(_) => Ok(Vec::new()),
         }
     }
 }

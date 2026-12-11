@@ -33,6 +33,7 @@ use crate::{
     desktop_thumbnails::decode_preview,
     desktop_transport::{PlaybackPanel, Transport},
     desktop_video::stream::{FrameUpdate, PlaybackPicture, Quality, Video},
+    desktop_video_gpu::VideoGpu,
     desktop_viewer::show_asset_loading,
 };
 
@@ -46,15 +47,20 @@ struct Clip {
     waveform: Option<Waveform>,
 }
 
+enum ReadyFrame {
+    Gpu(Box<PlaybackPicture>),
+    Cpu(ColorImage),
+}
+
 struct BufferedPlayback {
-    frames: Receiver<(i64, ColorImage)>,
-    next: Option<(i64, ColorImage)>,
+    frames: Receiver<(i64, ReadyFrame)>,
+    next: Option<(i64, ReadyFrame)>,
     clock: Arc<AtomicI64>,
     edge: u32,
 }
 
 impl BufferedPlayback {
-    fn due(&mut self, now: i64) -> Option<ColorImage> {
+    fn due(&mut self, now: i64) -> Option<ReadyFrame> {
         self.clock.store(now, Ordering::Relaxed);
         let mut latest = None;
         loop {
@@ -99,8 +105,10 @@ pub struct Player {
     sound: Sound,
     error: Option<String>,
     audio_error: Option<String>,
-    pixels: Option<ColorImage>,
+    pixels: Option<ReadyFrame>,
     texture: Option<TextureHandle>,
+    video_gpu: Option<VideoGpu>,
+    gpu_texture: Option<(egui::TextureId, [u32; 2])>,
 }
 
 impl Player {
@@ -134,7 +142,18 @@ impl Player {
             audio_error: None,
             pixels: None,
             texture: None,
+            video_gpu: None,
+            gpu_texture: None,
         }
+    }
+
+    pub(crate) fn set_graphics(
+        &mut self,
+        state: Option<&eframe::egui_wgpu::RenderState>,
+        ctx: &Context,
+    ) {
+        self.gpu_texture = None;
+        self.video_gpu = state.and_then(|state| VideoGpu::new(state, ctx));
     }
 
     fn next_key(&mut self) -> u64 {
@@ -246,7 +265,7 @@ impl Player {
                     self.clip = clip;
                     self.error = error;
                     if let Some(frame) = frame {
-                        self.pixels = Some(*frame);
+                        self.pixels = Some(ReadyFrame::Cpu(*frame));
                     }
                     announcement = Some(if self.clip.is_some() {
                         Word::plain("Player ready")
@@ -254,10 +273,12 @@ impl Player {
                         Word::plain("Playback unavailable")
                     });
                 }
-                Update::Frame(Ok(FrameUpdate::Ready(Some(frame)))) => self.pixels = Some(*frame),
+                Update::Frame(Ok(FrameUpdate::Ready(Some(frame)))) => {
+                    self.pixels = Some(ReadyFrame::Cpu(*frame))
+                }
                 Update::Frame(Ok(FrameUpdate::Progress(frame))) => {
                     self.last_request = None;
-                    self.pixels = Some(*frame);
+                    self.pixels = Some(ReadyFrame::Cpu(*frame));
                 }
                 Update::Frame(Ok(FrameUpdate::Ready(None))) => {}
                 Update::Frame(Ok(FrameUpdate::Pending)) => self.last_request = None,
@@ -291,6 +312,7 @@ impl Player {
             edge,
         });
         let wake = self.wake.clone();
+        let use_gpu = self.video_gpu.is_some();
         let key = self.next_key();
         self.jobs.submit(key, Priority::VISIBLE, move |cancel| {
             let result = std::thread::scope(|scope| {
@@ -304,7 +326,12 @@ impl Player {
                             if cancel.is_cancelled() {
                                 break;
                             }
-                            if sender.send((pts, picture.pixels()?)).is_err() {
+                            let ready = if use_gpu {
+                                ReadyFrame::Gpu(picture)
+                            } else {
+                                ReadyFrame::Cpu(picture.pixels()?)
+                            };
+                            if sender.send((pts, ready)).is_err() {
                                 break;
                             }
                             wake.wake();
@@ -372,6 +399,10 @@ impl Player {
         self.audio_error = None;
         self.pixels = None;
         self.texture = None;
+        self.gpu_texture = None;
+        if let Some(gpu) = &mut self.video_gpu {
+            gpu.clear();
+        }
         self.awaiting_picture = false;
     }
 
@@ -525,15 +556,35 @@ impl Player {
                 }
             }
         }
-        if real && let Some(pixels) = self.pixels.take() {
-            if let Some(texture) = &mut self.texture {
-                texture.set(pixels, TextureOptions::LINEAR);
-            } else {
-                self.texture = Some(ui.ctx().load_texture(
-                    "video-frame",
-                    pixels,
-                    TextureOptions::LINEAR,
-                ));
+        if real && let Some(ready) = self.pixels.take() {
+            let cpu_pixels = match ready {
+                ReadyFrame::Gpu(picture) => {
+                    if let Some(uploaded) = self.video_gpu.as_mut().and_then(|gpu| {
+                        gpu.upload_frame(&picture.frame, picture.rotation, picture.edge)
+                    }) {
+                        self.gpu_texture = Some(uploaded);
+                        self.texture = None;
+                        None
+                    } else {
+                        self.gpu_texture = None;
+                        picture.pixels().ok()
+                    }
+                }
+                ReadyFrame::Cpu(pixels) => {
+                    self.gpu_texture = None;
+                    Some(pixels)
+                }
+            };
+            if let Some(pixels) = cpu_pixels {
+                if let Some(texture) = &mut self.texture {
+                    texture.set(pixels, TextureOptions::LINEAR);
+                } else {
+                    self.texture = Some(ui.ctx().load_texture(
+                        "video-frame",
+                        pixels,
+                        TextureOptions::LINEAR,
+                    ));
+                }
             }
         }
 
@@ -586,15 +637,18 @@ impl Player {
                 } else {
                     show_asset_loading(ui, plot, Word::plain("Loading waveform…"));
                 }
-            } else if let Some(texture) = &self.texture {
+            } else if let Some((texture_id, size)) = self
+                .gpu_texture
+                .map(|(id, [w, h])| (id, egui::vec2(w as f32, h as f32)))
+                .or_else(|| self.texture.as_ref().map(|t| (t.id(), t.size_vec2())))
+            {
                 let inner = media.shrink(4.0);
-                let size = texture.size_vec2();
                 let scale = (inner.width() / size.x)
                     .min(inner.height() / size.y)
                     .max(0.0);
                 let image = Rect::from_center_size(inner.center(), size * scale);
                 ui.painter().image(
-                    texture.id(),
+                    texture_id,
                     image,
                     Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
                     Color32::WHITE,
@@ -832,14 +886,20 @@ mod tests {
             sender
                 .send((
                     pts,
-                    ColorImage::filled([1, 1], Color32::from_gray(pts as u8)),
+                    ReadyFrame::Cpu(ColorImage::filled([1, 1], Color32::from_gray(pts as u8))),
                 ))
                 .unwrap();
         }
         assert!(stream.due(0).is_none());
-        assert_eq!(stream.due(32).unwrap().pixels[0].r(), 31);
+        let ReadyFrame::Cpu(frame) = stream.due(32).unwrap() else {
+            panic!("expected CPU frame");
+        };
+        assert_eq!(frame.pixels[0].r(), 31);
         assert!(stream.due(82).is_none());
-        assert_eq!(stream.due(83).unwrap().pixels[0].r(), 83);
+        let ReadyFrame::Cpu(frame) = stream.due(83).unwrap() else {
+            panic!("expected CPU frame");
+        };
+        assert_eq!(frame.pixels[0].r(), 83);
         assert!(stream.due(90).is_none());
         assert_eq!(stream.clock.load(Ordering::Relaxed), 90);
     }
