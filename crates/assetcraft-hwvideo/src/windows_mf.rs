@@ -35,6 +35,7 @@ use windows::core::{GUID, Interface};
 
 use crate::biplanar::{BiplanarSurface, CropRect, nv12_to_video_frame, p010_to_video_frame};
 use crate::bitstream::{HwCodec, StreamSpec};
+use crate::gpu_surface::{DxgiHandleGuard, NativeSurfaceFormat, NativeSurfaceHandle};
 use crate::{HardwareBackend, HwDecoder};
 
 const MAX_OUTPUTS_PER_CALL: usize = 64;
@@ -431,6 +432,47 @@ fn select_output_type(mft: &IMFTransform, bit_depth: u8) -> Result<(), String> {
         }
     }
     Err("MFT does not offer NV12/P010 output".into())
+}
+
+/// Closes a Win32 shared `HANDLE` previously exported by [`export_d3d11_shared_handle`].
+pub(crate) fn close_shared_handle(raw: isize) {
+    // SAFETY: `raw` was returned by `IDXGIResource1::CreateSharedHandle` and is closed once on drop.
+    let _ = unsafe {
+        windows::Win32::Foundation::CloseHandle(windows::Win32::Foundation::HANDLE(raw as *mut _))
+    };
+}
+
+/// Exports a decoded `ID3D11Texture2D` as a zero-copy DXGI shared handle when the texture
+/// was created with `D3D11_RESOURCE_MISC_SHARED`.
+#[allow(dead_code)]
+pub(crate) fn export_d3d11_shared_handle(
+    texture: &ID3D11Texture2D,
+) -> Result<NativeSurfaceHandle, String> {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: Reading texture description from a valid COM interface.
+    unsafe { texture.GetDesc(&mut desc) };
+    let format = if desc.Format == DXGI_FORMAT_P010 {
+        NativeSurfaceFormat::P010
+    } else if desc.Format == DXGI_FORMAT_NV12 {
+        NativeSurfaceFormat::Nv12
+    } else {
+        return Err(format!(
+            "unsupported DXGI format for shared export: {:?}",
+            desc.Format
+        ));
+    };
+    let dxgi: windows::Win32::Graphics::Dxgi::IDXGIResource = texture
+        .cast()
+        .map_err(|e| format!("QueryInterface(IDXGIResource) failed: {e}"))?;
+    // SAFETY: Querying the DXGI shared handle on a valid `IDXGIResource`.
+    let handle = unsafe { dxgi.GetSharedHandle() }
+        .map_err(|e| format!("IDXGIResource::GetSharedHandle failed: {e}"))?;
+    Ok(NativeSurfaceHandle::DxgiSharedHandle {
+        handle: DxgiHandleGuard::new(handle.0 as isize, false),
+        width: desc.Width,
+        height: desc.Height,
+        format,
+    })
 }
 
 impl HwDecoder for MediaFoundationDecoder {

@@ -205,6 +205,10 @@ struct RefSlotMeta {
     surface_idx: usize,
     width: u32,
     height: u32,
+    order_hint: u8,
+    seg_info: VaSegmentationStructAv1,
+    film_grain_info: VaFilmGrainStructAv1,
+    wm: [VaWarpedMotionParamsAv1; 7],
 }
 
 struct PendingFrame {
@@ -212,6 +216,7 @@ struct PendingFrame {
     target_surface_idx: usize,
     width: u32,
     height: u32,
+    order_hint: u8,
     show_frame: bool,
     refresh_frame_flags: u8,
     tile_cols: u16,
@@ -484,10 +489,19 @@ impl Av1VaapiDecoder {
                     .ok_or("truncated frame_refs_short_signaling")?
             };
             if frame_refs_short_signaling {
-                return Err("VA-API AV1 short ref signaling falls back to CPU".into());
-            }
-            for slot in &mut ref_frame_idx {
-                *slot = br.read_bits(3).ok_or("truncated ref_frame_idx")? as u8;
+                let last_frame_idx = br.read_bits(3).ok_or("truncated last_frame_idx")? as u8;
+                let gold_frame_idx = br.read_bits(3).ok_or("truncated gold_frame_idx")? as u8;
+                ref_frame_idx = compute_av1_short_ref_frames(
+                    &self.refs,
+                    order_hint,
+                    seq.order_hint_bits,
+                    last_frame_idx,
+                    gold_frame_idx,
+                );
+            } else {
+                for slot in &mut ref_frame_idx {
+                    *slot = br.read_bits(3).ok_or("truncated ref_frame_idx")? as u8;
+                }
             }
             let mut found_dims = None;
             if frame_size_override && !error_resilient_mode {
@@ -582,10 +596,12 @@ impl Av1VaapiDecoder {
         };
 
         // Segmentation params.
-        let seg_enabled = br.read_bit().ok_or("truncated segmentation_enabled")?;
-        if seg_enabled {
-            return Err("VA-API AV1 segmentation falls back to CPU".into());
-        }
+        let prev_seg = if primary_ref_frame < 7 {
+            self.refs[ref_frame_idx[primary_ref_frame as usize] as usize].map(|r| r.seg_info)
+        } else {
+            None
+        };
+        let seg_info = parse_av1_segmentation(&mut br, primary_ref_frame, prev_seg)?;
 
         // Delta Q & Delta LF params.
         let mut delta_q_present = false;
@@ -730,28 +746,22 @@ impl Av1VaapiDecoder {
             };
         let reduced_tx_set = br.read_bit().ok_or("truncated reduced_tx_set")?;
 
-        // Global motion params (identity by default).
-        let mut wm = [VaWarpedMotionParamsAv1 {
-            wmtype: 0,
-            wmmat: [0, 0, 1 << 16, 0, 0, 1 << 16, 0, 0],
-            invalid: 0,
-            va_reserved: [0; 4],
-        }; 7];
-        if !frame_is_intra {
-            for slot in &mut wm {
-                let is_global = br.read_bit().ok_or("truncated is_global")?;
-                if is_global {
-                    return Err("VA-API AV1 non-identity global motion falls back to CPU".into());
-                }
-                slot.wmtype = 0;
-            }
-        }
-        if seq.film_grain_params_present
-            && (show_frame || showable_frame)
-            && br.read_bit().ok_or("truncated apply_grain")?
-        {
-            return Err("VA-API AV1 film grain falls back to CPU".into());
-        }
+        // Global motion params.
+        let prev_wm = if primary_ref_frame < 7 {
+            self.refs[ref_frame_idx[primary_ref_frame as usize] as usize].map(|r| r.wm)
+        } else {
+            None
+        };
+        let wm =
+            parse_av1_global_motion(&mut br, frame_is_intra, allow_high_precision_mv, prev_wm)?;
+
+        // Film grain params.
+        let film_grain_info = if seq.film_grain_params_present && (show_frame || showable_frame) {
+            parse_av1_film_grain(&mut br, &self.refs, seq.color.mono_chrome)?
+        } else {
+            // SAFETY: Plain C struct where zero-initialization is valid.
+            unsafe { std::mem::zeroed() }
+        };
 
         let target_surface_idx = self.alloc_free_surface()?;
         let curr_surface_id = self
@@ -818,6 +828,8 @@ impl Av1VaapiDecoder {
         pic_param.ref_frame_idx = ref_frame_idx;
         pic_param.primary_ref_frame = primary_ref_frame;
         pic_param.order_hint = order_hint;
+        pic_param.seg_info = seg_info;
+        pic_param.film_grain_info = film_grain_info;
         pic_param.tile_cols = tile_cols as u8;
         pic_param.tile_rows = tile_rows as u8;
         pic_param.width_in_sbs_minus_1 = width_in_sbs_m1;
@@ -866,6 +878,7 @@ impl Av1VaapiDecoder {
             target_surface_idx,
             width,
             height,
+            order_hint,
             show_frame,
             refresh_frame_flags,
             tile_cols,
@@ -967,6 +980,10 @@ impl Av1VaapiDecoder {
                     surface_idx: completed.target_surface_idx,
                     width: completed.width,
                     height: completed.height,
+                    order_hint: completed.order_hint,
+                    seg_info: completed.pic_param.seg_info,
+                    film_grain_info: completed.pic_param.film_grain_info,
+                    wm: completed.pic_param.wm,
                 });
             }
         }
@@ -1194,4 +1211,405 @@ fn read_av1_delta_q(br: &mut Av1BitReader<'_>) -> Result<i8, String> {
     } else {
         Ok(0)
     }
+}
+
+fn av1_relative_dist(a: u8, b: u8, order_hint_bits: u32) -> i32 {
+    if order_hint_bits == 0 {
+        return 0;
+    }
+    let m = 1i32 << (order_hint_bits - 1);
+    let diff = i32::from(a) - i32::from(b);
+    (diff & (m - 1)) - (diff & m)
+}
+
+/// AV1 §7.8 `set_frame_refs`: derive the 7 inter reference slots from `last_frame_idx` and `gold_frame_idx`.
+fn compute_av1_short_ref_frames(
+    refs: &[Option<RefSlotMeta>; 8],
+    cur_order_hint: u8,
+    order_hint_bits: u32,
+    last_frame_idx: u8,
+    gold_frame_idx: u8,
+) -> [u8; 7] {
+    let mut ref_idx = [None::<u8>; 7];
+    let mut used = [false; 8];
+    let last = last_frame_idx.min(7);
+    let gold = gold_frame_idx.min(7);
+    ref_idx[0] = Some(last); // LAST_FRAME
+    ref_idx[3] = Some(gold); // GOLDEN_FRAME
+    used[last as usize] = true;
+    used[gold as usize] = true;
+
+    let mut shifted_hints = [0i32; 8];
+    let cur_hint = 1i32 << order_hint_bits.saturating_sub(1);
+    for (i, slot) in refs.iter().enumerate() {
+        let oh = slot.map_or(0, |r| r.order_hint);
+        shifted_hints[i] = cur_hint + av1_relative_dist(oh, cur_order_hint, order_hint_bits);
+    }
+
+    let last_hint = shifted_hints[last as usize];
+    let gold_hint = shifted_hints[gold as usize];
+
+    let find_latest = |used: &[bool; 8], limit: i32| -> Option<u8> {
+        let mut best: Option<(u8, i32)> = None;
+        for (i, &h) in shifted_hints.iter().enumerate() {
+            if !used[i] && h < limit && best.is_none_or(|(_, bh)| h >= bh) {
+                best = Some((i as u8, h));
+            }
+        }
+        best.map(|(i, _)| i)
+    };
+    let find_earliest = |used: &[bool; 8], limit: i32| -> Option<u8> {
+        let mut best: Option<(u8, i32)> = None;
+        for (i, &h) in shifted_hints.iter().enumerate() {
+            if !used[i] && h >= limit && best.is_none_or(|(_, bh)| h < bh) {
+                best = Some((i as u8, h));
+            }
+        }
+        best.map(|(i, _)| i)
+    };
+
+    // ALTREF_FRAME (6): latest future frame.
+    if let Some(i) = find_latest(&used, i32::MAX)
+        && shifted_hints[i as usize] >= cur_hint
+    {
+        ref_idx[6] = Some(i);
+        used[i as usize] = true;
+    }
+    // BWDREF_FRAME (4), ALTREF2_FRAME (5): earliest future frames.
+    for target in [4usize, 5usize] {
+        if let Some(i) = find_earliest(&used, cur_hint) {
+            ref_idx[target] = Some(i);
+            used[i as usize] = true;
+        }
+    }
+    // LAST2 (1), LAST3 (2), BWDREF (4), ALTREF2 (5), ALTREF (6): latest backward frames.
+    for target in [1usize, 2, 4, 5, 6] {
+        if ref_idx[target].is_none()
+            && let Some(i) = find_latest(&used, cur_hint)
+        {
+            ref_idx[target] = Some(i);
+            used[i as usize] = true;
+        }
+    }
+    // Fallback for any remaining slot: earliest overall ref slot.
+    let fallback = (0..8u8)
+        .min_by_key(|&i| shifted_hints[i as usize])
+        .unwrap_or(last);
+    let _ = (last_hint, gold_hint);
+    let mut out = [fallback; 7];
+    for (dst, src) in out.iter_mut().zip(ref_idx.iter()) {
+        if let Some(v) = src {
+            *dst = *v;
+        }
+    }
+    out
+}
+
+fn parse_av1_segmentation(
+    br: &mut Av1BitReader<'_>,
+    primary_ref_frame: u8,
+    prev: Option<VaSegmentationStructAv1>,
+) -> Result<VaSegmentationStructAv1, String> {
+    // SAFETY: Plain C struct where zero-initialization is valid.
+    let mut seg: VaSegmentationStructAv1 = unsafe { std::mem::zeroed() };
+    let enabled = br.read_bit().ok_or("truncated segmentation_enabled")?;
+    if !enabled {
+        return Ok(seg);
+    }
+
+    let (update_map, temporal_update, update_data) = if primary_ref_frame == 7 {
+        (true, false, true)
+    } else {
+        let um = br.read_bit().ok_or("truncated segmentation_update_map")?;
+        let tu = if um {
+            br.read_bit()
+                .ok_or("truncated segmentation_temporal_update")?
+        } else {
+            false
+        };
+        let ud = br.read_bit().ok_or("truncated segmentation_update_data")?;
+        (um, tu, ud)
+    };
+
+    seg.segment_info_fields = 1
+        | (u32::from(update_map) << 1)
+        | (u32::from(temporal_update) << 2)
+        | (u32::from(update_data) << 3);
+
+    if update_data {
+        const FEATURE_BITS: [usize; 8] = [8, 6, 6, 6, 6, 3, 0, 0];
+        const FEATURE_SIGNED: [bool; 8] = [true, true, true, true, true, false, false, false];
+        const FEATURE_MAX: [i16; 8] = [255, 63, 63, 63, 63, 7, 0, 0];
+        for seg_id in 0..8 {
+            for feat in 0..8 {
+                if br.read_bit().ok_or("truncated feature_enabled")? {
+                    seg.feature_mask[seg_id] |= 1 << feat;
+                    let bits = FEATURE_BITS[feat];
+                    let val = if bits == 0 {
+                        0i16
+                    } else if FEATURE_SIGNED[feat] {
+                        br.read_su(bits + 1)
+                            .ok_or("truncated seg feature_value")?
+                            .clamp(-i32::from(FEATURE_MAX[feat]), i32::from(FEATURE_MAX[feat]))
+                            as i16
+                    } else {
+                        (br.read_bits(bits).ok_or("truncated seg feature_value")? as i16)
+                            .min(FEATURE_MAX[feat])
+                    };
+                    seg.feature_data[seg_id][feat] = val;
+                }
+            }
+        }
+    } else if let Some(p) = prev {
+        seg.feature_data = p.feature_data;
+        seg.feature_mask = p.feature_mask;
+    }
+
+    Ok(seg)
+}
+
+fn av1_decode_subexp(br: &mut Av1BitReader<'_>, num_syms: u32) -> Result<u32, String> {
+    let mut i = 0u32;
+    let mut mk = 0u32;
+    loop {
+        let b2 = if i > 0 { 3 + i - 1 } else { 3 };
+        let a = 1u32 << b2;
+        if num_syms <= mk + 3 * a {
+            let v = br.read_ns(num_syms - mk).ok_or("truncated subexp ns")?;
+            return Ok(v + mk);
+        }
+        if br.read_bit().ok_or("truncated subexp_more_bits")? {
+            i += 1;
+            mk += a;
+        } else {
+            let v = br.read_bits(b2 as usize).ok_or("truncated subexp_bits")?;
+            return Ok(v + mk);
+        }
+    }
+}
+
+fn av1_decode_signed_subexp_with_ref(
+    br: &mut Av1BitReader<'_>,
+    low: i32,
+    high: i32,
+    r: i32,
+) -> Result<i32, String> {
+    let x = av1_decode_subexp(br, (high - low) as u32)? as i32;
+    let n = high - low;
+    let ref_off = r - low;
+    let v = if (ref_off * 2) <= n {
+        let recenter = if x > 2 * ref_off {
+            x
+        } else if (x & 1) != 0 {
+            ref_off + ((x + 1) >> 1)
+        } else {
+            ref_off - (x >> 1)
+        };
+        recenter + low
+    } else {
+        let rev_ref = n - 1 - ref_off;
+        let recenter = if x > 2 * rev_ref {
+            x
+        } else if (x & 1) != 0 {
+            rev_ref + ((x + 1) >> 1)
+        } else {
+            rev_ref - (x >> 1)
+        };
+        high - 1 - recenter
+    };
+    Ok(v)
+}
+
+fn av1_read_global_param(
+    br: &mut Av1BitReader<'_>,
+    wmtype: u32,
+    idx: usize,
+    prev: i32,
+    allow_high_precision_mv: bool,
+) -> Result<i32, String> {
+    const WARPEDMODEL_PREC_BITS: i32 = 16;
+    const GM_ABS_ALPHA_BITS: i32 = 12;
+    const GM_ALPHA_PREC_BITS: i32 = 15;
+    const GM_ABS_TRANS_ONLY_BITS: i32 = 9;
+    const GM_TRANS_ONLY_PREC_BITS: i32 = 3;
+    const GM_ABS_TRANS_BITS: i32 = 12;
+    const GM_TRANS_PREC_BITS: i32 = 6;
+
+    let (abs_bits, prec_bits) = if idx < 2 {
+        if wmtype == 1 {
+            (
+                GM_ABS_TRANS_ONLY_BITS - i32::from(!allow_high_precision_mv),
+                GM_TRANS_ONLY_PREC_BITS - i32::from(!allow_high_precision_mv),
+            )
+        } else {
+            (GM_ABS_TRANS_BITS, GM_TRANS_PREC_BITS)
+        }
+    } else {
+        (GM_ABS_ALPHA_BITS, GM_ALPHA_PREC_BITS)
+    };
+    let prec_diff = WARPEDMODEL_PREC_BITS - prec_bits;
+    let round = if (idx % 3) == 2 {
+        1i32 << WARPEDMODEL_PREC_BITS
+    } else {
+        0
+    };
+    let sub = if (idx % 3) == 2 { 1i32 << prec_bits } else { 0 };
+    let mx = 1i32 << abs_bits;
+    let r = (prev >> prec_diff) - sub;
+    let v = av1_decode_signed_subexp_with_ref(br, -mx, mx + 1, r)?;
+    Ok((v << prec_diff) + round)
+}
+
+fn parse_av1_global_motion(
+    br: &mut Av1BitReader<'_>,
+    frame_is_intra: bool,
+    allow_high_precision_mv: bool,
+    prev_wm: Option<[VaWarpedMotionParamsAv1; 7]>,
+) -> Result<[VaWarpedMotionParamsAv1; 7], String> {
+    let identity = VaWarpedMotionParamsAv1 {
+        wmtype: 0,
+        wmmat: [0, 0, 1 << 16, 0, 0, 1 << 16, 0, 0],
+        invalid: 0,
+        va_reserved: [0; 4],
+    };
+    let mut wm = [identity; 7];
+    if frame_is_intra {
+        return Ok(wm);
+    }
+    for (ref_idx, slot) in wm.iter_mut().enumerate() {
+        let prev = prev_wm.map_or(identity.wmmat, |p| p[ref_idx].wmmat);
+        let is_global = br.read_bit().ok_or("truncated is_global")?;
+        if !is_global {
+            *slot = identity;
+            continue;
+        }
+        let is_rot_zoom = br.read_bit().ok_or("truncated is_rot_zoom")?;
+        let wmtype = if is_rot_zoom {
+            2 // ROTZOOM
+        } else if br.read_bit().ok_or("truncated is_translation")? {
+            1 // TRANSLATION
+        } else {
+            3 // AFFINE
+        };
+        slot.wmtype = wmtype;
+        if wmtype >= 2 {
+            slot.wmmat[2] = av1_read_global_param(br, wmtype, 2, prev[2], allow_high_precision_mv)?;
+            slot.wmmat[3] = av1_read_global_param(br, wmtype, 3, prev[3], allow_high_precision_mv)?;
+            if wmtype == 3 {
+                slot.wmmat[4] =
+                    av1_read_global_param(br, wmtype, 4, prev[4], allow_high_precision_mv)?;
+                slot.wmmat[5] =
+                    av1_read_global_param(br, wmtype, 5, prev[5], allow_high_precision_mv)?;
+            } else {
+                slot.wmmat[4] = -slot.wmmat[3];
+                slot.wmmat[5] = slot.wmmat[2];
+            }
+        }
+        if wmtype >= 1 {
+            slot.wmmat[0] = av1_read_global_param(br, wmtype, 0, prev[0], allow_high_precision_mv)?;
+            slot.wmmat[1] = av1_read_global_param(br, wmtype, 1, prev[1], allow_high_precision_mv)?;
+        }
+    }
+    Ok(wm)
+}
+
+fn parse_av1_film_grain(
+    br: &mut Av1BitReader<'_>,
+    refs: &[Option<RefSlotMeta>; 8],
+    mono_chrome: bool,
+) -> Result<VaFilmGrainStructAv1, String> {
+    // SAFETY: Plain C struct where zero-initialization is valid.
+    let mut fg: VaFilmGrainStructAv1 = unsafe { std::mem::zeroed() };
+    let apply_grain = br.read_bit().ok_or("truncated apply_grain")?;
+    if !apply_grain {
+        return Ok(fg);
+    }
+    let grain_seed = br.read_bits(16).ok_or("truncated grain_seed")? as u16;
+    let update_grain = br.read_bit().ok_or("truncated update_grain")?;
+    if !update_grain {
+        let ref_idx = br
+            .read_bits(3)
+            .ok_or("truncated film_grain_params_ref_idx")? as usize;
+        if let Some(meta) = refs[ref_idx] {
+            fg = meta.film_grain_info;
+            fg.grain_seed = grain_seed;
+            fg.film_grain_info_fields |= 1;
+            return Ok(fg);
+        }
+    }
+
+    fg.grain_seed = grain_seed;
+    fg.num_y_points = br.read_bits(4).ok_or("truncated num_y_points")? as u8;
+    for i in 0..usize::from(fg.num_y_points).min(14) {
+        fg.point_y_value[i] = br.read_bits(8).ok_or("truncated point_y_value")? as u8;
+        fg.point_y_scaling[i] = br.read_bits(8).ok_or("truncated point_y_scaling")? as u8;
+    }
+    let chroma_scaling_from_luma = if mono_chrome {
+        false
+    } else {
+        br.read_bit().ok_or("truncated chroma_scaling_from_luma")?
+    };
+    if !(mono_chrome || chroma_scaling_from_luma) {
+        fg.num_cb_points = br.read_bits(4).ok_or("truncated num_cb_points")? as u8;
+        for i in 0..usize::from(fg.num_cb_points).min(10) {
+            fg.point_cb_value[i] = br.read_bits(8).ok_or("truncated point_cb_value")? as u8;
+            fg.point_cb_scaling[i] = br.read_bits(8).ok_or("truncated point_cb_scaling")? as u8;
+        }
+        fg.num_cr_points = br.read_bits(4).ok_or("truncated num_cr_points")? as u8;
+        for i in 0..usize::from(fg.num_cr_points).min(10) {
+            fg.point_cr_value[i] = br.read_bits(8).ok_or("truncated point_cr_value")? as u8;
+            fg.point_cr_scaling[i] = br.read_bits(8).ok_or("truncated point_cr_scaling")? as u8;
+        }
+    }
+    let grain_scaling_minus_8 = br.read_bits(2).ok_or("truncated grain_scaling_minus_8")?;
+    let ar_coeff_lag = br.read_bits(2).ok_or("truncated ar_coeff_lag")?;
+    let num_pos_luma = (2 * ar_coeff_lag * (ar_coeff_lag + 1)) as usize;
+    let num_pos_chroma = if fg.num_y_points > 0 {
+        num_pos_luma + 1
+    } else {
+        num_pos_luma
+    };
+    if fg.num_y_points > 0 {
+        for i in 0..num_pos_luma.min(24) {
+            let v = br.read_bits(8).ok_or("truncated ar_coeffs_y")? as i32 - 128;
+            fg.ar_coeffs_y[i] = v as i8;
+        }
+    }
+    if chroma_scaling_from_luma || fg.num_cb_points > 0 {
+        for i in 0..num_pos_chroma.min(25) {
+            let v = br.read_bits(8).ok_or("truncated ar_coeffs_cb")? as i32 - 128;
+            fg.ar_coeffs_cb[i] = v as i8;
+        }
+    }
+    if chroma_scaling_from_luma || fg.num_cr_points > 0 {
+        for i in 0..num_pos_chroma.min(25) {
+            let v = br.read_bits(8).ok_or("truncated ar_coeffs_cr")? as i32 - 128;
+            fg.ar_coeffs_cr[i] = v as i8;
+        }
+    }
+    let ar_coeff_shift_minus_6 = br.read_bits(2).ok_or("truncated ar_coeff_shift_minus_6")?;
+    let grain_scale_shift = br.read_bits(2).ok_or("truncated grain_scale_shift")?;
+    if fg.num_cb_points > 0 {
+        fg.cb_mult = br.read_bits(8).ok_or("truncated cb_mult")? as u8;
+        fg.cb_luma_mult = br.read_bits(8).ok_or("truncated cb_luma_mult")? as u8;
+        fg.cb_offset = br.read_bits(9).ok_or("truncated cb_offset")? as u16;
+    }
+    if fg.num_cr_points > 0 {
+        fg.cr_mult = br.read_bits(8).ok_or("truncated cr_mult")? as u8;
+        fg.cr_luma_mult = br.read_bits(8).ok_or("truncated cr_luma_mult")? as u8;
+        fg.cr_offset = br.read_bits(9).ok_or("truncated cr_offset")? as u16;
+    }
+    let overlap_flag = br.read_bit().ok_or("truncated overlap_flag")?;
+    let clip_to_restricted_range = br.read_bit().ok_or("truncated clip_to_restricted_range")?;
+
+    fg.film_grain_info_fields = 1
+        | (u32::from(chroma_scaling_from_luma) << 1)
+        | ((grain_scaling_minus_8 & 3) << 2)
+        | ((ar_coeff_lag & 3) << 4)
+        | ((ar_coeff_shift_minus_6 & 3) << 6)
+        | ((grain_scale_shift & 3) << 8)
+        | (u32::from(overlap_flag) << 10)
+        | (u32::from(clip_to_restricted_range) << 11);
+
+    Ok(fg)
 }

@@ -30,6 +30,7 @@ use objc2_video_toolbox::{
 
 use crate::biplanar::{BiplanarSurface, CropRect, nv12_to_video_frame, p010_to_video_frame};
 use crate::bitstream::{HwCodec, StreamSpec};
+use crate::gpu_surface::{NativeSurfaceFormat, NativeSurfaceHandle};
 use crate::{HardwareBackend, HwDecoder};
 
 const CODEC_H264: u32 = u32::from_be_bytes(*b"avc1");
@@ -380,6 +381,45 @@ impl VideoToolboxDecoder {
         }
         Ok(frames)
     }
+}
+
+unsafe extern "C" {
+    fn CVPixelBufferGetIOSurface(pixel_buffer: *const c_void) -> *const c_void;
+    fn IOSurfaceGetID(surface: *const c_void) -> u32;
+}
+
+/// Extracts the zero-copy macOS `IOSurfaceID` backing a VideoToolbox `CVPixelBuffer`,
+/// suitable for Metal `newTextureWithDescriptor:iosurface:plane:` interop.
+#[allow(dead_code)]
+pub(crate) fn export_cv_pixel_buffer_iosurface(
+    pixel_buffer: *const c_void,
+    width: u32,
+    height: u32,
+    is_10bit: bool,
+) -> Result<NativeSurfaceHandle, String> {
+    if pixel_buffer.is_null() {
+        return Err("null CVPixelBuffer".into());
+    }
+    // SAFETY: `pixel_buffer` is a valid non-null `CVPixelBufferRef` during the VT callback.
+    let surface = unsafe { CVPixelBufferGetIOSurface(pixel_buffer) };
+    if surface.is_null() {
+        return Err("CVPixelBuffer is not backed by an IOSurface".into());
+    }
+    // SAFETY: `surface` is a valid non-null `IOSurfaceRef` owned by `pixel_buffer`.
+    let iosurface_id = unsafe { IOSurfaceGetID(surface) };
+    if iosurface_id == 0 {
+        return Err("IOSurface has no global IOSurfaceID".into());
+    }
+    Ok(NativeSurfaceHandle::IoSurface {
+        iosurface_id,
+        width,
+        height,
+        format: if is_10bit {
+            NativeSurfaceFormat::P010
+        } else {
+            NativeSurfaceFormat::Nv12
+        },
+    })
 }
 
 impl HwDecoder for VideoToolboxDecoder {
