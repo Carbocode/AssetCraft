@@ -52,7 +52,7 @@ windows = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
-craft = { workspace = true, features = ["video-h264-encode", "video-vp9-encode"] }
+craft = { workspace = true, features = ["video-av1-encode", "video-h264-encode", "video-vp9-encode"] }
 
 [[test]]
 name = "integration"
