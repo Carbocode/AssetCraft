@@ -1,0 +1,929 @@
+//! Linux NVDEC hardware decoder (`libcuda.so.1` + `libnvcuvid.so.1` loaded dynamically at runtime).
+//!
+//! Supports H.264, HEVC, VP9, and AV1 (8-bit NV12 and 10-bit P010/P016, 4:2:0 progressive).
+//! Requires no CUDA or Video Codec SDK headers at compile time; if the NVIDIA driver libraries
+//! are absent or the GPU does not support the stream, initialization returns `Err` so the caller
+//! falls back cleanly to VA-API or Craft CPU decoding.
+
+#![allow(
+    non_snake_case,
+    non_camel_case_types,
+    non_upper_case_globals,
+    dead_code
+)]
+
+use std::ffi::{c_int, c_uint, c_ulong, c_void};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::ptr;
+use std::sync::OnceLock;
+
+use craft::video::frame::{ColorTags, VideoFrame};
+use libloading::Library;
+
+use crate::HardwareBackend;
+use crate::HwDecoder;
+use crate::biplanar::{BiplanarSurface, CropRect, nv12_to_video_frame, p010_to_video_frame};
+use crate::bitstream::{HwCodec, StreamSpec};
+
+const CUDA_SUCCESS: c_int = 0;
+
+const cudaVideoCodec_H264: c_int = 4;
+const cudaVideoCodec_HEVC: c_int = 8;
+const cudaVideoCodec_VP9: c_int = 10;
+const cudaVideoCodec_AV1: c_int = 11;
+
+const cudaVideoChromaFormat_420: c_int = 1;
+const cudaVideoSurfaceFormat_NV12: c_int = 0;
+const cudaVideoSurfaceFormat_P016: c_int = 1;
+const cudaVideoDeinterlaceMode_Weave: c_int = 0;
+const cudaVideoCreate_PreferCUVID: c_ulong = 4;
+
+const CUVID_PKT_ENDOFSTREAM: c_ulong = 1;
+const CUVID_PKT_TIMESTAMP: c_ulong = 2;
+const CUVID_PKT_ENDOFPICTURE: c_ulong = 8;
+
+const CU_MEMORYTYPE_HOST: c_int = 1;
+const CU_MEMORYTYPE_DEVICE: c_int = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FrameRate {
+    numerator: u32,
+    denominator: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ShortRect {
+    left: i16,
+    top: i16,
+    right: i16,
+    bottom: i16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AspectRatio {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VideoSignal {
+    flags: u8,
+    color_primaries: u8,
+    transfer_characteristics: u8,
+    matrix_coefficients: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CuVideoFormat {
+    codec: c_int,
+    frame_rate: FrameRate,
+    progressive_sequence: u8,
+    bit_depth_luma_minus8: u8,
+    bit_depth_chroma_minus8: u8,
+    min_num_decode_surfaces: u8,
+    coded_width: u32,
+    coded_height: u32,
+    display_area: Rect,
+    chroma_format: c_int,
+    bitrate: u32,
+    display_aspect_ratio: AspectRatio,
+    video_signal_description: VideoSignal,
+    seqhdr_data_length: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CuvidDecodeCaps {
+    eCodecType: c_int,
+    eChromaFormat: c_int,
+    nBitDepthMinus8: u32,
+    reserved1: [u32; 3],
+    bIsSupported: u8,
+    nNumNVDECs: u8,
+    nOutputFormatMask: u16,
+    nMaxWidth: u32,
+    nMaxHeight: u32,
+    nMaxMBCount: u32,
+    nMinWidth: u16,
+    nMinHeight: u16,
+    bIsHistogramSupported: u8,
+    nCounterBitDepth: u8,
+    nMaxHistogramBins: u16,
+    bIsDecodeStatsSupported: u8,
+    reserved4: [u8; 3],
+    reserved3: [u32; 9],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CuvidDecodeCreateInfo {
+    ulWidth: c_ulong,
+    ulHeight: c_ulong,
+    ulNumDecodeSurfaces: c_ulong,
+    CodecType: c_int,
+    ChromaFormat: c_int,
+    ulCreationFlags: c_ulong,
+    bitDepthMinus8: c_ulong,
+    ulIntraDecodeOnly: c_ulong,
+    ulMaxWidth: c_ulong,
+    ulMaxHeight: c_ulong,
+    Reserved1: c_ulong,
+    display_area: ShortRect,
+    OutputFormat: c_int,
+    DeinterlaceMode: c_int,
+    ulTargetWidth: c_ulong,
+    ulTargetHeight: c_ulong,
+    ulNumOutputSurfaces: c_ulong,
+    vidLock: *mut c_void,
+    target_rect: ShortRect,
+    enableHistogram: c_ulong,
+    enableDecodeFeatures: c_ulong,
+    Reserved2: [c_ulong; 3],
+}
+
+#[repr(C)]
+struct CuvidPicParams {
+    PicWidthInMbs: c_int,
+    FrameHeightInMbs: c_int,
+    CurrPicIdx: c_int,
+    field_pic_flag: c_int,
+    bottom_field_flag: c_int,
+    second_field: c_int,
+    nBitstreamDataLen: c_uint,
+    pBitstreamData: *const u8,
+    nNumSlices: c_uint,
+    pSliceDataOffsets: *const c_uint,
+}
+
+type SequenceCallback = unsafe extern "C" fn(*mut c_void, *mut CuVideoFormat) -> c_int;
+type DecodeCallback = unsafe extern "C" fn(*mut c_void, *mut CuvidPicParams) -> c_int;
+type DisplayCallback = unsafe extern "C" fn(*mut c_void, *mut CuvidParserDispInfo) -> c_int;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CuvidParserParams {
+    CodecType: c_int,
+    ulMaxNumDecodeSurfaces: u32,
+    ulClockRate: u32,
+    ulErrorThreshold: u32,
+    ulMaxDisplayDelay: u32,
+    flags: u32,
+    uReserved1: [u32; 4],
+    pUserData: *mut c_void,
+    pfnSequenceCallback: Option<SequenceCallback>,
+    pfnDecodePicture: Option<DecodeCallback>,
+    pfnDisplayPicture: Option<DisplayCallback>,
+    pfnGetOperatingPoint: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int>,
+    pfnGetSEIMsg: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int>,
+    pvReserved2: [*mut c_void; 5],
+    pExtVideoInfo: *mut c_void,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CuvidSourceDataPacket {
+    flags: c_ulong,
+    payload_size: c_ulong,
+    payload: *const u8,
+    timestamp: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CuvidParserDispInfo {
+    picture_index: c_int,
+    progressive_frame: c_int,
+    top_field_first: c_int,
+    repeat_first_field: c_int,
+    timestamp: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CuvidProcParams {
+    progressive_frame: c_int,
+    second_field: c_int,
+    top_field_first: c_int,
+    unpaired_field: c_int,
+    reserved_flags: u32,
+    reserved_zero: u32,
+    raw_input_dptr: u64,
+    raw_input_pitch: u32,
+    raw_input_format: u32,
+    raw_output_dptr: u64,
+    raw_output_pitch: u32,
+    Reserved1: u32,
+    output_stream: *mut c_void,
+    Reserved: [u32; 46],
+    histogram_dptr: *mut u64,
+    pCuvidProcExt: *mut c_void,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CUDA_MEMCPY2D {
+    srcXInBytes: usize,
+    srcY: usize,
+    srcMemoryType: c_int,
+    srcHost: *const c_void,
+    srcDevice: u64,
+    srcArray: *mut c_void,
+    srcPitch: usize,
+    dstXInBytes: usize,
+    dstY: usize,
+    dstMemoryType: c_int,
+    dstHost: *mut c_void,
+    dstDevice: u64,
+    dstArray: *mut c_void,
+    dstPitch: usize,
+    WidthInBytes: usize,
+    Height: usize,
+}
+
+type CuInit = unsafe extern "C" fn(c_uint) -> c_int;
+type CuDeviceGetCount = unsafe extern "C" fn(*mut c_int) -> c_int;
+type CuDeviceGet = unsafe extern "C" fn(*mut c_int, c_int) -> c_int;
+type CuDevicePrimaryCtxRetain = unsafe extern "C" fn(*mut *mut c_void, c_int) -> c_int;
+type CuCtxPushCurrent = unsafe extern "C" fn(*mut c_void) -> c_int;
+type CuCtxPopCurrent = unsafe extern "C" fn(*mut *mut c_void) -> c_int;
+type CuMemcpy2D = unsafe extern "C" fn(*const CUDA_MEMCPY2D) -> c_int;
+
+type GetDecoderCaps = unsafe extern "C" fn(*mut CuvidDecodeCaps) -> c_int;
+type CreateDecoder = unsafe extern "C" fn(*mut *mut c_void, *mut CuvidDecodeCreateInfo) -> c_int;
+type DestroyDecoder = unsafe extern "C" fn(*mut c_void) -> c_int;
+type DecodePicture = unsafe extern "C" fn(*mut c_void, *mut CuvidPicParams) -> c_int;
+type MapVideoFrame =
+    unsafe extern "C" fn(*mut c_void, c_int, *mut u64, *mut u32, *mut CuvidProcParams) -> c_int;
+type UnmapVideoFrame = unsafe extern "C" fn(*mut c_void, u64) -> c_int;
+type CreateVideoParser = unsafe extern "C" fn(*mut *mut c_void, *mut CuvidParserParams) -> c_int;
+type ParseVideoData = unsafe extern "C" fn(*mut c_void, *mut CuvidSourceDataPacket) -> c_int;
+type DestroyVideoParser = unsafe extern "C" fn(*mut c_void) -> c_int;
+
+struct NvdecApi {
+    _cuda: Library,
+    _cuvid: Library,
+    ctx: *mut c_void,
+    cu_ctx_push: CuCtxPushCurrent,
+    cu_ctx_pop: CuCtxPopCurrent,
+    cu_memcpy_2d: CuMemcpy2D,
+    get_caps: GetDecoderCaps,
+    create_decoder: CreateDecoder,
+    destroy_decoder: DestroyDecoder,
+    decode_picture: DecodePicture,
+    map_frame: MapVideoFrame,
+    unmap_frame: UnmapVideoFrame,
+    create_parser: CreateVideoParser,
+    parse_data: ParseVideoData,
+    destroy_parser: DestroyVideoParser,
+}
+
+// SAFETY: CUDA primary contexts and `libnvcuvid` entry points are process-wide thread-safe when
+// each thread pushes/pops the context around CUDA/CUVID calls.
+unsafe impl Send for NvdecApi {}
+// SAFETY: Same as above; all fields are immutable after initialization.
+unsafe impl Sync for NvdecApi {}
+
+struct CtxGuard<'a> {
+    api: &'a NvdecApi,
+}
+
+impl<'a> CtxGuard<'a> {
+    fn push(api: &'a NvdecApi) -> Result<Self, String> {
+        // SAFETY: `api.ctx` is a valid retained primary CUDA context.
+        let rc = unsafe { (api.cu_ctx_push)(api.ctx) };
+        if rc != CUDA_SUCCESS {
+            return Err(format!("cuCtxPushCurrent_v2 failed ({rc})"));
+        }
+        Ok(Self { api })
+    }
+}
+
+impl Drop for CtxGuard<'_> {
+    fn drop(&mut self) {
+        let mut popped: *mut c_void = ptr::null_mut();
+        // SAFETY: Balances the `cuCtxPushCurrent_v2` call made in `CtxGuard::push`.
+        let _ = unsafe { (self.api.cu_ctx_pop)(&mut popped) };
+    }
+}
+
+static NVDEC_API: OnceLock<Result<NvdecApi, String>> = OnceLock::new();
+
+fn api() -> Result<&'static NvdecApi, String> {
+    NVDEC_API
+        .get_or_init(load_api)
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+fn load_api() -> Result<NvdecApi, String> {
+    // SAFETY: Dynamically loading standard NVIDIA driver libraries on Linux.
+    let cuda = unsafe { Library::new("libcuda.so.1") }
+        .map_err(|e| format!("libcuda.so.1 unavailable: {e}"))?;
+    // SAFETY: Dynamically loading NVIDIA Video Codec library on Linux.
+    let cuvid = unsafe { Library::new("libnvcuvid.so.1") }
+        .map_err(|e| format!("libnvcuvid.so.1 unavailable: {e}"))?;
+
+    // SAFETY: Symbols match CUDA Driver API and NVDEC C ABI signatures.
+    unsafe {
+        let cu_init: CuInit = *cuda.get::<CuInit>(b"cuInit\0").map_err(|e| e.to_string())?;
+        let cu_dev_count: CuDeviceGetCount = *cuda
+            .get::<CuDeviceGetCount>(b"cuDeviceGetCount\0")
+            .map_err(|e| e.to_string())?;
+        let cu_dev_get: CuDeviceGet = *cuda
+            .get::<CuDeviceGet>(b"cuDeviceGet\0")
+            .map_err(|e| e.to_string())?;
+        let cu_primary_retain: CuDevicePrimaryCtxRetain = *cuda
+            .get::<CuDevicePrimaryCtxRetain>(b"cuDevicePrimaryCtxRetain\0")
+            .map_err(|e| e.to_string())?;
+        let cu_ctx_push: CuCtxPushCurrent = *cuda
+            .get::<CuCtxPushCurrent>(b"cuCtxPushCurrent_v2\0")
+            .map_err(|e| e.to_string())?;
+        let cu_ctx_pop: CuCtxPopCurrent = *cuda
+            .get::<CuCtxPopCurrent>(b"cuCtxPopCurrent_v2\0")
+            .map_err(|e| e.to_string())?;
+        let cu_memcpy_2d: CuMemcpy2D = *cuda
+            .get::<CuMemcpy2D>(b"cuMemcpy2D_v2\0")
+            .map_err(|e| e.to_string())?;
+
+        let get_caps: GetDecoderCaps = *cuvid
+            .get::<GetDecoderCaps>(b"cuvidGetDecoderCaps\0")
+            .map_err(|e| e.to_string())?;
+        let create_decoder: CreateDecoder = *cuvid
+            .get::<CreateDecoder>(b"cuvidCreateDecoder\0")
+            .map_err(|e| e.to_string())?;
+        let destroy_decoder: DestroyDecoder = *cuvid
+            .get::<DestroyDecoder>(b"cuvidDestroyDecoder\0")
+            .map_err(|e| e.to_string())?;
+        let decode_picture: DecodePicture = *cuvid
+            .get::<DecodePicture>(b"cuvidDecodePicture\0")
+            .map_err(|e| e.to_string())?;
+        let map_frame: MapVideoFrame = *cuvid
+            .get::<MapVideoFrame>(b"cuvidMapVideoFrame64\0")
+            .map_err(|e| e.to_string())?;
+        let unmap_frame: UnmapVideoFrame = *cuvid
+            .get::<UnmapVideoFrame>(b"cuvidUnmapVideoFrame64\0")
+            .map_err(|e| e.to_string())?;
+        let create_parser: CreateVideoParser = *cuvid
+            .get::<CreateVideoParser>(b"cuvidCreateVideoParser\0")
+            .map_err(|e| e.to_string())?;
+        let parse_data: ParseVideoData = *cuvid
+            .get::<ParseVideoData>(b"cuvidParseVideoData\0")
+            .map_err(|e| e.to_string())?;
+        let destroy_parser: DestroyVideoParser = *cuvid
+            .get::<DestroyVideoParser>(b"cuvidDestroyVideoParser\0")
+            .map_err(|e| e.to_string())?;
+
+        if cu_init(0) != CUDA_SUCCESS {
+            return Err("cuInit failed".into());
+        }
+        let mut count: c_int = 0;
+        if cu_dev_count(&mut count) != CUDA_SUCCESS || count <= 0 {
+            return Err("no CUDA devices available".into());
+        }
+        let mut device: c_int = 0;
+        if cu_dev_get(&mut device, 0) != CUDA_SUCCESS {
+            return Err("cuDeviceGet(0) failed".into());
+        }
+        let mut ctx: *mut c_void = ptr::null_mut();
+        if cu_primary_retain(&mut ctx, device) != CUDA_SUCCESS || ctx.is_null() {
+            return Err("cuDevicePrimaryCtxRetain failed".into());
+        }
+
+        Ok(NvdecApi {
+            _cuda: cuda,
+            _cuvid: cuvid,
+            ctx,
+            cu_ctx_push,
+            cu_ctx_pop,
+            cu_memcpy_2d,
+            get_caps,
+            create_decoder,
+            destroy_decoder,
+            decode_picture,
+            map_frame,
+            unmap_frame,
+            create_parser,
+            parse_data,
+            destroy_parser,
+        })
+    }
+}
+
+fn codec_to_cuvid(codec: HwCodec) -> c_int {
+    match codec {
+        HwCodec::H264 => cudaVideoCodec_H264,
+        HwCodec::Hevc => cudaVideoCodec_HEVC,
+        HwCodec::Vp9 => cudaVideoCodec_VP9,
+        HwCodec::Av1 => cudaVideoCodec_AV1,
+    }
+}
+
+fn query_caps(api: &NvdecApi, codec: HwCodec, bit_depth: u8) -> Result<CuvidDecodeCaps, String> {
+    let _guard = CtxGuard::push(api)?;
+    let mut caps: CuvidDecodeCaps =
+        // SAFETY: `CuvidDecodeCaps` is a plain C struct where zero-initialization is valid.
+        unsafe { std::mem::zeroed() };
+    caps.eCodecType = codec_to_cuvid(codec);
+    caps.eChromaFormat = cudaVideoChromaFormat_420;
+    caps.nBitDepthMinus8 = u32::from(bit_depth.saturating_sub(8));
+    // SAFETY: `caps` is valid and the CUDA context is active on this thread.
+    let rc = unsafe { (api.get_caps)(&mut caps) };
+    if rc != CUDA_SUCCESS {
+        return Err(format!("cuvidGetDecoderCaps failed ({rc})"));
+    }
+    Ok(caps)
+}
+
+pub fn supported_codecs() -> Vec<HwCodec> {
+    let Ok(api) = api() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for codec in [HwCodec::H264, HwCodec::Hevc, HwCodec::Vp9, HwCodec::Av1] {
+        if query_caps(api, codec, 8).is_ok_and(|c| c.bIsSupported != 0) {
+            out.push(codec);
+        }
+    }
+    out
+}
+
+struct ParserState {
+    api: &'static NvdecApi,
+    codec: HwCodec,
+    decoder: *mut c_void,
+    coded_width: u32,
+    coded_height: u32,
+    crop: CropRect,
+    bit_depth: u8,
+    surface_height: u32,
+    color: ColorTags,
+    out_frames: Vec<VideoFrame>,
+    error: Option<String>,
+}
+
+impl ParserState {
+    fn destroy_decoder(&mut self) {
+        if !self.decoder.is_null() {
+            // SAFETY: Called while CUDA context is active; `self.decoder` was created by `cuvidCreateDecoder`.
+            let _ = unsafe { (self.api.destroy_decoder)(self.decoder) };
+            self.decoder = ptr::null_mut();
+        }
+    }
+
+    fn on_sequence(&mut self, fmt: &CuVideoFormat) -> c_int {
+        if fmt.chroma_format != cudaVideoChromaFormat_420 {
+            self.error = Some(format!(
+                "NVDEC unsupported chroma format {}",
+                fmt.chroma_format
+            ));
+            return 0;
+        }
+        let bit_depth = 8u8.saturating_add(fmt.bit_depth_luma_minus8);
+        if !matches!(bit_depth, 8 | 10) {
+            self.error = Some(format!("NVDEC unsupported bit depth {bit_depth}"));
+            return 0;
+        }
+        let coded_w = fmt.coded_width;
+        let coded_h = fmt.coded_height;
+        if coded_w == 0 || coded_h == 0 {
+            self.error = Some("NVDEC reported zero coded dimensions".into());
+            return 0;
+        }
+
+        let num_surfaces = u32::from(fmt.min_num_decode_surfaces).clamp(4, 24);
+        let disp_w = fmt
+            .display_area
+            .right
+            .saturating_sub(fmt.display_area.left)
+            .max(0) as u32;
+        let disp_h = fmt
+            .display_area
+            .bottom
+            .saturating_sub(fmt.display_area.top)
+            .max(0) as u32;
+        let crop = CropRect {
+            left: fmt.display_area.left.max(0) as u32,
+            top: fmt.display_area.top.max(0) as u32,
+            width: if disp_w > 0 { disp_w } else { coded_w },
+            height: if disp_h > 0 { disp_h } else { coded_h },
+        };
+
+        let needs_recreate = self.decoder.is_null()
+            || self.coded_width != coded_w
+            || self.coded_height != coded_h
+            || self.bit_depth != bit_depth;
+
+        if needs_recreate {
+            self.destroy_decoder();
+            let output_format = if bit_depth > 8 {
+                cudaVideoSurfaceFormat_P016
+            } else {
+                cudaVideoSurfaceFormat_NV12
+            };
+            // Align surface height to 2 for 4:2:0 chroma plane placement.
+            let target_h = coded_h.next_multiple_of(2);
+            let mut info: CuvidDecodeCreateInfo =
+                // SAFETY: Plain C struct where zero-initialization is valid.
+                unsafe { std::mem::zeroed() };
+            info.ulWidth = c_ulong::from(coded_w);
+            info.ulHeight = c_ulong::from(coded_h);
+            info.ulNumDecodeSurfaces = c_ulong::from(num_surfaces);
+            info.CodecType = codec_to_cuvid(self.codec);
+            info.ChromaFormat = cudaVideoChromaFormat_420;
+            info.ulCreationFlags = cudaVideoCreate_PreferCUVID;
+            info.bitDepthMinus8 = c_ulong::from(fmt.bit_depth_luma_minus8);
+            info.ulMaxWidth = c_ulong::from(coded_w);
+            info.ulMaxHeight = c_ulong::from(coded_h);
+            info.display_area = ShortRect {
+                left: 0,
+                top: 0,
+                right: coded_w.min(i16::MAX as u32) as i16,
+                bottom: coded_h.min(i16::MAX as u32) as i16,
+            };
+            info.OutputFormat = output_format;
+            info.DeinterlaceMode = cudaVideoDeinterlaceMode_Weave;
+            info.ulTargetWidth = c_ulong::from(coded_w);
+            info.ulTargetHeight = c_ulong::from(target_h);
+            info.ulNumOutputSurfaces = 2;
+            info.target_rect = info.display_area;
+
+            let mut decoder: *mut c_void = ptr::null_mut();
+            // SAFETY: CUDA context is pushed by the caller of `cuvidParseVideoData`; `info` is valid.
+            let rc = unsafe { (self.api.create_decoder)(&mut decoder, &mut info) };
+            if rc != CUDA_SUCCESS || decoder.is_null() {
+                self.error = Some(format!("cuvidCreateDecoder failed ({rc})"));
+                return 0;
+            }
+            self.decoder = decoder;
+            self.coded_width = coded_w;
+            self.coded_height = coded_h;
+            self.surface_height = target_h;
+            self.bit_depth = bit_depth;
+        }
+
+        self.crop = crop;
+        let sig = fmt.video_signal_description;
+        if sig.color_primaries != 0
+            || sig.transfer_characteristics != 0
+            || sig.matrix_coefficients != 0
+        {
+            self.color = ColorTags {
+                primaries: sig.color_primaries,
+                transfer: sig.transfer_characteristics,
+                matrix: sig.matrix_coefficients,
+                full_range: (sig.flags & 0x10) != 0,
+            };
+        }
+        num_surfaces as c_int
+    }
+
+    fn on_decode(&mut self, pic: *mut CuvidPicParams) -> c_int {
+        if self.decoder.is_null() {
+            self.error = Some("NVDEC decode callback without active decoder".into());
+            return 0;
+        }
+        // SAFETY: `self.decoder` is valid and `pic` is provided by `libnvcuvid`.
+        let rc = unsafe { (self.api.decode_picture)(self.decoder, pic) };
+        if rc != CUDA_SUCCESS {
+            self.error = Some(format!("cuvidDecodePicture failed ({rc})"));
+            return 0;
+        }
+        1
+    }
+
+    fn on_display(&mut self, disp: &CuvidParserDispInfo) -> c_int {
+        if self.decoder.is_null() {
+            return 0;
+        }
+        let mut proc_params: CuvidProcParams =
+            // SAFETY: Plain C struct where zero-initialization is valid.
+            unsafe { std::mem::zeroed() };
+        proc_params.progressive_frame = disp.progressive_frame;
+        proc_params.top_field_first = disp.top_field_first;
+
+        let mut dev_ptr: u64 = 0;
+        let mut pitch: u32 = 0;
+        // SAFETY: `self.decoder` is valid and CUDA context is active.
+        let rc = unsafe {
+            (self.api.map_frame)(
+                self.decoder,
+                disp.picture_index,
+                &mut dev_ptr,
+                &mut pitch,
+                &mut proc_params,
+            )
+        };
+        if rc != CUDA_SUCCESS {
+            self.error = Some(format!("cuvidMapVideoFrame64 failed ({rc})"));
+            return 0;
+        }
+
+        let copy_result = self.readback_frame(dev_ptr, pitch as usize, disp.timestamp);
+        // SAFETY: Matches the successful `cuvidMapVideoFrame64` above.
+        let _ = unsafe { (self.api.unmap_frame)(self.decoder, dev_ptr) };
+
+        match copy_result {
+            Ok(frame) => {
+                self.out_frames.push(frame);
+                1
+            }
+            Err(err) => {
+                self.error = Some(err);
+                0
+            }
+        }
+    }
+
+    fn readback_frame(
+        &self,
+        dev_ptr: u64,
+        src_pitch: usize,
+        pts: i64,
+    ) -> Result<VideoFrame, String> {
+        let bytes_per_sample = if self.bit_depth > 8 { 2usize } else { 1usize };
+        let row_bytes = usize::try_from(self.coded_width)
+            .ok()
+            .and_then(|w| w.checked_mul(bytes_per_sample))
+            .ok_or("NVDEC row byte size overflow")?;
+        let y_h = usize::try_from(self.coded_height).map_err(|_| "NVDEC height overflow")?;
+        let uv_h = usize::try_from(self.coded_height.div_ceil(2))
+            .map_err(|_| "NVDEC chroma height overflow")?;
+        let surf_h = usize::try_from(self.surface_height).map_err(|_| "NVDEC surface overflow")?;
+
+        let y_len = row_bytes
+            .checked_mul(y_h)
+            .ok_or("NVDEC Y buffer overflow")?;
+        let uv_len = row_bytes
+            .checked_mul(uv_h)
+            .ok_or("NVDEC UV buffer overflow")?;
+        let mut y_host = vec![0u8; y_len];
+        let mut uv_host = vec![0u8; uv_len];
+
+        let mut cp_y: CUDA_MEMCPY2D =
+            // SAFETY: Plain C struct where zero-initialization is valid.
+            unsafe { std::mem::zeroed() };
+        cp_y.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+        cp_y.srcDevice = dev_ptr;
+        cp_y.srcPitch = src_pitch;
+        cp_y.dstMemoryType = CU_MEMORYTYPE_HOST;
+        cp_y.dstHost = y_host.as_mut_ptr().cast();
+        cp_y.dstPitch = row_bytes;
+        cp_y.WidthInBytes = row_bytes;
+        cp_y.Height = y_h;
+
+        // SAFETY: `y_host` has `row_bytes * y_h` writable bytes; `dev_ptr` is mapped.
+        let rc = unsafe { (self.api.cu_memcpy_2d)(&cp_y) };
+        if rc != CUDA_SUCCESS {
+            return Err(format!("cuMemcpy2D_v2 (luma) failed ({rc})"));
+        }
+
+        let uv_offset = u64::try_from(
+            src_pitch
+                .checked_mul(surf_h)
+                .ok_or("NVDEC UV offset overflow")?,
+        )
+        .map_err(|_| "NVDEC UV offset u64 overflow")?;
+        let mut cp_uv: CUDA_MEMCPY2D =
+            // SAFETY: Plain C struct where zero-initialization is valid.
+            unsafe { std::mem::zeroed() };
+        cp_uv.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+        cp_uv.srcDevice = dev_ptr
+            .checked_add(uv_offset)
+            .ok_or("NVDEC UV device pointer overflow")?;
+        cp_uv.srcPitch = src_pitch;
+        cp_uv.dstMemoryType = CU_MEMORYTYPE_HOST;
+        cp_uv.dstHost = uv_host.as_mut_ptr().cast();
+        cp_uv.dstPitch = row_bytes;
+        cp_uv.WidthInBytes = row_bytes;
+        cp_uv.Height = uv_h;
+
+        // SAFETY: `uv_host` has `row_bytes * uv_h` writable bytes; `dev_ptr + uv_offset` is mapped.
+        let rc = unsafe { (self.api.cu_memcpy_2d)(&cp_uv) };
+        if rc != CUDA_SUCCESS {
+            return Err(format!("cuMemcpy2D_v2 (chroma) failed ({rc})"));
+        }
+
+        let surface = BiplanarSurface {
+            y_plane: &y_host,
+            y_stride: row_bytes,
+            uv_plane: &uv_host,
+            uv_stride: row_bytes,
+            coded_width: self.coded_width,
+            coded_height: self.coded_height,
+            crop: self.crop,
+            color: self.color,
+            pts,
+        };
+        if self.bit_depth > 8 {
+            p010_to_video_frame(&surface)
+        } else {
+            nv12_to_video_frame(&surface)
+        }
+    }
+}
+
+unsafe extern "C" fn cb_sequence(user: *mut c_void, fmt: *mut CuVideoFormat) -> c_int {
+    if user.is_null() || fmt.is_null() {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `user` points to the pinned `Box<ParserState>` owned by `NvdecDecoder`; `fmt` is provided by `libnvcuvid`.
+        let state = unsafe { &mut *user.cast::<ParserState>() };
+        // SAFETY: `fmt` is non-null and valid for the duration of the callback.
+        let fmt = unsafe { &*fmt };
+        state.on_sequence(fmt)
+    }))
+    .unwrap_or(0)
+}
+
+unsafe extern "C" fn cb_decode(user: *mut c_void, pic: *mut CuvidPicParams) -> c_int {
+    if user.is_null() || pic.is_null() {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `user` points to the pinned `Box<ParserState>` owned by `NvdecDecoder`.
+        let state = unsafe { &mut *user.cast::<ParserState>() };
+        state.on_decode(pic)
+    }))
+    .unwrap_or(0)
+}
+
+unsafe extern "C" fn cb_display(user: *mut c_void, disp: *mut CuvidParserDispInfo) -> c_int {
+    if user.is_null() || disp.is_null() {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `user` points to the pinned `Box<ParserState>` owned by `NvdecDecoder`.
+        let state = unsafe { &mut *user.cast::<ParserState>() };
+        // SAFETY: `disp` is non-null and valid for the duration of the callback.
+        let disp = unsafe { &*disp };
+        state.on_display(disp)
+    }))
+    .unwrap_or(0)
+}
+
+pub struct NvdecDecoder {
+    api: &'static NvdecApi,
+    spec: StreamSpec,
+    parser: *mut c_void,
+    state: Box<ParserState>,
+    primed: bool,
+}
+
+// SAFETY: `NvdecDecoder` owns its parser, decoder, and `ParserState` exclusively and pushes the
+// CUDA context on whichever thread calls `decode`/`flush`/`drop`.
+unsafe impl Send for NvdecDecoder {}
+
+impl NvdecDecoder {
+    pub fn new(spec: &StreamSpec) -> Result<Self, String> {
+        if !matches!(spec.bit_depth, 8 | 10) {
+            return Err(format!("NVDEC unsupported bit depth {}", spec.bit_depth));
+        }
+        let api = api()?;
+        let caps = query_caps(api, spec.codec, spec.bit_depth)?;
+        if caps.bIsSupported == 0 {
+            return Err(format!(
+                "NVDEC does not support {} {}-bit on this GPU",
+                spec.codec.label(),
+                spec.bit_depth
+            ));
+        }
+        if spec.width > 0 && (spec.width < u32::from(caps.nMinWidth) || spec.width > caps.nMaxWidth)
+        {
+            return Err(format!("NVDEC width {} out of range", spec.width));
+        }
+        if spec.height > 0
+            && (spec.height < u32::from(caps.nMinHeight) || spec.height > caps.nMaxHeight)
+        {
+            return Err(format!("NVDEC height {} out of range", spec.height));
+        }
+
+        let mut state = Box::new(ParserState {
+            api,
+            codec: spec.codec,
+            decoder: ptr::null_mut(),
+            coded_width: spec.width,
+            coded_height: spec.height,
+            crop: CropRect::full(spec.width, spec.height),
+            bit_depth: spec.bit_depth,
+            surface_height: spec.height.next_multiple_of(2),
+            color: spec.color,
+            out_frames: Vec::new(),
+            error: None,
+        });
+
+        let _guard = CtxGuard::push(api)?;
+        let mut params: CuvidParserParams =
+            // SAFETY: Plain C struct where zero-initialization is valid.
+            unsafe { std::mem::zeroed() };
+        params.CodecType = codec_to_cuvid(spec.codec);
+        params.ulMaxNumDecodeSurfaces = 20;
+        params.ulClockRate = 1_000_000_000;
+        params.ulErrorThreshold = 0;
+        params.ulMaxDisplayDelay = match spec.codec {
+            HwCodec::Vp9 | HwCodec::Av1 => 0,
+            HwCodec::H264 | HwCodec::Hevc => 4,
+        };
+        params.pUserData = (&mut *state as *mut ParserState).cast();
+        params.pfnSequenceCallback = Some(cb_sequence);
+        params.pfnDecodePicture = Some(cb_decode);
+        params.pfnDisplayPicture = Some(cb_display);
+
+        let mut parser: *mut c_void = ptr::null_mut();
+        // SAFETY: CUDA context is active; `state` is heap-allocated and stays at a stable address for the lifetime of `parser`.
+        let rc = unsafe { (api.create_parser)(&mut parser, &mut params) };
+        if rc != CUDA_SUCCESS || parser.is_null() {
+            return Err(format!("cuvidCreateVideoParser failed ({rc})"));
+        }
+
+        Ok(Self {
+            api,
+            spec: spec.clone(),
+            parser,
+            state,
+            primed: false,
+        })
+    }
+}
+
+impl HwDecoder for NvdecDecoder {
+    fn backend(&self) -> HardwareBackend {
+        HardwareBackend::Nvdec
+    }
+
+    fn decode(&mut self, packet: &[u8], pts: i64) -> Result<Vec<VideoFrame>, String> {
+        let converted;
+        let payload: &[u8] = match self.spec.codec {
+            HwCodec::H264 | HwCodec::Hevc => {
+                converted = self.spec.to_annex_b(packet, !self.primed)?;
+                &converted
+            }
+            HwCodec::Vp9 | HwCodec::Av1 => packet,
+        };
+        self.primed = true;
+
+        let _guard = CtxGuard::push(self.api)?;
+        self.state.error = None;
+        let mut pkt = CuvidSourceDataPacket {
+            flags: CUVID_PKT_TIMESTAMP | CUVID_PKT_ENDOFPICTURE,
+            payload_size: payload.len() as c_ulong,
+            payload: payload.as_ptr(),
+            timestamp: pts,
+        };
+        // SAFETY: `self.parser` is valid, `pkt.payload` is valid for `payload_size` bytes, and CUDA context is active.
+        let rc = unsafe { (self.api.parse_data)(self.parser, &mut pkt) };
+        if let Some(err) = self.state.error.take() {
+            return Err(err);
+        }
+        if rc != CUDA_SUCCESS {
+            return Err(format!("cuvidParseVideoData failed ({rc})"));
+        }
+        Ok(std::mem::take(&mut self.state.out_frames))
+    }
+
+    fn flush(&mut self) -> Result<Vec<VideoFrame>, String> {
+        let _guard = CtxGuard::push(self.api)?;
+        self.state.error = None;
+        let mut pkt = CuvidSourceDataPacket {
+            flags: CUVID_PKT_ENDOFSTREAM,
+            payload_size: 0,
+            payload: ptr::null(),
+            timestamp: 0,
+        };
+        // SAFETY: `self.parser` is valid and CUDA context is active.
+        let rc = unsafe { (self.api.parse_data)(self.parser, &mut pkt) };
+        if let Some(err) = self.state.error.take() {
+            return Err(err);
+        }
+        if rc != CUDA_SUCCESS {
+            return Err(format!("cuvidParseVideoData(EOS) failed ({rc})"));
+        }
+        Ok(std::mem::take(&mut self.state.out_frames))
+    }
+}
+
+impl Drop for NvdecDecoder {
+    fn drop(&mut self) {
+        let _guard = CtxGuard::push(self.api);
+        if !self.parser.is_null() {
+            // SAFETY: `self.parser` was created by `cuvidCreateVideoParser` and is destroyed before `self.state`.
+            let _ = unsafe { (self.api.destroy_parser)(self.parser) };
+            self.parser = ptr::null_mut();
+        }
+        self.state.destroy_decoder();
+    }
+}

@@ -11,6 +11,12 @@ trap 'rm -rf "$work"' EXIT
 app="$work/image/AssetCraft.app"
 mkdir -p "$output" "$work/staging" "$app/Contents/"{MacOS,Resources} "$work/AssetCraft.iconset"
 tar -xzf "$archive" -C "$work/staging"
+architecture=$(lipo -archs "$work/staging/assetcraft-desktop")
+case "$architecture" in
+    x86_64) platform=macos-x86_64 ;;
+    arm64) platform=macos-aarch64 ;;
+    *) echo "Unsupported package architecture: $architecture" >&2; exit 1 ;;
+esac
 install -m755 "$work/staging/assetcraft-desktop" "$app/Contents/MacOS/assetcraft-desktop"
 for notice in LICENSE NOTICE ATTRIBUTION.md; do
     install -m644 "$work/staging/$notice" "$app/Contents/Resources/$notice"
@@ -33,4 +39,4 @@ iconutil -c icns "$work/AssetCraft.iconset" -o "$app/Contents/Resources/AssetCra
 codesign --force --sign - "$app"
 ln -s /Applications "$work/image/Applications"
 hdiutil create -ov -format UDZO -volname AssetCraft -srcfolder "$work/image" \
-    "$output/assetcraft-macos-aarch64.dmg"
+    "$output/assetcraft-$platform.dmg"

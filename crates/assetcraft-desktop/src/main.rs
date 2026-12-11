@@ -27,9 +27,11 @@ mod desktop_ocr;
 mod desktop_operations;
 mod desktop_player;
 mod desktop_recents;
+mod desktop_scene_gpu;
 mod desktop_scene_render;
 mod desktop_scene_viewer;
 mod desktop_semantic;
+mod desktop_shell;
 mod desktop_sound;
 mod desktop_text_page;
 mod desktop_text_syntax;
@@ -89,7 +91,7 @@ use craft::ui::runtime::focus::FocusRequest;
 use craft::ui::runtime::frame::FrameInput;
 use craft::ui::runtime::toast::{self, Toast};
 use craft::ui::sections::{DialogRole, FooterButton, Section};
-use craft::ui::shell::app::{AppSpec, ShellApp, run};
+use craft::ui::shell::app::{AppSpec, ShellApp};
 use craft::ui::shell::embed::CloseDecision;
 use craft::ui::shell::{AppShell, ShellRegion, TitleBar};
 use craft::ui::style::{DataColor, GlyphRole, Ink, StyleCx, UiTokens};
@@ -10815,8 +10817,9 @@ fn main() -> eframe::Result {
     )
     .frame(frame);
     let catalog = std::env::args_os().nth(1).map(PathBuf::from);
-    run(spec, move |ctx| {
+    desktop_shell::run(spec, move |ctx, render_state| {
         let mut desktop = Desktop::new(ctx);
+        desktop.viewer.set_scene_gpu(render_state, ctx);
         if let Some(catalog) = catalog {
             if catalog.is_dir()
                 && catalog.extension().is_some_and(|ext| ext == "assetcraft")

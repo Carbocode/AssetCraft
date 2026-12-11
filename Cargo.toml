@@ -4,6 +4,7 @@ members = [
     "crates/assetcraft-core",
     "crates/assetcraft-cli",
     "crates/assetcraft-desktop",
+    "crates/assetcraft-hwvideo",
 ]
 
 [workspace.package]
@@ -16,6 +17,7 @@ publish = false
 
 [workspace.dependencies]
 assetcraft-core = { path = "crates/assetcraft-core" }
+assetcraft-hwvideo = { path = "crates/assetcraft-hwvideo" }
 atomicwrites = "=0.4.4"
 basisu = "=0.1.0"
 burn = { version = "=0.22.1", default-features = false, features = ["std", "wgpu", "fusion", "autotune"] }
@@ -29,8 +31,13 @@ futures-executor = "=0.3.32"
 half = { version = "=2.7.1", default-features = false, features = ["std"] }
 harfrust = "=0.13.3"
 ktx2 = "=0.5.0"
+libloading = "=0.8.9"
 notify = "=8.2.0"
+objc2-core-foundation = "=0.3.2"
+objc2-core-media = "=0.3.2"
+objc2-core-video = "=0.3.2"
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "FoundationErrors", "NSError", "NSFileManager", "NSString", "NSURL"] }
+objc2-video-toolbox = "=0.3.2"
 ocrs = { version = "=0.14.0", default-features = false, features = ["onnx", "rten"] }
 proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
 rten = { version = "=0.28.0", default-features = false, features = ["contrib", "onnx_format", "rten_format"] }

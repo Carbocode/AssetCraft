@@ -23,12 +23,16 @@ jobs:
   desktop:
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@4ec2a14646b538253fd5ebe109bf463a3d31b061
     with:
-      os: '["macos-15","windows-2025"]'
+      os: '["macos-15-intel","macos-15","windows-2025","windows-11-arm"]'
       craft-fonts-ref: ""
       targets: ""
       tools: ""
       command: |
         set -e
         export CARGO_INCREMENTAL=0
+        if [[ "$RUNNER_OS/$RUNNER_ARCH" == Windows/ARM64 ]]; then
+          export CARGO_BUILD_TARGET=aarch64-pc-windows-msvc
+          rustup target add "$CARGO_BUILD_TARGET"
+        fi
         cargo clippy --locked --workspace --all-targets -- -D warnings
         cargo test --locked --workspace
