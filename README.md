@@ -97,9 +97,9 @@ These captures show AssetCraft v0.4.0 on Linux with the public demo library. Ope
 
 ## Get started
 
-Release archives are available for Linux x64, macOS Apple Silicon and Windows x64 on the [Releases page](https://github.com/Carbocode/AssetCraft/releases). Extract the archive and run `assetcraft-desktop` from the extracted directory (`assetcraft-desktop.exe` on Windows). The archives contain unsigned builds.
+Download the archive for your operating system and processor from the [Releases page](https://github.com/Carbocode/AssetCraft/releases). Extract the archive and run `assetcraft-desktop` from the extracted directory (`assetcraft-desktop.exe` on Windows). The archives contain unsigned builds.
 
-For testing, download the `assetcraft-test-installers-*` artifact from a maintainer-run [Release workflow on main](https://github.com/Carbocode/AssetCraft/actions/workflows/release-preview.yml?query=branch%3Amain+event%3Aworkflow_dispatch). The workflow builds Windows MSI, macOS DMG, and Linux DEB, RPM, and Arch `.pkg.tar.zst` packages. The `assetcraft-ci-installers-*` artifacts are for CI validation. Windows test installers are unsigned and the macOS disk image is not notarized.
+For testing, download the `assetcraft-test-installers-*` artifact from a maintainer-run [Release workflow on main](https://github.com/Carbocode/AssetCraft/actions/workflows/release-preview.yml?query=branch%3Amain+event%3Aworkflow_dispatch). The workflow builds Windows MSI, macOS DMG, and Linux DEB and RPM packages for x86-64 and ARM64, plus an x86-64 Arch `.pkg.tar.zst` package. The `assetcraft-ci-installers-*` artifacts are for CI validation. Windows test installers are unsigned and the macOS disk image is not notarized.
 
 Linux test builds can share the same package version. To replace a same-version build, run the command for your package from the download directory:
 
@@ -170,7 +170,7 @@ bash scripts/generate-release-assets.sh v0.4.0
 
 Commit the updated `docs/screenshots/`, `site/public/assets/`, and `site/src/data/release.json` to `main` (pushing `site/` automatically deploys GitHub Pages via `.github/workflows/pages.yml`). To display the social preview on repository links, upload `target/branding/assetcraft-social-preview.png` under **Settings → Social preview** on GitHub.
 
-Run **Release** from GitHub Actions to build archives for all three platforms without publishing. Pushing a version tag that matches `Cargo.toml`, such as `v0.4.0`, runs the same platform builds and publishes a stable GitHub release with the three archives and `SHA256SUMS` after all builds pass.
+Run **Release** from GitHub Actions to build native x86-64 and ARM64 archives for Linux, macOS, and Windows without publishing. Pushing a version tag that matches `Cargo.toml` runs the same six builds and publishes the archives with `SHA256SUMS` after all builds pass.
 
 ## License
 

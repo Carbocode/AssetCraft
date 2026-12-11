@@ -334,6 +334,16 @@ impl Viewer {
         }
     }
 
+    pub(super) fn set_scene_gpu(
+        &mut self,
+        state: Option<&eframe::egui_wgpu::RenderState>,
+        ctx: &craft::egui::Context,
+    ) {
+        self.scene.set_graphics(
+            state.and_then(|state| crate::desktop_scene_gpu::Graphics::new(state, ctx)),
+        );
+    }
+
     pub fn asset(&self) -> Option<Uuid> {
         self.open.as_ref()?.catalog.as_ref().map(|(id, _)| *id)
     }
