@@ -14,10 +14,14 @@
 
 pub mod biplanar;
 pub mod bitstream;
+pub mod gpu_surface;
 
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 mod linux_nvdec;
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+mod linux_v4l2;
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 mod linux_vaapi;
@@ -41,6 +45,7 @@ const MAX_REPLAY_BYTES: usize = 64 << 20;
 pub enum HardwareBackend {
     Nvdec,
     Vaapi,
+    V4l2,
     VideoToolbox,
     MediaFoundation,
 }
@@ -50,6 +55,7 @@ impl HardwareBackend {
         match self {
             Self::Nvdec => "NVDEC",
             Self::Vaapi => "VA-API",
+            Self::V4l2 => "V4L2 M2M",
             Self::VideoToolbox => "VideoToolbox",
             Self::MediaFoundation => "Media Foundation (D3D11)",
         }
@@ -102,6 +108,15 @@ pub fn probe_capabilities() -> Capabilities {
         if !va.is_empty() {
             caps.backends.push(HardwareBackend::Vaapi);
             for c in va {
+                if !caps.codecs.contains(&c) {
+                    caps.codecs.push(c);
+                }
+            }
+        }
+        let v4l2 = linux_v4l2::supported_codecs();
+        if !v4l2.is_empty() {
+            caps.backends.push(HardwareBackend::V4l2);
+            for c in v4l2 {
                 if !caps.codecs.contains(&c) {
                     caps.codecs.push(c);
                 }
@@ -353,6 +368,9 @@ fn try_open_hardware(spec: &StreamSpec) -> Option<Box<dyn HwDecoder>> {
             return Some(Box::new(dec));
         }
         if let Ok(dec) = linux_vaapi::VaapiDecoder::new(spec) {
+            return Some(Box::new(dec));
+        }
+        if let Ok(dec) = linux_v4l2::V4l2Decoder::new(spec) {
             return Some(Box::new(dec));
         }
     }

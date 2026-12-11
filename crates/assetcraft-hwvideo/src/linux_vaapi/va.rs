@@ -7,7 +7,7 @@
 
 use std::ffi::{c_int, c_uint, c_void};
 use std::fs::{File, OpenOptions};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr;
 use std::sync::OnceLock;
 
@@ -16,6 +16,7 @@ use libloading::Library;
 
 use crate::biplanar::{BiplanarSurface, CropRect, nv12_to_video_frame, p010_to_video_frame};
 use crate::bitstream::HwCodec;
+use crate::gpu_surface::{DmaBufLayer, DmaBufObject, NativeSurfaceFormat, NativeSurfaceHandle};
 
 pub const VA_STATUS_SUCCESS: c_int = 0;
 pub const VA_ENTRYPOINT_VLD: c_int = 1;
@@ -43,6 +44,40 @@ pub const VA_PROGRESSIVE: c_int = 0x1;
 
 pub const VA_FOURCC_NV12: u32 = u32::from_le_bytes(*b"NV12");
 pub const VA_FOURCC_P010: u32 = u32::from_le_bytes(*b"P010");
+
+pub const VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2: u32 = 0x4000_0000;
+pub const VA_EXPORT_SURFACE_READ_ONLY: u32 = 0x0001;
+pub const VA_EXPORT_SURFACE_SEPARATE_LAYERS: u32 = 0x0004;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VaDrmPrimeObject {
+    pub fd: c_int,
+    pub size: u32,
+    pub drm_format_modifier: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VaDrmPrimeLayer {
+    pub drm_format: u32,
+    pub num_planes: u32,
+    pub object_index: [u32; 4],
+    pub offset: [u32; 4],
+    pub pitch: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VaDrmPrimeSurfaceDescriptor {
+    pub fourcc: u32,
+    pub width: u32,
+    pub height: u32,
+    pub num_objects: u32,
+    pub objects: [VaDrmPrimeObject; 4],
+    pub num_layers: u32,
+    pub layers: [VaDrmPrimeLayer; 4],
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -125,6 +160,7 @@ type VaGetImage =
     unsafe extern "C" fn(*mut c_void, u32, c_int, c_int, c_uint, c_uint, u32) -> c_int;
 type VaMapBuffer = unsafe extern "C" fn(*mut c_void, u32, *mut *mut c_void) -> c_int;
 type VaUnmapBuffer = unsafe extern "C" fn(*mut c_void, u32) -> c_int;
+type VaExportSurfaceHandle = unsafe extern "C" fn(*mut c_void, u32, u32, u32, *mut c_void) -> c_int;
 
 pub struct VaApi {
     _libva: Library,
@@ -155,6 +191,7 @@ pub struct VaApi {
     get_image: VaGetImage,
     map_buffer: VaMapBuffer,
     unmap_buffer: VaUnmapBuffer,
+    export_surface_handle: Option<VaExportSurfaceHandle>,
 }
 
 // SAFETY: `VaApi` holds immutable function pointers and loaded shared library handles.
@@ -257,6 +294,10 @@ fn load_api() -> Result<VaApi, String> {
             unmap_buffer: *libva
                 .get::<VaUnmapBuffer>(b"vaUnmapBuffer\0")
                 .map_err(|e| e.to_string())?,
+            export_surface_handle: libva
+                .get::<VaExportSurfaceHandle>(b"vaExportSurfaceHandle\0")
+                .ok()
+                .map(|s| *s),
             _libva: libva,
             _libva_drm: libva_drm,
         })
@@ -707,6 +748,73 @@ impl VaSession {
         res
     }
 
+    /// Exports a decoded VA surface as zero-copy Linux DRM PRIME DMA-BUF file descriptors
+    /// (`VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2`).
+    pub fn export_surface_dmabuf(&self, surface_idx: usize) -> Result<NativeSurfaceHandle, String> {
+        let export_fn = self
+            .va
+            .export_surface_handle
+            .ok_or("libva does not expose vaExportSurfaceHandle")?;
+        let surface_id = self.surface_id(surface_idx);
+        // SAFETY: `surface_id` belongs to `self.display`.
+        let rc = unsafe { (self.va.sync_surface)(self.display, surface_id) };
+        if rc != VA_STATUS_SUCCESS {
+            return Err(format!("vaSyncSurface failed before DMA-BUF export ({rc})"));
+        }
+        // SAFETY: Plain C struct zero-initialization for `VADRMPRIMESurfaceDescriptor`.
+        let mut desc: VaDrmPrimeSurfaceDescriptor = unsafe { std::mem::zeroed() };
+        // SAFETY: `self.display` and `surface_id` are valid; `desc` matches `DRM_PRIME_2`.
+        let rc = unsafe {
+            export_fn(
+                self.display,
+                surface_id,
+                VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+                VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_SEPARATE_LAYERS,
+                (&mut desc as *mut VaDrmPrimeSurfaceDescriptor).cast::<c_void>(),
+            )
+        };
+        if rc != VA_STATUS_SUCCESS {
+            return Err(format!("vaExportSurfaceHandle(DRM_PRIME_2) failed ({rc})"));
+        }
+
+        let mut objects = Vec::new();
+        for obj in desc.objects.iter().take((desc.num_objects as usize).min(4)) {
+            if obj.fd < 0 {
+                return Err("vaExportSurfaceHandle returned negative DMA-BUF fd".into());
+            }
+            // SAFETY: `vaExportSurfaceHandle` transfers ownership of each exported DRM PRIME fd.
+            let fd = unsafe { OwnedFd::from_raw_fd(obj.fd) };
+            objects.push(DmaBufObject {
+                fd,
+                size: obj.size,
+                modifier: obj.drm_format_modifier,
+            });
+        }
+        let mut layers = Vec::new();
+        for layer in desc.layers.iter().take((desc.num_layers as usize).min(4)) {
+            layers.push(DmaBufLayer {
+                drm_format: layer.drm_format,
+                object_index: layer.object_index[0],
+                offset: layer.offset[0],
+                pitch: layer.pitch[0],
+            });
+        }
+        let format = if desc.fourcc == VA_FOURCC_P010 || self.bit_depth > 8 {
+            NativeSurfaceFormat::P010
+        } else {
+            NativeSurfaceFormat::Nv12
+        };
+
+        Ok(NativeSurfaceHandle::DmaBuf {
+            fourcc: desc.fourcc,
+            width: desc.width,
+            height: desc.height,
+            format,
+            objects,
+            layers,
+        })
+    }
+
     fn destroy_buffers(&self, bufs: &[u32]) {
         for &id in bufs {
             if id != VA_INVALID_ID {
@@ -788,4 +896,38 @@ fn create_readback_image(
         return Err(format!("vaCreateImage failed ({rc})"));
     }
     Ok(image)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn va_export_dmabuf_surface_works_on_supported_gpu() {
+        let codecs = supported_codecs();
+        let profile = if codecs.contains(&HwCodec::Vp9) {
+            VA_PROFILE_VP9_PROFILE0
+        } else if codecs.contains(&HwCodec::Av1) {
+            VA_PROFILE_AV1_PROFILE0
+        } else {
+            return;
+        };
+        let session = VaSession::new(profile, 64, 64, 8, 2).expect("VA session opens");
+        let handle = session
+            .export_surface_dmabuf(0)
+            .expect("vaExportSurfaceHandle(DRM_PRIME_2) succeeds");
+        match handle {
+            NativeSurfaceHandle::DmaBuf {
+                width,
+                height,
+                objects,
+                layers,
+                ..
+            } => {
+                assert!(width >= 64 && height >= 64);
+                assert!(!objects.is_empty(), "expected at least 1 DMA-BUF object");
+                assert!(!layers.is_empty(), "expected at least 1 DMA-BUF layer");
+            }
+        }
+    }
 }

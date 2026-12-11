@@ -146,6 +146,29 @@ struct DpbEntry {
     height: u32,
 }
 
+#[derive(Clone, Copy)]
+struct HevcLtRef {
+    poc_lsb: u32,
+    used: bool,
+    delta_poc_msb_present: bool,
+    delta_poc_msb_cycle: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct HevcPredWeights {
+    luma_log2_weight_denom: u8,
+    delta_chroma_log2_weight_denom: i8,
+    delta_luma_weight_l0: [i8; 15],
+    luma_offset_l0: [i8; 15],
+    delta_chroma_weight_l0: [[i8; 2]; 15],
+    chroma_offset_l0: [[i8; 2]; 15],
+    delta_luma_weight_l1: [i8; 15],
+    luma_offset_l1: [i8; 15],
+    delta_chroma_weight_l1: [[i8; 2]; 15],
+    chroma_offset_l1: [[i8; 2]; 15],
+}
+
+#[derive(Clone)]
 struct ParsedHevcSlice {
     nal_type: u8,
     pps_id: usize,
@@ -156,15 +179,19 @@ struct ParsedHevcSlice {
     poc_lsb: u32,
     st_rps: Option<StRps>,
     st_rps_bits: u32,
+    lt_refs: Vec<HevcLtRef>,
     sao_luma: bool,
     sao_chroma: bool,
     num_ref_l0: usize,
     num_ref_l1: usize,
+    rpl_mod_l0: Option<Vec<u32>>,
+    rpl_mod_l1: Option<Vec<u32>>,
     temporal_mvp: bool,
     mvd_l1_zero: bool,
     cabac_init: bool,
     collocated_from_l0: bool,
     collocated_ref_idx: u8,
+    pred_weights: HevcPredWeights,
     five_minus_max_num_merge_cand: u8,
     slice_qp_delta: i8,
     slice_cb_qp_offset: i8,
@@ -314,7 +341,12 @@ impl HevcVaapiDecoder {
             match nal_type {
                 32..=34 => self.ingest_param_nal(nal)?,
                 0..=9 | 16..=21 => {
-                    let parsed = self.parse_slice_header(nal)?;
+                    let prev_indep = slices
+                        .iter()
+                        .rev()
+                        .find(|(_, s)| !s.dependent)
+                        .map(|(_, s)| s);
+                    let parsed = self.parse_slice_header(nal, prev_indep)?;
                     slices.push((nal, parsed));
                 }
                 _ => {}
@@ -359,10 +391,12 @@ impl HevcVaapiDecoder {
             .ok_or("VA-API session missing")?
             .surface_id(surface_idx);
 
-        // Build active RPS sets (StCurrBefore, StCurrAfter) from the first slice's StRps.
+        // Build active RPS sets (StCurrBefore, StCurrAfter, LtCurr, LtFoll).
         let mut st_before_pocs = Vec::new();
         let mut st_after_pocs = Vec::new();
         let mut st_foll_pocs = Vec::new();
+        let mut lt_curr_pocs = Vec::new();
+        let mut lt_foll_pocs = Vec::new();
         if let Some(ref rps) = first.st_rps {
             for &(delta, used) in &rps.s0 {
                 let ref_poc = poc + delta;
@@ -381,6 +415,27 @@ impl HevcVaapiDecoder {
                 }
             }
         }
+        let max_poc_lsb = 1i32 << sps.log2_max_poc_lsb;
+        let poc_lsb_mask = max_poc_lsb - 1;
+        let mut delta_msb_cycle_acc = 0i32;
+        for lt in &first.lt_refs {
+            let ref_poc = if lt.delta_poc_msb_present {
+                delta_msb_cycle_acc += lt.delta_poc_msb_cycle as i32;
+                let curr_msb = poc - (poc & poc_lsb_mask);
+                curr_msb - delta_msb_cycle_acc * max_poc_lsb + lt.poc_lsb as i32
+            } else {
+                // Match by LSB in DPB.
+                self.dpb
+                    .iter()
+                    .find(|e| e.is_ref && (e.poc & poc_lsb_mask) == lt.poc_lsb as i32)
+                    .map_or(lt.poc_lsb as i32, |e| e.poc)
+            };
+            if lt.used {
+                lt_curr_pocs.push(ref_poc);
+            } else {
+                lt_foll_pocs.push(ref_poc);
+            }
+        }
 
         // Unmark DPB entries not in the current RPS.
         for e in &mut self.dpb {
@@ -388,6 +443,8 @@ impl HevcVaapiDecoder {
                 && !st_before_pocs.contains(&e.poc)
                 && !st_after_pocs.contains(&e.poc)
                 && !st_foll_pocs.contains(&e.poc)
+                && !lt_curr_pocs.contains(&e.poc)
+                && !lt_foll_pocs.contains(&e.poc)
             {
                 e.is_ref = false;
             }
@@ -403,8 +460,9 @@ impl HevcVaapiDecoder {
                     flags |= VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE;
                 } else if st_after_pocs.contains(&entry.poc) {
                     flags |= VA_PICTURE_HEVC_RPS_ST_CURR_AFTER;
+                } else if lt_curr_pocs.contains(&entry.poc) {
+                    flags |= VA_PICTURE_HEVC_RPS_LT_CURR;
                 }
-                let _ = VA_PICTURE_HEVC_RPS_LT_CURR;
                 reference_frames[slot] = VaPictureHevc {
                     picture_id: session.surface_id(entry.surface_idx),
                     pic_order_cnt: entry.poc,
@@ -540,13 +598,21 @@ impl HevcVaapiDecoder {
                 .map(|&(_, s)| s)
         };
         let mut l0_temp: Vec<u8> = Vec::new();
-        for &p in st_before_pocs.iter().chain(st_after_pocs.iter()) {
+        for &p in st_before_pocs
+            .iter()
+            .chain(st_after_pocs.iter())
+            .chain(lt_curr_pocs.iter())
+        {
             if let Some(s) = find_slot(p) {
                 l0_temp.push(s);
             }
         }
         let mut l1_temp: Vec<u8> = Vec::new();
-        for &p in st_after_pocs.iter().chain(st_before_pocs.iter()) {
+        for &p in st_after_pocs
+            .iter()
+            .chain(st_before_pocs.iter())
+            .chain(lt_curr_pocs.iter())
+        {
             if let Some(s) = find_slot(p) {
                 l1_temp.push(s);
             }
@@ -566,12 +632,22 @@ impl HevcVaapiDecoder {
             sp.ref_pic_list = [[0xff; 15]; 2];
             if sl.slice_type != 2 && !l0_temp.is_empty() {
                 for idx in 0..sl.num_ref_l0.min(15) {
-                    sp.ref_pic_list[0][idx] = l0_temp[idx % l0_temp.len()];
+                    let temp_idx = sl
+                        .rpl_mod_l0
+                        .as_ref()
+                        .and_then(|m| m.get(idx).copied())
+                        .map_or(idx, |v| v as usize);
+                    sp.ref_pic_list[0][idx] = l0_temp[temp_idx % l0_temp.len()];
                 }
             }
             if sl.slice_type == 0 && !l1_temp.is_empty() {
                 for idx in 0..sl.num_ref_l1.min(15) {
-                    sp.ref_pic_list[1][idx] = l1_temp[idx % l1_temp.len()];
+                    let temp_idx = sl
+                        .rpl_mod_l1
+                        .as_ref()
+                        .and_then(|m| m.get(idx).copied())
+                        .map_or(idx, |v| v as usize);
+                    sp.ref_pic_list[1][idx] = l1_temp[temp_idx % l1_temp.len()];
                 }
             }
             sp.long_slice_flags = u32::from(i == last_idx)
@@ -593,6 +669,16 @@ impl HevcVaapiDecoder {
             sp.slice_cr_qp_offset = sl.slice_cr_qp_offset;
             sp.slice_beta_offset_div2 = sl.beta_offset_div2;
             sp.slice_tc_offset_div2 = sl.tc_offset_div2;
+            sp.luma_log2_weight_denom = sl.pred_weights.luma_log2_weight_denom;
+            sp.delta_chroma_log2_weight_denom = sl.pred_weights.delta_chroma_log2_weight_denom;
+            sp.delta_luma_weight_l0 = sl.pred_weights.delta_luma_weight_l0;
+            sp.luma_offset_l0 = sl.pred_weights.luma_offset_l0;
+            sp.delta_chroma_weight_l0 = sl.pred_weights.delta_chroma_weight_l0;
+            sp.chroma_offset_l0 = sl.pred_weights.chroma_offset_l0;
+            sp.delta_luma_weight_l1 = sl.pred_weights.delta_luma_weight_l1;
+            sp.luma_offset_l1 = sl.pred_weights.luma_offset_l1;
+            sp.delta_chroma_weight_l1 = sl.pred_weights.delta_chroma_weight_l1;
+            sp.chroma_offset_l1 = sl.pred_weights.chroma_offset_l1;
             sp.five_minus_max_num_merge_cand = sl.five_minus_max_num_merge_cand;
             sp.slice_data_num_emu_prevn_bytes = sl.emu_prev_bytes;
             slice_params.push(sp);
@@ -701,7 +787,11 @@ impl HevcVaapiDecoder {
         msb + lsb
     }
 
-    fn parse_slice_header(&self, nal: &[u8]) -> Result<ParsedHevcSlice, String> {
+    fn parse_slice_header(
+        &self,
+        nal: &[u8],
+        prev_indep: Option<&ParsedHevcSlice>,
+    ) -> Result<ParsedHevcSlice, String> {
         let nal_type = (nal[0] >> 1) & 63;
         let rbsp = unescape_rbsp(&nal[2..]);
         let mut r = BitReader::new(&rbsp);
@@ -739,7 +829,38 @@ impl HevcVaapiDecoder {
         }
 
         if dependent {
-            return Err("VA-API HEVC dependent slice segments fall back to CPU".into());
+            let base = prev_indep
+                .ok_or("HEVC dependent slice segment without preceding independent slice")?;
+            if pps.tiles_enabled || pps.entropy_coding_sync {
+                let num_offsets = r
+                    .read_ue()
+                    .map_err(|_| "truncated dependent num_entry_point_offsets")?;
+                if num_offsets > 0 {
+                    let len_m1 = r
+                        .read_ue()
+                        .map_err(|_| "truncated dependent offset_len_minus1")?;
+                    for _ in 0..num_offsets {
+                        r.skip((len_m1 + 1) as usize)
+                            .map_err(|_| "truncated dependent entry_point_offset")?;
+                    }
+                }
+            }
+            if pps.slice_header_extension_present {
+                let ext_len = r
+                    .read_ue()
+                    .map_err(|_| "truncated dependent slice_header_ext_len")?;
+                r.skip((ext_len * 8) as usize)
+                    .map_err(|_| "truncated dependent slice_header_ext_bytes")?;
+            }
+            let _ = r.read_bit().map_err(|_| "truncated alignment bit")?;
+            r.byte_align();
+            let (raw_pos, emu) = count_emu_prev_bytes(nal, r.byte_pos());
+            let mut inherited = base.clone();
+            inherited.dependent = true;
+            inherited.slice_segment_address = slice_segment_address;
+            inherited.slice_data_byte_offset = raw_pos as u32;
+            inherited.emu_prev_bytes = emu;
+            return Ok(inherited);
         }
 
         if pps.num_extra_slice_header_bits > 0 {
@@ -756,6 +877,7 @@ impl HevcVaapiDecoder {
         let mut poc_lsb = 0u32;
         let mut st_rps = None;
         let mut st_rps_bits = 0u32;
+        let mut lt_refs = Vec::new();
         let mut temporal_mvp = false;
         if !matches!(nal_type, 19 | 20) {
             poc_lsb = r
@@ -779,7 +901,47 @@ impl HevcVaapiDecoder {
             }
             st_rps_bits = (r.position() - rps_start) as u32;
             if sps.long_term_refs_present {
-                return Err("VA-API HEVC long-term reference pictures fall back to CPU".into());
+                let num_lt_sps = if !sps.lt_ref_pics.is_empty() {
+                    r.read_ue().map_err(|_| "truncated num_long_term_sps")? as usize
+                } else {
+                    0
+                };
+                let num_lt_pics = r.read_ue().map_err(|_| "truncated num_long_term_pics")? as usize;
+                let total_lt = num_lt_sps + num_lt_pics;
+                for i in 0..total_lt {
+                    let (poc_lsb_lt, used) = if i < num_lt_sps {
+                        let idx = if sps.lt_ref_pics.len() > 1 {
+                            let bits = 32 - (sps.lt_ref_pics.len() as u32 - 1).leading_zeros();
+                            r.read_bits(bits).map_err(|_| "truncated lt_idx_sps")? as usize
+                        } else {
+                            0
+                        };
+                        *sps.lt_ref_pics.get(idx).ok_or("lt_idx_sps out of range")?
+                    } else {
+                        let lsb = r
+                            .read_bits(sps.log2_max_poc_lsb)
+                            .map_err(|_| "truncated poc_lsb_lt")?;
+                        let used_flag = r
+                            .read_bit()
+                            .map_err(|_| "truncated used_by_curr_pic_lt_flag")?;
+                        (lsb, used_flag)
+                    };
+                    let delta_poc_msb_present = r
+                        .read_bit()
+                        .map_err(|_| "truncated delta_poc_msb_present_flag")?;
+                    let delta_poc_msb_cycle = if delta_poc_msb_present {
+                        r.read_ue()
+                            .map_err(|_| "truncated delta_poc_msb_cycle_lt")?
+                    } else {
+                        0
+                    };
+                    lt_refs.push(HevcLtRef {
+                        poc_lsb: poc_lsb_lt,
+                        used,
+                        delta_poc_msb_present,
+                        delta_poc_msb_cycle,
+                    });
+                }
             }
             if sps.temporal_mvp {
                 temporal_mvp = r
@@ -799,10 +961,13 @@ impl HevcVaapiDecoder {
 
         let mut num_ref_l0 = pps.num_ref_idx_l0_default as usize;
         let mut num_ref_l1 = pps.num_ref_idx_l1_default as usize;
+        let mut rpl_mod_l0 = None;
+        let mut rpl_mod_l1 = None;
         let mut mvd_l1_zero = false;
         let mut cabac_init = false;
         let mut collocated_from_l0 = true;
         let mut collocated_ref_idx = 0u8;
+        let mut pred_weights = HevcPredWeights::default();
         let mut five_minus_max_num_merge_cand = 0u8;
 
         if slice_type != 2 {
@@ -812,8 +977,32 @@ impl HevcVaapiDecoder {
                     num_ref_l1 = (r.read_ue().map_err(|_| "truncated num_ref_l1")? + 1) as usize;
                 }
             }
-            if pps.lists_modification_present {
-                return Err("VA-API HEVC ref list modification falls back to CPU".into());
+            let num_poc_total_curr = st_rps.as_ref().map_or(0usize, |rps| {
+                rps.s0.iter().filter(|&&(_, u)| u).count()
+                    + rps.s1.iter().filter(|&&(_, u)| u).count()
+            }) + lt_refs.iter().filter(|lt| lt.used).count();
+            if pps.lists_modification_present && num_poc_total_curr > 1 {
+                let entry_bits = (32 - (num_poc_total_curr as u32 - 1).leading_zeros()).max(1);
+                if r.read_bit().map_err(|_| "truncated ref_pic_list_mod_l0")? {
+                    let mut entries = Vec::with_capacity(num_ref_l0);
+                    for _ in 0..num_ref_l0 {
+                        entries.push(
+                            r.read_bits(entry_bits)
+                                .map_err(|_| "truncated list_entry_l0")?,
+                        );
+                    }
+                    rpl_mod_l0 = Some(entries);
+                }
+                if slice_type == 0 && r.read_bit().map_err(|_| "truncated ref_pic_list_mod_l1")? {
+                    let mut entries = Vec::with_capacity(num_ref_l1);
+                    for _ in 0..num_ref_l1 {
+                        entries.push(
+                            r.read_bits(entry_bits)
+                                .map_err(|_| "truncated list_entry_l1")?,
+                        );
+                    }
+                    rpl_mod_l1 = Some(entries);
+                }
             }
             if slice_type == 0 {
                 mvd_l1_zero = r.read_bit().map_err(|_| "truncated mvd_l1_zero")?;
@@ -837,7 +1026,13 @@ impl HevcVaapiDecoder {
                 }
             }
             if (pps.weighted_pred && slice_type == 1) || (pps.weighted_bipred && slice_type == 0) {
-                return Err("VA-API HEVC weighted prediction falls back to CPU".into());
+                pred_weights = parse_pred_weight_table(
+                    &mut r,
+                    slice_type,
+                    num_ref_l0,
+                    num_ref_l1,
+                    sps.chroma_format_idc != 0,
+                )?;
             }
             five_minus_max_num_merge_cand =
                 r.read_ue()
@@ -897,20 +1092,7 @@ impl HevcVaapiDecoder {
         // Byte alignment: trailing 1 bit + 0 bits to byte boundary.
         let _ = r.read_bit().map_err(|_| "truncated alignment bit")?;
         r.byte_align();
-        let rbsp_header_bytes = r.byte_pos();
-        // Count emulation prevention bytes (00 00 03) within the slice header in the raw NAL.
-        let mut raw_pos = 2usize;
-        let mut rbsp_seen = 0usize;
-        let mut emu = 0u16;
-        while raw_pos < nal.len() && rbsp_seen < rbsp_header_bytes {
-            if raw_pos >= 4 && nal[raw_pos - 2] == 0 && nal[raw_pos - 1] == 0 && nal[raw_pos] == 3 {
-                emu = emu.saturating_add(1);
-                raw_pos += 1;
-            } else {
-                rbsp_seen += 1;
-                raw_pos += 1;
-            }
-        }
+        let (raw_pos, emu) = count_emu_prev_bytes(nal, r.byte_pos());
 
         Ok(ParsedHevcSlice {
             nal_type,
@@ -922,15 +1104,19 @@ impl HevcVaapiDecoder {
             poc_lsb,
             st_rps,
             st_rps_bits,
+            lt_refs,
             sao_luma,
             sao_chroma,
             num_ref_l0,
             num_ref_l1,
+            rpl_mod_l0,
+            rpl_mod_l1,
             temporal_mvp,
             mvd_l1_zero,
             cabac_init,
             collocated_from_l0,
             collocated_ref_idx,
+            pred_weights,
             five_minus_max_num_merge_cand,
             slice_qp_delta,
             slice_cb_qp_offset,
@@ -943,4 +1129,108 @@ impl HevcVaapiDecoder {
             emu_prev_bytes: emu,
         })
     }
+}
+
+fn count_emu_prev_bytes(nal: &[u8], rbsp_header_bytes: usize) -> (usize, u16) {
+    let mut raw_pos = 2usize;
+    let mut rbsp_seen = 0usize;
+    let mut emu = 0u16;
+    while raw_pos < nal.len() && rbsp_seen < rbsp_header_bytes {
+        if raw_pos >= 4 && nal[raw_pos - 2] == 0 && nal[raw_pos - 1] == 0 && nal[raw_pos] == 3 {
+            emu = emu.saturating_add(1);
+            raw_pos += 1;
+        } else {
+            rbsp_seen += 1;
+            raw_pos += 1;
+        }
+    }
+    (raw_pos, emu)
+}
+
+fn parse_pred_weight_table(
+    r: &mut BitReader<'_>,
+    slice_type: u8,
+    num_ref_l0: usize,
+    num_ref_l1: usize,
+    has_chroma: bool,
+) -> Result<HevcPredWeights, String> {
+    let mut w = HevcPredWeights {
+        luma_log2_weight_denom: r
+            .read_ue()
+            .map_err(|_| "truncated luma_log2_weight_denom")? as u8,
+        ..HevcPredWeights::default()
+    };
+    if has_chroma {
+        w.delta_chroma_log2_weight_denom =
+            r.read_se()
+                .map_err(|_| "truncated delta_chroma_log2_weight_denom")? as i8;
+    }
+    let chroma_denom = (i32::from(w.luma_log2_weight_denom)
+        + i32::from(w.delta_chroma_log2_weight_denom))
+    .clamp(0, 7);
+
+    parse_pred_weight_list(
+        r,
+        num_ref_l0,
+        has_chroma,
+        chroma_denom,
+        &mut w.delta_luma_weight_l0,
+        &mut w.luma_offset_l0,
+        &mut w.delta_chroma_weight_l0,
+        &mut w.chroma_offset_l0,
+    )?;
+    if slice_type == 0 {
+        parse_pred_weight_list(
+            r,
+            num_ref_l1,
+            has_chroma,
+            chroma_denom,
+            &mut w.delta_luma_weight_l1,
+            &mut w.luma_offset_l1,
+            &mut w.delta_chroma_weight_l1,
+            &mut w.chroma_offset_l1,
+        )?;
+    }
+    Ok(w)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_pred_weight_list(
+    r: &mut BitReader<'_>,
+    num_ref: usize,
+    has_chroma: bool,
+    chroma_denom: i32,
+    delta_luma_w: &mut [i8; 15],
+    luma_off: &mut [i8; 15],
+    delta_chroma_w: &mut [[i8; 2]; 15],
+    chroma_off: &mut [[i8; 2]; 15],
+) -> Result<(), String> {
+    let n = num_ref.min(15);
+    let mut luma_flags = [false; 15];
+    for flag in luma_flags.iter_mut().take(n) {
+        *flag = r.read_bit().map_err(|_| "truncated luma_weight_flag")?;
+    }
+    let mut chroma_flags = [false; 15];
+    if has_chroma {
+        for flag in chroma_flags.iter_mut().take(n) {
+            *flag = r.read_bit().map_err(|_| "truncated chroma_weight_flag")?;
+        }
+    }
+    for i in 0..n {
+        if luma_flags[i] {
+            delta_luma_w[i] = r.read_se().map_err(|_| "truncated delta_luma_weight")? as i8;
+            luma_off[i] = r.read_se().map_err(|_| "truncated luma_offset")? as i8;
+        }
+        if chroma_flags[i] {
+            for j in 0..2 {
+                let dw = r.read_se().map_err(|_| "truncated delta_chroma_weight")?;
+                let doff = r.read_se().map_err(|_| "truncated delta_chroma_offset")?;
+                delta_chroma_w[i][j] = dw as i8;
+                let chroma_w = (1i32 << chroma_denom) + dw;
+                let derived = (doff - ((128 * chroma_w) >> chroma_denom) + 128).clamp(-128, 127);
+                chroma_off[i][j] = derived as i8;
+            }
+        }
+    }
+    Ok(())
 }
