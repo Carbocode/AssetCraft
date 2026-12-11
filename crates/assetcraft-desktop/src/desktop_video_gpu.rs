@@ -11,6 +11,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+use assetcraft_hwvideo::biplanar::u16_slice_as_ne_bytes;
 use craft::egui;
 use craft::video::frame::{ColorFamily, Samples, VideoFrame};
 use eframe::egui_wgpu::{RenderState, wgpu};
@@ -196,7 +197,6 @@ pub(crate) struct VideoGpu {
     pipelines: OnceLock<VideoPipelines>,
     planes: Option<PlaneTextures>,
     output: Option<OutputTarget>,
-    u16_scratch: Vec<u8>,
 }
 
 impl VideoGpu {
@@ -219,7 +219,6 @@ impl VideoGpu {
             pipelines: OnceLock::new(),
             planes: None,
             output: None,
-            u16_scratch: Vec::new(),
         })
     }
 
@@ -228,7 +227,6 @@ impl VideoGpu {
             self.state.renderer.write().free_texture(&output.texture_id);
         }
         self.planes = None;
-        self.u16_scratch.clear();
     }
 
     /// Uploads an 8-bit or 9–16-bit planar YCbCr `VideoFrame` to the GPU, runs the YUV→RGB +
@@ -435,30 +433,9 @@ impl VideoGpu {
                 upload_plane_bytes(queue, &plane_tex.v, v_data, uv_size, planes[2].stride());
             }
             (Samples::U16(y_data), Samples::U16(u_data), Samples::U16(v_data)) => {
-                upload_plane_u16(
-                    queue,
-                    &plane_tex.y,
-                    y_data,
-                    y_size,
-                    planes[0].stride(),
-                    &mut self.u16_scratch,
-                );
-                upload_plane_u16(
-                    queue,
-                    &plane_tex.u,
-                    u_data,
-                    uv_size,
-                    planes[1].stride(),
-                    &mut self.u16_scratch,
-                );
-                upload_plane_u16(
-                    queue,
-                    &plane_tex.v,
-                    v_data,
-                    uv_size,
-                    planes[2].stride(),
-                    &mut self.u16_scratch,
-                );
+                upload_plane_u16(queue, &plane_tex.y, y_data, y_size, planes[0].stride());
+                upload_plane_u16(queue, &plane_tex.u, u_data, uv_size, planes[1].stride());
+                upload_plane_u16(queue, &plane_tex.v, v_data, uv_size, planes[2].stride());
             }
             _ => return None,
         }
@@ -576,21 +553,11 @@ fn upload_plane_u16(
     data: &[u16],
     size: [u32; 2],
     stride_samples: usize,
-    scratch: &mut Vec<u8>,
 ) {
-    let w = size[0] as usize;
-    let h = size[1] as usize;
-    scratch.clear();
-    scratch.reserve(w * h * 2);
-    for row in 0..h {
-        let start = row * stride_samples;
-        if let Some(slice) = data.get(start..start + w) {
-            for &sample in slice {
-                scratch.extend_from_slice(&sample.to_ne_bytes());
-            }
-        }
-    }
-    upload_plane_bytes(queue, texture, scratch, size, w * 2);
+    // Zero-copy native-endian byte view passed directly to `wgpu::Queue::write_texture`,
+    // avoiding per-sample byte packing on the UI thread.
+    let bytes = u16_slice_as_ne_bytes(data);
+    upload_plane_bytes(queue, texture, bytes, size, stride_samples * 2);
 }
 
 #[cfg(test)]
