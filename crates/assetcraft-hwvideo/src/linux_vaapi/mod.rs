@@ -67,4 +67,14 @@ impl HwDecoder for VaapiDecoder {
             VaapiCodec::Vp9(_) | VaapiCodec::Av1(_) => Ok(Vec::new()),
         }
     }
+
+    fn reset(&mut self) -> Result<(), String> {
+        match &mut self.inner {
+            VaapiCodec::H264(dec) => dec.reset(),
+            VaapiCodec::Hevc(dec) => dec.reset(),
+            VaapiCodec::Vp9(dec) => dec.reset(),
+            VaapiCodec::Av1(dec) => dec.reset(),
+        }
+        Ok(())
+    }
 }

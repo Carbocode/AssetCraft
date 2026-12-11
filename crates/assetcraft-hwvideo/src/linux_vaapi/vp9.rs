@@ -244,6 +244,11 @@ pub struct Vp9VaapiDecoder {
 }
 
 impl Vp9VaapiDecoder {
+    pub fn reset(&mut self) {
+        self.ref_slots = [None; 8];
+        self.ref_dims = [(0, 0); 8];
+    }
+
     pub fn new(spec: &StreamSpec) -> Result<Self, String> {
         if !matches!(spec.bit_depth, 8 | 10) {
             return Err(format!(

@@ -527,4 +527,17 @@ impl HwDecoder for MediaFoundationDecoder {
             .map_err(|e| format!("MFT COMMAND_DRAIN failed: {e}"))?;
         self.drain_outputs()
     }
+
+    fn reset(&mut self) -> Result<(), String> {
+        // SAFETY: Commanding the MFT to flush DPB/reorder queues while keeping D3D11 resources alive.
+        unsafe {
+            self.mft.ProcessMessage(
+                windows::Win32::Media::MediaFoundation::MFT_MESSAGE_COMMAND_FLUSH,
+                0,
+            )
+        }
+        .map_err(|e| format!("MFT COMMAND_FLUSH failed: {e}"))?;
+        self.primed = false;
+        Ok(())
+    }
 }

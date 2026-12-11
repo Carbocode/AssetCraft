@@ -12,6 +12,7 @@
 
 #![deny(unsafe_code)]
 
+#[allow(unsafe_code)]
 pub mod biplanar;
 pub mod bitstream;
 pub mod gpu_surface;
@@ -149,6 +150,12 @@ pub(crate) trait HwDecoder: Send {
     fn backend(&self) -> HardwareBackend;
     fn decode(&mut self, packet: &[u8], pts: i64) -> Result<Vec<VideoFrame>, String>;
     fn flush(&mut self) -> Result<Vec<VideoFrame>, String>;
+    /// Clears DPB/reorder state for a discontinuity/seek while keeping the GPU session alive.
+    /// Returns `Err` if the backend requires a full reopen.
+    fn reset(&mut self) -> Result<(), String> {
+        let _ = self.flush()?;
+        Ok(())
+    }
 }
 
 struct BufferedPacket {
@@ -171,6 +178,7 @@ pub struct HybridVideoDecoder {
     active: ActiveDecoder,
     gop_history: Vec<BufferedPacket>,
     gop_bytes: usize,
+    hw_confirmed: bool,
     last_emitted_pts: Option<i64>,
 }
 
@@ -191,6 +199,7 @@ impl HybridVideoDecoder {
                 active: ActiveDecoder::Hardware(hw),
                 gop_history: Vec::new(),
                 gop_bytes: 0,
+                hw_confirmed: false,
                 last_emitted_pts: None,
             });
         }
@@ -209,6 +218,7 @@ impl HybridVideoDecoder {
             active: ActiveDecoder::Software(decoder),
             gop_history: Vec::new(),
             gop_bytes: 0,
+            hw_confirmed: false,
             last_emitted_pts: None,
         })
     }
@@ -225,6 +235,7 @@ impl HybridVideoDecoder {
             active: ActiveDecoder::Hardware(hw),
             gop_history: Vec::new(),
             gop_bytes: 0,
+            hw_confirmed: false,
             last_emitted_pts: None,
         }
     }
@@ -273,7 +284,10 @@ impl HybridVideoDecoder {
                     self.gop_history.clear();
                     self.gop_bytes = 0;
                 }
-                if self.gop_history.len() < MAX_REPLAY_PACKETS
+                // Keep a replay copy only until the hardware backend has proven it can decode
+                // this stream cleanly; avoids cloning up to 64 MiB per GOP during steady playback.
+                if !self.hw_confirmed
+                    && self.gop_history.len() < MAX_REPLAY_PACKETS
                     && self.gop_bytes.saturating_add(packet.len()) <= MAX_REPLAY_BYTES
                 {
                     self.gop_bytes = self.gop_bytes.saturating_add(packet.len());
@@ -285,11 +299,53 @@ impl HybridVideoDecoder {
 
                 match hw.decode(packet, pts) {
                     Ok(frames) => {
+                        if !frames.is_empty() && !self.hw_confirmed {
+                            self.hw_confirmed = true;
+                            self.gop_history.clear();
+                            self.gop_bytes = 0;
+                        }
                         self.record_emitted(&frames);
                         Ok(frames)
                     }
                     Err(_hw_err) => self.fallback_to_software(false),
                 }
+            }
+        }
+    }
+
+    /// Resets decoder state for a seek/discontinuity, keeping the hardware GPU session alive
+    /// when possible instead of tearing down and recreating contexts/surfaces.
+    pub fn reset(&mut self) -> Result<(), VideoError> {
+        self.gop_history.clear();
+        self.gop_bytes = 0;
+        self.hw_confirmed = false;
+        self.last_emitted_pts = None;
+        match &mut self.active {
+            ActiveDecoder::Hardware(hw) => {
+                if hw.reset().is_err() {
+                    // Reopen cleanly if this backend cannot reset in place.
+                    if let Some(ref spec) = self.spec
+                        && let Some(new_hw) = try_open_hardware(spec)
+                    {
+                        self.active = ActiveDecoder::Hardware(new_hw);
+                    } else {
+                        let mut sw = TrackDecoder::with_threads(&self.params, self.threads)?;
+                        sw.set_draft(self.draft);
+                        self.active = ActiveDecoder::Software(sw);
+                    }
+                }
+                Ok(())
+            }
+            ActiveDecoder::Software(_) => {
+                let mut sw = TrackDecoder::with_threads(&self.params, self.threads)?;
+                sw.set_draft(self.draft);
+                if let Some(limit) = self.mjpeg_limit
+                    && self.params.codec == CodecId::Mjpeg
+                {
+                    sw.limit_mjpeg_allocation(limit)?;
+                }
+                self.active = ActiveDecoder::Software(sw);
+                Ok(())
             }
         }
     }
@@ -517,5 +573,14 @@ mod tests {
     #[test]
     fn probe_capabilities_never_panics() {
         let _caps = probe_capabilities();
+    }
+
+    #[test]
+    fn u16_slice_as_ne_bytes_matches_native_endian() {
+        let samples = [0x0102u16, 0x0304u16];
+        let bytes = crate::biplanar::u16_slice_as_ne_bytes(&samples);
+        assert_eq!(bytes.len(), 4);
+        assert_eq!(&bytes[0..2], &0x0102u16.to_ne_bytes());
+        assert_eq!(&bytes[2..4], &0x0304u16.to_ne_bytes());
     }
 }

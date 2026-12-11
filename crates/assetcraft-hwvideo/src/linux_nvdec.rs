@@ -261,6 +261,8 @@ type CuDevicePrimaryCtxRetain = unsafe extern "C" fn(*mut *mut c_void, c_int) ->
 type CuCtxPushCurrent = unsafe extern "C" fn(*mut c_void) -> c_int;
 type CuCtxPopCurrent = unsafe extern "C" fn(*mut *mut c_void) -> c_int;
 type CuMemcpy2D = unsafe extern "C" fn(*const CUDA_MEMCPY2D) -> c_int;
+type CuMemAllocHost = unsafe extern "C" fn(*mut *mut c_void, usize) -> c_int;
+type CuMemFreeHost = unsafe extern "C" fn(*mut c_void) -> c_int;
 
 type GetDecoderCaps = unsafe extern "C" fn(*mut CuvidDecodeCaps) -> c_int;
 type CreateDecoder = unsafe extern "C" fn(*mut *mut c_void, *mut CuvidDecodeCreateInfo) -> c_int;
@@ -280,6 +282,8 @@ struct NvdecApi {
     cu_ctx_push: CuCtxPushCurrent,
     cu_ctx_pop: CuCtxPopCurrent,
     cu_memcpy_2d: CuMemcpy2D,
+    cu_mem_alloc_host: Option<CuMemAllocHost>,
+    cu_mem_free_host: Option<CuMemFreeHost>,
     get_caps: GetDecoderCaps,
     create_decoder: CreateDecoder,
     destroy_decoder: DestroyDecoder,
@@ -358,6 +362,14 @@ fn load_api() -> Result<NvdecApi, String> {
         let cu_memcpy_2d: CuMemcpy2D = *cuda
             .get::<CuMemcpy2D>(b"cuMemcpy2D_v2\0")
             .map_err(|e| e.to_string())?;
+        let cu_mem_alloc_host: Option<CuMemAllocHost> = cuda
+            .get::<CuMemAllocHost>(b"cuMemAllocHost_v2\0")
+            .ok()
+            .map(|s| *s);
+        let cu_mem_free_host: Option<CuMemFreeHost> = cuda
+            .get::<CuMemFreeHost>(b"cuMemFreeHost\0")
+            .ok()
+            .map(|s| *s);
 
         let get_caps: GetDecoderCaps = *cuvid
             .get::<GetDecoderCaps>(b"cuvidGetDecoderCaps\0")
@@ -410,6 +422,8 @@ fn load_api() -> Result<NvdecApi, String> {
             cu_ctx_push,
             cu_ctx_pop,
             cu_memcpy_2d,
+            cu_mem_alloc_host,
+            cu_mem_free_host,
             get_caps,
             create_decoder,
             destroy_decoder,
@@ -471,12 +485,48 @@ struct ParserState {
     bit_depth: u8,
     surface_height: u32,
     color: ColorTags,
+    pinned_ptr: *mut u8,
+    pinned_len: usize,
+    fallback_staging: Vec<u8>,
     out_frames: Vec<VideoFrame>,
     error: Option<String>,
 }
 
 impl ParserState {
+    fn free_pinned(&mut self) {
+        if !self.pinned_ptr.is_null() {
+            if let Some(free_fn) = self.api.cu_mem_free_host {
+                // SAFETY: `self.pinned_ptr` was allocated by `cuMemAllocHost_v2` on this CUDA context.
+                let _ = unsafe { free_fn(self.pinned_ptr.cast()) };
+            }
+            self.pinned_ptr = ptr::null_mut();
+            self.pinned_len = 0;
+        }
+    }
+
+    fn ensure_staging_buf(&mut self, needed: usize) -> *mut u8 {
+        if let (Some(alloc_fn), Some(_)) = (self.api.cu_mem_alloc_host, self.api.cu_mem_free_host) {
+            if self.pinned_len < needed {
+                self.free_pinned();
+                let mut raw: *mut c_void = ptr::null_mut();
+                // SAFETY: CUDA context is active; allocating page-locked host DMA buffer.
+                if unsafe { alloc_fn(&mut raw, needed) } == CUDA_SUCCESS && !raw.is_null() {
+                    self.pinned_ptr = raw.cast::<u8>();
+                    self.pinned_len = needed;
+                }
+            }
+            if !self.pinned_ptr.is_null() && self.pinned_len >= needed {
+                return self.pinned_ptr;
+            }
+        }
+        if self.fallback_staging.len() < needed {
+            self.fallback_staging.resize(needed, 0);
+        }
+        self.fallback_staging.as_mut_ptr()
+    }
+
     fn destroy_decoder(&mut self) {
+        self.free_pinned();
         if !self.decoder.is_null() {
             // SAFETY: Called while CUDA context is active; `self.decoder` was created by `cuvidCreateDecoder`.
             let _ = unsafe { (self.api.destroy_decoder)(self.decoder) };
@@ -649,7 +699,7 @@ impl ParserState {
     }
 
     fn readback_frame(
-        &self,
+        &mut self,
         dev_ptr: u64,
         src_pitch: usize,
         pts: i64,
@@ -670,8 +720,10 @@ impl ParserState {
         let uv_len = row_bytes
             .checked_mul(uv_h)
             .ok_or("NVDEC UV buffer overflow")?;
-        let mut y_host = vec![0u8; y_len];
-        let mut uv_host = vec![0u8; uv_len];
+        let total_len = y_len
+            .checked_add(uv_len)
+            .ok_or("NVDEC staging buffer overflow")?;
+        let staging_ptr = self.ensure_staging_buf(total_len);
 
         let mut cp_y: CUDA_MEMCPY2D =
             // SAFETY: Plain C struct where zero-initialization is valid.
@@ -680,12 +732,12 @@ impl ParserState {
         cp_y.srcDevice = dev_ptr;
         cp_y.srcPitch = src_pitch;
         cp_y.dstMemoryType = CU_MEMORYTYPE_HOST;
-        cp_y.dstHost = y_host.as_mut_ptr().cast();
+        cp_y.dstHost = staging_ptr.cast();
         cp_y.dstPitch = row_bytes;
         cp_y.WidthInBytes = row_bytes;
         cp_y.Height = y_h;
 
-        // SAFETY: `y_host` has `row_bytes * y_h` writable bytes; `dev_ptr` is mapped.
+        // SAFETY: `staging_ptr` has `total_len` writable bytes; `dev_ptr` is mapped.
         let rc = unsafe { (self.api.cu_memcpy_2d)(&cp_y) };
         if rc != CUDA_SUCCESS {
             return Err(format!("cuMemcpy2D_v2 (luma) failed ({rc})"));
@@ -706,21 +758,27 @@ impl ParserState {
             .ok_or("NVDEC UV device pointer overflow")?;
         cp_uv.srcPitch = src_pitch;
         cp_uv.dstMemoryType = CU_MEMORYTYPE_HOST;
-        cp_uv.dstHost = uv_host.as_mut_ptr().cast();
+        // SAFETY: `y_len <= total_len` within the allocated staging buffer.
+        cp_uv.dstHost = unsafe { staging_ptr.add(y_len) }.cast();
         cp_uv.dstPitch = row_bytes;
         cp_uv.WidthInBytes = row_bytes;
         cp_uv.Height = uv_h;
 
-        // SAFETY: `uv_host` has `row_bytes * uv_h` writable bytes; `dev_ptr + uv_offset` is mapped.
+        // SAFETY: `staging_ptr + y_len` has `uv_len` writable bytes; `dev_ptr + uv_offset` is mapped.
         let rc = unsafe { (self.api.cu_memcpy_2d)(&cp_uv) };
         if rc != CUDA_SUCCESS {
             return Err(format!("cuMemcpy2D_v2 (chroma) failed ({rc})"));
         }
 
+        // SAFETY: `staging_ptr` is valid and initialized for `y_len + uv_len` bytes after `cuMemcpy2D_v2`.
+        let (y_host, uv_host) = unsafe {
+            let all = std::slice::from_raw_parts(staging_ptr, total_len);
+            all.split_at(y_len)
+        };
         let surface = BiplanarSurface {
-            y_plane: &y_host,
+            y_plane: y_host,
             y_stride: row_bytes,
-            uv_plane: &uv_host,
+            uv_plane: uv_host,
             uv_stride: row_bytes,
             coded_width: self.coded_width,
             coded_height: self.coded_height,
@@ -822,6 +880,9 @@ impl NvdecDecoder {
             bit_depth: spec.bit_depth,
             surface_height: spec.height.next_multiple_of(2),
             color: spec.color,
+            pinned_ptr: ptr::null_mut(),
+            pinned_len: 0,
+            fallback_staging: Vec::new(),
             out_frames: Vec::new(),
             error: None,
         });
@@ -913,6 +974,26 @@ impl HwDecoder for NvdecDecoder {
             return Err(format!("cuvidParseVideoData(EOS) failed ({rc})"));
         }
         Ok(std::mem::take(&mut self.state.out_frames))
+    }
+
+    fn reset(&mut self) -> Result<(), String> {
+        const CUVID_PKT_DISCONTINUITY: c_ulong = 0x04;
+        let _guard = CtxGuard::push(self.api)?;
+        self.state.error = None;
+        let mut pkt = CuvidSourceDataPacket {
+            flags: CUVID_PKT_DISCONTINUITY,
+            payload_size: 0,
+            payload: ptr::null(),
+            timestamp: 0,
+        };
+        // SAFETY: `self.parser` is valid and CUDA context is active.
+        let rc = unsafe { (self.api.parse_data)(self.parser, &mut pkt) };
+        self.state.out_frames.clear();
+        self.primed = false;
+        if rc != CUDA_SUCCESS {
+            return Err(format!("cuvidParseVideoData(DISCONTINUITY) failed ({rc})"));
+        }
+        Ok(())
     }
 }
 
