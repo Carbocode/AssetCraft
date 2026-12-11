@@ -730,6 +730,12 @@ impl HevcVaapiDecoder {
         Ok(out)
     }
 
+    pub fn reset(&mut self) {
+        self.dpb.clear();
+        self.prev_tid0_poc_msb = 0;
+        self.prev_tid0_poc_lsb = 0;
+    }
+
     fn emit_ready_outputs(
         &mut self,
         reorder_depth: usize,

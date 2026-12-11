@@ -758,7 +758,11 @@ impl HwDecoder for V4l2Decoder {
         self.out_bufs[free_idx].queued = true;
 
         let mut frames = Vec::new();
-        let _ = self.drain_capture(15, &mut frames)?;
+        // Non-blocking drain while free OUTPUT buffers remain so pipeline startup never stalls
+        // 15 ms per packet; block briefly only when OUTPUT queue is full.
+        let has_free_output = self.out_bufs.iter().any(|b| !b.queued);
+        let timeout_ms = if has_free_output { 0 } else { 15 };
+        let _ = self.drain_capture(timeout_ms, &mut frames)?;
         self.reclaim_output_buffers();
         Ok(frames)
     }
@@ -780,6 +784,33 @@ impl HwDecoder for V4l2Decoder {
             }
         }
         Ok(frames)
+    }
+
+    fn reset(&mut self) -> Result<(), String> {
+        let fd = self.file.as_raw_fd();
+        let mut ot = self.out_type;
+        let mut ct = self.cap_type;
+        // SAFETY: Stopping both queues flushes driver state while keeping `mmap`ped buffers alive.
+        unsafe {
+            ioctl(fd, VIDIOC_STREAMOFF, &mut ot);
+            ioctl(fd, VIDIOC_STREAMOFF, &mut ct);
+        }
+        for buf in &mut self.out_bufs {
+            buf.queued = false;
+        }
+        for (idx, buf) in self.cap_bufs.iter_mut().enumerate() {
+            qbuf(fd, self.cap_type, self.mplane, idx as u32, &[], 0)?;
+            buf.queued = true;
+        }
+        // SAFETY: Restarting OUTPUT queue after reset.
+        let out_rc = unsafe { ioctl(fd, VIDIOC_STREAMON, &mut ot) };
+        // SAFETY: Restarting CAPTURE queue after reset.
+        let cap_rc = unsafe { ioctl(fd, VIDIOC_STREAMON, &mut ct) };
+        if out_rc < 0 || cap_rc < 0 {
+            return Err("V4L2 VIDIOC_STREAMON after reset failed".into());
+        }
+        self.sent_param_sets = false;
+        Ok(())
     }
 }
 

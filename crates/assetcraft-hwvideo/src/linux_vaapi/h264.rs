@@ -199,6 +199,15 @@ pub struct H264VaapiDecoder {
 }
 
 impl H264VaapiDecoder {
+    pub fn reset(&mut self) {
+        self.dpb.clear();
+        self.prev_poc_msb = 0;
+        self.prev_poc_lsb = 0;
+        self.prev_frame_num = 0;
+        self.frame_num_offset = 0;
+        self.max_long_term_frame_idx = None;
+    }
+
     pub fn new(spec: &StreamSpec) -> Result<Self, String> {
         if spec.bit_depth != 8 {
             return Err(format!(

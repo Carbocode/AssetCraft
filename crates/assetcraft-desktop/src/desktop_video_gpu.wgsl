@@ -102,3 +102,42 @@ fn fs_main_u16(in: VsOut) -> @location(0) vec4<f32> {
     let cr_raw = sample_u16_bilinear(v_tex_u16, uv, inv_max);
     return ycbcr_to_rgba(y_raw, cb_raw, cr_raw);
 }
+
+@fragment
+fn fs_main_nv12(in: VsOut) -> @location(0) vec4<f32> {
+    let rot = i32(params.matrix.z + 0.5);
+    let uv = rotate_uv(in.uv, rot);
+
+    let y_raw = textureSample(y_tex, samp, uv).r;
+    let cbcr = textureSample(u_tex, samp, uv).rg;
+    return ycbcr_to_rgba(y_raw, cbcr.x, cbcr.y);
+}
+
+fn sample_u16_rg_bilinear(tex: texture_2d<u32>, uv: vec2<f32>, inv_max: f32) -> vec2<f32> {
+    let dims = vec2<f32>(textureDimensions(tex, 0));
+    let coord = clamp(uv * dims - vec2<f32>(0.5), vec2<f32>(0.0), dims - vec2<f32>(1.0));
+    let p0 = vec2<i32>(floor(coord));
+    let max_p = vec2<i32>(dims) - vec2<i32>(1);
+    let p1 = min(p0 + vec2<i32>(1), max_p);
+    let f = fract(coord);
+
+    let s00 = vec2<f32>(textureLoad(tex, p0, 0).rg);
+    let s10 = vec2<f32>(textureLoad(tex, vec2<i32>(p1.x, p0.y), 0).rg);
+    let s01 = vec2<f32>(textureLoad(tex, vec2<i32>(p0.x, p1.y), 0).rg);
+    let s11 = vec2<f32>(textureLoad(tex, p1, 0).rg);
+
+    let top = mix(s00, s10, f.x);
+    let bot = mix(s01, s11, f.x);
+    return mix(top, bot, f.y) * inv_max;
+}
+
+@fragment
+fn fs_main_p010(in: VsOut) -> @location(0) vec4<f32> {
+    let rot = i32(params.matrix.z + 0.5);
+    let uv = rotate_uv(in.uv, rot);
+    let inv_max = 1.0 / max(params.matrix.w, 1.0);
+
+    let y_raw = sample_u16_bilinear(y_tex_u16, uv, inv_max);
+    let cbcr = sample_u16_rg_bilinear(u_tex_u16, uv, inv_max);
+    return ycbcr_to_rgba(y_raw, cbcr.x, cbcr.y);
+}

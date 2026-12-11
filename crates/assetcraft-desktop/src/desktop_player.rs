@@ -303,7 +303,7 @@ impl Player {
 
     fn start_playback(&mut self, session: Session, timestamp: i64, edge: u32) {
         self.seek = false;
-        let (sender, frames) = mpsc::sync_channel(3);
+        let (sender, frames) = mpsc::sync_channel(4);
         let clock = Arc::new(AtomicI64::new(timestamp));
         self.playback = Some(BufferedPlayback {
             frames,
@@ -315,72 +315,120 @@ impl Player {
         let use_gpu = self.video_gpu.is_some();
         let key = self.next_key();
         self.jobs.submit(key, Priority::VISIBLE, move |cancel| {
-            let result = std::thread::scope(|scope| {
-                // A decoded picture can contain full-resolution codec planes. Keep
-                // only one waiting while conversion and the next decode overlap.
-                let (pictures, incoming) = mpsc::sync_channel::<(i64, Box<PlaybackPicture>)>(1);
-                let convert = std::thread::Builder::new()
-                    .name("Video preview pixels".into())
-                    .spawn_scoped(scope, move || {
-                        for (pts, picture) in incoming {
-                            if cancel.is_cancelled() {
-                                break;
-                            }
-                            let ready = if use_gpu {
-                                ReadyFrame::Gpu(picture)
-                            } else {
-                                ReadyFrame::Cpu(picture.pixels()?)
-                            };
-                            if sender.send((pts, ready)).is_err() {
+            let result = if use_gpu {
+                // GPU YUV→RGB runs on the render thread; skip the CPU conversion thread and
+                // intermediate channel hop completely.
+                let mut video = match session.lock() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        return Update::Playback(Err(ThumbError::Failed(
+                            "Video decoder is unavailable".into(),
+                        )));
+                    }
+                };
+                let marks = video.timeline();
+                let mut i = marks
+                    .partition_point(|&ns| ns <= timestamp)
+                    .saturating_sub(1);
+                let mut seek = true;
+                let mut res = Ok(());
+                while let Some(&target) = marks.get(i) {
+                    let update = match video.playback_picture(
+                        target,
+                        std::mem::take(&mut seek),
+                        edge,
+                        cancel,
+                    ) {
+                        Ok(u) => u,
+                        Err(e) => {
+                            res = Err(e);
+                            break;
+                        }
+                    };
+                    let complete = matches!(update, FrameUpdate::Ready(_));
+                    if let FrameUpdate::Ready(Some(picture)) | FrameUpdate::Progress(picture) =
+                        update
+                    {
+                        let pts = picture.timestamp(target);
+                        if pts >= timestamp {
+                            if sender.send((pts, ReadyFrame::Gpu(picture))).is_err() {
                                 break;
                             }
                             wake.wake();
                         }
-                        Ok::<_, ThumbError>(())
-                    })
-                    .map_err(|error| ThumbError::Failed(error.to_string()))?;
-                let decode = (|| {
-                    let mut video = session
-                        .lock()
-                        .map_err(|_| ThumbError::Failed("Video decoder is unavailable".into()))?;
-                    let marks = video.timeline();
-                    let mut i = marks
-                        .partition_point(|&ns| ns <= timestamp)
-                        .saturating_sub(1);
-                    let mut seek = true;
-                    while let Some(&target) = marks.get(i) {
-                        let update = video.playback_picture(
-                            target,
-                            std::mem::take(&mut seek),
-                            edge,
-                            cancel,
-                        )?;
-                        let complete = matches!(update, FrameUpdate::Ready(_));
-                        if let FrameUpdate::Ready(Some(picture)) | FrameUpdate::Progress(picture) =
-                            update
-                        {
-                            let pts = picture.timestamp(target);
-                            if pts >= timestamp && pictures.send((pts, picture)).is_err() {
-                                break;
+                    }
+                    if complete {
+                        i = (i + 1).max(
+                            marks
+                                .partition_point(|&ns| ns <= clock.load(Ordering::Relaxed))
+                                .saturating_sub(1),
+                        );
+                    }
+                }
+                res
+            } else {
+                std::thread::scope(|scope| {
+                    // Overlap CPU decode and CPU YUV→RGB conversion with a small bounded queue.
+                    let (pictures, incoming) = mpsc::sync_channel::<(i64, Box<PlaybackPicture>)>(2);
+                    let convert = std::thread::Builder::new()
+                        .name("Video preview pixels".into())
+                        .spawn_scoped(scope, move || {
+                            for (pts, picture) in incoming {
+                                if cancel.is_cancelled() {
+                                    break;
+                                }
+                                let ready = ReadyFrame::Cpu(picture.pixels()?);
+                                if sender.send((pts, ready)).is_err() {
+                                    break;
+                                }
+                                wake.wake();
+                            }
+                            Ok::<_, ThumbError>(())
+                        })
+                        .map_err(|error| ThumbError::Failed(error.to_string()))?;
+                    let decode = (|| {
+                        let mut video = session.lock().map_err(|_| {
+                            ThumbError::Failed("Video decoder is unavailable".into())
+                        })?;
+                        let marks = video.timeline();
+                        let mut i = marks
+                            .partition_point(|&ns| ns <= timestamp)
+                            .saturating_sub(1);
+                        let mut seek = true;
+                        while let Some(&target) = marks.get(i) {
+                            let update = video.playback_picture(
+                                target,
+                                std::mem::take(&mut seek),
+                                edge,
+                                cancel,
+                            )?;
+                            let complete = matches!(update, FrameUpdate::Ready(_));
+                            if let FrameUpdate::Ready(Some(picture))
+                            | FrameUpdate::Progress(picture) = update
+                            {
+                                let pts = picture.timestamp(target);
+                                if pts >= timestamp && pictures.send((pts, picture)).is_err() {
+                                    break;
+                                }
+                            }
+                            if complete {
+                                // Drop late presentation targets, keeping every packet needed for prediction.
+                                i = (i + 1).max(
+                                    marks
+                                        .partition_point(|&ns| ns <= clock.load(Ordering::Relaxed))
+                                        .saturating_sub(1),
+                                );
                             }
                         }
-                        if complete {
-                            // Drop late presentation targets, keeping every packet needed for prediction.
-                            i = (i + 1).max(
-                                marks
-                                    .partition_point(|&ns| ns <= clock.load(Ordering::Relaxed))
-                                    .saturating_sub(1),
-                            );
-                        }
-                    }
-                    Ok(())
-                })();
-                drop(pictures);
-                convert
-                    .join()
-                    .map_err(|_| ThumbError::Failed("Video frame conversion stopped".into()))??;
-                decode
-            });
+                        Ok(())
+                    })();
+                    drop(pictures);
+                    convert.join().map_err(|_| {
+                        ThumbError::Failed("Video frame conversion stopped".into())
+                    })??;
+                    decode
+                })
+            };
             Update::Playback(result)
         });
     }
