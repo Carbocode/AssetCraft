@@ -342,6 +342,7 @@ impl Viewer {
         self.scene.set_graphics(
             state.and_then(|state| crate::desktop_scene_gpu::Graphics::new(state, ctx)),
         );
+        self.player.set_graphics(state, ctx);
     }
 
     pub fn asset(&self) -> Option<Uuid> {
