@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 assetcraft-core = { workspace = true, features = ["serde"] }
+assetcraft-hwvideo.workspace = true
 basisu.workspace = true
 cap-primitives.workspace = true
 chrono.workspace = true

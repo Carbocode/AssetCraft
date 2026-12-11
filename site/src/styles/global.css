@@ -978,6 +978,10 @@ pre code {
   padding: 28px;
 }
 
+.platform-card-body .btn + .btn {
+  margin-top: 8px;
+}
+
 .platform-title-row {
   display: flex;
   align-items: center;
