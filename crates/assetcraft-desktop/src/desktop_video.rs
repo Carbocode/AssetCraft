@@ -1,6 +1,7 @@
 use std::{cell::Cell, fs::File, io, time::Duration};
 
 use assetcraft::Format;
+use assetcraft_hwvideo::HybridVideoDecoder;
 use craft::behavior::PixelSize;
 use craft::browse::thumbs::ThumbError;
 use craft::color::{Matrix, Range, normalize_c, normalize_y, ycbcr_to_rgb};
@@ -732,7 +733,12 @@ fn decode_keyframe(params: &CodecParams, bytes: &[u8], pts: i64) -> Result<Video
     if !playback_packet_safe(params, bytes, true) {
         return Err(ThumbError::Unsupported);
     }
-    let mut decoder = playback_decoder(params, 1)?;
+    let mut decoder = TrackDecoder::with_threads(params, 1).map_err(failed)?;
+    if params.codec == CodecId::Mjpeg {
+        decoder
+            .limit_mjpeg_allocation(MAX_PIXELS * 12)
+            .map_err(failed)?;
+    }
     if let Some(frame) = decoder
         .decode(bytes, pts)
         .map_err(failed)?
@@ -749,8 +755,11 @@ fn decode_keyframe(params: &CodecParams, bytes: &[u8], pts: i64) -> Result<Video
         .ok_or(ThumbError::Unsupported)
 }
 
-fn playback_decoder(params: &CodecParams, threads: usize) -> Result<TrackDecoder, ThumbError> {
-    let mut decoder = TrackDecoder::with_threads(params, threads).map_err(failed)?;
+fn playback_decoder(
+    params: &CodecParams,
+    threads: usize,
+) -> Result<HybridVideoDecoder, ThumbError> {
+    let mut decoder = HybridVideoDecoder::open(params, threads).map_err(failed)?;
     if params.codec == CodecId::Mjpeg {
         decoder
             .limit_mjpeg_allocation(MAX_PIXELS * 12)

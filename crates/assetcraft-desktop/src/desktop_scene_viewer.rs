@@ -16,19 +16,29 @@ use craft::ui::contract::{Bind, Props, Show, ShowContainer, Trigger};
 use craft::ui::display::Text;
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::notices::Notice;
+use craft::ui::runtime::access::{Politeness, announce};
 use craft::ui::runtime::env::Env;
 use craft::ui::runtime::focus;
 use craft::ui::value_drag::Slider;
 
 use crate::{
     chrome_icon,
+    desktop_scene_gpu::{GpuEnvironment, GpuScene, Graphics, Viewport},
     desktop_scene_render::{Environment, Orbit, Projection, Quality, Scene, Shading, Studio},
     desktop_viewer::show_asset_loading,
 };
 
 enum Update {
-    Model(Result<Arc<Scene>, ThumbError>, Vec<Asset>),
-    Environment(Result<Arc<Environment>, ThumbError>, PathBuf),
+    Model {
+        scene: Result<Arc<Scene>, ThumbError>,
+        gpu: Option<GpuScene>,
+        sources: Vec<Asset>,
+    },
+    Environment {
+        environment: Result<Arc<Environment>, ThumbError>,
+        gpu: Option<GpuEnvironment>,
+        path: PathBuf,
+    },
     Frame(Result<Box<Image>, ThumbError>),
 }
 
@@ -36,6 +46,9 @@ pub struct SceneViewer {
     jobs: JobQueue<u64, Update>,
     key: u64,
     scene: Option<Arc<Scene>>,
+    gpu_scene: Option<GpuScene>,
+    gpu_environment: Option<GpuEnvironment>,
+    viewport: Option<Viewport>,
     model_job: Option<u64>,
     environments: Vec<Asset>,
     in_library: bool,
@@ -49,6 +62,7 @@ pub struct SceneViewer {
     projection_control: Option<Id>,
     shading_control: Option<Id>,
     dirty: bool,
+    ready: bool,
     resolution: [u32; 2],
     quality: Quality,
     settle_until: f64,
@@ -70,6 +84,9 @@ impl SceneViewer {
             ),
             key: 0,
             scene: None,
+            gpu_scene: None,
+            gpu_environment: None,
+            viewport: None,
             model_job: None,
             environments: Vec::new(),
             in_library: false,
@@ -83,12 +100,17 @@ impl SceneViewer {
             projection_control: None,
             shading_control: None,
             dirty: false,
+            ready: false,
             resolution: [0; 2],
             quality: Quality::Interactive,
             settle_until: 0.0,
             error: None,
             frame_error: None,
         }
+    }
+
+    pub(super) fn set_graphics(&mut self, graphics: Option<Arc<Graphics>>) {
+        self.viewport = graphics.map(Viewport::new);
     }
 
     fn job_key(&mut self) -> u64 {
@@ -101,6 +123,10 @@ impl SceneViewer {
         self.in_library = catalog.is_some();
         let key = self.job_key();
         self.model_job = Some(key);
+        let graphics = self
+            .viewport
+            .as_ref()
+            .map(|viewport| viewport.graphics.clone());
         self.jobs.submit(key, Priority::VISIBLE, move |cancel| {
             let scene = Scene::open(&path, format, cancel).map(Arc::new);
             let sources = if scene.is_ok()
@@ -120,7 +146,15 @@ impl SceneViewer {
             } else {
                 Vec::new()
             };
-            Update::Model(scene, sources)
+            let gpu = scene
+                .as_ref()
+                .ok()
+                .and_then(|scene| GpuScene::prepare(graphics.as_deref()?, scene, cancel));
+            Update::Model {
+                scene,
+                gpu,
+                sources,
+            }
         });
     }
 
@@ -128,6 +162,11 @@ impl SceneViewer {
         self.jobs.reprioritize(|_, _| None);
         self.model_job = None;
         self.scene = None;
+        self.gpu_scene = None;
+        self.gpu_environment = None;
+        if let Some(viewport) = &mut self.viewport {
+            viewport.clear();
+        }
         self.environments.clear();
         self.environment = None;
         self.environment_path = None;
@@ -143,6 +182,7 @@ impl SceneViewer {
         self.projection_control = None;
         self.shading_control = None;
         self.dirty = false;
+        self.ready = false;
         self.resolution = [0; 2];
         self.quality = Quality::Interactive;
         self.settle_until = 0.0;
@@ -160,7 +200,12 @@ impl SceneViewer {
         let mut announcement = None;
         while let Some(job) = self.jobs.try_recv() {
             match job.result {
-                Update::Model(scene, sources) if self.model_job == Some(job.key) => {
+                Update::Model {
+                    scene,
+                    gpu,
+                    sources,
+                } if self.model_job == Some(job.key) => {
+                    self.gpu_scene = gpu;
                     self.model_job = None;
                     self.environments = sources;
                     match scene {
@@ -174,11 +219,16 @@ impl SceneViewer {
                         }
                     }
                 }
-                Update::Environment(result, path) if self.environment_job == Some(job.key) => {
+                Update::Environment {
+                    environment,
+                    gpu,
+                    path,
+                } if self.environment_job == Some(job.key) => {
                     self.environment_job = None;
-                    match result {
+                    match environment {
                         Ok(environment) => {
                             self.environment = Some(environment);
+                            self.gpu_environment = gpu;
                             self.environment_path = Some(path);
                             self.error = None;
                             self.dirty = true;
@@ -200,7 +250,7 @@ impl SceneViewer {
                                 [w as usize, h as usize],
                                 &image.to_rgba8(),
                             ));
-                            if self.texture.is_none() {
+                            if !std::mem::replace(&mut self.ready, true) {
                                 announcement = Some(Word::plain("3D preview ready"));
                             }
                         }
@@ -222,11 +272,24 @@ impl SceneViewer {
         if let Some(path) = path {
             let key = self.job_key();
             self.environment_job = Some(key);
+            let graphics = self
+                .viewport
+                .as_ref()
+                .map(|viewport| viewport.graphics.clone());
             self.jobs.submit(key, Priority::VISIBLE, move |cancel| {
-                Update::Environment(Environment::open(&path, cancel).map(Arc::new), path)
+                let environment = Environment::open(&path, cancel).map(Arc::new);
+                let gpu = environment.as_ref().ok().and_then(|environment| {
+                    GpuEnvironment::prepare(graphics.as_deref()?, environment, cancel)
+                });
+                Update::Environment {
+                    environment,
+                    gpu,
+                    path,
+                }
             });
         } else {
             self.environment = None;
+            self.gpu_environment = None;
             self.environment_path = None;
             self.pixels = None;
             if let Some(key) = self.frame_job.take() {
@@ -286,7 +349,19 @@ impl SceneViewer {
         let painter = ui.painter_at(room);
         let [red, green, blue] = self.view.studio.background;
         painter.rect_filled(room, 0.0, Color32::from_rgb(red, green, blue));
-        if let Some(texture) = &self.texture {
+        let pixel_size = room.size() * ui.ctx().pixels_per_point();
+        let texture = self.accelerated_texture(pixel_size, self.dirty || self.view != original);
+        if let Some(id) = texture {
+            if !std::mem::replace(&mut self.ready, true) {
+                announce(ui.ctx(), "3D preview ready", Politeness::Polite);
+            }
+            painter.image(
+                id,
+                room,
+                Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        } else if let Some(texture) = &self.texture {
             let pixels = texture.size_vec2();
             let scale = (room.width() / pixels.x).min(room.height() / pixels.y);
             painter.image(
@@ -326,6 +401,13 @@ impl SceneViewer {
         if self.view != original {
             self.settle_until = now + 0.12;
         }
+        if texture.is_some() {
+            self.dirty = self.view != original;
+            if self.dirty {
+                ui.ctx().request_repaint();
+            }
+            return;
+        }
         let settling = self.settle_until > now;
         if settling {
             ui.ctx()
@@ -336,7 +418,7 @@ impl SceneViewer {
         } else {
             Quality::Settled
         };
-        let resolution = viewport_resolution(room.size() * ui.ctx().pixels_per_point(), quality);
+        let resolution = viewport_resolution(pixel_size, quality);
         if (self.view.projection != original.projection
             || self.view.shading != original.shading
             || self.view.studio != original.studio
@@ -368,6 +450,33 @@ impl SceneViewer {
                 )
             });
         }
+    }
+
+    fn accelerated_texture(&mut self, size: Vec2, dirty: bool) -> Option<egui::TextureId> {
+        if self.environment.is_some() && self.gpu_environment.is_none() {
+            if let Some(viewport) = &mut self.viewport {
+                viewport.clear();
+            }
+            return None;
+        }
+        let viewport = self.viewport.as_mut()?;
+        let scene = self.gpu_scene.as_ref()?;
+        let Some(texture) =
+            viewport.render(scene, self.gpu_environment.as_ref(), self.view, size, dirty)
+        else {
+            viewport.clear();
+            self.gpu_scene = None;
+            self.dirty = true;
+            return None;
+        };
+        if let Some(key) = self.frame_job.take() {
+            self.jobs
+                .reprioritize(|job, priority| (*job != key).then_some(priority));
+        }
+        self.texture = None;
+        self.frame_error = None;
+        self.resolution = [0; 2];
+        Some(texture)
     }
 
     fn notice(&self, ui: &mut Ui) {

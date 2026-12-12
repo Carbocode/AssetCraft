@@ -11,14 +11,14 @@ use craft::image_codecs::{self, DecodeOptions, Image};
 use craft::mesh;
 
 use crate::desktop_documents::{failed, rgba};
-use crate::desktop_models::{PbrMaterial, Poster, Texture, VIEWER_TEXTURE_EDGE, load_model};
+use crate::desktop_models::{Model, PbrMaterial, Poster, Texture, VIEWER_TEXTURE_EDGE, load_model};
 
 const FILE_BUDGET: usize = 512 << 20;
 const VERTEX_BUDGET: usize = 5_000_000;
 const TRIANGLE_BUDGET: usize = 3_000_000;
 const MAX_SAMPLE_EDGE: u32 = 3072;
 // The normalized model and floor grid both fit in front of this eye position.
-const EYE_DISTANCE: f64 = 2.5;
+pub(super) const EYE_DISTANCE: f64 = 2.5;
 type Point = [f64; 3];
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -109,31 +109,35 @@ impl Orbit {
     }
 }
 
-struct Face {
-    indices: [u32; 3],
+pub(super) struct Face {
+    pub(super) indices: [u32; 3],
     face_normal: [f32; 3],
-    normals: [[f32; 3]; 3],
-    uv0: [[f32; 2]; 3],
-    has_uv: bool,
-    tangent: [f32; 4],
-    vertex_colors: Option<[[f32; 4]; 3]>,
-    material: usize,
+    pub(super) normals: [[f32; 3]; 3],
+    pub(super) uv0: [[f32; 2]; 3],
+    pub(super) has_uv: bool,
+    pub(super) tangent: [f32; 4],
+    pub(super) vertex_colors: Option<[[f32; 4]; 3]>,
+    pub(super) material: usize,
 }
 
 #[derive(Default)]
 pub struct Scene {
-    points: Vec<Point>,
-    faces: Vec<Face>,
-    standalone: Vec<usize>,
-    materials: Vec<PbrMaterial>,
-    textures: Vec<Option<Texture>>,
-    floor: f64,
+    pub(super) points: Vec<Point>,
+    pub(super) faces: Vec<Face>,
+    pub(super) standalone: Vec<usize>,
+    pub(super) materials: Vec<PbrMaterial>,
+    pub(super) textures: Vec<Option<Texture>>,
+    pub(super) floor: f64,
 }
 
 impl Scene {
     pub fn open(path: &Path, format: Format, cancel: &Cancel) -> Result<Self, ThumbError> {
         let bytes = local_bytes(path)?;
         let model = load_model(path, format, &bytes, VIEWER_TEXTURE_EDGE, cancel)?;
+        Self::from_model(model, cancel)
+    }
+
+    pub(crate) fn from_model(model: Model, cancel: &Cancel) -> Result<Self, ThumbError> {
         let mut result = Self {
             materials: model.materials,
             textures: model.textures,
@@ -1020,27 +1024,27 @@ fn local_bytes(path: &Path) -> Result<Vec<u8>, ThumbError> {
     Ok(bytes)
 }
 
-struct Camera {
+pub(super) struct Camera {
     projection: Projection,
-    right: Point,
-    up: Point,
-    forward: Point,
-    scale: f64,
-    center: [f64; 2],
+    pub(super) right: Point,
+    pub(super) up: Point,
+    pub(super) forward: Point,
+    pub(super) scale: f64,
+    pub(super) center: [f64; 2],
 }
 
 fn dot(a: Point, b: Point) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-fn direction(yaw: f64, pitch: f64) -> Point {
+pub(super) fn direction(yaw: f64, pitch: f64) -> Point {
     let (sy, cy) = yaw.to_radians().sin_cos();
     let (sp, cp) = pitch.to_radians().sin_cos();
     [sy * cp, sp, cy * cp]
 }
 
 impl Camera {
-    fn new(view: Orbit, size: [u32; 2]) -> Self {
+    pub(super) fn new(view: Orbit, size: [u32; 2]) -> Self {
         let (sy, cy) = view.azimuth.to_radians().sin_cos();
         let (sp, cp) = view.elevation.to_radians().sin_cos();
         let [width, height] = size.map(f64::from);
@@ -1112,15 +1116,15 @@ const LOBES: [Point; 6] = [
     [0., 0., -1.],
 ];
 
-const SPEC_SAMPLES_W: usize = 64;
-const SPEC_SAMPLES_H: usize = SPEC_SAMPLES_W / 2;
+pub(super) const SPEC_SAMPLES_W: usize = 64;
+pub(super) const SPEC_SAMPLES_H: usize = SPEC_SAMPLES_W / 2;
 
 pub struct Environment {
-    pixels: Vec<[f32; 3]>,
-    width: usize,
-    height: usize,
-    diffuse: [[f32; 3]; 6],
-    specular_rough: Vec<[f32; 3]>,
+    pub(super) pixels: Vec<[f32; 3]>,
+    pub(super) width: usize,
+    pub(super) height: usize,
+    pub(super) diffuse: [[f32; 3]; 6],
+    pub(super) specular_rough: Vec<[f32; 3]>,
 }
 
 impl Environment {

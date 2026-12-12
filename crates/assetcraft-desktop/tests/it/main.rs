@@ -1,3 +1,8 @@
+mod animations;
+#[path = "../../src/desktop_animation.rs"]
+mod desktop_animation;
+#[path = "../../src/desktop_apng.rs"]
+mod desktop_apng;
 use assetcraft::Catalog;
 use futures_executor::block_on;
 use sqlx::{
@@ -159,6 +164,8 @@ mod desktop_sound;
 mod desktop_command;
 #[path = "../../src/desktop_movie_audio.rs"]
 mod desktop_movie_audio;
+#[path = "../../src/desktop_scene_gpu_thumb.rs"]
+mod desktop_scene_gpu_thumb;
 #[path = "../../src/desktop_scene_render.rs"]
 mod desktop_scene_render;
 #[cfg(any(target_os = "linux", windows))]

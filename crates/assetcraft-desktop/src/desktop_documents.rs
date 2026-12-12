@@ -1072,12 +1072,11 @@ fn specimen(bytes: &[u8], index: u32) -> Result<Image, ThumbError> {
     let scale = 90.0 / em;
     let mut pixmap =
         tiny_skia::Pixmap::new(780, 164).ok_or_else(|| failed("Font preview allocation failed"))?;
-    pixmap.fill(tiny_skia::Color::WHITE);
     let mut paint = tiny_skia::Paint {
         anti_alias: true,
         ..Default::default()
     };
-    paint.set_color_rgba8(25, 29, 33, 255);
+    paint.set_color_rgba8(255, 255, 255, 255);
     let mut left = 28.0;
     let mut drawn = false;
     for character in "AaBb0123漢あ가ЖΩأक".chars() {
@@ -1123,7 +1122,19 @@ fn specimen(bytes: &[u8], index: u32) -> Result<Image, ThumbError> {
     if !drawn {
         return Err(ThumbError::Unsupported);
     }
-    rgba(pixmap.width(), pixmap.height(), pixmap.take())
+    let width = pixmap.width();
+    let height = pixmap.height();
+    let mut data = pixmap.take();
+    // tiny_skia outputs premultiplied RGBA; restore straight white RGB for the
+    // alpha mask so downscaling and GPU theme tinting stay halo-free.
+    for pixel in data.as_chunks_mut::<4>().0 {
+        if pixel[3] > 0 {
+            pixel[0] = 255;
+            pixel[1] = 255;
+            pixel[2] = 255;
+        }
+    }
+    rgba(width, height, data)
 }
 
 fn psd(bytes: Vec<u8>, limits: Limits, edge: u32) -> Result<StillPreview, ThumbError> {

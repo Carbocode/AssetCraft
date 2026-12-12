@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 assetcraft-core = { workspace = true, features = ["serde"] }
+assetcraft-hwvideo.workspace = true
 basisu.workspace = true
 cap-primitives.workspace = true
 chrono.workspace = true
@@ -76,7 +77,8 @@ eframe = { workspace = true, features = ["clipboard"] }
 flate2.workspace = true
 futures-executor.workspace = true
 harfrust.workspace = true
-image = { version = "0.25.10", default-features = false, features = ["png"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "gif"] }
+image-webp = "0.2.4"
 ktx2.workspace = true
 notify.workspace = true
 serde.workspace = true
@@ -94,6 +96,7 @@ wuff.workspace = true
 rustix.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+assetcraft-hwvideo = { workspace = true, features = ["wgpu-interop"] }
 cpal = { workspace = true, features = ["pipewire"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

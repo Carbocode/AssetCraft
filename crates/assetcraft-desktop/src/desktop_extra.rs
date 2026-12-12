@@ -4,7 +4,7 @@ use assetcraft::Format;
 use craft::behavior::PixelSize;
 use craft::browse::thumbs::ThumbError;
 use craft::host::queue::Cancel;
-use craft::image_codecs::{AnimationFrame, Image, Limits};
+use craft::image_codecs::{Image, Limits};
 use craft::svg::tree::draw::tiny_skia::{
     FillRule, LineCap, LineJoin, Mask, Paint, Path as ShapePath, PathBuilder, Pixmap, PixmapPaint,
     Rect, Stroke, Transform,
@@ -241,14 +241,24 @@ fn lottie_document(
     }
     let (width, height) = lottie_dimensions(&header, edge)?;
     let mut compositing_pixels_left = 64_000_000;
-    let (pixmap, visible) = lottie_frame(
+    let pixmap = lottie_frame(
         document,
-        &header,
+        &LottieCanvas {
+            width: header.width,
+            height: header.height,
+            frame_rate: header.frame_rate,
+        },
         (width, height),
         header.in_point,
         &mut compositing_pixels_left,
         cancel,
     )?;
+    let visible = pixmap
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|pixel| pixel[3] != 0);
     if visible {
         preview.image = straight_rgba(width, height, pixmap.take());
         preview.properties.retain(|(key, _)| *key != "Preview");
@@ -270,100 +280,95 @@ fn lottie_dimensions(
     Ok((width, height))
 }
 
-pub(crate) fn lottie_frames(
-    bytes: &[u8],
-    format: Format,
-    edge: u32,
-    max_alloc: u64,
-    max_frames: usize,
-    cancel: &Cancel,
-) -> Result<Vec<AnimationFrame>, ThumbError> {
-    if cancel.is_cancelled() {
-        return Err(ThumbError::Cancelled);
-    }
-    let (document, _) = lottie_source(bytes, format)?;
-    let document = document.ok_or(ThumbError::Unsupported)?;
-    let header = craft::lottie::Header::read(&document).map_err(failed)?;
-    let source_frames = header.out_point - header.in_point;
-    let duration = source_frames / header.frame_rate;
-    if duration <= 0.0 || duration > 3_600.0 || !duration.is_finite() {
-        return Err(failed("Animation duration exceeds the preview limit"));
-    }
-    // Sample longer clips across their full duration. DetailImage presents frames at no
-    // less than 20 ms, so sampling faster would slow the animation.
-    let count = (source_frames.ceil().min((duration * 50.0).floor().max(1.0)) as usize)
-        .min(max_frames)
-        .min(360);
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-    let (width, height) = lottie_dimensions(&header, edge.clamp(1, 768))?;
-    let frame_pixels = max_alloc / (4 * count as u64);
-    if frame_pixels == 0 {
-        return Err(failed("Animation exceeds the preview memory limit"));
-    }
-    let actual_pixels = u64::from(width) * u64::from(height);
-    let size = if actual_pixels <= frame_pixels {
-        (width, height)
-    } else {
-        let scale = (frame_pixels as f64 / actual_pixels as f64).sqrt();
-        (
-            (f64::from(width) * scale)
-                .floor()
-                .max(1.0)
-                .min(frame_pixels as f64) as u32,
-            (f64::from(height) * scale)
-                .floor()
-                .max(1.0)
-                .min(frame_pixels as f64) as u32,
-        )
-    };
-    let mut frames = Vec::with_capacity(count);
-    let mut visual = false;
-    let mut compositing_pixels_left = 300_000_000;
-    let step = source_frames / count as f64;
-    let step_ms = duration * 1_000.0 / count as f64;
-    for i in 0..count {
-        let frame = header.in_point + i as f64 * step;
-        let (pixmap, visible) = lottie_frame(
-            &document,
-            &header,
+struct LottieCanvas {
+    width: f64,
+    height: f64,
+    frame_rate: f64,
+}
+
+pub(crate) struct PreparedLottie {
+    document: Json,
+    canvas: LottieCanvas,
+    in_point: f64,
+    out_point: f64,
+    pub size: (u32, u32),
+    pub count: usize,
+    pub duration_ns: i64,
+}
+
+impl PreparedLottie {
+    pub fn prepare(
+        bytes: &[u8],
+        format: Format,
+        edge: u32,
+        cancel: &Cancel,
+    ) -> Result<Self, ThumbError> {
+        if cancel.is_cancelled() {
+            return Err(ThumbError::Cancelled);
+        }
+        let (document, _) = lottie_source(bytes, format)?;
+        let document = document.ok_or(ThumbError::Unsupported)?;
+        let header = craft::lottie::Header::read(&document).map_err(failed)?;
+        let source_frames = header.out_point - header.in_point;
+        let duration = source_frames / header.frame_rate;
+        if duration <= 0.0 || duration > 3_600.0 || !duration.is_finite() {
+            return Err(failed("Animation duration exceeds the preview limit"));
+        }
+
+        let count = source_frames.ceil().min((duration * 50.0).floor().max(1.0)) as usize;
+        let size = lottie_dimensions(&header, edge.clamp(1, 768))?;
+        let canvas = LottieCanvas {
+            width: header.width,
+            height: header.height,
+            frame_rate: header.frame_rate,
+        };
+        let in_point = header.in_point;
+        let out_point = header.out_point;
+        Ok(Self {
+            document,
+            canvas,
+            in_point,
+            out_point,
             size,
+            count,
+            duration_ns: (duration * 1e9).round() as i64,
+        })
+    }
+    pub fn render_at(&self, index: usize, cancel: &Cancel) -> Result<Image, ThumbError> {
+        if index >= self.count {
+            return Err(ThumbError::Unsupported);
+        }
+        let frame =
+            self.in_point + (self.out_point - self.in_point) * index as f64 / self.count as f64;
+        let pixmap = lottie_frame(
+            &self.document,
+            &self.canvas,
+            self.size,
             frame,
-            &mut compositing_pixels_left,
+            &mut 64_000_000,
             cancel,
         )?;
-        visual |= visible;
-        let delay_ms = ((i + 1) as f64 * step_ms).round() - (i as f64 * step_ms).round();
-        frames.push(AnimationFrame {
-            image: straight_rgba(size.0, size.1, pixmap.take())?,
-            delay_ms: delay_ms as u32,
-        });
-    }
-    if visual {
-        Ok(frames)
-    } else {
-        Err(ThumbError::Unsupported)
+        straight_rgba(self.size.0, self.size.1, pixmap.take())
     }
 }
 
 fn lottie_frame(
     document: &Json,
-    header: &craft::lottie::Header<'_>,
+    canvas: &LottieCanvas,
     (width, height): (u32, u32),
     frame: f64,
     compositing_pixels_left: &mut u64,
     cancel: &Cancel,
-) -> Result<(Pixmap, bool), ThumbError> {
+) -> Result<Pixmap, ThumbError> {
     if cancel.is_cancelled() {
         return Err(ThumbError::Cancelled);
     }
     let mut pixmap =
         Pixmap::new(width, height).ok_or_else(|| failed("Invalid animation canvas"))?;
     let Some(layers) = document["layers"].as_array() else {
-        return Ok((pixmap, false));
+        return Ok(pixmap);
     };
-    let scale = (f64::from(width) / header.width).min(f64::from(height) / header.height);
+    let scale = (f64::from(width) / canvas.width).min(f64::from(height) / canvas.height);
     let assets = document["assets"]
         .as_array()
         .into_iter()
@@ -384,7 +389,7 @@ fn lottie_frame(
         layers,
         &LottieComposition {
             assets,
-            frame_rate: header.frame_rate,
+            frame_rate: canvas.frame_rate,
             cancel,
         },
         frame,
@@ -402,13 +407,7 @@ fn lottie_frame(
         compositing_pixels_left,
         cancel,
     )?;
-    let visible = pixmap
-        .data()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .any(|pixel| pixel[3] != 0);
-    Ok((pixmap, visible))
+    Ok(pixmap)
 }
 
 struct LottieComposition<'a> {
@@ -1251,22 +1250,23 @@ mod tests {
     #[test]
     fn lottie_frames_sample_motion_and_keep_transparent_intro() {
         let bytes = serde_json::to_vec(&moving_shape()).unwrap();
-        let frames =
-            lottie_frames(&bytes, Format::Lottie, 64, 1 << 20, 12, &Cancel::new()).unwrap();
-        assert_eq!(frames.len(), 12);
-        assert_eq!(frames.iter().map(|frame| frame.delay_ms).sum::<u32>(), 1000);
+        let cancel = Cancel::new();
+        let clip = PreparedLottie::prepare(&bytes, Format::Lottie, 64, &cancel).unwrap();
+        assert_eq!(clip.count, 12);
+        assert_eq!(clip.duration_ns, 1_000_000_000);
         assert!(
-            frames[0]
-                .image
-                .to_rgba8()
+            clip.render_at(0, &cancel)
+                .unwrap()
+                .data()
                 .as_chunks::<4>()
                 .0
                 .iter()
-                .all(|pixel| pixel[3] == 0)
+                .all(|p| p[3] == 0)
         );
-        assert_eq!(alpha(&frames[5].image, 30, 32), 255);
-        assert_eq!(alpha(&frames[5].image, 10, 32), 0);
-        assert_eq!(alpha(&frames[10].image, 50, 32), 255);
+        let middle = clip.render_at(5, &cancel).unwrap();
+        assert_eq!(alpha(&middle, 30, 32), 255);
+        assert_eq!(alpha(&middle, 10, 32), 0);
+        assert_eq!(alpha(&clip.render_at(10, &cancel).unwrap(), 50, 32), 255);
     }
 
     #[test]
@@ -1302,17 +1302,13 @@ mod tests {
                 craft::lottie::zip::Compression::Deflated,
             )
             .unwrap();
-            let frames =
-                lottie_frames(&bytes, Format::DotLottie, 128, 4096, 4, &Cancel::new()).unwrap();
-            assert_eq!(frames.len(), 4);
-            assert!(
-                frames
-                    .iter()
-                    .map(|frame| frame.image.to_rgba8().len())
-                    .sum::<usize>()
-                    <= 4096
+            let clip =
+                PreparedLottie::prepare(&bytes, Format::DotLottie, 64, &Cancel::new()).unwrap();
+            assert_eq!(clip.duration_ns, 1_000_000_000);
+            assert_eq!(
+                alpha(&clip.render_at(0, &Cancel::new()).unwrap(), 10, 32),
+                255
             );
-            assert_eq!(frames.iter().map(|frame| frame.delay_ms).sum::<u32>(), 1000);
             let poster = lottie(&bytes, Format::DotLottie, 64, &Cancel::new()).unwrap();
             assert_eq!(alpha(&poster.image.unwrap(), 10, 32), 255);
         }
@@ -1336,8 +1332,8 @@ mod tests {
             }]
         });
         let bytes = serde_json::to_vec(&document).unwrap();
-        let frames = lottie_frames(&bytes, Format::Lottie, 64, 1 << 20, 2, &Cancel::new()).unwrap();
-        let image = &frames[0].image;
+        let clip = PreparedLottie::prepare(&bytes, Format::Lottie, 64, &Cancel::new()).unwrap();
+        let image = &clip.render_at(0, &Cancel::new()).unwrap();
         assert_eq!(alpha(image, 20, 20), 0);
         assert_eq!(alpha(image, 30, 20), 255);
         assert_eq!(alpha(image, 40, 20), 0);

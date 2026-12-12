@@ -4,6 +4,11 @@ import release from '../data/release.json';
 
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 const repoUrl = 'https://github.com/Carbocode/AssetCraft';
+const downloads: typeof release.downloads & {
+  linuxArm64?: string;
+  macosX86_64?: string;
+  windowsArm64?: string;
+} = release.downloads;
 ---
 
 <Layout>
@@ -623,15 +628,20 @@ assetcraft-cli mcp --catalog ./catalog.sqlite</code></pre>
                     <path d="M12 18v2" />
                   </svg>
                 </span>
-                <h3>Linux x86_64</h3>
+                <h3>{downloads.linuxArm64 ? 'Linux' : 'Linux x86_64'}</h3>
               </div>
               <p class="platform-format">Portable <code>.tar.gz</code> archive</p>
               <p class="platform-desc">
-                For x64 Linux desktops with Vulkan GPU acceleration and bundled CLI.
+                For {downloads.linuxArm64 ? 'Linux' : 'x64 Linux'} desktops with Vulkan GPU acceleration and bundled CLI.
               </p>
-              <a class="btn btn-secondary invert-block btn-full" href={release.downloads.linux}>
-                Download Linux
+              <a class="btn btn-secondary invert-block btn-full" href={downloads.linux}>
+                {downloads.linuxArm64 ? 'Download Linux x86-64' : 'Download Linux'}
               </a>
+              {downloads.linuxArm64 && (
+                <a class="btn btn-secondary invert-block btn-full" href={downloads.linuxArm64}>
+                  Download Linux ARM64
+                </a>
+              )}
             </div>
           </article>
 
@@ -648,15 +658,20 @@ assetcraft-cli mcp --catalog ./catalog.sqlite</code></pre>
                     <path d="M2 20h20" />
                   </svg>
                 </span>
-                <h3>macOS Apple Silicon</h3>
+                <h3>{downloads.macosX86_64 ? 'macOS' : 'macOS Apple Silicon'}</h3>
               </div>
-              <p class="platform-format">Native ARM64 <code>.tar.gz</code> archive</p>
+              <p class="platform-format">{downloads.macosX86_64 ? 'Portable' : 'Native ARM64'} <code>.tar.gz</code> archive</p>
               <p class="platform-desc">
-                For M-series Macs with Metal GPU acceleration and bundled CLI.
+                For {downloads.macosX86_64 ? 'Intel and Apple Silicon' : 'M-series'} Macs with Metal GPU acceleration and bundled CLI.
               </p>
-              <a class="btn btn-secondary invert-block btn-full" href={release.downloads.macos}>
-                Download macOS
+              <a class="btn btn-secondary invert-block btn-full" href={downloads.macos}>
+                {downloads.macosX86_64 ? 'Download macOS Apple Silicon' : 'Download macOS'}
               </a>
+              {downloads.macosX86_64 && (
+                <a class="btn btn-secondary invert-block btn-full" href={downloads.macosX86_64}>
+                  Download macOS Intel
+                </a>
+              )}
             </div>
           </article>
 
@@ -675,15 +690,20 @@ assetcraft-cli mcp --catalog ./catalog.sqlite</code></pre>
                     <rect x="13" y="13" width="8" height="8" />
                   </svg>
                 </span>
-                <h3>Windows x86_64</h3>
+                <h3>{downloads.windowsArm64 ? 'Windows' : 'Windows x86_64'}</h3>
               </div>
               <p class="platform-format">Portable <code>.zip</code> archive</p>
               <p class="platform-desc">
                 Statically linked CRT build with Vulkan GPU acceleration and bundled CLI.
               </p>
-              <a class="btn btn-secondary invert-block btn-full" href={release.downloads.windows}>
-                Download Windows
+              <a class="btn btn-secondary invert-block btn-full" href={downloads.windows}>
+                {downloads.windowsArm64 ? 'Download Windows x86-64' : 'Download Windows'}
               </a>
+              {downloads.windowsArm64 && (
+                <a class="btn btn-secondary invert-block btn-full" href={downloads.windowsArm64}>
+                  Download Windows ARM64
+                </a>
+              )}
             </div>
           </article>
         </div>
