@@ -1092,6 +1092,7 @@ mod tests {
         };
         let mut samples = Vec::new();
         let mut totals = [0.0; 3];
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut zero_copy_frames = 0usize;
         for (i, &target) in video.timeline().iter().take(610).enumerate() {
             let start = Instant::now();
