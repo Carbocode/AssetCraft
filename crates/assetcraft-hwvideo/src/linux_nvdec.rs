@@ -567,10 +567,12 @@ impl HostBuffer {
                 self.free_pinned();
                 let mut raw: *mut c_void = ptr::null_mut();
                 // SAFETY: CUDA context is active; allocating page-locked host DMA buffer.
-                if unsafe { alloc_fn(&mut raw, needed) } == CUDA_SUCCESS && !raw.is_null() {
-                    self.pinned_ptr = raw.cast::<u8>();
-                    // SAFETY: The successful allocation holds exactly needed writable bytes.
-                    unsafe { self.pinned_ptr.write_bytes(0, needed) };
+                if unsafe { alloc_fn(&mut raw, needed) } == CUDA_SUCCESS
+                    && let Some(pinned) = ptr::NonNull::new(raw.cast::<u8>())
+                {
+                    // SAFETY: The successful allocation holds exactly `needed` writable bytes.
+                    unsafe { ptr::write_bytes(pinned.as_ptr(), 0, needed) };
+                    self.pinned_ptr = pinned.as_ptr();
                     self.pinned_len = needed;
                 }
             }
