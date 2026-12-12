@@ -159,6 +159,8 @@ mod desktop_sound;
 mod desktop_command;
 #[path = "../../src/desktop_movie_audio.rs"]
 mod desktop_movie_audio;
+#[path = "../../src/desktop_scene_gpu_thumb.rs"]
+mod desktop_scene_gpu_thumb;
 #[path = "../../src/desktop_scene_render.rs"]
 mod desktop_scene_render;
 #[cfg(any(target_os = "linux", windows))]

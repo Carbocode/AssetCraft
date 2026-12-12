@@ -1,7 +1,10 @@
 use crate::{
+    desktop_cad_gpu::{CadDrawingStats, CadGpu, CadViewParams},
     desktop_comments::{CommentChange, CommentEdit, PointComments},
+    desktop_hdr_gpu::{HdrImageGpu, HdrViewParams, TonemapMode},
     desktop_player::Player,
     desktop_scene_viewer::SceneViewer,
+    desktop_texture_gpu::{GpuTextureInfo, TextureChannelMode, TextureGpu, TextureViewParams},
     desktop_thumbnails::decode_preview,
     desktop_transport::{PlaybackPanel, Transport},
 };
@@ -289,6 +292,20 @@ struct OpenAsset {
     comment_load_error: Option<String>,
 }
 
+enum GpuStillMode {
+    Texture {
+        info: GpuTextureInfo,
+        params: TextureViewParams,
+    },
+    Hdr {
+        params: HdrViewParams,
+    },
+    Cad {
+        stats: CadDrawingStats,
+        params: CadViewParams,
+    },
+}
+
 pub struct Viewer {
     working_bundle: Option<tempfile::TempDir>,
     open: Option<OpenAsset>,
@@ -298,6 +315,10 @@ pub struct Viewer {
     font: FontViewer,
     pdf: PdfViewer,
     text: TextViewer,
+    texture_gpu: Option<TextureGpu>,
+    hdr_gpu: Option<HdrImageGpu>,
+    cad_gpu: Option<CadGpu>,
+    gpu_still: Option<GpuStillMode>,
     queue: JobQueue<u64, Result<DetailImage, ThumbError>>,
     comment_queue: JobQueue<u64, Result<Vec<PointComment>, Error>>,
 }
@@ -313,6 +334,10 @@ impl Viewer {
             font: FontViewer::new(host, wake.clone()),
             pdf: PdfViewer::new(host, wake.clone()),
             text: TextViewer::new(host, wake.clone()),
+            texture_gpu: None,
+            hdr_gpu: None,
+            cad_gpu: None,
+            gpu_still: None,
             queue: JobQueue::new(
                 host.jobs_shared().clone(),
                 wake.clone(),
@@ -343,6 +368,9 @@ impl Viewer {
             state.and_then(|state| crate::desktop_scene_gpu::Graphics::new(state, ctx)),
         );
         self.player.set_graphics(state, ctx);
+        self.texture_gpu = state.and_then(|state| TextureGpu::new(state, ctx));
+        self.hdr_gpu = state.and_then(|state| HdrImageGpu::new(state, ctx));
+        self.cad_gpu = state.and_then(|state| CadGpu::new(state, ctx));
     }
 
     pub fn asset(&self) -> Option<Uuid> {
@@ -411,6 +439,16 @@ impl Viewer {
             self.text.open(path, PathBuf::from(display_name));
             return;
         }
+        if self.try_open_gpu_still(&path, format) {
+            if let Some(open) = self.open.as_ref() {
+                Self::load_comments(&self.comment_queue, generation, open);
+            }
+            return;
+        }
+        self.queue_cpu_still(generation, path, format);
+    }
+
+    fn queue_cpu_still(&self, generation: u64, path: PathBuf, format: Format) {
         self.queue
             .submit(generation, Priority::VISIBLE, move |cancel| {
                 let preview = decode_preview(&path, format, cancel)?;
@@ -468,9 +506,105 @@ impl Viewer {
         self.font.close();
         self.pdf.close();
         self.text.close();
+        self.gpu_still = None;
+        if let Some(gpu) = &mut self.texture_gpu {
+            gpu.clear();
+        }
+        if let Some(gpu) = &mut self.hdr_gpu {
+            gpu.clear();
+        }
+        if let Some(gpu) = &mut self.cad_gpu {
+            gpu.clear();
+        }
         self.queue.reprioritize(|_, _| None);
         self.comment_queue.reprioritize(|_, _| None);
         self.working_bundle = None;
+    }
+
+    fn try_open_gpu_still(&mut self, path: &std::path::Path, format: Format) -> bool {
+        const MAX_GPU_STILL_BYTES: u64 = 128 << 20;
+        let read_bounded = || -> Option<Vec<u8>> {
+            let meta = std::fs::metadata(path).ok()?;
+            if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_GPU_STILL_BYTES {
+                return None;
+            }
+            std::fs::read(path).ok()
+        };
+
+        if matches!(
+            format,
+            Format::Dds | Format::Ktx | Format::Ktx2 | Format::Basis
+        ) && let Some(gpu) = &mut self.texture_gpu
+            && let Some(bytes) = read_bounded()
+            && let Some(info) = gpu.load_compressed(&bytes, format)
+        {
+            self.gpu_still = Some(GpuStillMode::Texture {
+                info,
+                params: TextureViewParams::default(),
+            });
+            return true;
+        }
+
+        if matches!(format, Format::OpenExr | Format::Hdr)
+            && let Some(gpu) = &mut self.hdr_gpu
+            && let Some(bytes) = read_bounded()
+        {
+            let codec = match format {
+                Format::OpenExr => craft::image_codecs::Format::OpenExr,
+                _ => craft::image_codecs::Format::Hdr,
+            };
+            if let Ok(img) = craft::image_codecs::decode_as_with(
+                codec,
+                &bytes,
+                &craft::image_codecs::DecodeOptions::default(),
+            ) && gpu.upload_from_craft_image(&img)
+            {
+                self.gpu_still = Some(GpuStillMode::Hdr {
+                    params: HdrViewParams::default(),
+                });
+                return true;
+            }
+        }
+
+        if format.is_cad()
+            && let Some(gpu) = &mut self.cad_gpu
+            && let Some(bytes) = read_bounded()
+        {
+            let converted;
+            let dxf_bytes = if format == Format::Dwg {
+                let Ok((payload, _)) = craft::dwg::decode(
+                    &bytes,
+                    craft::dwg::Limits {
+                        max_dwg_bytes: 64 << 20,
+                        max_dxf_bytes: 64 << 20,
+                    },
+                ) else {
+                    return false;
+                };
+                converted = payload;
+                converted.as_slice()
+            } else {
+                bytes.as_slice()
+            };
+            if let Ok(drawing) = craft::dxf::paths::import(dxf_bytes)
+                && let Some(stats) = gpu.upload_drawing(&drawing)
+            {
+                let cx = (stats.bounds_min[0] + stats.bounds_max[0]) * 0.5;
+                let cy = (stats.bounds_min[1] + stats.bounds_max[1]) * 0.5;
+                self.gpu_still = Some(GpuStillMode::Cad {
+                    stats,
+                    params: CadViewParams {
+                        center: [cx, cy],
+                        zoom: 0.0,
+                        line_width_px: 1.25,
+                        dark_background: true,
+                    },
+                });
+                return true;
+            }
+        }
+
+        false
     }
 
     fn load_comments(
@@ -813,6 +947,16 @@ impl Viewer {
                 return None;
             }
         }
+        if self.gpu_still.is_some() {
+            if !self.show_gpu_still(ui)
+                && let Some(open) = &self.open
+                && let Some(fmt) = open.format
+            {
+                self.gpu_still = None;
+                self.queue_cpu_still(self.generation, open.path.clone(), fmt);
+            }
+            return None;
+        }
         if let Some(error) = &open.comment_load_error {
             let notice = Notice::new(Tone::Bad, Word::plain("Could not load comments"))
                 .lines([error.clone()])
@@ -849,6 +993,156 @@ impl Viewer {
             room = panel.media.shrink(4.0);
         }
         Self::image(open, ui, room, name, writable)
+    }
+
+    fn show_gpu_still(&mut self, ui: &mut Ui) -> bool {
+        let Some(mode) = &mut self.gpu_still else {
+            return false;
+        };
+        let room = ui.available_rect_before_wrap();
+        if room.width() < 8.0 || room.height() < 8.0 {
+            return true;
+        }
+        let bar_h = 30.0;
+        let canvas_rect = Rect::from_min_max(
+            room.min,
+            craft::egui::pos2(room.max.x, (room.max.y - bar_h).max(room.min.y + 8.0)),
+        );
+        let bar_rect =
+            Rect::from_min_max(craft::egui::pos2(room.min.x, canvas_rect.max.y), room.max);
+        let ppp = ui.ctx().pixels_per_point().max(1.0);
+        let max_edge = (canvas_rect.width().max(canvas_rect.height()) * ppp)
+            .round()
+            .clamp(64.0, 4096.0) as u32;
+
+        let rendered: Option<(craft::egui::TextureId, [u32; 2])> = match mode {
+            GpuStillMode::Texture { info, params } => {
+                ui.scope_builder(UiBuilder::new().max_rect(bar_rect), |ui| {
+                    ui.horizontal(|ui| {
+                        Text::new(format!("{} (GPU)", info.format_label))
+                            .role(TypeRole::Caption)
+                            .show(ui);
+                        if info.mip_count > 1 {
+                            ui.add(
+                                craft::egui::Slider::new(
+                                    &mut params.mip_level,
+                                    0..=info.mip_count.saturating_sub(1),
+                                )
+                                .text("Mip"),
+                            );
+                        }
+                        for (label, ch) in [
+                            ("RGBA", TextureChannelMode::Rgba),
+                            ("RGB", TextureChannelMode::Rgb),
+                            ("R", TextureChannelMode::Red),
+                            ("G", TextureChannelMode::Green),
+                            ("B", TextureChannelMode::Blue),
+                            ("A", TextureChannelMode::Alpha),
+                            ("Normal", TextureChannelMode::NormalMap),
+                        ] {
+                            if ui
+                                .selectable_label(params.channel_mode == ch, label)
+                                .clicked()
+                            {
+                                params.channel_mode = ch;
+                            }
+                        }
+                        if info.is_hdr {
+                            ui.add(
+                                craft::egui::Slider::new(&mut params.exposure_ev, -6.0..=6.0)
+                                    .text("EV"),
+                            );
+                        }
+                    });
+                });
+                self.texture_gpu
+                    .as_mut()
+                    .and_then(|gpu| gpu.render(*params, max_edge))
+            }
+            GpuStillMode::Hdr { params } => {
+                ui.scope_builder(UiBuilder::new().max_rect(bar_rect), |ui| {
+                    ui.horizontal(|ui| {
+                        Text::new("HDR (GPU)").role(TypeRole::Caption).show(ui);
+                        ui.add(
+                            craft::egui::Slider::new(&mut params.exposure_ev, -6.0..=6.0)
+                                .text("EV"),
+                        );
+                        for (label, tm) in [
+                            ("ACES", TonemapMode::Aces),
+                            ("AgX", TonemapMode::Agx),
+                            ("Reinhard", TonemapMode::Reinhard),
+                            ("Linear", TonemapMode::Linear),
+                        ] {
+                            if ui.selectable_label(params.tonemap == tm, label).clicked() {
+                                params.tonemap = tm;
+                            }
+                        }
+                        ui.checkbox(&mut params.show_checkerboard, "Checkerboard");
+                    });
+                });
+                self.hdr_gpu
+                    .as_mut()
+                    .and_then(|gpu| gpu.render(*params, max_edge))
+            }
+            GpuStillMode::Cad { stats, params } => {
+                let resp = ui.allocate_rect(canvas_rect, craft::egui::Sense::click_and_drag());
+                let vp_px = [
+                    (canvas_rect.width() * ppp).round().clamp(64.0, 4096.0) as u32,
+                    (canvas_rect.height() * ppp).round().clamp(64.0, 4096.0) as u32,
+                ];
+                let span_x = (stats.bounds_max[0] - stats.bounds_min[0]).max(1e-4);
+                let span_y = (stats.bounds_max[1] - stats.bounds_min[1]).max(1e-4);
+                if params.zoom <= 0.0 {
+                    params.zoom =
+                        ((vp_px[0] as f32 / span_x).min(vp_px[1] as f32 / span_y) * 0.9).max(1e-4);
+                }
+                if resp.dragged() {
+                    let delta = resp.drag_delta() * ppp;
+                    params.center[0] -= delta.x / params.zoom.max(1e-6);
+                    params.center[1] += delta.y / params.zoom.max(1e-6);
+                }
+                if resp.hovered() {
+                    let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                    if scroll.abs() > 0.01 {
+                        params.zoom = (params.zoom * (1.0 + scroll * 0.002)).clamp(1e-5, 1e6);
+                    }
+                }
+                ui.scope_builder(UiBuilder::new().max_rect(bar_rect), |ui| {
+                    ui.horizontal(|ui| {
+                        Text::new(format!("CAD (GPU · {} segs)", stats.segment_count))
+                            .role(TypeRole::Caption)
+                            .show(ui);
+                        if ui.button("Fit").clicked() {
+                            params.center = [
+                                (stats.bounds_min[0] + stats.bounds_max[0]) * 0.5,
+                                (stats.bounds_min[1] + stats.bounds_max[1]) * 0.5,
+                            ];
+                            params.zoom = 0.0;
+                        }
+                        ui.checkbox(&mut params.dark_background, "Dark");
+                        ui.add(
+                            craft::egui::Slider::new(&mut params.line_width_px, 0.5..=6.0)
+                                .text("Line px"),
+                        );
+                    });
+                });
+                self.cad_gpu
+                    .as_mut()
+                    .and_then(|gpu| gpu.render(*params, vp_px))
+            }
+        };
+
+        let Some((tex_id, [w, h])) = rendered else {
+            return false;
+        };
+        let aspect = (w as f32) / (h.max(1) as f32);
+        let fit_w = canvas_rect.width().min(canvas_rect.height() * aspect);
+        let fit_h = fit_w / aspect.max(1e-4);
+        let paint_rect =
+            Rect::from_center_size(canvas_rect.center(), craft::egui::vec2(fit_w, fit_h));
+        let uv = Rect::from_min_max(craft::egui::pos2(0.0, 0.0), craft::egui::pos2(1.0, 1.0));
+        ui.painter().image(tex_id, paint_rect, uv, Color32::WHITE);
+        true
     }
 
     fn image(

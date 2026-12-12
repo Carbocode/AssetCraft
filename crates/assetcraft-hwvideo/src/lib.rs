@@ -16,6 +16,7 @@
 pub mod biplanar;
 pub mod bitstream;
 pub mod gpu_surface;
+pub mod still_image;
 
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
