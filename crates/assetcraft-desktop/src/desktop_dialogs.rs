@@ -1,6 +1,44 @@
 use super::*;
 
 impl Desktop {
+    pub(super) fn missing_recent_catalogs_dialog(&mut self, ui: &mut Ui) {
+        let count = self.missing_recent_catalogs.len();
+        if count == 0 {
+            return;
+        }
+        let idle = self.catalog_idle();
+        let mut open = true;
+        let shown = Dialog::prompt(Word::plain("Missing recent libraries"))
+            .id_salt("missing-recent-catalogs")
+            .opened(Bind::bound(&mut open))
+            .buttons([
+                FooterButton::new(Word::plain("Remove references"), DialogRole::Accept)
+                    .enabled(idle),
+                FooterButton::new(Word::plain("Keep references"), DialogRole::Cancel),
+            ])
+            .show(ui, |ui, _| {
+                Text::new(if count == 1 {
+                    "One recent library is missing its catalog file.".to_owned()
+                } else {
+                    format!("{count} recent libraries are missing their catalog files.")
+                })
+                .show(ui);
+                Text::new(Word::plain(
+                    "Remove the missing entries from the library list?",
+                ))
+                .show(ui);
+            });
+        if shown.output.closed.is_some() {
+            let paths = std::mem::take(&mut self.missing_recent_catalogs);
+            if shown.output.picked == Some(0) && idle {
+                self.submit(
+                    Operation::ForgetMissingLibraries(paths),
+                    Word::plain("Removing missing library references…"),
+                );
+            }
+        }
+    }
+
     pub(super) fn import_options_dialog(&mut self, ui: &mut Ui) {
         let Some(draft) = &self.import_draft else {
             return;
@@ -1546,6 +1584,7 @@ impl Desktop {
         let mut resume_paused_bg: Option<u64> = None;
         let mut dismiss_paused_bg: Option<u64> = None;
         let mut dismiss_report: Option<usize> = None;
+        let mut copied_report = false;
         let mut cancel_transfer = false;
         let shown = Dialog::prompt(Word::plain("Jobs"))
             .opened(Bind::bound(&mut open))
@@ -1731,10 +1770,25 @@ impl Desktop {
                                         &status.details,
                                         &mut |ui| {
                                             if chrome_icon("close", "Dismiss notification")
+                                                .size(ControlSize::Sm)
                                                 .show(ui)
                                                 .clicked()
                                             {
                                                 dismiss_report = Some(index);
+                                            }
+                                            if chrome_icon("copy", "Copy job report")
+                                                .size(ControlSize::Sm)
+                                                .show(ui)
+                                                .clicked()
+                                            {
+                                                let mut report =
+                                                    format!("{title}\n{}", status.summary);
+                                                if !status.details.is_empty() {
+                                                    report.push('\n');
+                                                    report.push_str(&status.details.join("\n"));
+                                                }
+                                                ui.ctx().copy_text(report);
+                                                copied_report = true;
                                             }
                                         },
                                     );
@@ -1754,6 +1808,9 @@ impl Desktop {
         }
         if let Some(id) = dismiss_paused_bg {
             self.background_jobs.dismiss_paused(id);
+        }
+        if copied_report {
+            self.announcement = Some(Word::plain("Job report copied").english.to_owned());
         }
         if let Some(index) = dismiss_report
             && index < self.job_reports.len()
@@ -1946,7 +2003,7 @@ impl Desktop {
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "Platform cache directory".to_owned());
-        let ram_loaded = self.background_jobs.shared_semantic_engine().is_loaded();
+        let memory_state = self.background_jobs.shared_semantic_engine().memory_state();
         let active_compute_info = self
             .background_jobs
             .shared_semantic_engine()
@@ -1983,6 +2040,7 @@ impl Desktop {
         };
 
         let shown = Dialog::prompt(Word::plain("Local Semantic AI Models"))
+            .id_salt("semantic-model-dialog")
             .opened(Bind::bound(&mut open))
             .buttons(buttons)
             .show(ui, |ui, _| {
@@ -2041,7 +2099,7 @@ impl Desktop {
                     } else {
                         visuals.widgets.noninteractive.bg_stroke
                     };
-                    let card_resp = craft::egui::Frame::new()
+                    let card = craft::egui::Frame::new()
                         .fill(fill)
                         .stroke(stroke)
                         .corner_radius(craft::egui::CornerRadius::same(6))
@@ -2073,10 +2131,18 @@ impl Desktop {
                                 .role(TypeRole::Caption)
                                 .shade(Shade::Muted)
                                 .show(ui);
-                        })
-                        .response
-                        .interact(craft::egui::Sense::click());
-                    if !downloading && card_resp.clicked() {
+                        });
+                    if !downloading
+                        && !craft::ui::runtime::measure::active(ui.ctx())
+                        && !ui.is_sizing_pass()
+                        && ui
+                            .interact(
+                                card.response.rect,
+                                ui.make_persistent_id(("semantic-model-profile", profile.model_id())),
+                                craft::egui::Sense::click(),
+                            )
+                            .clicked()
+                    {
                         new_profile = profile;
                     }
                     ui.add_space(gap_tight);
@@ -2259,14 +2325,11 @@ impl Desktop {
                         .show(ui);
                 }
 
-                let mem_state = if ram_loaded {
-                    if active_compute_info.is_gpu {
-                        "Loaded in VRAM/RAM"
-                    } else {
-                        "Loaded in RAM"
-                    }
-                } else {
-                    "Unloaded (0 MB)"
+                let mem_state = match memory_state {
+                    Some(true) if active_compute_info.is_gpu => "Loaded in VRAM/RAM",
+                    Some(true) => "Loaded in RAM",
+                    Some(false) => "Unloaded (0 MB)",
+                    None => "Model in use",
                 };
                 Text::new(format!("Engine memory: {mem_state} · SHA-256 verified"))
                     .role(TypeRole::Caption)
@@ -2279,14 +2342,6 @@ impl Desktop {
                     .show(ui)
                     .on_hover_text(install_dir.clone());
 
-                if let Some(note) = &dialog.status_note {
-                    ui.add_space(gap_tight);
-                    Text::new(note.clone())
-                        .role(TypeRole::Caption)
-                        .tone(Tone::Good)
-                        .show(ui);
-                }
-
                 if !downloading {
                     ui.add_space(gap_row);
                     ui.horizontal_wrapped(|ui| {
@@ -2297,7 +2352,7 @@ impl Desktop {
                         {
                             pick_offline = true;
                         }
-                        if ram_loaded
+                        if memory_state == Some(true)
                             && Button::new(Word::plain(if active_compute_info.is_gpu {
                                 "Unload from VRAM/RAM"
                             } else {
@@ -2351,7 +2406,6 @@ impl Desktop {
 
         if new_profile != selected {
             dialog.selected_profile = new_profile;
-            dialog.status_note = None;
             dialog.refresh_library_stats();
         }
         if new_perf != self.semantic_perf {
@@ -2362,18 +2416,33 @@ impl Desktop {
         }
         if unload_now {
             self.background_jobs.shared_semantic_engine().unload();
-            self.set_status(
+            notify_model_result(
+                ui.ctx(),
                 Tone::Good,
-                "Semantic AI models unloaded from memory".to_owned(),
+                "Semantic AI models unloaded from memory",
                 Vec::new(),
             );
         }
         if delete_cache {
             let shared = self.background_jobs.shared_semantic_engine();
-            if let Some(d) = self.semantic_download_dialog.as_mut()
-                && let Err(err) = d.delete_selected_cache(&shared)
-            {
-                self.failure(err);
+            if let Some(d) = self.semantic_download_dialog.as_mut() {
+                match d.delete_selected_cache(&shared) {
+                    Ok(()) => notify_model_result(
+                        ui.ctx(),
+                        Tone::Good,
+                        format!(
+                            "Removed cached {} models",
+                            d.selected_profile.display_name()
+                        ),
+                        Vec::new(),
+                    ),
+                    Err(err) => notify_model_result(
+                        ui.ctx(),
+                        Tone::Bad,
+                        "Could not remove cached models",
+                        vec![err],
+                    ),
+                }
             }
         }
         if download_audio_addon && let Some(d) = self.semantic_download_dialog.as_mut() {
@@ -2383,8 +2452,21 @@ impl Desktop {
             let shared = self.background_jobs.shared_semantic_engine();
             if let Some(d) = self.semantic_download_dialog.as_mut() {
                 match d.delete_audio_addon(&shared) {
-                    Ok(()) => d.refresh_library_stats(),
-                    Err(err) => self.failure(err),
+                    Ok(()) => {
+                        d.refresh_library_stats();
+                        notify_model_result(
+                            ui.ctx(),
+                            Tone::Good,
+                            "Removed EmbeddingGemma 2 audio encoder add-on",
+                            Vec::new(),
+                        );
+                    }
+                    Err(err) => notify_model_result(
+                        ui.ctx(),
+                        Tone::Bad,
+                        "Could not remove the audio encoder add-on",
+                        vec![err],
+                    ),
                 }
             }
         }

@@ -2,8 +2,9 @@ use super::Tone;
 use super::desktop_ocr::SharedOcrEngine;
 use super::desktop_semantic::{DesktopMediaProvider, SemanticPerfProfile, SharedSemanticEngine};
 use assetcraft::{
-    Catalog, ComputeDevicePreference, DEFAULT_BACKGROUND_PDF_MAX_PAGES, SemanticEngine,
-    SemanticModelProfile, ocrs_model_status, semantic_audio_addon_status, semantic_model_status,
+    Catalog, ComputeDevicePreference, DEFAULT_BACKGROUND_PDF_MAX_PAGES, OcrBatchReport,
+    SemanticEngine, SemanticModelProfile, ocrs_model_status, semantic_audio_addon_status,
+    semantic_model_status,
 };
 use craft::egui::Context;
 use futures_executor::block_on;
@@ -25,6 +26,11 @@ struct SemanticJobConfig {
 struct LiveSemanticRuntime {
     perf: SemanticPerfProfile,
     compute: ComputeDevicePreference,
+}
+
+enum BatchProgress {
+    Assets(usize),
+    Ocr(OcrBatchReport),
 }
 
 /// Unified enum of resumable, incremental per-library background tasks.
@@ -126,22 +132,26 @@ impl IncrementalTask {
         semantic_engine: &SharedSemanticEngine,
         semantic: SemanticJobConfig,
         skip_ids: &mut HashSet<Uuid>,
-    ) -> Result<usize, assetcraft::Error> {
+    ) -> Result<BatchProgress, assetcraft::Error> {
         match self {
-            Self::Reconcile => Ok(0),
-            Self::IndexMetadata => catalog.index_unindexed_skipping(limit, skip_ids).await,
+            Self::Reconcile => Ok(BatchProgress::Assets(0)),
+            Self::IndexMetadata => catalog
+                .index_unindexed_skipping(limit, skip_ids)
+                .await
+                .map(BatchProgress::Assets),
             Self::Ocr => {
                 let engine = ocr_engine
                     .get_or_load()
                     .map_err(|msg| assetcraft::Error::Io(std::io::Error::other(msg)))?;
                 catalog
-                    .ocr_unindexed_skipping(
+                    .ocr_unindexed_report(
                         engine.as_ref(),
                         limit,
                         DEFAULT_BACKGROUND_PDF_MAX_PAGES,
                         skip_ids,
                     )
                     .await
+                    .map(BatchProgress::Ocr)
             }
             Self::SemanticEmbeddings => {
                 let engine = semantic_engine
@@ -162,7 +172,7 @@ impl IncrementalTask {
                     )
                     .await?;
                 semantic_engine.touch();
-                Ok(processed)
+                Ok(BatchProgress::Assets(processed))
             }
         }
     }
@@ -215,6 +225,7 @@ pub(super) struct RunningBackgroundJob {
     remaining: Arc<AtomicU64>,
     reconcile_found_stale: Arc<AtomicBool>,
     error: Arc<Mutex<Option<String>>>,
+    ocr_skips: Arc<Mutex<OcrBatchReport>>,
 }
 
 impl RunningBackgroundJob {
@@ -232,6 +243,7 @@ impl RunningBackgroundJob {
         let remaining = Arc::new(AtomicU64::new(0));
         let reconcile_found_stale = Arc::new(AtomicBool::new(false));
         let error = Arc::new(Mutex::new(None));
+        let ocr_skips = Arc::new(Mutex::new(OcrBatchReport::default()));
 
         let w_cancel = cancel.clone();
         let w_done = done.clone();
@@ -240,6 +252,7 @@ impl RunningBackgroundJob {
         let w_remaining = remaining.clone();
         let w_stale = reconcile_found_stale.clone();
         let w_error = error.clone();
+        let w_ocr_skips = Arc::clone(&ocr_skips);
         let path = job.path.clone();
         let task = job.task;
         let force_reset = job.force_reset;
@@ -359,7 +372,7 @@ impl RunningBackgroundJob {
                                 break;
                             }
                             let pause = task.inter_batch_pause(runtime.perf);
-                            match task
+                            let count = match task
                                 .run_batch(
                                     &mut catalog,
                                     batch,
@@ -374,35 +387,45 @@ impl RunningBackgroundJob {
                                 )
                                 .await
                             {
-                                Ok(0) => break,
+                                Ok(BatchProgress::Assets(count)) => count,
+                                Ok(BatchProgress::Ocr(batch)) => {
+                                    if batch.skipped != 0
+                                        && let Ok(mut skips) = w_ocr_skips.lock()
+                                    {
+                                        skips.skipped += batch.skipped;
+                                        if skips.first_skip.is_none() {
+                                            skips.first_skip = batch.first_skip;
+                                        }
+                                    }
+                                    batch.processed
+                                }
                                 Err(err) => {
                                     if let Ok(mut guard) = w_error.lock() {
                                         *guard = Some(err.to_string());
                                     }
                                     break;
                                 }
-                                Ok(count) => {
-                                    w_processed.fetch_add(count as u64, Ordering::Relaxed);
-                                    let left = match task
-                                        .pending_count(&mut catalog, effective_profile)
-                                        .await
-                                    {
-                                        Ok(left) => left,
-                                        Err(err) => {
-                                            if let Ok(mut guard) = w_error.lock() {
-                                                *guard = Some(err.to_string());
-                                            }
-                                            break;
+                            };
+                            if count == 0 {
+                                break;
+                            }
+                            w_processed.fetch_add(count as u64, Ordering::Relaxed);
+                            let left =
+                                match task.pending_count(&mut catalog, effective_profile).await {
+                                    Ok(left) => left,
+                                    Err(err) => {
+                                        if let Ok(mut guard) = w_error.lock() {
+                                            *guard = Some(err.to_string());
                                         }
-                                    };
-                                    w_remaining.store(left, Ordering::Relaxed);
-                                    if left == 0 {
                                         break;
                                     }
-                                    if !pause.is_zero() {
-                                        std::thread::sleep(pause);
-                                    }
-                                }
+                                };
+                            w_remaining.store(left, Ordering::Relaxed);
+                            if left == 0 {
+                                break;
+                            }
+                            if !pause.is_zero() {
+                                std::thread::sleep(pause);
                             }
                         }
                     }
@@ -432,6 +455,7 @@ impl RunningBackgroundJob {
             remaining,
             reconcile_found_stale,
             error,
+            ocr_skips,
         }
     }
 
@@ -814,7 +838,26 @@ impl BackgroundJobManager {
                         details: vec![err],
                     });
                 } else if total > 0 {
-                    if remaining == 0 {
+                    let skips = job
+                        .ocr_skips
+                        .lock()
+                        .map(|mut report| std::mem::take(&mut *report))
+                        .unwrap_or_default();
+                    if skips.skipped > 0 && !job.is_pausing() {
+                        completions.push(BackgroundJobCompletion {
+                            title: job.task.report_title(&job.library_name),
+                            tone: Tone::Warn,
+                            summary: format!(
+                                "OCR finished: {processed} processed, {} skipped",
+                                skips.skipped
+                            ),
+                            details: skips
+                                .first_skip
+                                .map(|detail| format!("First skipped asset: {detail}"))
+                                .into_iter()
+                                .collect(),
+                        });
+                    } else if remaining == 0 {
                         completions.push(BackgroundJobCompletion {
                             title: job.task.report_title(&job.library_name),
                             tone: Tone::Good,

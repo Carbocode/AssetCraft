@@ -28,7 +28,8 @@ fn watched_folders_recursive_category_and_idempotency_work_for_linked_and_manage
         let nested = watch_root.join("sub");
         fs::create_dir_all(&nested).unwrap();
         fs::write(watch_root.join("top.png"), PNG).unwrap();
-        fs::write(watch_root.join("ignore.txt"), b"plain text").unwrap();
+        fs::write(watch_root.join("notes.txt"), b"plain text").unwrap();
+        fs::write(watch_root.join("ignore.txt"), b"binary\0data").unwrap();
         fs::write(watch_root.join(".hidden.png"), PNG).unwrap();
         fs::write(watch_root.join("partial.png.tmp"), PNG).unwrap();
         fs::write(nested.join("deep.jpg"), JPEG).unwrap();
@@ -37,7 +38,7 @@ fn watched_folders_recursive_category_and_idempotency_work_for_linked_and_manage
             let (_path, mut catalog) = create_catalog(&dir, kind).await;
             let category = catalog.create_category(None, "Inbox").await.unwrap();
 
-            // Non-recursive first: should only discover top.png, not deep.jpg
+            // Non-recursive first: discover the top-level image and text only.
             let watch = catalog
                 .add_watch_folder(&watch_root, Some(category), false)
                 .await
@@ -48,25 +49,32 @@ fn watched_folders_recursive_category_and_idempotency_work_for_linked_and_manage
             assert_eq!(catalog.list_watch_folders().await.unwrap().len(), 1);
 
             let first = catalog.scan_watch_folder(watch.id).await.unwrap();
-            assert_eq!(first.discovered, 1, "kind={kind:?}");
-            assert_eq!(first.imported, 1, "kind={kind:?}");
-            assert_eq!(first.indexed, 1, "kind={kind:?}");
+            assert_eq!(first.discovered, 2, "kind={kind:?}");
+            assert_eq!(first.imported, 2, "kind={kind:?}");
+            assert_eq!(first.indexed, 2, "kind={kind:?}");
             assert_eq!(first.skipped, 0, "kind={kind:?}");
             assert!(first.errors.is_empty(), "kind={kind:?}");
             assert_eq!(catalog.unindexed_count().await.unwrap(), 0);
 
-            // Second scan must be completely idempotent (0 imported, 1 skipped)
+            // Second scan skips the two assets already imported.
             let second = catalog.scan_watch_folder(watch.id).await.unwrap();
             assert_eq!(second.imported, 0, "kind={kind:?}");
-            assert_eq!(second.skipped, 1, "kind={kind:?}");
+            assert_eq!(second.skipped, 2, "kind={kind:?}");
 
             // Verify category assignment
             let in_cat = catalog
                 .find_in(AssetView::Category(category), "")
                 .await
                 .unwrap();
-            assert_eq!(in_cat.len(), 1, "kind={kind:?}");
-            assert_eq!(in_cat[0].0.display_name, "top.png");
+            let names: std::collections::BTreeSet<_> = in_cat
+                .iter()
+                .map(|(asset, _)| asset.display_name.as_str())
+                .collect();
+            assert_eq!(
+                names,
+                ["notes.txt", "top.png"].into_iter().collect(),
+                "kind={kind:?}"
+            );
 
             // Disable and verify scan_enabled_watch_folders skips it
             assert!(
@@ -83,7 +91,7 @@ fn watched_folders_recursive_category_and_idempotency_work_for_linked_and_manage
                     .is_empty()
             );
 
-            // Remove and re-add as recursive: should now pick up deep.jpg while skipping top.png
+            // A recursive scan also imports deep.jpg.
             assert!(catalog.remove_watch_folder(watch.id).await.unwrap());
             assert!(catalog.list_watch_folders().await.unwrap().is_empty());
 
@@ -92,9 +100,9 @@ fn watched_folders_recursive_category_and_idempotency_work_for_linked_and_manage
                 .await
                 .unwrap();
             let rec_scan = catalog.scan_watch_folder(rec_watch.id).await.unwrap();
-            assert_eq!(rec_scan.discovered, 2, "kind={kind:?}");
+            assert_eq!(rec_scan.discovered, 3, "kind={kind:?}");
             assert_eq!(rec_scan.imported, 1, "kind={kind:?}");
-            assert_eq!(rec_scan.skipped, 1, "kind={kind:?}");
+            assert_eq!(rec_scan.skipped, 2, "kind={kind:?}");
             assert_eq!(rec_scan.indexed, 1, "kind={kind:?}");
             assert_eq!(catalog.unindexed_count().await.unwrap(), 0);
 
@@ -102,7 +110,7 @@ fn watched_folders_recursive_category_and_idempotency_work_for_linked_and_manage
                 .find_in(AssetView::Category(category), "")
                 .await
                 .unwrap();
-            assert_eq!(in_cat.len(), 2, "kind={kind:?}");
+            assert_eq!(in_cat.len(), 3, "kind={kind:?}");
             catalog.close().await.unwrap();
         });
     }

@@ -213,7 +213,11 @@ impl FontViewer {
                 return;
             }
             None => {
-                Text::new(Word::plain("Loading font…")).show(ui);
+                super::show_asset_loading(
+                    ui,
+                    ui.available_rect_before_wrap(),
+                    Word::plain("Loading font…"),
+                );
                 return;
             }
         };

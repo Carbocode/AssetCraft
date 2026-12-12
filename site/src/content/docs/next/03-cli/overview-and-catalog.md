@@ -40,6 +40,7 @@ assetcraft-cli add ./studio.sqlite ./logo.png ./hero.jpg ./model.glb
 ```
 
 - Uses the same content-sniffing format identification as the desktop app.
+- Accepts UTF-8 text files and UTF-16 text files with a byte order mark under supported text filenames. The catalog format ID for plain-text assets is `text`.
 - Reports each file individually as `added`, `existing`, or rejected on `stderr` while retaining all successful imports.
 - Exits with a non-zero code if any file in the batch was rejected.
 

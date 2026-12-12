@@ -410,7 +410,6 @@ impl PdfViewer {
             return Some("PDF · 0 pages".to_owned());
         }
         let page_num = self.current_page + 1;
-        let zoom_pct = (self.last_effective_zoom * 100.0).round() as u32;
         let size_part = doc
             .page_size(self.current_page)
             .map(|(w, h)| format!(" · {w:.0} × {h:.0} pt"))
@@ -421,8 +420,76 @@ impl PdfViewer {
             format!(" · {}°", self.rotation.degrees())
         };
         Some(format!(
-            "PDF · Page {page_num} / {total}{size_part} · {zoom_pct}%{rot_part}"
+            "PDF · Page {page_num} / {total}{size_part}{rot_part}"
         ))
+    }
+
+    pub(super) fn zoom_controls(&mut self, ui: &mut Ui, compact: bool) {
+        if !matches!(&self.state, PdfViewerState::Ready(doc) if doc.page_count() > 0) {
+            return;
+        }
+        let before = self.zoom_mode;
+        for (mode, icon, label, tooltip) in [
+            (
+                PdfZoomMode::FitWidth,
+                "swap_horizontal",
+                "Fit width",
+                "Fit page width to viewport",
+            ),
+            (
+                PdfZoomMode::FitPage,
+                "scan",
+                "Fit page",
+                "Fit entire page to viewport",
+            ),
+        ] {
+            let selected = self.zoom_mode == mode;
+            let clicked = if compact {
+                chrome_icon(icon, label)
+                    .tooltip(Word::plain(tooltip))
+                    .size(ControlSize::Sm)
+                    .selected(selected)
+                    .show(ui)
+                    .clicked()
+            } else {
+                Button::new(Word::plain(label))
+                    .tooltip(Word::plain(tooltip))
+                    .size(ControlSize::Sm)
+                    .variant(if selected {
+                        Variant::PRIMARY
+                    } else {
+                        Variant::GHOST
+                    })
+                    .show(ui)
+                    .clicked()
+            };
+            if clicked {
+                self.zoom_mode = mode;
+            }
+        }
+        if chrome_icon("minus", "Zoom out")
+            .size(ControlSize::Sm)
+            .enabled(self.last_effective_zoom > PDF_ZOOM_MIN + 0.005)
+            .show(ui)
+            .clicked()
+        {
+            self.zoom_mode = PdfZoomMode::Custom(pdf_zoom_step_out(self.last_effective_zoom));
+        }
+        let percent = (f64::from(self.last_effective_zoom) * 100.0).round();
+        Text::new(Env::of(ui).units().zoom_percent(percent))
+            .role(TypeRole::Caption)
+            .show(ui);
+        if chrome_icon("plus", "Zoom in")
+            .size(ControlSize::Sm)
+            .enabled(self.last_effective_zoom < PDF_ZOOM_MAX - 0.005)
+            .show(ui)
+            .clicked()
+        {
+            self.zoom_mode = PdfZoomMode::Custom(pdf_zoom_step_in(self.last_effective_zoom));
+        }
+        if self.zoom_mode != before {
+            ui.ctx().request_repaint();
+        }
     }
 
     fn go_to_page(&mut self, page_index: usize) {
@@ -546,9 +613,11 @@ impl PdfViewer {
         let doc = match &self.state {
             PdfViewerState::Ready(doc) => Arc::clone(doc),
             PdfViewerState::Loading => {
-                ui.centered_and_justified(|ui| {
-                    Text::new(Word::plain("Loading PDF…")).show(ui);
-                });
+                super::show_asset_loading(
+                    ui,
+                    ui.available_rect_before_wrap(),
+                    Word::plain("Loading PDF…"),
+                );
                 return;
             }
             PdfViewerState::Unavailable => {
@@ -650,59 +719,6 @@ impl PdfViewer {
                 .clicked()
             {
                 jump_to = Some((self.current_page + 1).min(total_pages - 1));
-            }
-
-            ui.separator();
-
-            // Zoom controls
-            if chrome_icon("minus", "Zoom out")
-                .size(ControlSize::Sm)
-                .enabled(self.last_effective_zoom > PDF_ZOOM_MIN + 0.005)
-                .show(ui)
-                .clicked()
-            {
-                self.zoom_mode = PdfZoomMode::Custom(pdf_zoom_step_out(self.last_effective_zoom));
-            }
-
-            Text::new(format!("{:.0}%", self.last_effective_zoom * 100.0))
-                .role(TypeRole::Caption)
-                .show(ui);
-
-            if chrome_icon("plus", "Zoom in")
-                .size(ControlSize::Sm)
-                .enabled(self.last_effective_zoom < PDF_ZOOM_MAX - 0.005)
-                .show(ui)
-                .clicked()
-            {
-                self.zoom_mode = PdfZoomMode::Custom(pdf_zoom_step_in(self.last_effective_zoom));
-            }
-
-            if Button::new(Word::plain("Fit width"))
-                .tooltip(Word::plain("Fit page width to viewport"))
-                .size(ControlSize::Sm)
-                .variant(if matches!(self.zoom_mode, PdfZoomMode::FitWidth) {
-                    Variant::PRIMARY
-                } else {
-                    Variant::GHOST
-                })
-                .show(ui)
-                .clicked()
-            {
-                self.zoom_mode = PdfZoomMode::FitWidth;
-            }
-
-            if Button::new(Word::plain("Fit page"))
-                .tooltip(Word::plain("Fit entire page to viewport"))
-                .size(ControlSize::Sm)
-                .variant(if matches!(self.zoom_mode, PdfZoomMode::FitPage) {
-                    Variant::PRIMARY
-                } else {
-                    Variant::GHOST
-                })
-                .show(ui)
-                .clicked()
-            {
-                self.zoom_mode = PdfZoomMode::FitPage;
             }
 
             ui.separator();

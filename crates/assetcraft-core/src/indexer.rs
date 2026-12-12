@@ -7,7 +7,7 @@ use crate::phash::compute_dhash_rgba;
 use crate::provenance::{AssetProvenance, extract_provenance_from_bytes};
 use craft::image_codecs::{
     DecodeOptions, Format as ImageCodec, Limits, decode_as_with, decode_gif_frames,
-    webp_is_animated,
+    has_unretained_source_data, webp_is_animated,
 };
 use craft::metadata;
 use craft::pdf::interpret::{
@@ -100,6 +100,9 @@ pub struct ExtractedIndex {
 
 pub fn extract_asset_index(path: &Path, format: Format) -> std::io::Result<ExtractedIndex> {
     let mut out = ExtractedIndex::default();
+    if format == Format::Text {
+        return Ok(out);
+    }
     let Some(bytes) = read_bounded(path, MAX_INDEX_FILE_BYTES)? else {
         return Ok(out);
     };
@@ -143,11 +146,12 @@ pub fn extract_asset_index(path: &Path, format: Format) -> std::io::Result<Extra
 
     // Raster image decode for dimensions, alpha, animation, OkLab palette, and dHash
     if let Some(codec) = image_codec_for(format) {
-        if format == Format::WebP {
-            out.meta.is_animated = webp_is_animated(&bytes);
-        } else if format == Format::Gif {
-            out.meta.is_animated = gif_is_animated(&bytes);
-        }
+        out.meta.is_animated = match format {
+            Format::Png => has_unretained_source_data(&bytes).unwrap_or_default(),
+            Format::WebP => webp_is_animated(&bytes),
+            Format::Gif => gif_is_animated(&bytes),
+            _ => false,
+        };
         if matches!(format, Format::OpenExr | Format::Hdr) {
             out.meta.is_hdr = true;
         }

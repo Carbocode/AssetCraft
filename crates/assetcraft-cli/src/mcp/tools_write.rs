@@ -890,23 +890,28 @@ impl AssetCraftTools {
                     .reconcile_library()
                     .await
                     .map_err(|e| e.to_string())?;
-                let processed = catalog
-                    .ocr_batch(engine, limit, max_pages, force)
+                let report = catalog
+                    .ocr_batch_report(engine, limit, max_pages, force)
                     .await
                     .map_err(|e| e.to_string());
-                let remaining = if processed.is_ok() {
+                let remaining = if report.is_ok() {
                     catalog.ocr_pending_count().await.map_err(|e| e.to_string())
                 } else {
                     Ok(0)
                 };
                 let closed = catalog.close().await.map_err(|e| e.to_string());
-                let processed = processed?;
+                let report = report?;
+                let processed = report.processed_or_error().map_err(|e| e.to_string())?;
                 let remaining = remaining?;
                 closed?;
                 let mut out = json!({
                     "processed": processed,
                     "remaining": remaining,
                 });
+                if let Some(first) = report.first_skip {
+                    out["skipped"] = json!(report.skipped);
+                    out["first_skipped_asset"] = json!(first);
+                }
                 if force && remaining > 0 {
                     out["continuation_hint"] = json!(
                         "Call run_ocr again with force=false to continue refreshing remaining assets."

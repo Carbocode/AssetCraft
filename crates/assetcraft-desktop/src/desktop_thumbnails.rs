@@ -1,6 +1,7 @@
 use crate::desktop_documents::{self, StillPreview};
-use crate::{desktop_models, desktop_video};
-use assetcraft::{Format, local_file};
+use crate::desktop_text_page::TextPage;
+use crate::{desktop_apng, desktop_models, desktop_video};
+use assetcraft::{Format, local_file, text_preview::TextPreview};
 use craft::behavior::{IconId, PixelSize};
 use craft::browse::thumbs::{
     DecodeRequest, DecodedThumb, FileStat, FileThumbKey, FileThumbSource, ThumbDecoder, ThumbError,
@@ -28,10 +29,14 @@ use craft::ui::primitives::{ContentPainterCx, IconSpec, PaintShape, TextRun};
 use craft::ui::style::UiTokens;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::io::{BufReader, Cursor, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+#[path = "desktop_associated_icons.rs"]
+mod associated_icons;
+use associated_icons::AssociatedIcons;
 
 pub(crate) const HOVER_MAX_FRAMES: usize = 24;
 pub(crate) const HOVER_MAX_EDGE: u32 = 256;
@@ -117,11 +122,13 @@ impl ManagedPreview {
 
 struct Original {
     catalog_row: bool,
+    display_name: Option<Arc<str>>,
     stat: Option<FileStat>,
     format: Option<Format>,
     managed: Option<ManagedPreview>,
     dimensions: Option<PixelSize>,
     properties: Vec<(&'static str, String)>,
+    text_page: Option<Arc<TextPage>>,
 }
 
 impl ThumbDecoder for ImageDecoder {
@@ -142,14 +149,18 @@ impl ThumbDecoder for ImageDecoder {
 
     fn decode(&self, request: &DecodeRequest, cancel: &Cancel) -> Result<DecodedThumb, ThumbError> {
         let path = &request.key.path;
-        let (format, managed) = self
+        let (format, managed, display_name) = self
             .originals
             .lock()
             .ok()
             .and_then(|originals| {
-                originals
-                    .get(path)
-                    .map(|original| (original.format, original.managed.clone()))
+                originals.get(path).map(|original| {
+                    (
+                        original.format,
+                        original.managed.clone(),
+                        original.display_name.clone(),
+                    )
+                })
             })
             .unwrap_or_default();
         let working = managed
@@ -158,17 +169,25 @@ impl ThumbDecoder for ImageDecoder {
         let source_path = working
             .as_ref()
             .map_or(path.as_path(), |entry| entry.1.as_path());
-        let (source, opened_stat) = read_asset_source(source_path, format, cancel)?;
-        let edge = request.side.clamp(1, desktop_documents::VIEWER_EDGE);
+        let name = display_name.as_deref().map_or(path.as_path(), Path::new);
         let stat = FileStat {
             len: request.len,
             modified: request.modified,
         };
+        if format == Some(Format::Text) {
+            return self.decode_text_page(path, source_path, name, stat, cancel);
+        }
+        let (source, opened_stat) = read_asset_source(source_path, format, cancel)?;
+        let edge = request.side.clamp(1, desktop_documents::VIEWER_EDGE);
         if working.is_none() && opened_stat != stat {
             return Err(ThumbError::Cancelled);
         }
         let preview = match source {
             AssetSource::Media(file, format) => decode_media(file, format, edge, cancel),
+            AssetSource::Blender(file) => decode_blender(file),
+            AssetSource::Text => {
+                return self.decode_text_page(path, source_path, name, stat, cancel);
+            }
             AssetSource::Image(bytes, format) => {
                 decode_still(source_path, bytes, format, edge, cancel)
             }
@@ -218,6 +237,34 @@ impl ThumbDecoder for ImageDecoder {
     }
 }
 
+impl ImageDecoder {
+    fn decode_text_page(
+        &self,
+        path: &Path,
+        source: &Path,
+        name: &Path,
+        stat: FileStat,
+        cancel: &Cancel,
+    ) -> Result<DecodedThumb, ThumbError> {
+        let page = TextPreview::open(source)
+            .ok()
+            .filter(|_| !cancel.is_cancelled())
+            .map(|preview| Arc::new(TextPage::first(&preview.text, name)));
+        if cancel.is_cancelled() || self.stat(path)? != stat {
+            return Err(ThumbError::Cancelled);
+        }
+        if let Ok(mut originals) = self.originals.lock()
+            && let Some(original) = originals.get_mut(path)
+            && original.stat == Some(stat)
+            && original.display_name.as_deref().map_or(path, Path::new) == name
+        {
+            original.text_page = page;
+        }
+        // The A4 page is painted with the active theme when it is visible.
+        Err(ThumbError::Unsupported)
+    }
+}
+
 pub struct ImagePreview {
     pub image: Image,
     pub animation: Result<Vec<AnimationFrame>, CodecError>,
@@ -260,6 +307,23 @@ fn decode_media(file: File, format: Format, edge: u32, cancel: &Cancel) -> Still
     }
 }
 
+fn decode_blender(file: File) -> StillPreview {
+    match assetcraft::blender_preview::thumbnail(file) {
+        Ok(Some(image)) => {
+            let (width, height) = image.dimensions();
+            let mut preview = StillPreview::new(Ok(image));
+            preview.dimensions = Some(PixelSize::new(width, height));
+            preview
+        }
+        Ok(None) => {
+            let mut preview = StillPreview::new(Err(ThumbError::Unsupported));
+            preview.property("Preview", "No preview was saved in this Blender file");
+            preview
+        }
+        Err(error) => StillPreview::new(Err(desktop_documents::failed(error))),
+    }
+}
+
 pub fn decode_preview(
     path: &Path,
     format: Format,
@@ -273,8 +337,32 @@ pub fn decode_preview(
                 animation: Ok(Vec::new()),
             });
         }
+        AssetSource::Blender(file) => {
+            let image = assetcraft::blender_preview::thumbnail(file)
+                .map_err(desktop_documents::failed)?
+                .ok_or_else(|| {
+                    desktop_documents::failed("No preview was saved in this Blender file")
+                })?;
+            return Ok(ImagePreview {
+                image,
+                animation: Ok(Vec::new()),
+            });
+        }
         AssetSource::Image(bytes, format) => (bytes, format),
+        AssetSource::Text => return Err(ThumbError::Unsupported),
     };
+    if matches!(format, Format::Lottie | Format::DotLottie) {
+        match crate::desktop_extra::lottie_frames(&bytes, format, 768, 96 << 20, 360, cancel) {
+            Ok(frames) if !frames.is_empty() => {
+                return Ok(ImagePreview {
+                    image: frames[0].image.clone(),
+                    animation: Ok(frames),
+                });
+            }
+            Err(ThumbError::Cancelled) => return Err(ThumbError::Cancelled),
+            _ => {}
+        }
+    }
     let Some(codec) = format.codec() else {
         let preview = decode_still(path, bytes, format, desktop_documents::VIEWER_EDGE, cancel);
         if cancel.is_cancelled() {
@@ -306,6 +394,15 @@ pub fn decode_preview(
         ..DecodeOptions::default()
     };
     let animation = match format {
+        Format::Png => desktop_apng::decode(Cursor::new(&bytes), options.limits, 501, cancel)
+            .and_then(|frames| {
+                if frames.len() > 500 {
+                    return Err(CodecError::LimitExceeded(
+                        "Animated PNG preview frame limit".into(),
+                    ));
+                }
+                Ok(frames)
+            }),
         Format::Gif => has_unretained_source_data(&bytes).and_then(|animated| {
             if animated {
                 decode_gif_frames(&bytes, &options)
@@ -438,7 +535,9 @@ fn hdr_for_display(image: &Image, cancel: &Cancel) -> Result<Image, ThumbError> 
 
 enum AssetSource {
     Media(File, Format),
+    Blender(File),
     Image(Vec<u8>, Format),
+    Text,
 }
 
 fn read_asset_source(
@@ -464,18 +563,28 @@ fn read_asset_source(
     };
     let mut head = Vec::with_capacity(craft::sniff::HEAD);
     (&mut file)
-        .take(craft::sniff::HEAD as u64)
+        .take((craft::sniff::HEAD + 4) as u64)
         .read_to_end(&mut head)
         .map_err(file_error)?;
     if cancel.is_cancelled() {
         return Err(ThumbError::Cancelled);
     }
-    if let Some(format) = known_format
-        .or_else(|| Format::detect(path, &head))
-        .filter(|format| format.is_video() || format.is_audio())
-    {
+    let quick_format = known_format.or_else(|| Format::detect(path, &head));
+    if let Some(format) = quick_format.filter(|format| format.is_video() || format.is_audio()) {
         file.seek(SeekFrom::Start(0)).map_err(file_error)?;
         return Ok((AssetSource::Media(file, format), stat));
+    }
+    if quick_format == Some(Format::Blend) {
+        file.seek(SeekFrom::Start(0)).map_err(file_error)?;
+        return Ok((AssetSource::Blender(file), stat));
+    }
+    if quick_format == Some(Format::Text)
+        && (known_format.is_some()
+            || !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json")))
+    {
+        return Ok((AssetSource::Text, stat));
     }
     if metadata.len() > MAX_FILE_BYTES {
         return Err(ThumbError::Failed(
@@ -495,7 +604,14 @@ fn read_asset_source(
     let format = known_format
         .or_else(|| Format::detect(path, &head))
         .ok_or(ThumbError::Unsupported)?;
-    Ok((AssetSource::Image(head, format), stat))
+    Ok((
+        if format == Format::Text {
+            AssetSource::Text
+        } else {
+            AssetSource::Image(head, format)
+        },
+        stat,
+    ))
 }
 
 #[derive(Clone, Copy)]
@@ -596,6 +712,7 @@ pub struct Previews {
     decoder: Arc<ImageDecoder>,
     files: FileThumbSource,
     textures: Thumbnails<FileThumbKey>,
+    associated_icons: AssociatedIcons,
     hover: Mutex<HoverPreviewState>,
     hover_jobs: JobQueue<u64, HoverDecodeResult>,
 }
@@ -607,6 +724,7 @@ impl Previews {
             files: FileThumbSource::new(decoder.clone(), None),
             decoder,
             textures: Thumbnails::in_context(ctx, "assetcraft-images", ThumbnailOptions::new()),
+            associated_icons: AssociatedIcons::new(host, wake.clone()),
             hover: Mutex::new(HoverPreviewState::new(hover_enabled)),
             hover_jobs: JobQueue::new(
                 host.jobs_shared().clone(),
@@ -744,17 +862,18 @@ impl Previews {
     }
 
     pub fn observe(&self, path: &Path, stat: Option<FileStat>, format: Option<Format>) {
-        self.observe_inner(path, stat, format, None, false);
+        self.observe_inner(path, stat, format, None, None);
     }
 
     pub(super) fn observe_source(
         &self,
         path: &Path,
+        display_name: &str,
         stat: Option<FileStat>,
         format: Option<Format>,
         managed: Option<ManagedPreview>,
     ) {
-        self.observe_inner(path, stat, format, managed, true);
+        self.observe_inner(path, stat, format, managed, Some(display_name));
     }
 
     fn observe_inner(
@@ -763,7 +882,7 @@ impl Previews {
         stat: Option<FileStat>,
         format: Option<Format>,
         managed: Option<ManagedPreview>,
-        catalog_row: bool,
+        display_name: Option<&str>,
     ) {
         let Ok(mut originals) = self.decoder.originals.lock() else {
             return;
@@ -776,23 +895,38 @@ impl Previews {
             originals.retain(|_, original| original.catalog_row);
         }
         let original = originals.entry(path.to_path_buf()).or_insert(Original {
-            catalog_row,
+            catalog_row: display_name.is_some(),
+            display_name: None,
             stat,
             format,
             managed: managed.clone(),
             dimensions: None,
             properties: Vec::new(),
+            text_page: None,
         });
-        original.catalog_row |= catalog_row;
+        let name_changed =
+            display_name.is_some_and(|name| original.display_name.as_deref() != Some(name));
+        if let Some(name) = display_name {
+            original.catalog_row = true;
+            if name_changed {
+                original.display_name = Some(Arc::from(name));
+            }
+        }
         let format = format.or(original.format);
-        if original.stat != stat || original.format != format || original.managed != managed {
+        if original.stat != stat
+            || original.format != format
+            || original.managed != managed
+            || (name_changed && format == Some(Format::Text))
+        {
             *original = Original {
                 catalog_row: original.catalog_row,
+                display_name: original.display_name.take(),
                 stat,
                 format,
                 managed,
                 dimensions: None,
                 properties: Vec::new(),
+                text_page: None,
             };
             self.files.invalidate(path);
         }
@@ -809,6 +943,7 @@ impl Previews {
 
     pub fn clear(&self) {
         self.files.clear();
+        self.associated_icons.clear();
         self.hover_jobs.reprioritize(|_, _| None);
         if let Ok(mut hover) = self.hover.lock() {
             hover.stop_all();
@@ -828,16 +963,86 @@ impl Previews {
         path: &Path,
         surface: PreviewSurface,
     ) -> bool {
+        if let Some(page) = self.text_page(path) {
+            page.paint(cx, rect);
+            return true;
+        }
+        if self.is_text(path) {
+            self.state(cx, rect, path, surface);
+            self.paint_fallback_icon(cx, rect, path, true);
+            return true;
+        }
         if surface == PreviewSurface::Grid && self.paint_hover_if_active(cx, rect, path) {
             return true;
         }
         let state = self.state(cx, rect, path, surface);
+        if matches!(state, TextureState::Failed { .. } | TextureState::Empty) {
+            self.paint_fallback_icon(cx, rect, path, false);
+            return true;
+        }
         self.textures.paint(
             cx,
             rect,
             &state,
             &ThumbPaint::default().fit(ThumbFit::Contain).checker(false),
         )
+    }
+
+    fn associated_icon(
+        &self,
+        ctx: &Context,
+        path: &Path,
+    ) -> (Option<Arc<str>>, Option<TextureHandle>) {
+        let name = self
+            .decoder
+            .originals
+            .lock()
+            .ok()
+            .and_then(|originals| originals.get(path)?.display_name.clone());
+        let path_name = name.as_deref().map_or(path, Path::new);
+        self.associated_icons.receive(ctx);
+        let icon = self.associated_icons.get(path, path_name);
+        (name, icon)
+    }
+
+    fn paint_fallback_icon(&self, cx: &ContentPainterCx<'_>, rect: Rect, path: &Path, text: bool) {
+        if rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return;
+        }
+        let (name, icon) = self.associated_icon(cx.painter.ctx(), path);
+        if let Some(icon) = icon {
+            let fitted = fit_rect(file_icon_rect(cx, rect), icon.size_vec2());
+            cx.painter.image(
+                icon.id(),
+                fitted,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        } else if text {
+            paint_type_icon(cx, rect, IconSpec::svg(IconId::new("text")));
+        } else {
+            paint_file_icon(cx, rect, name.as_deref().map_or(path, Path::new));
+        }
+    }
+
+    fn text_page(&self, path: &Path) -> Option<Arc<TextPage>> {
+        self.decoder
+            .originals
+            .lock()
+            .ok()?
+            .get(path)?
+            .text_page
+            .clone()
+    }
+
+    fn is_text(&self, path: &Path) -> bool {
+        let known = self
+            .decoder
+            .originals
+            .lock()
+            .ok()
+            .and_then(|originals| originals.get(path)?.format);
+        known == Some(Format::Text)
     }
 
     fn paint_hover_if_active(&self, cx: &ContentPainterCx<'_>, rect: Rect, path: &Path) -> bool {
@@ -951,7 +1156,11 @@ impl Previews {
             };
             let center = rect.center() + vec2(x, y) * offset;
             let slot = Rect::from_center_size(center, size).shrink(gap);
-            let texture = path.and_then(|path| self.state(cx, slot, path, surface).shown());
+            let texture = path.and_then(|path| {
+                (!self.is_text(path))
+                    .then(|| self.state(cx, slot, path, surface).shown())
+                    .flatten()
+            });
             let aspect = path
                 .and_then(|path| self.dimensions(path))
                 .map(|size| vec2(size.width as f32, size.height as f32))
@@ -1004,10 +1213,13 @@ impl Previews {
                     center,
                     size.min(craft::egui::Vec2::splat(style.tokens.size.icon.md)),
                 );
+                if let SelectionPreview::File(path) = item {
+                    self.paint_fallback_icon(cx, slot, path, self.is_text(path));
+                    continue;
+                }
                 let glyph = match item {
                     SelectionPreview::Folder => IconSpec::svg(IconId::new("folder")),
-                    SelectionPreview::File(path) => file_icon(path),
-                    SelectionPreview::Unavailable => IconSpec::svg(IconId::new("file")),
+                    _ => IconSpec::svg(IconId::new("file")),
                 };
                 cx.with_draw(|draw| draw.icon(icon, &glyph));
             }
@@ -1073,14 +1285,22 @@ pub fn paint_folder_tile(cx: &ContentPainterCx<'_>, rect: Rect) {
 /// Paints the type glyph for a file whose preview is unavailable: a category icon for a known extension, the generic
 /// file glyph otherwise.
 pub fn paint_file_icon(cx: &ContentPainterCx<'_>, rect: Rect, path: &Path) {
+    paint_type_icon(cx, rect, file_icon(path));
+}
+
+fn paint_type_icon(cx: &ContentPainterCx<'_>, rect: Rect, glyph: IconSpec<'_>) {
     if rect.width() <= 0.0 || rect.height() <= 0.0 {
         return;
     }
+    let icon = file_icon_rect(cx, rect);
+    cx.with_draw(|draw| draw.icon(icon, &glyph));
+}
+
+fn file_icon_rect(cx: &ContentPainterCx<'_>, rect: Rect) -> Rect {
     let style = cx.style_cx();
     let side = (rect.width().min(rect.height()) * 0.55)
         .clamp(style.tokens.size.icon.sm, style.tokens.size.icon.lg * 2.0);
-    let icon = Rect::from_center_size(rect.center(), vec2(side, side));
-    cx.with_draw(|draw| draw.icon(icon, &file_icon(path)));
+    Rect::from_center_size(rect.center(), vec2(side, side))
 }
 
 fn file_icon(path: &Path) -> IconSpec<'static> {
@@ -1143,7 +1363,10 @@ fn paint_stack_count(cx: &ContentPainterCx<'_>, room: Rect, anchor: Pos2, count:
 
 pub(crate) fn is_hover_preview_candidate(path: &Path, format: Option<Format>) -> bool {
     if let Some(format) = format {
-        return matches!(format, Format::Gif | Format::WebP) || format.is_video();
+        return matches!(
+            format,
+            Format::Gif | Format::WebP | Format::Png | Format::Lottie | Format::DotLottie
+        ) || format.is_video();
     }
     let extension = path
         .extension()
@@ -1154,6 +1377,10 @@ pub(crate) fn is_hover_preview_candidate(path: &Path, format: Option<Format>) ->
         extension.as_str(),
         "gif"
             | "webp"
+            | "png"
+            | "apng"
+            | "lottie"
+            | "dotlottie"
             | "mp4"
             | "mov"
             | "webm"
@@ -1265,6 +1492,20 @@ fn decode_hover_frames(
         .map(|preview| decoder.materialized_bundle(preview, cancel))
         .transpose()?;
     let source_path = working.as_ref().map_or(path, |entry| entry.1.as_path());
+    let png_name = source_path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("png") || ext.eq_ignore_ascii_case("apng"));
+    if format == Some(Format::Png) || (format.is_none() && png_name) {
+        let reader =
+            BufReader::new(local_file::open_read(source_path).map_err(desktop_documents::failed)?);
+        let limits = Limits {
+            max_alloc: 32 << 20,
+            ..LIMITS
+        };
+        let raw = desktop_apng::decode(reader, limits, HOVER_MAX_FRAMES, cancel)
+            .map_err(desktop_documents::failed)?;
+        return collect_bounded_animation(raw, cancel);
+    }
     let (source, _) = read_asset_source(source_path, format, cancel)?;
     match source {
         AssetSource::Media(_file, format) if format.is_video() => {
@@ -1283,13 +1524,20 @@ fn decode_hover_frames(
                     return Err(ThumbError::Cancelled);
                 }
                 let ts = marks[idx];
+                let mut seek = true;
                 let decoded = loop {
                     if cancel.is_cancelled() {
                         return Err(ThumbError::Cancelled);
                     }
-                    match video.frame(ts, true, Quality::Playback, cancel)? {
+                    match video.frame(
+                        ts,
+                        std::mem::take(&mut seek),
+                        Quality::Playback(HOVER_MAX_EDGE),
+                        cancel,
+                        crate::desktop_video::poster,
+                    )? {
                         FrameUpdate::Ready(frame) => break frame,
-                        FrameUpdate::Pending => {}
+                        FrameUpdate::Pending | FrameUpdate::Progress(_) => {}
                     }
                 };
                 let Some(image) = decoded else {
@@ -1346,6 +1594,17 @@ fn decode_hover_frames(
                 .map_err(|e| ThumbError::Failed(e.to_string()))?;
             collect_bounded_animation(raw, cancel)
         }
+        AssetSource::Image(bytes, format @ (Format::Lottie | Format::DotLottie)) => {
+            let raw = crate::desktop_extra::lottie_frames(
+                &bytes,
+                format,
+                192,
+                HOVER_MAX_MEMORY_BYTES as u64,
+                HOVER_MAX_FRAMES,
+                cancel,
+            )?;
+            collect_bounded_animation(raw, cancel)
+        }
         _ => Ok(Vec::new()),
     }
 }
@@ -1355,7 +1614,11 @@ fn hover_preview_bounds_and_pointer_leave_reset_state() {
     assert!(is_hover_preview_candidate(Path::new("clip.mp4"), None));
     assert!(is_hover_preview_candidate(Path::new("loop.GIF"), None));
     assert!(is_hover_preview_candidate(Path::new("anim.webp"), None));
-    assert!(!is_hover_preview_candidate(Path::new("still.png"), None));
+    assert!(is_hover_preview_candidate(
+        Path::new("animation.apng"),
+        None
+    ));
+    assert!(!is_hover_preview_candidate(Path::new("still.jpg"), None));
     assert!(is_hover_preview_candidate(
         Path::new("opaque"),
         Some(Format::Mp4)
@@ -1453,6 +1716,7 @@ fn compound_thumbnail_reads_materialized_dependencies_without_an_originals_folde
         preview_key.clone(),
         Original {
             catalog_row: true,
+            display_name: Some(Arc::from("virtual.obj")),
             stat: Some(stat),
             format: Some(asset.format),
             managed: Some(ManagedPreview {
@@ -1461,6 +1725,7 @@ fn compound_thumbnail_reads_materialized_dependencies_without_an_originals_folde
             }),
             dimensions: None,
             properties: Vec::new(),
+            text_page: None,
         },
     );
     assert_eq!(decoder.stat(&preview_key).unwrap(), stat);

@@ -3,7 +3,7 @@ use crate::{
     desktop_player::Player,
     desktop_scene_viewer::SceneViewer,
     desktop_thumbnails::decode_preview,
-    desktop_transport::Transport,
+    desktop_transport::{PlaybackPanel, Transport},
 };
 use assetcraft::{Catalog, Error, Format, PointComment};
 use craft::behavior::{
@@ -49,6 +49,46 @@ use desktop_font_viewer::FontViewer;
 #[path = "desktop_pdf_viewer.rs"]
 mod desktop_pdf_viewer;
 use desktop_pdf_viewer::PdfViewer;
+
+#[path = "desktop_text_viewer.rs"]
+mod desktop_text_viewer;
+use desktop_text_viewer::TextViewer;
+
+pub(crate) fn show_asset_loading(ui: &mut Ui, room: Rect, label: Word) {
+    use craft::theme::Srgba;
+    use craft::ui::display::Spinner;
+    use craft::ui::runtime::env::in_room;
+
+    if room.width() < 48.0 || room.height() < 56.0 {
+        return;
+    }
+    let env = Env::of(ui);
+    let colors = &env.tokens.color;
+    let card = Rect::from_center_size(
+        room.center(),
+        craft::egui::vec2(room.width().min(224.0), room.height().min(84.0)),
+    );
+    let color = |value| Color32::from(Srgba::from(value));
+    ui.painter().rect(
+        card,
+        crate::UiTokens::corner(env.tokens.shape.radius.panel),
+        color(colors.surface.panel),
+        craft::egui::Stroke::new(1.0, color(colors.line.border)),
+        craft::egui::StrokeKind::Inside,
+    );
+    in_room(ui, card, |ui| {
+        ui.vertical_centered(|ui| {
+            let spinner = env.tokens.size.icon.md;
+            ui.add_space(((card.height() - spinner - 27.0) * 0.5).max(0.0));
+            Spinner::new().label(label).show(ui);
+            Text::new(label)
+                .role(TypeRole::Caption)
+                .shade(Shade::Muted)
+                .elide(Elide::End)
+                .show(ui);
+        });
+    });
+}
 
 pub enum ViewerAction {
     Back,
@@ -151,23 +191,24 @@ impl DetailImage {
         &self.frames[self.index]
     }
 
-    fn control_animation(&mut self, ui: &mut Ui) -> Option<Id> {
-        if self.frames.len() <= 1 {
-            return None;
-        }
+    fn control_animation(&mut self, ui: &mut Ui, timeline: Rect, controls: Rect) -> Id {
         let real = !craft::ui::runtime::measure::active(ui.ctx());
         if real {
             self.transport
                 .advance_at_frames(ui, self.duration_ns, &self.timestamps);
         }
-        let (input, slider) = self
+        let scrub = self
             .transport
-            .controls(ui, self.duration_ns, &self.timestamps);
+            .show_timeline(ui, timeline, self.duration_ns, false);
+        let buttons = self
+            .transport
+            .show_buttons(ui, controls, self.duration_ns, &self.timestamps);
         if real {
-            if let Some(ns) = input.seek {
+            if let Some(ns) = scrub.seek.or(buttons.seek) {
                 self.transport.pause();
-                self.transport.seek(ns);
-            } else if input.toggle {
+                self.transport.seek(ns.clamp(0, self.duration_ns));
+                ui.ctx().request_repaint();
+            } else if buttons.toggle {
                 if self.transport.playing() {
                     self.transport.pause();
                 } else {
@@ -180,7 +221,7 @@ impl DetailImage {
                 .partition_point(|&ns| ns <= self.transport.position)
                 .saturating_sub(1);
         }
-        Some(slider)
+        scrub.id
     }
 }
 
@@ -256,6 +297,7 @@ pub struct Viewer {
     player: Player,
     font: FontViewer,
     pdf: PdfViewer,
+    text: TextViewer,
     queue: JobQueue<u64, Result<DetailImage, ThumbError>>,
     comment_queue: JobQueue<u64, Result<Vec<PointComment>, Error>>,
 }
@@ -270,6 +312,7 @@ impl Viewer {
             player: Player::new(host, wake.clone()),
             font: FontViewer::new(host, wake.clone()),
             pdf: PdfViewer::new(host, wake.clone()),
+            text: TextViewer::new(host, wake.clone()),
             queue: JobQueue::new(
                 host.jobs_shared().clone(),
                 wake.clone(),
@@ -302,6 +345,7 @@ impl Viewer {
     pub fn open(
         &mut self,
         path: PathBuf,
+        display_name: &str,
         format: Option<Format>,
         catalog: Option<(Uuid, PathBuf)>,
     ) {
@@ -350,6 +394,10 @@ impl Viewer {
         }
         if format == Format::Pdf {
             self.pdf.open(path);
+            return;
+        }
+        if format == Format::Text {
+            self.text.open(path, PathBuf::from(display_name));
             return;
         }
         self.queue
@@ -408,6 +456,7 @@ impl Viewer {
         self.player.close();
         self.font.close();
         self.pdf.close();
+        self.text.close();
         self.queue.reprioritize(|_, _| None);
         self.comment_queue.reprioritize(|_, _| None);
         self.working_bundle = None;
@@ -501,6 +550,7 @@ impl Viewer {
         announcement = self.player.receive().or(announcement);
         announcement = self.font.receive().or(announcement);
         announcement = self.pdf.receive().or(announcement);
+        announcement = self.text.receive().or(announcement);
         while let Some(finished) = self.queue.try_recv() {
             let Some(open) = self
                 .open
@@ -593,6 +643,7 @@ impl Viewer {
             || open.comments.editing()
             || open.comments.saving
             || (open.format.is_some_and(Format::is_font) && self.font.control_focused(ctx))
+            || (open.format == Some(Format::Text) && self.text.focused(ctx))
             || (open
                 .format
                 .is_some_and(|format| format.is_audio() || format.is_video())
@@ -653,7 +704,7 @@ impl Viewer {
                         && !format.is_video()
                         && !format.is_audio()
                         && !format.is_font()
-                        && format != Format::Pdf
+                        && !matches!(format, Format::Pdf | Format::Text)
                 })
                 && crate::chrome_icon("note", tool_label)
                     .selected(open.comments.placing)
@@ -746,6 +797,10 @@ impl Viewer {
                 self.pdf.show(ui);
                 return None;
             }
+            if format == Format::Text {
+                self.text.show(ui);
+                return None;
+            }
         }
         if let Some(error) = &open.comment_load_error {
             let notice = Notice::new(Tone::Bad, Word::plain("Could not load comments"))
@@ -762,28 +817,44 @@ impl Viewer {
         {
             Text::new(Word::plain("Loading comments…")).show(ui);
         }
-        if let ImageState::Ready(image) = &mut open.state {
-            open.transport_slider = image.control_animation(ui);
-            if let Some(error) = &image.animation_error {
-                Notice::new(Tone::Bad, Word::plain("Could not play animation"))
-                    .lines([error.clone()])
-                    .show(ui);
-            }
+        if let ImageState::Ready(image) = &open.state
+            && let Some(error) = &image.animation_error
+        {
+            Notice::new(Tone::Bad, Word::plain("Could not play animation"))
+                .lines([error.clone()])
+                .show(ui);
         }
-        Self::image(open, ui, name, writable)
+        let mut room = ui.available_rect_before_wrap();
+        open.transport_slider = None;
+        if let ImageState::Ready(image) = &mut open.state
+            && image.frames.len() > 1
+            && let Some(panel) = PlaybackPanel::show(ui, name, false, None)
+        {
+            open.transport_slider =
+                Some(image.control_animation(ui, panel.timeline, panel.controls));
+            if panel.media.height() <= 10.0 {
+                return None;
+            }
+            room = panel.media.shrink(4.0);
+        }
+        Self::image(open, ui, room, name, writable)
     }
 
     fn image(
         open: &mut OpenAsset,
         ui: &mut Ui,
+        room: Rect,
         name: &str,
         writable: bool,
     ) -> Option<ViewerAction> {
         let image = match &open.state {
             ImageState::Ready(image) => image,
+            ImageState::Loading => {
+                show_asset_loading(ui, room, Word::plain("Loading preview…"));
+                return None;
+            }
             state => {
                 let (label, detail) = match state {
-                    ImageState::Loading => (Word::plain("Loading preview…"), None),
                     ImageState::Unavailable => (Word::plain("Original unavailable"), None),
                     ImageState::Unsupported => (
                         Word::plain("Preview unavailable for this format or variant"),
@@ -792,7 +863,7 @@ impl Viewer {
                     ImageState::Failed(error) => {
                         (Word::plain("Could not open preview"), Some(error.as_str()))
                     }
-                    ImageState::Ready(_) => return None,
+                    ImageState::Ready(_) | ImageState::Loading => return None,
                 };
                 let unsupported = matches!(state, ImageState::Unsupported);
                 let mut external = false;
@@ -826,7 +897,6 @@ impl Viewer {
         if real && std::mem::take(&mut open.jumped) {
             canvas = canvas.jumped();
         }
-        let room = ui.available_rect_before_wrap();
         let mut tool_view = None;
         let shown = canvas.show_at(ui, room, |ui, body| {
             RasterDisplay::new(Label::from(name.to_owned()), image)
@@ -887,7 +957,15 @@ impl Viewer {
         };
         let format = open.format;
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if let Some(size) = size.filter(|_| open.camera.rect.is_positive()) {
+            if format == Some(Format::Text) {
+                let zoom = ControlRow::new().show(ui, |ui, _| self.text.zoom_controls(ui));
+                if let Some(id) = zoom.inner {
+                    open.slider_id = Some(id);
+                }
+            } else if format == Some(Format::Pdf) {
+                let compact = ui.available_width() < 240.0;
+                ControlRow::new().show(ui, |ui, _| self.pdf.zoom_controls(ui, compact));
+            } else if let Some(size) = size.filter(|_| open.camera.rect.is_positive()) {
                 ControlRow::new().show(ui, |ui, _| open.zoom_controls(ui, size));
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -969,3 +1047,6 @@ impl OpenAsset {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

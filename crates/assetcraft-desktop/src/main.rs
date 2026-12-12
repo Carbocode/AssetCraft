@@ -1,6 +1,7 @@
 #![deny(unsafe_code)]
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod desktop_apng;
 mod desktop_audio;
 mod desktop_background_jobs;
 mod desktop_clipboard;
@@ -30,6 +31,8 @@ mod desktop_scene_render;
 mod desktop_scene_viewer;
 mod desktop_semantic;
 mod desktop_sound;
+mod desktop_text_page;
+mod desktop_text_syntax;
 mod desktop_textures;
 mod desktop_thumbnails;
 mod desktop_transport;
@@ -84,6 +87,7 @@ use craft::ui::runtime::drag::{self, OsFiles};
 use craft::ui::runtime::env::{Env, RootEnv, WindowKey};
 use craft::ui::runtime::focus::FocusRequest;
 use craft::ui::runtime::frame::FrameInput;
+use craft::ui::runtime::toast::{self, Toast};
 use craft::ui::sections::{DialogRole, FooterButton, Section};
 use craft::ui::shell::app::{AppSpec, ShellApp, run};
 use craft::ui::shell::embed::CloseDecision;
@@ -235,6 +239,7 @@ enum Operation {
     SetCategoryAppearance(PathBuf, Uuid, Appearance),
     SetLibraryAppearance(PathBuf, Appearance),
     ForgetLibrary(PathBuf),
+    ForgetMissingLibraries(Vec<PathBuf>),
     DeleteLibrary(PathBuf),
     ConvertLibrary(PathBuf, PathBuf, bool),
     EmptyTrash(PathBuf, LibraryKind, Browse),
@@ -1470,6 +1475,7 @@ enum Update {
         bool,
         Result<Vec<RecentLibrary>, craft::settings::SettingsError>,
     ),
+    MissingLibrariesForgotten(Result<Vec<RecentLibrary>, craft::settings::SettingsError>),
     Edited(
         &'static str,
         Result<(Vec<Row>, Organization, assetcraft::SearchMode), Error>,
@@ -2236,6 +2242,8 @@ struct Desktop {
     dialogs: DialogHost,
     queue: JobQueue<Option<&'static str>, Result<Update, Error>>,
     catalog_queue: JobQueue<(), Result<Update, Error>>,
+    startup_recents_check: JobQueue<(), Vec<PathBuf>>,
+    missing_recent_catalogs: Vec<PathBuf>,
     catalog_job: Option<CatalogJob>,
     queued_catalog_jobs: VecDeque<(CatalogJob, Operation)>,
     background_jobs: BackgroundJobManager,
@@ -2403,8 +2411,20 @@ impl Desktop {
             ..QueueOptions::default()
         };
         let queue = JobQueue::new(host.jobs_shared().clone(), wake.clone(), options.clone());
+        let startup_recents_check =
+            JobQueue::new(host.jobs_shared().clone(), wake.clone(), options.clone());
         let catalog_queue = JobQueue::new(host.jobs_shared().clone(), wake.clone(), options);
         let viewer = Viewer::new(&host, wake);
+        let recents = desktop_recents::load();
+        if !recents.is_empty() {
+            let paths: Vec<_> = recents
+                .iter()
+                .map(|entry| entry.path().to_path_buf())
+                .collect();
+            startup_recents_check.submit((), Priority::VISIBLE, move |_| {
+                desktop_recents::missing_catalogs(&paths)
+            });
+        }
         let semantic_profile = desktop_recents::semantic_profile();
         let semantic_perf = desktop_recents::semantic_perf();
         let semantic_compute = desktop_recents::semantic_compute();
@@ -2421,6 +2441,8 @@ impl Desktop {
             dialogs: DialogHost::new(),
             queue,
             catalog_queue,
+            startup_recents_check,
+            missing_recent_catalogs: Vec::new(),
             catalog_job: None,
             queued_catalog_jobs: VecDeque::new(),
             background_jobs,
@@ -2478,7 +2500,7 @@ impl Desktop {
             import_draft: None,
             trash_import_originals: false,
             library_list_open: true,
-            recents: desktop_recents::load(),
+            recents,
             browsing_files: true,
             files: FileBrowser::new(),
             query: String::new(),
@@ -2665,12 +2687,10 @@ impl Desktop {
                     Ok(()) => {
                         self.background_jobs.shared_semantic_engine().unload();
                         if let Some(d) = self.semantic_download_dialog.as_mut() {
-                            d.finish_audio_addon_download(Some(
-                                "Audio encoder add-on installed (ready for audio search)"
-                                    .to_owned(),
-                            ));
+                            d.finish_audio_addon_download();
                         }
-                        self.set_status(
+                        notify_model_result(
+                            ctx,
                             Tone::Good,
                             "EmbeddingGemma 2 audio encoder add-on installed".to_owned(),
                             Vec::new(),
@@ -2690,9 +2710,10 @@ impl Desktop {
                     }
                     Err(err) => {
                         if let Some(d) = self.semantic_download_dialog.as_mut() {
-                            d.finish_audio_addon_download(None);
+                            d.finish_audio_addon_download();
                         }
-                        self.set_status(
+                        notify_model_result(
+                            ctx,
                             Tone::Warn,
                             "Audio encoder add-on download did not complete".to_owned(),
                             vec![err],
@@ -2705,13 +2726,17 @@ impl Desktop {
                     Ok(()) => {
                         self.background_jobs.shared_semantic_engine().unload();
                         self.set_semantic_profile(imported_profile);
-                        if let Some(d) = self.semantic_download_dialog.as_mut() {
-                            let _ = d.finish_offline_import();
+                        let note = self.semantic_download_dialog.as_mut().and_then(|d| {
+                            let note = d.finish_offline_import();
                             d.refresh_library_stats();
-                        }
-                        self.set_status(
+                            note
+                        });
+                        notify_model_result(
+                            ctx,
                             Tone::Good,
-                            "Semantic models imported from offline folder".to_owned(),
+                            note.unwrap_or_else(|| {
+                                "Semantic models imported from offline folder".to_owned()
+                            }),
                             Vec::new(),
                         );
                     }
@@ -2719,7 +2744,12 @@ impl Desktop {
                         if let Some(d) = self.semantic_download_dialog.as_mut() {
                             let _ = d.finish_offline_import();
                         }
-                        self.failure(err);
+                        notify_model_result(
+                            ctx,
+                            Tone::Bad,
+                            "Could not import offline models",
+                            vec![err],
+                        );
                     }
                 }
             } else {
@@ -2732,7 +2762,8 @@ impl Desktop {
                     Ok(()) => {
                         self.background_jobs.shared_semantic_engine().unload();
                         self.set_semantic_profile(downloaded_profile);
-                        self.set_status(
+                        notify_model_result(
+                            ctx,
                             Tone::Good,
                             format!(
                                 "{} semantic models installed",
@@ -2743,7 +2774,8 @@ impl Desktop {
                         self.run_pending_semantic_action(pending);
                     }
                     Err(err) => {
-                        self.set_status(
+                        notify_model_result(
+                            ctx,
                             Tone::Warn,
                             "Semantic model download did not complete".to_owned(),
                             vec![err],
@@ -3149,6 +3181,7 @@ impl Desktop {
             return true;
         }
         self.files.modal_open()
+            || !self.missing_recent_catalogs.is_empty()
             || self.library_draft.is_some()
             || self.upgrade.is_some()
             || self.alert.is_some()
@@ -4014,7 +4047,8 @@ impl Desktop {
                 {
                     self.files.file_selection = Selection::single(index);
                     self.files.open_file = Some(index);
-                    self.viewer.open(entry.path.clone(), format, None);
+                    self.viewer
+                        .open(entry.path.clone(), &entry.name, format, None);
                     self.announcement = Some(entry.name.clone());
                 }
             }
@@ -4251,6 +4285,14 @@ impl Desktop {
                     "Library removed".to_owned()
                 });
                 self.receive_recents(recents);
+            }
+            Ok(Update::MissingLibrariesForgotten(recents)) => {
+                self.receive_recents(recents);
+                if let SidebarSelection::Library(path) = &self.sidebar_selection
+                    && !self.recents.iter().any(|entry| entry.path() == path)
+                {
+                    self.sidebar_selection = SidebarSelection::None;
+                }
             }
             Ok(Update::TagCreated(_created, organization)) => {
                 self.organization = organization;
@@ -4885,6 +4927,7 @@ impl Desktop {
         for row in &rows {
             self.previews.observe_source(
                 &row.preview_path,
+                &row.asset.display_name,
                 row.file
                     .as_ref()
                     .map(|file| craft::browse::thumbs::FileStat {
@@ -4953,27 +4996,33 @@ impl Desktop {
     }
 
     fn sidebar_button(&mut self, ui: &mut Ui, sidebar: Sidebar) {
-        let compact = match sidebar {
-            Sidebar::Navigation => &mut self.navigation_hidden,
-            Sidebar::Inspector => &mut self.inspector_hidden,
+        let (hidden, icon, label, show, hide) = match sidebar {
+            Sidebar::Navigation => (
+                &mut self.navigation_hidden,
+                "panel_left",
+                "Navigation",
+                "Show navigation",
+                "Hide navigation",
+            ),
+            Sidebar::Inspector => (
+                &mut self.inspector_hidden,
+                "panel_right",
+                "Inspector",
+                "Show inspector",
+                "Hide inspector",
+            ),
         };
-        let label = match (sidebar, *compact) {
-            (Sidebar::Navigation, false) => "Hide navigation",
-            (Sidebar::Navigation, true) => "Show navigation",
-            (Sidebar::Inspector, false) => "Hide inspector",
-            (Sidebar::Inspector, true) => "Show inspector",
-        };
-        let icon = match sidebar {
-            Sidebar::Navigation => "panel_left",
-            Sidebar::Inspector => "panel_right",
-        };
-        let mut button = chrome_icon(icon, label);
+        let open = !*hidden;
+        let mut button = chrome_icon(icon, label)
+            .selected(open)
+            .expanded(open)
+            .tooltip(Word::plain(if open { hide } else { show }));
         if self.sidebar_focus == Some(sidebar) {
             button = button.request_focus(FocusRequest::Take);
             self.sidebar_focus = None;
         }
         if button.show(ui).clicked() {
-            *compact = !*compact;
+            *hidden = open;
             self.sidebar_focus = Some(sidebar);
             ui.ctx().request_repaint();
         }
@@ -5979,7 +6028,14 @@ impl Desktop {
                 properties.push(("Font style", meta.font_subfamily.clone()));
             }
         }
-        properties.extend(self.previews.properties(&row.preview_path));
+        // Prefer catalog metadata for fields that the preview can also supply.
+        let catalog_fields: HashSet<_> = properties.iter().map(|(name, _)| *name).collect();
+        properties.extend(
+            self.previews
+                .properties(&row.preview_path)
+                .into_iter()
+                .filter(|(name, _)| !catalog_fields.contains(name)),
+        );
         if let Some(file) = &row.file {
             let size = file_size(file.bytes);
             properties.push(("File size", size));
@@ -7309,7 +7365,7 @@ impl Desktop {
         let available = ui.available_rect_before_wrap();
         let env = Env::of(ui);
         let control = env.tokens.size.control.md;
-        let icon_side = env.tokens.size.icon.sm;
+        let icon_side = (env.tokens.size.icon.md * 1.25).min(control);
         let spacing = ui.spacing().item_spacing.x;
         let viewed = if self.browsing_files {
             None
@@ -7473,6 +7529,7 @@ impl Desktop {
         };
         self.viewer.open(
             path,
+            &row.asset.display_name,
             Some(row.asset.format),
             Some((row.asset.id, library.path.clone())),
         );
@@ -7589,7 +7646,8 @@ impl Desktop {
         let auto_ocr = self.auto_ocr;
         let hover_preview = self.hover_preview;
         let semantic_perf = self.semantic_perf;
-        let semantic_loaded = self.background_jobs.shared_semantic_engine().is_loaded();
+        let semantic_loaded =
+            self.background_jobs.shared_semantic_engine().memory_state() == Some(true);
         let shown = Section::new(Word::plain("Library"))
             .id_salt("sidebar-library")
             .controls(|ui, _| {
@@ -8702,6 +8760,7 @@ impl Desktop {
         let queued = self.queued_catalog_jobs.len() + self.background_jobs.queued().len();
         if Button::new(Word::plain("Jobs"))
             .icon(IconSpec::svg(IconId::new("layers")))
+            .size(ControlSize::Sm)
             .show(ui)
             .clicked()
             && !craft::ui::runtime::measure::active(ui.ctx())
@@ -8981,7 +9040,7 @@ impl Desktop {
 
     fn ai_status_pill(&mut self, ui: &mut Ui) {
         let installed = assetcraft::semantic_model_status(self.semantic_profile).installed;
-        let ram_loaded = self.background_jobs.shared_semantic_engine().is_loaded();
+        let memory_state = self.background_jobs.shared_semantic_engine().memory_state();
         let indexing = self.background_jobs.active_semantic_progress();
         let label = if let Some((done, total)) = indexing {
             format!("AI · {done}/{total}")
@@ -9010,14 +9069,11 @@ impl Desktop {
             self.semantic_profile.display_name(),
             self.semantic_perf.label(),
             compute_tag,
-            if ram_loaded {
-                if compute_info.is_gpu {
-                    "Loaded in VRAM/RAM"
-                } else {
-                    "Loaded in RAM"
-                }
-            } else {
-                "Unloaded (0 MB)"
+            match memory_state {
+                Some(true) if compute_info.is_gpu => "Loaded in VRAM/RAM",
+                Some(true) => "Loaded in RAM",
+                Some(false) => "Unloaded (0 MB)",
+                None => "Model in use",
             }
         );
         let trigger = Button::new(label)
@@ -9080,7 +9136,7 @@ impl Desktop {
                 {
                     open_models = true;
                 }
-                if ram_loaded
+                if memory_state == Some(true)
                     && MenuItem::new(Word::plain("Unload AI from RAM"))
                         .show(ui)
                         .ran
@@ -9133,7 +9189,7 @@ impl Desktop {
         Frame::new()
             .inner_margin(Margin::symmetric(panel_padding(ui), 0))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_centered(|ui| {
                     self.jobs_status(ui);
                     ui.separator();
                     self.ai_status_pill(ui);
@@ -10197,8 +10253,20 @@ fn property_table(ui: &mut Ui, title: &'static str, properties: &[(&'static str,
         ColumnSpec::new(NAME, Word::plain("Property"), ColumnWidth::Content).at_most(0.42),
         ColumnSpec::new(VALUE, Word::plain("Value"), ColumnWidth::fill(1.0)),
     ];
-    let source = keyed(properties, |(name, _)| *name).with_text(|(name, _)| Cow::Borrowed(*name));
+    // A preview can report several details under the same field name.
+    let mut occurrences = HashMap::new();
+    let rows: Vec<_> = properties
+        .iter()
+        .map(|(name, value)| {
+            let occurrence = occurrences.entry(*name).or_insert(0usize);
+            let row = ((*name, *occurrence), value);
+            *occurrence += 1;
+            row
+        })
+        .collect();
+    let source = keyed(&rows, |(key, _)| *key).with_text(|((name, _), _)| Cow::Borrowed(*name));
     Table::new(Word::plain("File properties"), columns)
+        .id_salt(title)
         .header(false)
         .select(SelectMode::None)
         .natural_height(true)
@@ -10207,7 +10275,7 @@ fn property_table(ui: &mut Ui, title: &'static str, properties: &[(&'static str,
         .sizing(Sizing::FillWidth)
         .striped(true)
         .show_items(ui, &source, &mut |_, cx| {
-            let (name, value) = &properties[cx.at];
+            let ((name, _), value) = rows[cx.at];
             ListRow::new(Word::plain(name))
                 .cells(cx.cells())
                 .striped(cx.row.striped)
@@ -10367,6 +10435,19 @@ fn category_path(categories: &[Category], category: &Category) -> String {
     names.join(" / ")
 }
 
+fn notify_model_result(
+    ctx: &Context,
+    tone: Tone,
+    summary: impl Into<craft::ui::runtime::env::Label>,
+    details: Vec<String>,
+) {
+    toast::post(
+        ctx,
+        &WindowKey::main(),
+        Toast::new(summary).tone(tone).lines(details),
+    );
+}
+
 fn chrome_icon(icon: &'static str, label: &'static str) -> IconButton<'static> {
     chrome_icon_with(IconSpec::svg(IconId::new(icon)), label)
 }
@@ -10403,6 +10484,16 @@ impl ShellApp for Desktop {
     fn logic(&mut self, ctx: &Context) {
         self.receive_work();
         self.receive_catalog_work();
+        if self.catalog_idle()
+            && !self.any_modal_open()
+            && let Some(check) = self.startup_recents_check.try_recv()
+        {
+            self.missing_recent_catalogs = check
+                .result
+                .into_iter()
+                .filter(|path| self.recents.iter().any(|entry| entry.path() == path))
+                .collect();
+        }
         let path = self
             .files
             .directory
@@ -10646,6 +10737,7 @@ impl ShellApp for Desktop {
         self.move_recovery_dialog(ui);
         self.upgrade_dialog(ui);
         self.alert_dialog(ui);
+        self.missing_recent_catalogs_dialog(ui);
         self.category_delete_dialog(ui);
         self.smart_folder_dialog(ui);
         self.smart_folder_delete_dialog(ui);
@@ -10751,21 +10843,248 @@ mod file_workspace_render_tests {
     use super::*;
 
     #[test]
-    fn file_workspace_widgets_have_distinct_ids() {
-        use craft::egui::{RawInput, Rect, Shape, vec2};
+    fn status_buttons_fit_inside_the_bottom_bar() {
+        use craft::egui::{Pos2, RawInput, Rect, vec2};
+        use craft::ui::{runtime::InstallSpec, shell::embed};
 
-        fn check(shape: &Shape, errors: &mut Vec<String>) {
+        let ctx = Context::default();
+        let spec = InstallSpec::new(
+            Default::default(),
+            Arc::new(craft::window::system::NoWindows),
+        );
+        let fonts = craft::ui::fonts::UiFonts::new(&craft::ui::fonts::I18nScripts);
+        embed::install(&ctx, spec, &fonts).expect("install Craft UI");
+        ctx.enable_accesskit();
+        let mut desktop = Desktop::new(&ctx);
+        embed::before_input(&ctx, |_| desktop.frame_input());
+        let mut output = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1050.0, 800.0))),
+                ..Default::default()
+            },
+            |ui| ShellApp::ui(&mut desktop, ui),
+        );
+        output.textures_delta.clear();
+        let tree = output.platform_output.accesskit_update.unwrap();
+        let bounds = |label: &str| {
+            tree.nodes
+                .iter()
+                .find(|(_, node)| node.label().is_some_and(|name| name.starts_with(label)))
+                .and_then(|(_, node)| node.bounds())
+                .unwrap_or_else(|| panic!("missing {label}"))
+        };
+        let bar = bounds("Status");
+        for label in ["Jobs", "AI ·"] {
+            let button = bounds(label);
+            assert!(
+                button.y0 >= bar.y0 && button.y1 <= bar.y1,
+                "{label}: {button:?}, bottom bar: {bar:?}"
+            );
+            assert!(
+                ((button.y0 + button.y1 - bar.y0 - bar.y1) / 2.0).abs() <= 1.0,
+                "{label} is off center"
+            );
+        }
+    }
+
+    #[test]
+    fn jobs_dialog_copies_selected_details_and_complete_reports() {
+        use craft::egui::{
+            Event, Key, Modifiers, OutputCommand, PointerButton, Pos2, RawInput, Rect, vec2,
+        };
+        use craft::ui::{runtime::InstallSpec, shell::embed};
+
+        let ctx = Context::default();
+        let spec = InstallSpec::new(
+            Default::default(),
+            Arc::new(craft::window::system::NoWindows),
+        );
+        let fonts = craft::ui::fonts::UiFonts::new(&craft::ui::fonts::I18nScripts);
+        embed::install(&ctx, spec, &fonts).expect("install Craft UI");
+        ctx.enable_accesskit();
+        let mut desktop = Desktop::new(&ctx);
+        desktop.job_history_open = true;
+        desktop.record_job(
+            "Importing assets".into(),
+            Status {
+                tone: Tone::Warn,
+                summary: "One file skipped".into(),
+                details: vec!["The file is unavailable.".into()],
+            },
+        );
+
+        let mut render = |events| {
+            embed::before_input(&ctx, |_| desktop.frame_input());
+            let mut output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1050.0, 800.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| ShellApp::ui(&mut desktop, ui),
+            );
+            output.textures_delta.clear();
+            output.platform_output
+        };
+        render(vec![]);
+        let tree = render(vec![]).accesskit_update.unwrap();
+        let position = |label| {
+            let bounds = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label))
+                .and_then(|(_, node)| node.bounds())
+                .unwrap_or_else(|| panic!("missing {label}"));
+            Pos2::new(
+                ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                ((bounds.y0 + bounds.y1) / 2.0) as f32,
+            )
+        };
+        let click = |pos, pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        let details = position("Job details");
+        render(vec![Event::PointerMoved(details), click(details, true)]);
+        render(vec![click(details, false)]);
+        render(vec![Event::Key {
+            key: Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        }]);
+        let selection = render(vec![Event::Copy]);
+        assert!(
+            selection
+                .commands
+                .contains(&OutputCommand::CopyText("The file is unavailable.".into(),))
+        );
+
+        let copy = position("Copy job report");
+        render(vec![Event::PointerMoved(copy), click(copy, true)]);
+        let report = render(vec![click(copy, false)]);
+        assert!(report.commands.contains(&OutputCommand::CopyText(
+            "Importing assets\nOne file skipped\nThe file is unavailable.".into(),
+        )));
+    }
+
+    fn collect_widget_id_errors(shape: &craft::egui::Shape, errors: &mut Vec<String>) {
+        use craft::egui::Shape;
+        match shape {
+            Shape::Text(text)
+                if text.galley.text().contains("use of ")
+                    && text.galley.text().contains(" ID ") =>
+            {
+                errors.push(format!("{} at {:?}", text.galley.text(), text.pos));
+            }
+            Shape::Vec(shapes) => shapes
+                .iter()
+                .for_each(|shape| collect_widget_id_errors(shape, errors)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn inspector_property_rows_have_distinct_ids() {
+        use craft::egui::{CentralPanel, Pos2, RawInput, Rect, Shape, vec2};
+        use craft::ui::{runtime::InstallSpec, shell::embed};
+
+        fn contains_text(shape: &Shape, text: &str) -> bool {
             match shape {
-                Shape::Text(text)
-                    if text.galley.text().contains("use of ")
-                        && text.galley.text().contains(" ID ") =>
-                {
-                    errors.push(format!("{} at {:?}", text.galley.text(), text.pos));
-                }
-                Shape::Vec(shapes) => shapes.iter().for_each(|shape| check(shape, errors)),
-                _ => {}
+                Shape::Text(shape) => shape.galley.text() == text,
+                Shape::Vec(shapes) => shapes.iter().any(|shape| contains_text(shape, text)),
+                _ => false,
             }
         }
+
+        let ctx = Context::default();
+        let spec = InstallSpec::new(
+            Default::default(),
+            Arc::new(craft::window::system::NoWindows),
+        );
+        let fonts = craft::ui::fonts::UiFonts::new(&craft::ui::fonts::I18nScripts);
+        embed::install(&ctx, spec, &fonts).expect("install Craft UI");
+        let mut output = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(430.0, 680.0))),
+                ..Default::default()
+            },
+            |ui| {
+                CentralPanel::default().show(ui, |ui| {
+                    property_table(
+                        ui,
+                        "Properties",
+                        &[
+                            ("Preview detail", "Missing layer data".into()),
+                            ("Preview detail", "Missing color profile".into()),
+                        ],
+                    );
+                    property_table(
+                        ui,
+                        "Metadata",
+                        &[("Preview detail", "Additional metadata".into())],
+                    );
+                });
+            },
+        );
+        output.textures_delta.clear();
+        let has_text = |text| {
+            output
+                .shapes
+                .iter()
+                .any(|shape| contains_text(&shape.shape, text))
+        };
+        assert!(has_text("Missing layer data"));
+        assert!(has_text("Missing color profile"));
+        assert!(has_text("Additional metadata"));
+        let mut errors = Vec::new();
+        for shape in &output.shapes {
+            collect_widget_id_errors(&shape.shape, &mut errors);
+        }
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn semantic_model_dialog_widgets_have_distinct_ids() {
+        use craft::egui::{Pos2, RawInput, Rect, vec2};
+        use craft::ui::{runtime::InstallSpec, shell::embed};
+
+        let ctx = Context::default();
+        let spec = InstallSpec::new(
+            Default::default(),
+            Arc::new(craft::window::system::NoWindows),
+        );
+        let fonts = craft::ui::fonts::UiFonts::new(&craft::ui::fonts::I18nScripts);
+        embed::install(&ctx, spec, &fonts).expect("install Craft UI");
+        let mut desktop = Desktop::new(&ctx);
+
+        for profile in assetcraft::SemanticModelProfile::ALL {
+            desktop.semantic_download_dialog = Some(SemanticModelDialog::new(profile, None, None));
+            for size in [vec2(1050.0, 800.0), vec2(760.0, 580.0)] {
+                embed::before_input(&ctx, |_| desktop.frame_input());
+                let mut output = ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                        ..Default::default()
+                    },
+                    |ui| ShellApp::ui(&mut desktop, ui),
+                );
+                output.textures_delta.clear();
+                let mut errors = Vec::new();
+                for shape in &output.shapes {
+                    collect_widget_id_errors(&shape.shape, &mut errors);
+                }
+                assert!(errors.is_empty(), "{profile:?} at {size:?}: {errors:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn file_workspace_widgets_have_distinct_ids() {
+        use craft::egui::{RawInput, Rect, vec2};
 
         use craft::ui::runtime::InstallSpec;
         use craft::ui::shell::embed;
@@ -10857,7 +11176,7 @@ mod file_workspace_render_tests {
                 output
                     .shapes
                     .iter()
-                    .for_each(|shape| check(&shape.shape, &mut errors));
+                    .for_each(|shape| collect_widget_id_errors(&shape.shape, &mut errors));
                 assert!(
                     errors.is_empty(),
                     "{} {display:?}: {errors:?}",

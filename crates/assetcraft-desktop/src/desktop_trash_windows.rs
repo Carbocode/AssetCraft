@@ -1,4 +1,4 @@
-//! Recycle Bin access through the Windows Shell namespace.
+//! Native Windows operations through the Shell COM boundary.
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -38,6 +38,54 @@ impl Drop for Apartment {
         // SAFETY: This guard exists only after a successful CoInitializeEx on the same thread.
         unsafe { CoUninitialize() };
     }
+}
+
+/// Resolve the executable of the default `open` association for a file extension.
+pub(super) fn associated_executable(extension: &OsStr) -> io::Result<PathBuf> {
+    use windows::Win32::UI::Shell::{
+        ASSOCF_INIT_IGNOREUNKNOWN, ASSOCF_NOFIXUPS, ASSOCF_REMAPRUNDLL, ASSOCSTR_EXECUTABLE,
+        AssocCreate, CLSID_QueryAssociations, IQueryAssociations,
+    };
+
+    let _apartment = Apartment::open()?;
+    let mut association = OsString::from(".");
+    association.push(extension);
+    let name: Vec<_> = association.encode_wide().chain([0]).collect();
+    if name[..name.len() - 1].contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid extension",
+        ));
+    }
+    // SAFETY: The thread holds a COM apartment and requests the documented query interface.
+    let query: IQueryAssociations =
+        unsafe { AssocCreate(CLSID_QueryAssociations) }.map_err(io::Error::other)?;
+    // SAFETY: The association string is NUL-terminated and the optional handles are null.
+    unsafe { query.Init(ASSOCF_INIT_IGNOREUNKNOWN, PCWSTR(name.as_ptr()), None, None) }
+        .map_err(io::Error::other)?;
+    let mut executable = vec![0u16; 32_768];
+    let mut length = executable.len() as u32;
+    // SAFETY: The open verb is NUL-terminated and the output buffer holds `length` UTF-16 units.
+    unsafe {
+        query.GetString(
+            ASSOCF_REMAPRUNDLL | ASSOCF_NOFIXUPS,
+            ASSOCSTR_EXECUTABLE,
+            w!("open"),
+            Some(PWSTR(executable.as_mut_ptr())),
+            &mut length,
+        )
+    }
+    .map_err(io::Error::other)?;
+    let last = executable
+        .iter()
+        .position(|&unit| unit == 0)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid application association",
+            )
+        })?;
+    Ok(PathBuf::from(OsString::from_wide(&executable[..last])))
 }
 
 fn shell_string(value: PWSTR) -> io::Result<OsString> {

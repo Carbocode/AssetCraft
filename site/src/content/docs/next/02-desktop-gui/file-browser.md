@@ -13,9 +13,11 @@ AssetCraft opens in the **File Browser** workspace at your home directory, letti
 ## Navigation & Layout
 
 - **Left sidebar:** **Places** (Home, Desktop, Documents, Downloads, Pictures, pinned folders) and **File system** (Root, Media, Mount points, **System Trash**).
+- **Sidebar toggles:** Use the buttons at either end of the top bar to show or hide Navigation and the Inspector. Each button is highlighted while its panel is open.
 - **Top bar:** Back/Forward/Up navigation, editable path bar, **Details / Thumbnails** layout switch, live folder filter box, and the **File actions** menu.
 - **Details view:** Click any column header to sort, drag column headers to reorder columns, and drag column edges to resize them. The Thumbnails grid follows the same sort order.
 - **Live thumbnails & previews:** Supported creative files render real thumbnails directly in the File Browser. Double-click any item (or use the Inspector preview button) to open the exact same native viewer used inside libraries.
+- For files without thumbnails, the File Browser and libraries show the installed icon of the default application. A file-type icon appears when the system association or its icon is unavailable.
 
 ## File Actions & Context Menus
 

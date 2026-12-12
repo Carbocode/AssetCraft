@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod blender_preview;
 mod eagle_import;
 pub mod extensions;
 mod formats;
@@ -22,6 +23,7 @@ mod relink;
 pub mod search;
 pub mod semantic;
 pub mod semantic_gpu;
+pub mod text_preview;
 mod watch_folders;
 pub use eagle_import::{EagleImportOptions, EagleImportReport, EagleRejectedItem};
 pub use extensions::{
@@ -56,7 +58,7 @@ pub use palette::{
     PaletteColor, PaletteExportFormat, PaletteSummary, format_palette, palette_slug,
     palette_to_css, palette_to_gpl, palette_to_json, palette_to_tailwind,
 };
-pub use phase1::ReconcileReport;
+pub use phase1::{OcrBatchReport, ReconcileReport};
 pub use phase3::{
     PrecomputedTagVector, SemanticEmbedReport, SemanticStats, SimilarAssetMatch, TagSuggestion,
 };
@@ -704,6 +706,21 @@ impl CatalogRootPin {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Open a regular file inside this pinned root without resolving paths outside it.
+    pub fn open_read_file(&self, target: &Path) -> Result<fs::File, Error> {
+        let relative = target.strip_prefix(&self.path).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "File is outside the authorized root",
+            )
+        })?;
+        let file = cap_primitives::fs::open(&self.dir, relative, &local_file::cap_read_options())?;
+        if !file.metadata()?.is_file() {
+            return Err(Error::NotARegularFile);
+        }
+        Ok(file)
     }
 
     /// Exclusively create a collision-safe new file inside this pinned directory handle using
@@ -2563,7 +2580,10 @@ fn inspect_file(path: PathBuf) -> Result<Asset, Error> {
                     source.seek(SeekFrom::Start(head.len() as u64))?;
                     break format;
                 }
-                Detection::NeedBytes(_) => return Err(Error::UnsupportedImage),
+                Detection::NeedBytes(_) => {
+                    break Format::text(&path, &head, before.len())
+                        .ok_or(Error::UnsupportedImage)?;
+                }
                 Detection::Format(codec) => {
                     const TGA_FOOTER: &[u8; 18] = b"TRUEVISION-XFILE.\0";
                     if codec == ImageCodec::Tga && before.len() >= TGA_FOOTER.len() as u64 {
@@ -2577,10 +2597,12 @@ fn inspect_file(path: PathBuf) -> Result<Asset, Error> {
                         }
                     }
                     break Format::from_prefix(&path, &head, codec)
+                        .or_else(|| Format::text(&path, &head, before.len()))
                         .ok_or(Error::UnsupportedImage)?;
                 }
                 Detection::Unknown => {
                     let format = Format::bundle(&path, &head, original.get_mut())
+                        .or_else(|| Format::text(&path, &head, before.len()))
                         .ok_or(Error::UnsupportedImage)?;
                     original
                         .get_mut()

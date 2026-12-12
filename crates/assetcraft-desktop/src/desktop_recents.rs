@@ -5,7 +5,8 @@ use assetcraft::{
 };
 use craft::settings::{Location, MergeRule, Settings, SettingsError, SettingsStore};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -162,108 +163,162 @@ impl Settings for DesktopSettings {
     }
 }
 
+fn open_settings() -> SettingsStore<DesktopSettings> {
+    let location = if cfg!(test) {
+        Location::Memory
+    } else {
+        Location::Auto
+    };
+    SettingsStore::open(location).0
+}
+
 pub fn load() -> Vec<RecentLibrary> {
-    let (store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    let store = open_settings();
     store.get().resolved_recents()
 }
 
+pub(super) fn missing_catalogs(paths: &[PathBuf]) -> Vec<PathBuf> {
+    paths
+        .iter()
+        .filter(|path| is_catalog_missing(path))
+        .cloned()
+        .collect()
+}
+
+fn is_catalog_missing(path: &Path) -> bool {
+    match std::fs::metadata(path) {
+        Ok(metadata) => !metadata.is_file(),
+        Err(error) => matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
+    }
+}
+
+pub(super) fn forget_missing(paths: &[PathBuf]) -> Result<Vec<RecentLibrary>, SettingsError> {
+    let mut store = open_settings();
+    forget_missing_in(&mut store, paths)?;
+    Ok(store.get().resolved_recents())
+}
+
+fn forget_missing_in(
+    store: &mut SettingsStore<DesktopSettings>,
+    candidates: &[PathBuf],
+) -> Result<(), SettingsError> {
+    // A disconnected volume or removed file can reappear while the prompt is open.
+    let missing: HashSet<_> = candidates
+        .iter()
+        .filter(|path| is_catalog_missing(path))
+        .map(PathBuf::as_path)
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    store.update(|settings| {
+        settings
+            .recent_libraries
+            .retain(|entry| !missing.contains(entry.path()));
+        for path in missing {
+            settings.recent_appearances.remove(&path_key(path));
+        }
+    });
+    store.flush()
+}
+
 pub fn pinned_folders() -> Vec<PathBuf> {
-    let (store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    let store = open_settings();
     pinned_paths(store.get())
 }
 
 #[cfg(target_os = "macos")]
 pub fn trash_access_intro_seen() -> bool {
-    let (store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    let store = open_settings();
     store.get().trash_access_intro_seen
 }
 
 #[cfg(target_os = "macos")]
 pub fn dismiss_trash_access_intro() -> Result<(), SettingsError> {
-    let (mut store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    let mut store = open_settings();
     store.update(|settings| settings.trash_access_intro_seen = true);
     store.flush()
 }
 
 pub fn ocr_prompt_seen() -> bool {
-    let (store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    let store = open_settings();
     store.get().ocr_prompt_seen
 }
 
 pub fn mark_ocr_prompt_seen() {
-    let (mut store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    let mut store = open_settings();
     store.update(|settings| settings.ocr_prompt_seen = true);
     let _ = store.flush();
 }
 
 pub fn auto_ocr_enabled() -> bool {
-    let (store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    let store = open_settings();
     store.get().auto_ocr
 }
 
 pub fn set_auto_ocr_enabled(enabled: bool) {
-    let (mut store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    let mut store = open_settings();
     store.update(|settings| settings.auto_ocr = enabled);
     let _ = store.flush();
 }
 
 pub fn hover_preview_enabled() -> bool {
-    let (store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    let store = open_settings();
     store.get().hover_preview
 }
 
 pub fn set_hover_preview_enabled(enabled: bool) {
-    let (mut store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    let mut store = open_settings();
     store.update(|settings| settings.hover_preview = enabled);
     let _ = store.flush();
 }
 
 pub fn semantic_profile() -> SemanticModelProfile {
-    let (store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    let store = open_settings();
     store.get().semantic_profile
 }
 
 pub fn set_semantic_profile(profile: SemanticModelProfile) {
-    let (mut store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    let mut store = open_settings();
     store.update(|settings| settings.semantic_profile = profile);
     let _ = store.flush();
 }
 
 pub(super) fn semantic_perf() -> SemanticPerfProfile {
-    let (store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    let store = open_settings();
     store.get().semantic_perf
 }
 
 pub(super) fn set_semantic_perf(perf: SemanticPerfProfile) {
-    let (mut store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    let mut store = open_settings();
     store.update(|settings| settings.semantic_perf = perf);
     let _ = store.flush();
 }
 
 pub fn semantic_compute() -> ComputeDevicePreference {
-    let (store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    let store = open_settings();
     store.get().semantic_compute
 }
 
 pub fn set_semantic_compute(compute: ComputeDevicePreference) {
-    let (mut store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    let mut store = open_settings();
     store.update(|settings| settings.semantic_compute = compute);
     let _ = store.flush();
 }
 
 pub fn semantic_search_mode() -> SearchMode {
-    let (store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    let store = open_settings();
     store.get().semantic_search_mode
 }
 
 pub fn set_semantic_search_mode(mode: SearchMode) {
-    let (mut store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    let mut store = open_settings();
     store.update(|settings| settings.semantic_search_mode = mode);
     let _ = store.flush();
 }
 
 pub fn set_folder_pin(path: PathBuf, pinned: bool) -> Result<Vec<PathBuf>, SettingsError> {
-    let (mut store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    let mut store = open_settings();
     store.update(|settings| settings.set_folder_pin(path, pinned));
     store.flush()?;
     Ok(pinned_paths(store.get()))
@@ -284,7 +339,7 @@ fn normalize_path(path: &Path) -> std::io::Result<PathBuf> {
 pub fn forget(path: &Path) -> Result<Vec<RecentLibrary>, SettingsError> {
     let normalized = normalize_path(path)?;
     let absolute = std::path::absolute(path)?;
-    let (mut store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    let mut store = open_settings();
     store.update(|settings| {
         settings
             .recent_libraries
@@ -298,7 +353,7 @@ pub fn forget(path: &Path) -> Result<Vec<RecentLibrary>, SettingsError> {
 
 pub fn remember(path: &Path, library: &Library) -> Result<Vec<RecentLibrary>, SettingsError> {
     let path = normalize_path(path)?;
-    let (mut store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    let mut store = open_settings();
     store.update(|settings| settings.remember(path, library));
     store.flush()?;
     Ok(store.get().resolved_recents())
@@ -311,7 +366,7 @@ pub fn replace(
 ) -> Result<Vec<RecentLibrary>, SettingsError> {
     let old_normalized = normalize_path(old_path)?;
     let path = normalize_path(path)?;
-    let (mut store, _) = SettingsStore::<DesktopSettings>::open(Location::Auto);
+    let mut store = open_settings();
     store.update(|settings| {
         settings.replace(&old_normalized, path.clone(), library);
         if old_normalized != old_path {
@@ -329,6 +384,49 @@ pub fn replace(
 mod tests {
     use super::*;
     use uuid::Uuid;
+
+    #[test]
+    fn cleanup_preserves_available_and_restored_recent_catalogs() {
+        let directory = tempfile::tempdir().unwrap();
+        let existing = directory.path().join("existing.sqlite");
+        let restored = directory.path().join("restored.sqlite");
+        let missing = directory.path().join("missing.sqlite");
+        std::fs::write(&existing, b"catalog placeholder").unwrap();
+        let library = Library {
+            id: Uuid::new_v4(),
+            kind: LibraryKind::Linked,
+            name: "Fixture".to_owned(),
+            created_at_unix_ms: 0,
+            appearance: Appearance::default(),
+        };
+        let (mut store, _) = SettingsStore::<DesktopSettings>::open_at(directory.path());
+        store.update(|settings| {
+            for path in [&existing, &restored, &missing] {
+                settings.remember(path.clone(), &library);
+            }
+        });
+        store.flush().unwrap();
+        let candidates = missing_catalogs(&[existing.clone(), restored.clone(), missing.clone()]);
+        assert_eq!(candidates, [restored.clone(), missing.clone()]);
+        assert_eq!(store.get().resolved_recents().len(), 3);
+
+        std::fs::write(&restored, b"restored catalog placeholder").unwrap();
+        forget_missing_in(&mut store, &candidates).unwrap();
+        drop(store);
+
+        let (reopened, _) = SettingsStore::<DesktopSettings>::open_at(directory.path());
+        let recents = reopened.get().resolved_recents();
+        assert_eq!(recents.len(), 2);
+        assert_eq!(recents[0].path(), existing);
+        assert_eq!(recents[1].path(), restored);
+        assert!(
+            !reopened
+                .get()
+                .recent_appearances
+                .contains_key(&path_key(&missing))
+        );
+        assert!(existing.is_file() && restored.is_file());
+    }
 
     #[test]
     fn folder_pins_survive_reopening_and_merge_with_concurrent_edits() {

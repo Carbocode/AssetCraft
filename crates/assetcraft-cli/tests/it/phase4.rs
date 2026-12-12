@@ -98,6 +98,19 @@ impl McpClient {
     }
 
     fn call_tool(&mut self, name: &str, arguments: Value) -> (bool, Value) {
+        let result = self.call_tool_content(name, arguments);
+        let is_error = result["isError"].as_bool().unwrap_or(false);
+        let text = result["content"][0]["text"].as_str().unwrap_or("");
+        if is_error {
+            (true, Value::String(text.to_owned()))
+        } else {
+            let parsed: Value =
+                serde_json::from_str(text).unwrap_or(Value::String(text.to_owned()));
+            (false, parsed)
+        }
+    }
+
+    fn call_tool_content(&mut self, name: &str, arguments: Value) -> Value {
         let reply = self.request(
             "tools/call",
             json!({
@@ -109,16 +122,7 @@ impl McpClient {
             reply.get("error").is_none(),
             "unexpected JSON-RPC error: {reply}"
         );
-        let result = &reply["result"];
-        let is_error = result["isError"].as_bool().unwrap_or(false);
-        let text = result["content"][0]["text"].as_str().unwrap_or("");
-        if is_error {
-            (true, Value::String(text.to_owned()))
-        } else {
-            let parsed: Value =
-                serde_json::from_str(text).unwrap_or(Value::String(text.to_owned()));
-            (false, parsed)
-        }
+        reply["result"].clone()
     }
 }
 
@@ -126,6 +130,124 @@ impl Drop for McpClient {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn text_preview_reads_linked_and_managed_assets_within_read_roots() {
+    let files = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let root = files.path().canonicalize().unwrap();
+    let path = root.join("notes.md");
+    let body = "# Città\n\nUna nota.\n";
+    fs::write(&path, body).unwrap();
+    let blend_path = root.join("scene.blend");
+    let mut blend = b"BLENDER-v402TEST".to_vec();
+    blend.extend_from_slice(&12_u32.to_le_bytes());
+    blend.extend_from_slice(&[0; 16]);
+    blend.extend_from_slice(&[1, 0, 0, 0, 1, 0, 0, 0, 255, 0, 0, 255]);
+    fs::write(&blend_path, blend).unwrap();
+    let external = outside.path().join("external.txt");
+    fs::write(&external, "Outside the authorized directory").unwrap();
+    for kind in [LibraryKind::Linked, LibraryKind::Managed] {
+        let package = root.join("Preview.assetcraft");
+        let catalog_path = if kind == LibraryKind::Managed {
+            fs::create_dir(&package).unwrap();
+            package.join("catalog.sqlite")
+        } else {
+            root.join("linked.sqlite")
+        };
+        let (asset, blend) = block_on(async {
+            let mut catalog = Catalog::create_with_kind(
+                &catalog_path,
+                "Text previews",
+                &Appearance::default(),
+                kind,
+            )
+            .await
+            .unwrap();
+            let added = catalog
+                .add(&[path.clone(), blend_path.clone()])
+                .await
+                .unwrap();
+            let [
+                assetcraft::Added::Imported(asset),
+                assetcraft::Added::Imported(blend),
+            ] = added.as_slice()
+            else {
+                panic!("expected text and Blender imports for {kind:?}");
+            };
+            catalog.close().await.unwrap();
+            (asset.clone(), blend.clone())
+        });
+        let args = json!({"asset_id": asset.id.to_string()});
+        let blend_args = json!({"asset_id": blend.id.to_string()});
+        let catalog = catalog_path.to_str().unwrap();
+        let mut mcp = McpClient::spawn(&root, &["mcp", "--catalog", catalog]);
+        mcp.initialize();
+        let (error, denied) = mcp.call_tool("read_text_preview", args.clone());
+        assert!(
+            error && denied.to_string().contains("--automation-read-root"),
+            "{denied}"
+        );
+        let (error, denied) = mcp.call_tool("read_blender_preview", blend_args.clone());
+        assert!(
+            error && denied.to_string().contains("--automation-read-root"),
+            "{denied}"
+        );
+        drop(mcp);
+
+        let mut mcp = McpClient::spawn(
+            &root,
+            &[
+                "mcp",
+                "--catalog",
+                catalog,
+                "--automation-read-root",
+                root.to_str().unwrap(),
+            ],
+        );
+        mcp.initialize();
+        let (error, preview) = mcp.call_tool("read_text_preview", args.clone());
+        assert!(!error, "{kind:?}: {preview}");
+        assert_eq!(preview["text"], body);
+        assert_eq!(preview["truncated"], false);
+        let preview = mcp.call_tool_content("read_blender_preview", blend_args.clone());
+        assert_eq!(
+            preview["content"][0]["type"], "image",
+            "{kind:?}: {preview}"
+        );
+        assert_eq!(preview["content"][0]["mimeType"], "image/png");
+        assert!(
+            preview["content"][0]["data"]
+                .as_str()
+                .unwrap()
+                .starts_with("iVBORw0KGgo")
+        );
+
+        #[cfg(unix)]
+        {
+            let saved = asset.path.with_extension("saved");
+            fs::rename(&asset.path, &saved).unwrap();
+            std::os::unix::fs::symlink(&external, &asset.path).unwrap();
+            let (error, denied) = mcp.call_tool("read_text_preview", args);
+            assert!(
+                error && denied.to_string().contains("--automation-read-root"),
+                "{denied}"
+            );
+            fs::remove_file(&asset.path).unwrap();
+            fs::rename(saved, &asset.path).unwrap();
+            let saved = blend.path.with_extension("saved");
+            fs::rename(&blend.path, &saved).unwrap();
+            std::os::unix::fs::symlink(&external, &blend.path).unwrap();
+            let (error, denied) = mcp.call_tool("read_blender_preview", blend_args);
+            assert!(
+                error && denied.to_string().contains("--automation-read-root"),
+                "{denied}"
+            );
+            fs::remove_file(&blend.path).unwrap();
+            fs::rename(saved, &blend.path).unwrap();
+        }
     }
 }
 
