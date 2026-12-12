@@ -4,11 +4,15 @@
 //! Supports VP9 Profile 0 (8-bit 4:2:0) and Profile 2 (10-bit 4:2:0) on AMD (`radeonsi`) and
 //! Intel (`iHD`/`i965`) GPUs without any compile-time `libva-devel` headers or `bindgen`.
 
-use craft::video::frame::{ColorTags, VideoFrame};
+use crate::PlaybackFrame;
+
+use craft::video::frame::ColorTags;
 
 use crate::bitstream::StreamSpec;
 
-use super::va::{VA_INVALID_SURFACE, VA_PROFILE_VP9_PROFILE0, VA_PROFILE_VP9_PROFILE2, VaSession};
+use super::va::{
+    Param, VA_INVALID_SURFACE, VA_PROFILE_VP9_PROFILE0, VA_PROFILE_VP9_PROFILE2, VaSession,
+};
 
 const SURFACE_POOL_SIZE: usize = 10;
 
@@ -134,12 +138,6 @@ struct VaSliceParameterBufferVp9 {
     slice_data_flag: u32,
     seg_param: [VaSegmentParameterVp9; 8],
     va_reserved: [u32; 4],
-}
-
-fn struct_as_bytes<T: Copy>(val: &T) -> &[u8] {
-    let ptr = (val as *const T).cast::<u8>();
-    // SAFETY: `val` is a `#[repr(C)]` POD struct initialized in full (including padding via `zeroed`).
-    unsafe { std::slice::from_raw_parts(ptr, std::mem::size_of::<T>()) }
 }
 
 struct BitReader<'a> {
@@ -288,7 +286,7 @@ impl Vp9VaapiDecoder {
         })
     }
 
-    pub fn decode_packet(&mut self, packet: &[u8], pts: i64) -> Result<Vec<VideoFrame>, String> {
+    pub fn decode_packet(&mut self, packet: &[u8], pts: i64) -> Result<Vec<PlaybackFrame>, String> {
         let subframes = split_vp9_superframe(packet);
         let mut out = Vec::new();
         for frame_bytes in subframes {
@@ -338,7 +336,7 @@ impl Vp9VaapiDecoder {
         Ok(())
     }
 
-    fn decode_frame(&mut self, data: &[u8], pts: i64) -> Result<Option<VideoFrame>, String> {
+    fn decode_frame(&mut self, data: &[u8], pts: i64) -> Result<Option<PlaybackFrame>, String> {
         let mut br = BitReader::new(data);
         let marker = br.read_bits(2).ok_or("truncated VP9 frame marker")?;
         if marker != 2 {
@@ -651,8 +649,8 @@ impl Vp9VaapiDecoder {
         let session = self.session.as_mut().ok_or("VA-API session missing")?;
         session.submit_picture(
             target_surface_idx,
-            struct_as_bytes(&pic_param),
-            struct_as_bytes(&slice_param),
+            Param::new(&pic_param),
+            Param::new(&slice_param),
             data,
         )?;
 

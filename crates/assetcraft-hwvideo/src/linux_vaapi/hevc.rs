@@ -4,13 +4,17 @@
 //! Supports Main (8-bit 4:2:0) and Main10 (10-bit 4:2:0) progressive streams on AMD (`radeonsi`)
 //! and Intel (`iHD`/`i965`) GPUs without any compile-time `libva-devel` headers or `bindgen`.
 
+use crate::PlaybackFrame;
+
 use craft::media::bitstream::{BitReader, annexb_nals, length_prefixed_nals, unescape_rbsp};
-use craft::video::frame::{ColorTags, VideoFrame};
+use craft::video::frame::ColorTags;
 use craft::video::hevc::decode::params::{Pps, Sps, StRps};
 
 use crate::bitstream::StreamSpec;
 
-use super::va::{VA_INVALID_SURFACE, VA_PROFILE_HEVC_MAIN, VA_PROFILE_HEVC_MAIN10, VaSession};
+use super::va::{
+    Param, VA_INVALID_SURFACE, VA_PROFILE_HEVC_MAIN, VA_PROFILE_HEVC_MAIN10, VaSession,
+};
 
 const SURFACE_POOL_SIZE: usize = 20;
 
@@ -127,12 +131,6 @@ struct VaSliceParameterBufferHevc {
     entry_offset_to_subset_array: u16,
     slice_data_num_emu_prevn_bytes: u16,
     va_reserved: [u32; 2],
-}
-
-fn struct_as_bytes<T: Copy>(val: &T) -> &[u8] {
-    let ptr = (val as *const T).cast::<u8>();
-    // SAFETY: `val` is a `#[repr(C)]` POD struct initialized in full (including padding via `zeroed`).
-    unsafe { std::slice::from_raw_parts(ptr, std::mem::size_of::<T>()) }
 }
 
 #[derive(Clone, Copy)]
@@ -324,7 +322,7 @@ impl HevcVaapiDecoder {
         Err("no free VA-API surface in HEVC pool".into())
     }
 
-    pub fn decode_packet(&mut self, packet: &[u8], pts: i64) -> Result<Vec<VideoFrame>, String> {
+    pub fn decode_packet(&mut self, packet: &[u8], pts: i64) -> Result<Vec<PlaybackFrame>, String> {
         let nals: Vec<&[u8]> = if let Some(len_size) = self.nal_length_size {
             length_prefixed_nals(packet, usize::from(len_size))
                 .map_err(|_| "invalid HEVC length-prefixed NAL")?
@@ -684,10 +682,10 @@ impl HevcVaapiDecoder {
             slice_params.push(sp);
         }
 
-        let slice_pairs: Vec<(&[u8], &[u8])> = slice_params
+        let slice_pairs: Vec<(Param<'_>, &[u8])> = slice_params
             .iter()
             .zip(slices.iter())
-            .map(|(sp, (nal, _))| (struct_as_bytes(sp), *nal))
+            .map(|(sp, (nal, _))| (Param::new(sp), *nal))
             .collect();
 
         self.session
@@ -695,8 +693,8 @@ impl HevcVaapiDecoder {
             .ok_or("VA-API session missing")?
             .submit_picture_with_slices(
                 surface_idx,
-                struct_as_bytes(&pic_param),
-                iq_buf.as_ref().map(struct_as_bytes),
+                Param::new(&pic_param),
+                iq_buf.as_ref().map(Param::new),
                 &slice_pairs,
             )?;
 
@@ -723,7 +721,7 @@ impl HevcVaapiDecoder {
         Ok(emitted)
     }
 
-    pub fn flush(&mut self) -> Result<Vec<VideoFrame>, String> {
+    pub fn flush(&mut self) -> Result<Vec<PlaybackFrame>, String> {
         let mut out = Vec::new();
         self.emit_ready_outputs(0, &mut out)?;
         self.dpb.clear();
@@ -739,7 +737,7 @@ impl HevcVaapiDecoder {
     fn emit_ready_outputs(
         &mut self,
         reorder_depth: usize,
-        out: &mut Vec<VideoFrame>,
+        out: &mut Vec<PlaybackFrame>,
     ) -> Result<(), String> {
         loop {
             let pending = self.dpb.iter().filter(|e| e.needs_output).count();

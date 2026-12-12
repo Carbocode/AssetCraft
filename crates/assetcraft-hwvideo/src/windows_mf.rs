@@ -5,9 +5,10 @@
 //! that is not D3D11-aware or emits system-memory samples is rejected so `HybridVideoDecoder`
 //! falls back cleanly to Craft's CPU decoder.
 
+use crate::PlaybackFrame;
+
 use std::ptr;
 
-use craft::video::frame::VideoFrame;
 use windows::Win32::Foundation::{HMODULE, RPC_E_CHANGED_MODE};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
@@ -24,32 +25,60 @@ use windows::Win32::Media::MediaFoundation::{
     MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_FRAME_SIZE,
     MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MF_VERSION, MFCreateDXGIDeviceManager,
     MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_LITE,
-    MFStartup, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-    MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
-    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC,
-    MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoFormat_VP90,
+    MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_HARDWARE,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_REGISTER_TYPE_INFO, MFTEnumEx,
+    MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+    MFVideoFormat_P010, MFVideoFormat_VP90,
 };
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
+use windows::Win32::System::Com::{
+    COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+};
 use windows::core::{GUID, Interface};
 
-use crate::biplanar::{BiplanarSurface, CropRect, nv12_to_video_frame, p010_to_video_frame};
+use crate::biplanar::{BiplanarSurface, CropRect, PlaybackSurface};
 use crate::bitstream::{HwCodec, StreamSpec};
 use crate::gpu_surface::{DxgiHandleGuard, NativeSurfaceFormat, NativeSurfaceHandle};
 use crate::{HardwareBackend, HwDecoder};
 
 const MAX_OUTPUTS_PER_CALL: usize = 64;
 
-fn ensure_com_and_mf() -> Result<(), String> {
-    // SAFETY: `CoInitializeEx` has no pointer arguments; re-entering is valid and returns S_FALSE or RPC_E_CHANGED_MODE.
-    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    if hr.is_err() && hr != RPC_E_CHANGED_MODE {
-        return Err(format!("CoInitializeEx failed ({hr:?})"));
+struct ComApartment(bool);
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: Thread-local destruction balances this thread's successful CoInitializeEx.
+            unsafe { CoUninitialize() };
+        }
     }
-    // SAFETY: `MFStartup` is reference-counted and safe to call per decoder initialization.
-    unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) }
-        .map_err(|e| format!("MFStartup failed: {e}"))?;
-    Ok(())
+}
+fn ensure_com() -> Result<(), String> {
+    thread_local! {
+        static APARTMENT: Result<ComApartment,String> = {
+            // SAFETY: No reserved pointer, one initialization per calling thread.
+            let hr=unsafe {CoInitializeEx(None,COINIT_MULTITHREADED)};
+            if hr.is_ok() || hr==RPC_E_CHANGED_MODE {Ok(ComApartment(hr.is_ok()))}
+            else {Err(format!("CoInitializeEx failed ({hr:?})"))}
+        };
+    }
+    APARTMENT.with(|v| v.as_ref().map(|_| ()).map_err(Clone::clone))
+}
+struct MfRuntime;
+impl Drop for MfRuntime {
+    fn drop(&mut self) {
+        // SAFETY: Each guard owns one successful startup and outlives the transform.
+        let _ = unsafe { MFShutdown() };
+    }
+}
+fn ensure_com_and_mf() -> Result<MfRuntime, String> {
+    ensure_com()?;
+    // SAFETY: COM is initialized on the calling thread.
+    unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) }.map_err(|e| e.to_string())?;
+    Ok(MfRuntime)
+}
+fn input_length(len: usize) -> Result<u32, String> {
+    u32::try_from(len).map_err(|_| "Media Foundation packet exceeds DWORD length".into())
 }
 
 fn codec_subtype(codec: HwCodec) -> GUID {
@@ -167,7 +196,10 @@ fn find_d3d11_decoder_mft(codec: HwCodec) -> Result<IMFTransform, String> {
 }
 
 pub fn supported_codecs() -> Vec<HwCodec> {
-    if ensure_com_and_mf().is_err() || create_d3d11_device().is_err() {
+    let Ok(_runtime) = ensure_com_and_mf() else {
+        return Vec::new();
+    };
+    if create_d3d11_device().is_err() {
         return Vec::new();
     }
     let mut out = Vec::new();
@@ -187,6 +219,8 @@ pub struct MediaFoundationDecoder {
     staging: Option<(ID3D11Texture2D, u32, u32, DXGI_FORMAT)>,
     spec: StreamSpec,
     primed: bool,
+    timestamps: crate::Timestamps,
+    _runtime: MfRuntime,
 }
 
 // SAFETY: `ID3D11Device` is multithread-protected, `IMFDXGIDeviceManager` is free-threaded, and
@@ -201,7 +235,7 @@ impl MediaFoundationDecoder {
                 spec.bit_depth
             ));
         }
-        ensure_com_and_mf()?;
+        let runtime = ensure_com_and_mf()?;
         let (device, context, manager) = create_d3d11_device()?;
         let mft = find_d3d11_decoder_mft(spec.codec)?;
 
@@ -231,10 +265,12 @@ impl MediaFoundationDecoder {
             staging: None,
             spec: spec.clone(),
             primed: false,
+            timestamps: Default::default(),
+            _runtime: runtime,
         })
     }
 
-    fn drain_outputs(&mut self) -> Result<Vec<VideoFrame>, String> {
+    fn drain_outputs(&mut self) -> Result<Vec<PlaybackFrame>, String> {
         let mut frames = Vec::new();
         for _ in 0..MAX_OUTPUTS_PER_CALL {
             let mut out_buf = MFT_OUTPUT_DATA_BUFFER {
@@ -270,10 +306,13 @@ impl MediaFoundationDecoder {
         Ok(frames)
     }
 
-    fn readback_sample(&mut self, sample: &IMFSample) -> Result<VideoFrame, String> {
-        // SAFETY: Reading timestamp (in 100ns units) and converting to nanoseconds.
-        let pts_100ns = unsafe { sample.GetSampleTime() }.unwrap_or(0);
-        let pts_ns = pts_100ns.saturating_mul(100);
+    fn readback_sample(&mut self, sample: &IMFSample) -> Result<PlaybackFrame, String> {
+        // SAFETY: The live output sample holds the token supplied with SetSampleTime.
+        let token = unsafe { sample.GetSampleTime() }.map_err(|e| e.to_string())?;
+        let pts_ns = self
+            .timestamps
+            .take(token)
+            .ok_or("unmatched MF timestamp")?;
 
         // SAFETY: Obtaining the first media buffer from the output sample.
         let buffer = unsafe { sample.GetBufferByIndex(0) }
@@ -376,9 +415,9 @@ impl MediaFoundationDecoder {
                 pts: pts_ns,
             };
             if *format == DXGI_FORMAT_P010 {
-                p010_to_video_frame(&surface)
+                PlaybackSurface::stage(&surface, true)
             } else if *format == DXGI_FORMAT_NV12 {
-                nv12_to_video_frame(&surface)
+                PlaybackSurface::stage(&surface, false)
             } else {
                 Err(format!("unsupported DXGI output format {:?}", format))
             }
@@ -480,7 +519,8 @@ impl HwDecoder for MediaFoundationDecoder {
         HardwareBackend::MediaFoundation
     }
 
-    fn decode(&mut self, packet: &[u8], pts: i64) -> Result<Vec<VideoFrame>, String> {
+    fn decode_playback(&mut self, packet: &[u8], pts: i64) -> Result<Vec<PlaybackFrame>, String> {
+        ensure_com()?;
         let converted;
         let payload: &[u8] = match self.spec.codec {
             HwCodec::H264 | HwCodec::Hevc => {
@@ -489,13 +529,13 @@ impl HwDecoder for MediaFoundationDecoder {
             }
             HwCodec::Vp9 | HwCodec::Av1 => packet,
         };
+        let length = input_length(payload.len())?;
         self.primed = true;
 
         // SAFETY: Allocating Media Foundation sample and memory buffer for `payload`.
         let sample = unsafe { MFCreateSample() }.map_err(|e| e.to_string())?;
         // SAFETY: Creating memory buffer of exact payload size.
-        let buffer =
-            unsafe { MFCreateMemoryBuffer(payload.len() as u32) }.map_err(|e| e.to_string())?;
+        let buffer = unsafe { MFCreateMemoryBuffer(length) }.map_err(|e| e.to_string())?;
         let mut ptr_dst: *mut u8 = ptr::null_mut();
         // SAFETY: Locking buffer to copy `payload` bytes.
         unsafe { buffer.Lock(&mut ptr_dst, None, None) }.map_err(|e| e.to_string())?;
@@ -506,13 +546,13 @@ impl HwDecoder for MediaFoundationDecoder {
         }
         // SAFETY: `ptr_dst` is valid for `payload.len()` bytes.
         unsafe {
-            ptr::copy_nonoverlapping(payload.as_ptr(), ptr_dst, payload.len());
+            ptr::copy_nonoverlapping(payload.as_ptr(), ptr_dst, length as usize);
             buffer.Unlock().map_err(|e| e.to_string())?;
-            buffer
-                .SetCurrentLength(payload.len() as u32)
-                .map_err(|e| e.to_string())?;
+            buffer.SetCurrentLength(length).map_err(|e| e.to_string())?;
             sample.AddBuffer(&buffer).map_err(|e| e.to_string())?;
-            sample.SetSampleTime(pts / 100).map_err(|e| e.to_string())?;
+            sample
+                .SetSampleTime(self.timestamps.insert(pts))
+                .map_err(|e| e.to_string())?;
             self.mft
                 .ProcessInput(0, &sample, 0)
                 .map_err(|e| format!("MFT ProcessInput failed: {e}"))?;
@@ -521,14 +561,16 @@ impl HwDecoder for MediaFoundationDecoder {
         self.drain_outputs()
     }
 
-    fn flush(&mut self) -> Result<Vec<VideoFrame>, String> {
+    fn flush_playback(&mut self) -> Result<Vec<PlaybackFrame>, crate::VideoError> {
+        ensure_com().map_err(crate::VideoError::Unsupported)?;
         // SAFETY: Commanding the MFT to drain all buffered decoded pictures.
         unsafe { self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) }
-            .map_err(|e| format!("MFT COMMAND_DRAIN failed: {e}"))?;
-        self.drain_outputs()
+            .map_err(|e| crate::VideoError::Malformed(format!("MFT COMMAND_DRAIN failed: {e}")))?;
+        self.drain_outputs().map_err(crate::VideoError::Malformed)
     }
 
     fn reset(&mut self) -> Result<(), String> {
+        ensure_com()?;
         // SAFETY: Commanding the MFT to flush DPB/reorder queues while keeping D3D11 resources alive.
         unsafe {
             self.mft.ProcessMessage(
@@ -537,7 +579,16 @@ impl HwDecoder for MediaFoundationDecoder {
             )
         }
         .map_err(|e| format!("MFT COMMAND_FLUSH failed: {e}"))?;
+        self.timestamps = Default::default();
         self.primed = false;
         Ok(())
+    }
+}
+
+#[test]
+fn input_length_rejects_truncation() {
+    assert_eq!(input_length(u32::MAX as usize).unwrap(), u32::MAX);
+    if let Some(too_big) = (u32::MAX as usize).checked_add(1) {
+        assert!(input_length(too_big).is_err());
     }
 }

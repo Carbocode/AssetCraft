@@ -2,15 +2,19 @@ use std::{
     ops::Range,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
 use craft::{egui, host::queue::Cancel, image_codecs::f16, mesh};
 use eframe::egui_wgpu::{RenderState, wgpu};
-use wgpu::util::DeviceExt;
 
 use crate::{
+    desktop_gpu_common::{
+        TARGET_FORMAT as COLOR, TranslucentFace, WrapSamplers, checked,
+        create_buffer_init as buffer, create_texture_2d, is_hardware_adapter,
+        push_floats as floats, shared_device_lost_flag, sort_translucent, upload_texture_2d, vec4,
+    },
     desktop_models::PbrMaterial,
     desktop_scene_render::{
         Camera, EYE_DISTANCE, Environment, Orbit, Projection, SPEC_SAMPLES_H, SPEC_SAMPLES_W,
@@ -18,7 +22,6 @@ use crate::{
     },
 };
 
-const COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const MATERIAL_MAPS: u32 = 8;
 const SCENE_UNIFORM_SIZE: usize = 13 * 16;
@@ -45,22 +48,12 @@ pub(super) struct Graphics {
 
 impl Graphics {
     pub(super) fn new(state: &RenderState, ctx: &egui::Context) -> Option<Arc<Self>> {
-        let adapter = state.adapter.get_info();
-        if matches!(adapter.device_type, wgpu::DeviceType::Cpu)
-            || adapter.backend == wgpu::Backend::Noop
-        {
+        if !is_hardware_adapter(state) {
             return None;
         }
-        let lost = Arc::new(AtomicBool::new(false));
-        let flag = lost.clone();
-        let ctx = ctx.clone();
-        state.device.set_device_lost_callback(move |_, _| {
-            flag.store(true, Ordering::Relaxed);
-            ctx.request_repaint();
-        });
         Some(Arc::new(Self {
             state: state.clone(),
-            lost,
+            lost: shared_device_lost_flag(state, ctx),
             pipelines: OnceLock::new(),
         }))
     }
@@ -83,88 +76,17 @@ impl Graphics {
         stride: u32,
         view_formats: &[wgpu::TextureFormat],
     ) -> wgpu::Texture {
-        let texture = self.state.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("3D image"),
-            size: extent(size),
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+        upload_texture_2d(
+            &self.state.device,
+            &self.state.queue,
+            "3D image",
             format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats,
-        });
-        self.state.queue.write_texture(
-            texture.as_image_copy(),
+            size,
             bytes,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(size[0] * stride),
-                rows_per_image: Some(size[1]),
-            },
-            extent(size),
-        );
-        texture
+            stride,
+            view_formats,
+        )
     }
-}
-
-fn extent([width, height]: [u32; 2]) -> wgpu::Extent3d {
-    wgpu::Extent3d {
-        width,
-        height,
-        depth_or_array_layers: 1,
-    }
-}
-
-fn checked<T>(device: &wgpu::Device, operation: impl FnOnce() -> T) -> Option<T> {
-    let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
-    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let value = operation();
-    // Native wgpu resolves these scopes when popped, without waiting for draw completion.
-    let errors = [validation, internal, oom].map(|scope| futures_executor::block_on(scope.pop()));
-    if errors.into_iter().any(|error| error.is_some()) {
-        return None;
-    }
-    Some(value)
-}
-
-fn buffer(
-    device: &wgpu::Device,
-    label: &str,
-    contents: &[u8],
-    usage: wgpu::BufferUsages,
-) -> wgpu::Buffer {
-    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some(label),
-        contents,
-        usage,
-    })
-}
-
-fn floats(out: &mut Vec<u8>, values: impl IntoIterator<Item = f32>) {
-    out.extend(values.into_iter().flat_map(f32::to_le_bytes));
-}
-
-fn vec4(values: [f64; 3], w: f64) -> [f32; 4] {
-    [values[0], values[1], values[2], w].map(|value| value as f32)
-}
-
-fn sampler(graphics: &Graphics, wrap: [mesh::Wrap; 2]) -> wgpu::Sampler {
-    let [address_mode_u, address_mode_v] = wrap.map(|wrap| match wrap {
-        mesh::Wrap::Clamp => wgpu::AddressMode::ClampToEdge,
-        mesh::Wrap::Repeat => wgpu::AddressMode::Repeat,
-        mesh::Wrap::Mirror => wgpu::AddressMode::MirrorRepeat,
-    });
-    graphics
-        .state
-        .device
-        .create_sampler(&wgpu::SamplerDescriptor {
-            address_mode_u,
-            address_mode_v,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        })
 }
 
 fn layout_entry(binding: u32, ty: wgpu::BindingType) -> wgpu::BindGroupLayoutEntry {
@@ -210,7 +132,7 @@ struct Pipelines {
     points: wgpu::RenderPipeline,
     white: wgpu::TextureView,
     black: wgpu::TextureView,
-    environment_sampler: wgpu::Sampler,
+    samplers: WrapSamplers,
 }
 
 impl Pipelines {
@@ -356,12 +278,15 @@ impl Pipelines {
             black: graphics
                 .image(COLOR, [1, 1], &[0; 4], 4, &[])
                 .create_view(&Default::default()),
-            environment_sampler: sampler(graphics, [mesh::Wrap::Repeat, mesh::Wrap::Clamp]),
+            samplers: WrapSamplers::new(device),
         }
     }
 }
 
+static NEXT_ENV_ID: AtomicU64 = AtomicU64::new(1);
+
 pub(super) struct GpuEnvironment {
+    id: u64,
     sharp: wgpu::TextureView,
     rough: wgpu::TextureView,
     diffuse: [[f32; 3]; 6],
@@ -404,19 +329,13 @@ impl GpuEnvironment {
                 )
             };
             Some(Self {
+                id: NEXT_ENV_ID.fetch_add(1, Ordering::Relaxed),
                 sharp: upload(environment.width, environment.height, &environment.pixels)?,
                 rough: upload(SPEC_SAMPLES_W, SPEC_SAMPLES_H, &environment.specular_rough)?,
                 diffuse: environment.diffuse,
             })
         })?
     }
-}
-
-#[derive(Clone, Copy)]
-struct TranslucentFace {
-    material: usize,
-    first_vertex: u32,
-    center: [f32; 3],
 }
 
 pub(super) struct GpuScene {
@@ -640,7 +559,7 @@ fn material_binding(
         let [x, y] = transform.offset;
         floats(&mut uniform, [cos * sx, sin * sy, x, f32::from(present)]);
         floats(&mut uniform, [-sin * sx, cos * sy, y, 0.0]);
-        images.push((view, sampler(graphics, slot.wrap)));
+        images.push((view, pipelines.samplers.get(slot.wrap)));
     }
 
     let device = &graphics.state.device;
@@ -679,6 +598,9 @@ struct Output {
     texture_id: Option<egui::TextureId>,
     uniform: wgpu::Buffer,
     grid: wgpu::Buffer,
+    camera_binding: Option<(Option<u64>, wgpu::BindGroup)>,
+    last_grid: Option<(u32, [u8; 3], [u8; 3])>,
+    translucent_indices: Option<(usize, wgpu::Buffer)>,
 }
 
 impl Viewport {
@@ -733,8 +655,8 @@ impl Viewport {
         }
 
         let new_output = checked(&state.device, || {
-            let new_output = resize.then(|| Output::new(&state.device, size));
-            if let Some(output) = new_output.as_ref().or(self.output.as_ref()) {
+            let mut new_output = resize.then(|| Output::new(&state.device, size));
+            if let Some(output) = new_output.as_mut().or(self.output.as_mut()) {
                 output.draw(state, pipelines, scene, environment, view);
             }
             new_output
@@ -765,18 +687,15 @@ impl Drop for Viewport {
 impl Output {
     fn new(device: &wgpu::Device, size: [u32; 2]) -> Self {
         let target = |label, format, usage| {
-            device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: extent(size),
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | usage,
-                    view_formats: &[],
-                })
-                .create_view(&Default::default())
+            create_texture_2d(
+                device,
+                label,
+                size,
+                format,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | usage,
+                &[],
+            )
+            .create_view(&Default::default())
         };
         Self {
             size,
@@ -799,11 +718,14 @@ impl Output {
                 &[0; GRID_VERTICES as usize * LINE_STRIDE],
                 wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             ),
+            camera_binding: None,
+            last_grid: None,
+            translucent_indices: None,
         }
     }
 
     fn draw(
-        &self,
+        &mut self,
         state: &RenderState,
         pipelines: &Pipelines,
         scene: &GpuScene,
@@ -819,35 +741,78 @@ impl Output {
             } else {
                 view.studio
             };
-            state
-                .queue
-                .write_buffer(&self.grid, 0, &floor_vertices(scene.floor, studio));
+            let grid_key = (scene.floor.to_bits(), studio.axis, studio.grid);
+            if self.last_grid != Some(grid_key) {
+                state
+                    .queue
+                    .write_buffer(&self.grid, 0, &floor_vertices(scene.floor, studio));
+                self.last_grid = Some(grid_key);
+            }
         }
-        let (sharp, rough) = environment.map_or((&pipelines.black, &pipelines.black), |env| {
-            (&env.sharp, &env.rough)
-        });
-        let camera_binding = state.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("3D camera and environment"),
-            layout: &pipelines.scene_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.uniform.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&pipelines.environment_sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(sharp),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(rough),
-                },
-            ],
-        });
+        let env_id = environment.map(|env| env.id);
+        if self
+            .camera_binding
+            .as_ref()
+            .is_none_or(|(cached_id, _)| *cached_id != env_id)
+        {
+            let (sharp, rough) = environment.map_or((&pipelines.black, &pipelines.black), |env| {
+                (&env.sharp, &env.rough)
+            });
+            let binding = state.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("3D camera and environment"),
+                layout: &pipelines.scene_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.uniform.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(
+                            pipelines
+                                .samplers
+                                .get([mesh::Wrap::Repeat, mesh::Wrap::Clamp]),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(sharp),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(rough),
+                    },
+                ],
+            });
+            self.camera_binding = Some((env_id, binding));
+        }
+
+        let translucent_batches = if scene.triangles.is_some() && !scene.translucent.is_empty() {
+            let (indices, batches) = sort_translucent(&scene.translucent, camera.forward);
+            let needs_alloc = self
+                .translucent_indices
+                .as_ref()
+                .is_none_or(|(cap, _)| *cap < indices.len());
+            if needs_alloc {
+                let buf = buffer(
+                    &state.device,
+                    "3D translucent triangle order",
+                    &indices,
+                    wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                );
+                self.translucent_indices = Some((indices.len(), buf));
+            } else if let Some((_, buf)) = &self.translucent_indices {
+                state.queue.write_buffer(buf, 0, &indices);
+            }
+            Some((indices.len() as u64, batches))
+        } else {
+            None
+        };
+
+        let (_, camera_binding) = self
+            .camera_binding
+            .as_ref()
+            .expect("camera_binding initialized");
         let mut encoder = state
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -877,41 +842,35 @@ impl Output {
         });
         if environment.is_some() && view.show_environment {
             pass.set_pipeline(&pipelines.background);
-            pass.set_bind_group(0, &camera_binding, &[]);
+            pass.set_bind_group(0, camera_binding, &[]);
             pass.draw(0..3, 0..1);
         }
         if view.grid {
             pass.set_pipeline(&pipelines.lines);
-            pass.set_bind_group(0, &camera_binding, &[]);
+            pass.set_bind_group(0, camera_binding, &[]);
             pass.set_vertex_buffer(0, self.grid.slice(..));
             pass.draw(0..GRID_VERTICES, 0..1);
         }
         if let Some(points) = &scene.points {
             pass.set_pipeline(&pipelines.points);
-            pass.set_bind_group(0, &camera_binding, &[]);
+            pass.set_bind_group(0, camera_binding, &[]);
             pass.set_vertex_buffer(0, points.slice(..));
             pass.draw(0..scene.point_count, 0..1);
         }
         if let Some(triangles) = &scene.triangles {
             pass.set_pipeline(&pipelines.opaque);
-            pass.set_bind_group(0, &camera_binding, &[]);
+            pass.set_bind_group(0, camera_binding, &[]);
             pass.set_vertex_buffer(0, triangles.slice(..));
             for (material, range) in &scene.opaque {
                 pass.set_bind_group(1, &scene.materials[*material], &[]);
                 pass.draw(range.clone(), 0..1);
             }
-            if !scene.translucent.is_empty() {
-                let (indices, batches) =
-                    translucent_order(&scene.translucent, Camera::new(view, self.size).forward);
-                let index_buffer = buffer(
-                    &state.device,
-                    "3D translucent triangle order",
-                    &indices,
-                    wgpu::BufferUsages::INDEX,
-                );
+            if let Some((index_bytes, batches)) = translucent_batches
+                && let Some((_, index_buffer)) = &self.translucent_indices
+            {
                 pass.set_pipeline(&pipelines.blend);
-                pass.set_bind_group(0, &camera_binding, &[]);
-                pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                pass.set_bind_group(0, camera_binding, &[]);
+                pass.set_index_buffer(index_buffer.slice(..index_bytes), wgpu::IndexFormat::Uint32);
                 for (material, range) in batches {
                     pass.set_bind_group(1, &scene.materials[material], &[]);
                     pass.draw_indexed(range, 0, 0..1);
@@ -999,39 +958,6 @@ fn floor_vertices(y: f32, studio: Studio) -> Vec<u8> {
         }
     }
     grid
-}
-
-fn translucent_order(
-    faces: &[TranslucentFace],
-    forward: [f64; 3],
-) -> (Vec<u8>, Vec<(usize, Range<u32>)>) {
-    let mut sorted = faces
-        .iter()
-        .map(|face| {
-            let depth: f64 = face
-                .center
-                .into_iter()
-                .zip(forward)
-                .map(|(coordinate, axis)| f64::from(coordinate) * axis)
-                .sum();
-            (depth, face)
-        })
-        .collect::<Vec<_>>();
-    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut indices = Vec::with_capacity(faces.len() * 12);
-    let mut batches: Vec<(usize, Range<u32>)> = Vec::new();
-    for (_, face) in sorted {
-        let start = (indices.len() / 4) as u32;
-        indices.extend((face.first_vertex..face.first_vertex + 3).flat_map(u32::to_le_bytes));
-        if let Some((material, range)) = batches.last_mut()
-            && *material == face.material
-        {
-            range.end += 3;
-        } else {
-            batches.push((face.material, start..start + 3));
-        }
-    }
-    (indices, batches)
 }
 
 #[cfg(test)]

@@ -18,9 +18,14 @@ pub mod bitstream;
 pub mod gpu_surface;
 pub mod still_image;
 
+#[cfg(all(target_os = "linux", feature = "wgpu-interop"))]
+#[allow(unsafe_code)]
+pub mod cuda_vk_interop;
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 mod linux_nvdec;
+#[cfg(all(target_os = "linux", feature = "wgpu-interop"))]
+pub use cuda_vk_interop::{GpuBiplanarFrame, VulkanCudaInterop};
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 mod linux_v4l2;
@@ -38,6 +43,29 @@ use craft::media::{CodecId, CodecParams};
 use craft::video::{TrackDecoder, VideoError, frame::VideoFrame};
 
 use crate::bitstream::{HwCodec, StreamSpec};
+
+/// Opaque per-packet tokens survive reordering, negative PTS and timebase rounding.
+#[cfg(any(target_os = "linux", windows))]
+#[derive(Default)]
+struct Timestamps {
+    next: i64,
+    pending: std::collections::VecDeque<(i64, i64)>,
+}
+#[cfg(any(target_os = "linux", windows))]
+impl Timestamps {
+    fn insert(&mut self, pts: i64) -> i64 {
+        self.next = self.next.wrapping_add(1);
+        if self.pending.len() >= 1024 {
+            self.pending.pop_front();
+        }
+        self.pending.push_back((self.next, pts));
+        self.next
+    }
+    fn take(&mut self, key: i64) -> Option<i64> {
+        let idx = self.pending.iter().position(|&(k, _)| k == key)?;
+        self.pending.remove(idx).map(|(_, pts)| pts)
+    }
+}
 
 const MAX_REPLAY_PACKETS: usize = 512;
 const MAX_REPLAY_BYTES: usize = 64 << 20;
@@ -147,14 +175,50 @@ pub fn probe_capabilities() -> Capabilities {
     caps
 }
 
+/// Playback can retain interleaved chroma until the renderer chooses its path.
+pub enum PlaybackFrame {
+    Planar(VideoFrame),
+    Biplanar(biplanar::PlaybackSurface),
+    #[cfg(all(target_os = "linux", feature = "wgpu-interop"))]
+    GpuBuffer(cuda_vk_interop::GpuBiplanarFrame),
+}
+
+impl PlaybackFrame {
+    pub fn pts(&self) -> Option<i64> {
+        match self {
+            Self::Planar(frame) => frame.pts,
+            Self::Biplanar(frame) => Some(frame.pts),
+            #[cfg(all(target_os = "linux", feature = "wgpu-interop"))]
+            Self::GpuBuffer(frame) => Some(frame.pts),
+        }
+    }
+
+    pub fn into_planar(self) -> Result<VideoFrame, VideoError> {
+        match self {
+            Self::Planar(frame) => Ok(frame),
+            Self::Biplanar(frame) => frame.to_planar().map_err(VideoError::Malformed),
+            #[cfg(all(target_os = "linux", feature = "wgpu-interop"))]
+            Self::GpuBuffer(frame) => frame.to_planar().map_err(VideoError::Malformed),
+        }
+    }
+}
+
+fn planar_frames(frames: Vec<VideoFrame>) -> Vec<PlaybackFrame> {
+    frames.into_iter().map(PlaybackFrame::Planar).collect()
+}
+
 pub(crate) trait HwDecoder: Send {
+    fn decode_playback(&mut self, packet: &[u8], pts: i64) -> Result<Vec<PlaybackFrame>, String>;
+    fn flush_playback(&mut self) -> Result<Vec<PlaybackFrame>, VideoError>;
+    fn set_draft(&mut self, _draft: bool) {}
+    #[cfg(all(target_os = "linux", feature = "wgpu-interop"))]
+    fn set_gpu_interop(&mut self, _interop: Option<VulkanCudaInterop>) {}
+
     fn backend(&self) -> HardwareBackend;
-    fn decode(&mut self, packet: &[u8], pts: i64) -> Result<Vec<VideoFrame>, String>;
-    fn flush(&mut self) -> Result<Vec<VideoFrame>, String>;
     /// Clears DPB/reorder state for a discontinuity/seek while keeping the GPU session alive.
     /// Returns `Err` if the backend requires a full reopen.
     fn reset(&mut self) -> Result<(), String> {
-        let _ = self.flush()?;
+        let _ = self.flush_playback().map_err(|e| e.to_string())?;
         Ok(())
     }
 }
@@ -179,7 +243,9 @@ pub struct HybridVideoDecoder {
     active: ActiveDecoder,
     gop_history: Vec<BufferedPacket>,
     gop_bytes: usize,
-    hw_confirmed: bool,
+    replay_incomplete: bool,
+    #[cfg(all(target_os = "linux", feature = "wgpu-interop"))]
+    gpu_interop: Option<VulkanCudaInterop>,
     last_emitted_pts: Option<i64>,
 }
 
@@ -200,7 +266,9 @@ impl HybridVideoDecoder {
                 active: ActiveDecoder::Hardware(hw),
                 gop_history: Vec::new(),
                 gop_bytes: 0,
-                hw_confirmed: false,
+                replay_incomplete: false,
+                #[cfg(all(target_os = "linux", feature = "wgpu-interop"))]
+                gpu_interop: None,
                 last_emitted_pts: None,
             });
         }
@@ -219,7 +287,9 @@ impl HybridVideoDecoder {
             active: ActiveDecoder::Software(decoder),
             gop_history: Vec::new(),
             gop_bytes: 0,
-            hw_confirmed: false,
+            replay_incomplete: false,
+            #[cfg(all(target_os = "linux", feature = "wgpu-interop"))]
+            gpu_interop: None,
             last_emitted_pts: None,
         })
     }
@@ -236,7 +306,9 @@ impl HybridVideoDecoder {
             active: ActiveDecoder::Hardware(hw),
             gop_history: Vec::new(),
             gop_bytes: 0,
-            hw_confirmed: false,
+            replay_incomplete: false,
+            #[cfg(all(target_os = "linux", feature = "wgpu-interop"))]
+            gpu_interop: None,
             last_emitted_pts: None,
         }
     }
@@ -254,8 +326,18 @@ impl HybridVideoDecoder {
 
     pub fn set_draft(&mut self, draft: bool) {
         self.draft = draft;
-        if let ActiveDecoder::Software(sw) = &mut self.active {
-            sw.set_draft(draft);
+        match &mut self.active {
+            ActiveDecoder::Software(sw) => sw.set_draft(draft),
+            ActiveDecoder::Hardware(hw) => hw.set_draft(draft),
+        }
+    }
+
+    /// Enables zero-copy CUDA ↔ Vulkan VRAM playback frames on compatible Linux NVIDIA devices.
+    #[cfg(all(target_os = "linux", feature = "wgpu-interop"))]
+    pub fn set_gpu_interop(&mut self, interop: Option<VulkanCudaInterop>) {
+        self.gpu_interop = interop.clone();
+        if let ActiveDecoder::Hardware(hw) = &mut self.active {
+            hw.set_gpu_interop(interop);
         }
     }
 
@@ -270,11 +352,28 @@ impl HybridVideoDecoder {
     }
 
     pub fn decode(&mut self, packet: &[u8], pts: i64) -> Result<Vec<VideoFrame>, VideoError> {
+        self.decode_playback(packet, pts)?
+            .into_iter()
+            .map(PlaybackFrame::into_planar)
+            .collect()
+    }
+
+    pub fn decode_playback(
+        &mut self,
+        packet: &[u8],
+        pts: i64,
+    ) -> Result<Vec<PlaybackFrame>, VideoError> {
         match &mut self.active {
             ActiveDecoder::Software(sw) => {
+                if self.replay_incomplete {
+                    if !self.spec.as_ref().is_some_and(|s| s.is_keyframe(packet)) {
+                        return Ok(Vec::new());
+                    }
+                    self.replay_incomplete = false;
+                }
                 let frames = sw.decode(packet, pts)?;
                 self.record_emitted(&frames);
-                Ok(frames)
+                Ok(planar_frames(frames))
             }
             ActiveDecoder::Hardware(hw) => {
                 let is_key = self
@@ -284,10 +383,9 @@ impl HybridVideoDecoder {
                 if is_key {
                     self.gop_history.clear();
                     self.gop_bytes = 0;
+                    self.replay_incomplete = false;
                 }
-                // Keep a replay copy only until the hardware backend has proven it can decode
-                // this stream cleanly; avoids cloning up to 64 MiB per GOP during steady playback.
-                if !self.hw_confirmed
+                if !self.replay_incomplete
                     && self.gop_history.len() < MAX_REPLAY_PACKETS
                     && self.gop_bytes.saturating_add(packet.len()) <= MAX_REPLAY_BYTES
                 {
@@ -296,19 +394,20 @@ impl HybridVideoDecoder {
                         bytes: packet.to_vec(),
                         pts,
                     });
+                } else {
+                    self.replay_incomplete = true;
+                    self.gop_history.clear();
+                    self.gop_bytes = 0;
                 }
-
-                match hw.decode(packet, pts) {
+                match hw.decode_playback(packet, pts) {
                     Ok(frames) => {
-                        if !frames.is_empty() && !self.hw_confirmed {
-                            self.hw_confirmed = true;
-                            self.gop_history.clear();
-                            self.gop_bytes = 0;
+                        if let Some(pts) = frames.iter().filter_map(PlaybackFrame::pts).max() {
+                            self.last_emitted_pts =
+                                Some(self.last_emitted_pts.map_or(pts, |last| last.max(pts)));
                         }
-                        self.record_emitted(&frames);
                         Ok(frames)
                     }
-                    Err(_hw_err) => self.fallback_to_software(false),
+                    Err(_hw_err) => self.fallback_to_software(false).map(planar_frames),
                 }
             }
         }
@@ -319,15 +418,18 @@ impl HybridVideoDecoder {
     pub fn reset(&mut self) -> Result<(), VideoError> {
         self.gop_history.clear();
         self.gop_bytes = 0;
-        self.hw_confirmed = false;
+        self.replay_incomplete = false;
         self.last_emitted_pts = None;
         match &mut self.active {
             ActiveDecoder::Hardware(hw) => {
                 if hw.reset().is_err() {
                     // Reopen cleanly if this backend cannot reset in place.
                     if let Some(ref spec) = self.spec
-                        && let Some(new_hw) = try_open_hardware(spec)
+                        && let Some(mut new_hw) = try_open_hardware(spec)
                     {
+                        new_hw.set_draft(self.draft);
+                        #[cfg(all(target_os = "linux", feature = "wgpu-interop"))]
+                        new_hw.set_gpu_interop(self.gpu_interop.clone());
                         self.active = ActiveDecoder::Hardware(new_hw);
                     } else {
                         let mut sw = TrackDecoder::with_threads(&self.params, self.threads)?;
@@ -352,20 +454,27 @@ impl HybridVideoDecoder {
     }
 
     pub fn flush(&mut self) -> Result<Vec<VideoFrame>, VideoError> {
-        match &mut self.active {
-            ActiveDecoder::Software(sw) => {
-                let frames = sw.flush()?;
-                self.record_emitted(&frames);
-                Ok(frames)
-            }
-            ActiveDecoder::Hardware(hw) => match hw.flush() {
-                Ok(frames) => {
-                    self.record_emitted(&frames);
-                    Ok(frames)
-                }
-                Err(_hw_err) => self.fallback_to_software(true),
+        self.flush_playback()?
+            .into_iter()
+            .map(PlaybackFrame::into_planar)
+            .collect()
+    }
+
+    /// Drain delayed pictures without forcing a planar readback.
+    pub fn flush_playback(&mut self) -> Result<Vec<PlaybackFrame>, VideoError> {
+        let frames = match &mut self.active {
+            ActiveDecoder::Software(sw) => planar_frames(sw.flush()?),
+            ActiveDecoder::Hardware(hw) => match hw.flush_playback() {
+                Ok(frames) => frames,
+                Err(_) => return self.fallback_to_software(true).map(planar_frames),
             },
-        }
+        };
+        self.last_emitted_pts = frames
+            .iter()
+            .filter_map(PlaybackFrame::pts)
+            .chain(self.last_emitted_pts)
+            .max();
+        Ok(frames)
     }
 
     fn record_emitted(&mut self, frames: &[VideoFrame]) {
@@ -539,17 +648,75 @@ mod tests {
             HardwareBackend::Nvdec
         }
 
-        fn decode(&mut self, _packet: &[u8], _pts: i64) -> Result<Vec<VideoFrame>, String> {
+        fn decode_playback(
+            &mut self,
+            _packet: &[u8],
+            pts: i64,
+        ) -> Result<Vec<PlaybackFrame>, String> {
             self.calls += 1;
             if self.calls >= self.fail_on_call {
                 return Err("simulated GPU reset".into());
             }
-            Ok(Vec::new())
+            Ok(vec![biplanar::PlaybackSurface::stage(
+                &BiplanarSurface {
+                    y_plane: &[42; 4],
+                    y_stride: 2,
+                    uv_plane: &[128; 2],
+                    uv_stride: 2,
+                    coded_width: 2,
+                    coded_height: 2,
+                    crop: CropRect::full(2, 2),
+                    color: ColorTags::UNSPECIFIED,
+                    pts,
+                },
+                false,
+            )?])
         }
 
-        fn flush(&mut self) -> Result<Vec<VideoFrame>, String> {
-            Err("simulated GPU flush error".into())
+        fn flush_playback(&mut self) -> Result<Vec<PlaybackFrame>, VideoError> {
+            Err(VideoError::Malformed("simulated GPU flush error".into()))
         }
+    }
+
+    #[test]
+    fn flush_preserves_delayed_biplanar_output() {
+        struct Delayed(Option<PlaybackFrame>);
+        impl HwDecoder for Delayed {
+            fn backend(&self) -> HardwareBackend {
+                HardwareBackend::Nvdec
+            }
+            fn decode_playback(
+                &mut self,
+                _: &[u8],
+                pts: i64,
+            ) -> Result<Vec<PlaybackFrame>, String> {
+                self.0 = Some(biplanar::PlaybackSurface::stage(
+                    &BiplanarSurface {
+                        y_plane: &[12; 4],
+                        y_stride: 2,
+                        uv_plane: &[90, 128],
+                        uv_stride: 2,
+                        coded_width: 2,
+                        coded_height: 2,
+                        crop: CropRect::full(2, 2),
+                        color: ColorTags::UNSPECIFIED,
+                        pts,
+                    },
+                    false,
+                )?);
+                Ok(Vec::new())
+            }
+            fn flush_playback(&mut self) -> Result<Vec<PlaybackFrame>, VideoError> {
+                Ok(self.0.take().into_iter().collect())
+            }
+        }
+        let params = CodecParams::new(CodecId::Vp9).with_size(16, 16);
+        let mut dec = HybridVideoDecoder::with_hw_for_test(&params, Box::new(Delayed(None)));
+        assert!(dec.decode_playback(&[1], -101).unwrap().is_empty());
+        let frames = dec.flush_playback().unwrap();
+        assert!(matches!(frames.as_slice(), [PlaybackFrame::Biplanar(_)]));
+        assert_eq!(frames[0].pts(), Some(-101));
+        assert!(dec.flush_playback().unwrap().is_empty());
     }
 
     #[test]
@@ -569,6 +736,50 @@ mod tests {
         // Flushing triggers the simulated HW error, which switches to Software TrackDecoder.
         let _ = dec.flush();
         assert_eq!(dec.backend(), DecoderBackend::Software);
+    }
+
+    #[test]
+    fn fallback_replays_reference_after_first_hardware_picture() {
+        use craft::video::vp9::{EncoderConfig, Vp9Encoder};
+        let mut encoder = Vp9Encoder::new(EncoderConfig {
+            width: 128,
+            height: 128,
+            quality: 85,
+            keyframe_interval: 10,
+            ..Default::default()
+        });
+        let mut packet =
+            |level| encoder.encode_yuv420(&vec![level; 128 * 128], &[128; 4096], &[128; 4096]);
+        let key = packet(42);
+        let predicted = packet(43);
+        let params = CodecParams::new(CodecId::Vp9).with_size(128, 128);
+        let mut dec = HybridVideoDecoder::with_hw_for_test(
+            &params,
+            Box::new(FailingHwDecoder {
+                fail_on_call: 2,
+                calls: 0,
+            }),
+        );
+        assert!(!dec.spec.as_ref().unwrap().is_keyframe(&predicted));
+        assert_eq!(dec.decode_playback(&key, 101).unwrap()[0].pts(), Some(101));
+        let mut frames = dec.decode_playback(&predicted, 203).unwrap();
+        frames.extend(dec.flush_playback().unwrap());
+        assert_eq!(dec.backend(), DecoderBackend::Software);
+        assert_eq!(
+            frames.iter().map(PlaybackFrame::pts).collect::<Vec<_>>(),
+            [Some(203)]
+        );
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn timestamps_survive_reordering_and_rounding_collisions() {
+        let mut ts = Timestamps::default();
+        let a = ts.insert(-101);
+        let b = ts.insert(-102);
+        assert_eq!(ts.take(b), Some(-102));
+        assert_eq!(ts.take(a), Some(-101));
+        assert_eq!(ts.take(a), None);
     }
 
     #[test]

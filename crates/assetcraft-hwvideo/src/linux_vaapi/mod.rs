@@ -9,7 +9,7 @@ mod hevc;
 mod va;
 mod vp9;
 
-use craft::video::frame::VideoFrame;
+use crate::PlaybackFrame;
 
 use crate::bitstream::{HwCodec, StreamSpec};
 use crate::{HardwareBackend, HwDecoder};
@@ -51,7 +51,7 @@ impl HwDecoder for VaapiDecoder {
         HardwareBackend::Vaapi
     }
 
-    fn decode(&mut self, packet: &[u8], pts: i64) -> Result<Vec<VideoFrame>, String> {
+    fn decode_playback(&mut self, packet: &[u8], pts: i64) -> Result<Vec<PlaybackFrame>, String> {
         match &mut self.inner {
             VaapiCodec::H264(dec) => dec.decode_packet(packet, pts),
             VaapiCodec::Hevc(dec) => dec.decode_packet(packet, pts),
@@ -60,12 +60,13 @@ impl HwDecoder for VaapiDecoder {
         }
     }
 
-    fn flush(&mut self) -> Result<Vec<VideoFrame>, String> {
+    fn flush_playback(&mut self) -> Result<Vec<PlaybackFrame>, crate::VideoError> {
         match &mut self.inner {
             VaapiCodec::H264(dec) => dec.flush(),
             VaapiCodec::Hevc(dec) => dec.flush(),
             VaapiCodec::Vp9(_) | VaapiCodec::Av1(_) => Ok(Vec::new()),
         }
+        .map_err(crate::VideoError::Malformed)
     }
 
     fn reset(&mut self) -> Result<(), String> {

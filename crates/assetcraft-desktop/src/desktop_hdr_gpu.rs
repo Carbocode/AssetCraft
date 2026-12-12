@@ -14,13 +14,13 @@ use std::sync::{
 };
 
 use craft::egui;
-use craft::image_codecs::{ChannelLayout, Image, SampleType};
+use craft::image_codecs::{ChannelLayout, Image, SampleType, f16};
 use eframe::egui_wgpu::{RenderState, wgpu};
 
 use crate::desktop_gpu_common::{
-    GpuOutputTarget, build_fullscreen_pipeline, create_linear_sampler, create_uniform_buffer,
-    fit_edge, is_hardware_adapter, sampler_bgl_entry, shared_device_lost_flag, tex_bgl_entry,
-    uniform_bgl_entry,
+    GpuOutputTarget, build_fullscreen_pipeline, checked, create_linear_sampler, create_texture_2d,
+    create_uniform_buffer, fit_edge, is_hardware_adapter, pack_u32x4, sampler_bgl_entry,
+    shared_device_lost_flag, submit_fullscreen_pass, tex_bgl_entry, uniform_bgl_entry,
 };
 
 const SOURCE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -118,12 +118,120 @@ struct SourceTexture {
     bind_group: wgpu::BindGroup,
 }
 
+enum PreparedHdrBytes {
+    Image(Box<Image>),
+    Packed(Vec<u8>),
+}
+
+impl PreparedHdrBytes {
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Image(img) => img.data(),
+            Self::Packed(bytes) => bytes.as_slice(),
+        }
+    }
+}
+
+/// CPU-decoded and `Rgba16Float`-packed HDR image ready for VRAM upload.
+pub(crate) struct PreparedHdrImage {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    bytes: PreparedHdrBytes,
+}
+
+/// Packs a decoded `craft::image_codecs::Image` into finite `Rgba16Float` bytes off the UI thread.
+pub(crate) fn prepare_hdr_image(image: Image) -> Option<PreparedHdrImage> {
+    let (width, height) = image.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let pixel_count = (width as usize).checked_mul(height as usize)?;
+    let rgba16f_bytes_len = pixel_count.checked_mul(8)?;
+
+    let bytes = match (image.layout(), image.sample_type()) {
+        (ChannelLayout::Rgba, SampleType::F16) => {
+            let raw = image.data();
+            if raw.len() != rgba16f_bytes_len {
+                return None;
+            }
+            if contains_non_finite_f16(raw) {
+                PreparedHdrBytes::Packed(sanitize_f16_bytes(raw))
+            } else {
+                PreparedHdrBytes::Image(Box::new(image))
+            }
+        }
+        (ChannelLayout::Rgb, SampleType::F16) => {
+            let raw = image.data();
+            if raw.len() != pixel_count.saturating_mul(6) {
+                return None;
+            }
+            let one = F16_ONE_BITS.to_ne_bytes();
+            let mut packed = Vec::with_capacity(rgba16f_bytes_len);
+            for px in raw.chunks_exact(6) {
+                for ch in px.chunks_exact(2) {
+                    let bits = sanitize_f16_bits(u16::from_ne_bytes([ch[0], ch[1]]));
+                    packed.extend_from_slice(&bits.to_ne_bytes());
+                }
+                packed.extend_from_slice(&one);
+            }
+            PreparedHdrBytes::Packed(packed)
+        }
+        (ChannelLayout::Rgba, SampleType::F32) => {
+            let raw = image.data();
+            if raw.len() != pixel_count.saturating_mul(16) {
+                return None;
+            }
+            let mut packed = Vec::with_capacity(rgba16f_bytes_len);
+            for ch in raw.chunks_exact(4) {
+                let v = f32::from_ne_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                packed.extend_from_slice(&f32_to_f16(v).to_ne_bytes());
+            }
+            PreparedHdrBytes::Packed(packed)
+        }
+        (ChannelLayout::Rgb, SampleType::F32) => {
+            let raw = image.data();
+            if raw.len() != pixel_count.saturating_mul(12) {
+                return None;
+            }
+            let one = F16_ONE_BITS.to_ne_bytes();
+            let mut packed = Vec::with_capacity(rgba16f_bytes_len);
+            for px in raw.chunks_exact(12) {
+                for ch in px.chunks_exact(4) {
+                    let v = f32::from_ne_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                    packed.extend_from_slice(&f32_to_f16(v).to_ne_bytes());
+                }
+                packed.extend_from_slice(&one);
+            }
+            PreparedHdrBytes::Packed(packed)
+        }
+        _ => {
+            let converted = image.converted(ChannelLayout::Rgba, SampleType::F16);
+            let raw = converted.data();
+            if raw.len() != rgba16f_bytes_len {
+                return None;
+            }
+            if contains_non_finite_f16(raw) {
+                PreparedHdrBytes::Packed(sanitize_f16_bytes(raw))
+            } else {
+                PreparedHdrBytes::Image(Box::new(converted.into_owned()))
+            }
+        }
+    };
+
+    Some(PreparedHdrImage {
+        width,
+        height,
+        bytes,
+    })
+}
+
 pub(crate) struct HdrImageGpu {
     state: RenderState,
     lost: Arc<AtomicBool>,
-    pipeline: OnceLock<HdrPipeline>,
+    pipeline: OnceLock<Option<HdrPipeline>>,
     source: Option<SourceTexture>,
     output: Option<GpuOutputTarget>,
+    last_render: Option<(HdrViewParams, [u32; 2])>,
 }
 
 impl HdrImageGpu {
@@ -137,133 +245,32 @@ impl HdrImageGpu {
             pipeline: OnceLock::new(),
             source: None,
             output: None,
+            last_render: None,
         })
+    }
+
+    fn pipeline(&self) -> Option<&HdrPipeline> {
+        self.pipeline
+            .get_or_init(|| checked(&self.state.device, || HdrPipeline::new(&self.state.device)))
+            .as_ref()
     }
 
     pub(crate) fn clear(&mut self) {
         GpuOutputTarget::clear(&mut self.output, &self.state);
         self.source = None;
+        self.last_render = None;
     }
 
-    /// Packs linear RGBA `f32` pixels into IEEE-754 half-float (`Rgba16Float`) bytes in pure safe
-    /// Rust and uploads them once to the GPU.
-    #[allow(dead_code)]
-    pub(crate) fn upload_rgba_f32(&mut self, width: u32, height: u32, rgba_f32: &[f32]) -> bool {
-        if self.lost.load(Ordering::Relaxed) || width == 0 || height == 0 {
-            return false;
-        }
-        let Some(expected_samples) = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|px| px.checked_mul(4))
-        else {
-            return false;
-        };
-        if rgba_f32.len() != expected_samples {
-            return false;
-        }
-        let Some(byte_len) = expected_samples.checked_mul(2) else {
-            return false;
-        };
-        let mut packed = Vec::with_capacity(byte_len);
-        for &v in rgba_f32 {
-            packed.extend_from_slice(&f32_to_f16(v).to_ne_bytes());
-        }
-        self.upload_rgba16f_bytes(width, height, &packed)
-    }
-
-    /// Uploads a decoded `craft::image_codecs::Image` (any `ChannelLayout` and `SampleType`,
-    /// including `F16`, `F32`, `U16`, and `U8`) into the resident `Rgba16Float` GPU texture.
-    pub(crate) fn upload_from_craft_image(&mut self, image: &Image) -> bool {
+    /// Uploads a pre-packed [`PreparedHdrImage`] into the resident `Rgba16Float` GPU texture.
+    pub(crate) fn upload_prepared(&mut self, prepared: &PreparedHdrImage) -> bool {
         if self.lost.load(Ordering::Relaxed) {
             return false;
         }
-        let (width, height) = image.dimensions();
-        if width == 0 || height == 0 {
-            return false;
-        }
-        let Some(pixel_count) = (width as usize).checked_mul(height as usize) else {
-            return false;
-        };
-        let Some(rgba16f_bytes_len) = pixel_count.checked_mul(8) else {
-            return false;
-        };
-
-        match (image.layout(), image.sample_type()) {
-            (ChannelLayout::Rgba, SampleType::F16) => {
-                let raw = image.data();
-                if raw.len() != rgba16f_bytes_len {
-                    return false;
-                }
-                if contains_non_finite_f16(raw) {
-                    let sanitized = sanitize_f16_bytes(raw);
-                    self.upload_rgba16f_bytes(width, height, &sanitized)
-                } else {
-                    self.upload_rgba16f_bytes(width, height, raw)
-                }
-            }
-            (ChannelLayout::Rgb, SampleType::F16) => {
-                let raw = image.data();
-                if raw.len() != pixel_count.saturating_mul(6) {
-                    return false;
-                }
-                let one = F16_ONE_BITS.to_ne_bytes();
-                let mut packed = Vec::with_capacity(rgba16f_bytes_len);
-                for px in raw.chunks_exact(6) {
-                    for ch in px.chunks_exact(2) {
-                        let bits = sanitize_f16_bits(u16::from_ne_bytes([ch[0], ch[1]]));
-                        packed.extend_from_slice(&bits.to_ne_bytes());
-                    }
-                    packed.extend_from_slice(&one);
-                }
-                self.upload_rgba16f_bytes(width, height, &packed)
-            }
-            (ChannelLayout::Rgba, SampleType::F32) => {
-                let raw = image.data();
-                if raw.len() != pixel_count.saturating_mul(16) {
-                    return false;
-                }
-                let mut packed = Vec::with_capacity(rgba16f_bytes_len);
-                for ch in raw.chunks_exact(4) {
-                    let v = f32::from_ne_bytes([ch[0], ch[1], ch[2], ch[3]]);
-                    packed.extend_from_slice(&f32_to_f16(v).to_ne_bytes());
-                }
-                self.upload_rgba16f_bytes(width, height, &packed)
-            }
-            (ChannelLayout::Rgb, SampleType::F32) => {
-                let raw = image.data();
-                if raw.len() != pixel_count.saturating_mul(12) {
-                    return false;
-                }
-                let one = F16_ONE_BITS.to_ne_bytes();
-                let mut packed = Vec::with_capacity(rgba16f_bytes_len);
-                for px in raw.chunks_exact(12) {
-                    for ch in px.chunks_exact(4) {
-                        let v = f32::from_ne_bytes([ch[0], ch[1], ch[2], ch[3]]);
-                        packed.extend_from_slice(&f32_to_f16(v).to_ne_bytes());
-                    }
-                    packed.extend_from_slice(&one);
-                }
-                self.upload_rgba16f_bytes(width, height, &packed)
-            }
-            _ => {
-                let converted = image.converted(ChannelLayout::Rgba, SampleType::F16);
-                let raw = converted.data();
-                if raw.len() != rgba16f_bytes_len {
-                    return false;
-                }
-                if contains_non_finite_f16(raw) {
-                    let sanitized = sanitize_f16_bytes(raw);
-                    self.upload_rgba16f_bytes(width, height, &sanitized)
-                } else {
-                    self.upload_rgba16f_bytes(width, height, raw)
-                }
-            }
-        }
+        self.upload_rgba16f_bytes(prepared.width, prepared.height, prepared.bytes.as_bytes())
     }
 
     fn upload_rgba16f_bytes(&mut self, width: u32, height: u32, bytes: &[u8]) -> bool {
-        let device = &self.state.device;
-        let max_dim = device.limits().max_texture_dimension_2d;
+        let max_dim = self.state.device.limits().max_texture_dimension_2d;
         if width > max_dim || height > max_dim {
             return false;
         }
@@ -277,68 +284,80 @@ impl HdrImageGpu {
             return false;
         }
 
-        let pipe = self.pipeline.get_or_init(|| HdrPipeline::new(device));
+        if self.pipeline().is_none() {
+            return false;
+        }
         let size = [width, height];
         let rebuild = self.source.as_ref().is_none_or(|s| s.size != size);
+        let device = &self.state.device;
+        let Some(pipe) = self.pipeline.get().and_then(Option::as_ref) else {
+            return false;
+        };
+
         if rebuild {
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("hdr-source-rgba16f"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: SOURCE_FORMAT,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("hdr-tonemap-bg"),
-                layout: &pipe.bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: pipe.uniform_buf.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&pipe.sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&view),
-                    },
-                ],
-            });
-            self.source = Some(SourceTexture {
-                size,
-                texture,
-                bind_group,
-            });
+            let Some(new_source) = checked(device, || {
+                let texture = create_texture_2d(
+                    device,
+                    "hdr-source-rgba16f",
+                    size,
+                    SOURCE_FORMAT,
+                    wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    &[],
+                );
+                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("hdr-tonemap-bg"),
+                    layout: &pipe.bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: pipe.uniform_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&pipe.sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&view),
+                        },
+                    ],
+                });
+                SourceTexture {
+                    size,
+                    texture,
+                    bind_group,
+                }
+            }) else {
+                return false;
+            };
+            self.source = Some(new_source);
         }
 
         let Some(source) = self.source.as_ref() else {
             return false;
         };
-        self.state.queue.write_texture(
-            source.texture.as_image_copy(),
-            bytes,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(bytes_per_row),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-        true
+        let ok = checked(device, || {
+            self.state.queue.write_texture(
+                source.texture.as_image_copy(),
+                bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        })
+        .is_some();
+        if ok {
+            self.last_render = None;
+        }
+        ok
     }
 
     /// Re-renders the resident HDR texture with the requested exposure, tonemapper, rotation,
@@ -360,61 +379,66 @@ impl HdrImageGpu {
             (source_size[1], source_size[0])
         };
 
-        let device = &self.state.device;
-        let queue = &self.state.queue;
-        let max_gpu_edge = device.limits().max_texture_dimension_2d.min(MAX_HDR_EDGE);
+        let max_gpu_edge = self
+            .state
+            .device
+            .limits()
+            .max_texture_dimension_2d
+            .min(MAX_HDR_EDGE);
         let out_size = fit_edge(disp_w, disp_h, max_edge, max_gpu_edge);
-
-        let pipe = self.pipeline.get_or_init(|| HdrPipeline::new(device));
-        let output =
-            GpuOutputTarget::ensure(&mut self.output, &self.state, "hdr-rgba8-out", out_size);
-
-        let source = self.source.as_ref()?;
 
         let exposure = if params.exposure_ev.is_finite() {
             params.exposure_ev.clamp(-30.0, 30.0)
         } else {
             0.0
         };
+        let normalized = HdrViewParams {
+            exposure_ev: exposure,
+            tonemap: params.tonemap,
+            rotation: rot,
+            show_checkerboard: params.show_checkerboard,
+        };
+        if self.last_render == Some((normalized, out_size))
+            && let Some(output) = self.output.as_ref()
+        {
+            return Some((output.texture_id(), out_size));
+        }
+
+        let _ = self.pipeline()?;
+        let _ = GpuOutputTarget::ensure(&mut self.output, &self.state, "hdr-rgba8-out", out_size)?;
+        let pipe = self.pipeline.get()?.as_ref()?;
+        let source = self.source.as_ref()?;
+        let output = self.output.as_ref()?;
+
         let mut flags = FLAG_APPLY_SRGB_OETF;
         if params.show_checkerboard {
             flags |= FLAG_SHOW_CHECKERBOARD;
         }
 
-        let mut uniform_bytes = [0u8; 16];
-        uniform_bytes[0..4].copy_from_slice(&exposure.to_ne_bytes());
-        uniform_bytes[4..8].copy_from_slice(&params.tonemap.as_u32().to_ne_bytes());
-        uniform_bytes[8..12].copy_from_slice(&u32::from(rot).to_ne_bytes());
-        uniform_bytes[12..16].copy_from_slice(&flags.to_ne_bytes());
-        queue.write_buffer(&pipe.uniform_buf, 0, &uniform_bytes);
+        let uniform_bytes = pack_u32x4([
+            exposure.to_bits(),
+            params.tonemap.as_u32(),
+            u32::from(rot),
+            flags,
+        ]);
+        let device = &self.state.device;
+        let queue = &self.state.queue;
+        checked(device, || {
+            queue.write_buffer(&pipe.uniform_buf, 0, &uniform_bytes);
+            submit_fullscreen_pass(
+                device,
+                queue,
+                "hdr-tonemap-pass",
+                output.view(),
+                wgpu::Color::TRANSPARENT,
+                &pipe.pipeline,
+                &source.bind_group,
+            );
+        })?;
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("hdr-tonemap-encoder"),
-        });
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("hdr-tonemap-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: output.view(),
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&pipe.pipeline);
-            pass.set_bind_group(0, &source.bind_group, &[]);
-            pass.draw(0..3, 0..1);
-        }
-        queue.submit(Some(encoder.finish()));
-
-        Some((output.texture_id(), out_size))
+        let texture_id = output.texture_id();
+        self.last_render = Some((normalized, out_size));
+        Some((texture_id, out_size))
     }
 }
 
@@ -424,57 +448,12 @@ impl Drop for HdrImageGpu {
     }
 }
 
-/// Converts an `f32` to an IEEE-754 binary16 (`f16`) bit pattern using round-to-nearest-even.
-///
-/// `NaN` is clamped to `+0.0` (`0x0000`), and `±Inf` or values overflowing the finite half-float
-/// range are clamped to `±65504.0` (`0x7BFF` / `0xFBFF`) so hardware linear filtering never
-/// propagates `NaN` or `Inf` across neighbouring texels.
+/// Converts an `f32` to a finite IEEE-754 binary16 (`f16`) bit pattern using
+/// `craft::image_codecs::f16::from_f32`, clamping `NaN` to `+0.0` (`0x0000`) and `±Inf` /
+/// overflow to `±65504.0` (`0x7BFF` / `0xFBFF`) so hardware linear filtering never propagates
+/// non-finite values across neighbouring texels.
 fn f32_to_f16(value: f32) -> u16 {
-    let bits = value.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xFF) as i32;
-    let mant = bits & 0x007F_FFFF;
-
-    if exp == 0xFF {
-        // NaN -> +0.0; ±Inf -> ±65504.0
-        return if mant != 0 {
-            0x0000
-        } else {
-            sign | F16_MAX_FINITE_MAG
-        };
-    }
-
-    let unbiased = exp - 127;
-    if unbiased > 15 {
-        return sign | F16_MAX_FINITE_MAG;
-    }
-
-    if unbiased >= -14 {
-        let mut h_exp = (unbiased + 15) as u16;
-        let lsb = (mant >> 13) & 1;
-        let rounded = mant + 0x0FFF + lsb;
-        let h_mant = if (rounded & 0x0080_0000) != 0 {
-            h_exp += 1;
-            if h_exp >= 31 {
-                return sign | F16_MAX_FINITE_MAG;
-            }
-            0
-        } else {
-            (rounded >> 13) as u16
-        };
-        return sign | (h_exp << 10) | h_mant;
-    }
-
-    if unbiased >= -25 {
-        let full_mant = mant | 0x0080_0000;
-        let shift = (-1 - unbiased) as u32; // 14..=24
-        let lsb = (full_mant >> shift) & 1;
-        let half_minus_one = (1u32 << (shift - 1)) - 1;
-        let h_mant = ((full_mant + half_minus_one + lsb) >> shift) as u16;
-        return sign | h_mant;
-    }
-
-    sign
+    sanitize_f16_bits(f16::from_f32(value).to_bits())
 }
 
 fn sanitize_f16_bits(bits: u16) -> u16 {

@@ -12,17 +12,18 @@
     dead_code
 )]
 
+use crate::{PlaybackFrame, biplanar::PlaybackSurface};
 use std::ffi::{c_int, c_uint, c_ulong, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
-use craft::video::frame::{ColorTags, VideoFrame};
+use craft::video::frame::ColorTags;
 use libloading::Library;
 
 use crate::HardwareBackend;
 use crate::HwDecoder;
-use crate::biplanar::{BiplanarSurface, CropRect, nv12_to_video_frame, p010_to_video_frame};
+use crate::biplanar::{BiplanarSurface, CropRect};
 use crate::bitstream::{HwCodec, StreamSpec};
 
 const CUDA_SUCCESS: c_int = 0;
@@ -275,7 +276,7 @@ type CreateVideoParser = unsafe extern "C" fn(*mut *mut c_void, *mut CuvidParser
 type ParseVideoData = unsafe extern "C" fn(*mut c_void, *mut CuvidSourceDataPacket) -> c_int;
 type DestroyVideoParser = unsafe extern "C" fn(*mut c_void) -> c_int;
 
-struct NvdecApi {
+pub(crate) struct NvdecApi {
     _cuda: Library,
     _cuvid: Library,
     ctx: *mut c_void,
@@ -301,12 +302,12 @@ unsafe impl Send for NvdecApi {}
 // SAFETY: Same as above; all fields are immutable after initialization.
 unsafe impl Sync for NvdecApi {}
 
-struct CtxGuard<'a> {
+pub(crate) struct CtxGuard<'a> {
     api: &'a NvdecApi,
 }
 
 impl<'a> CtxGuard<'a> {
-    fn push(api: &'a NvdecApi) -> Result<Self, String> {
+    pub(crate) fn push(api: &'a NvdecApi) -> Result<Self, String> {
         // SAFETY: `api.ctx` is a valid retained primary CUDA context.
         let rc = unsafe { (api.cu_ctx_push)(api.ctx) };
         if rc != CUDA_SUCCESS {
@@ -328,12 +329,28 @@ static NVDEC_API: OnceLock<Result<NvdecApi, String>> = OnceLock::new();
 
 fn api() -> Result<&'static NvdecApi, String> {
     NVDEC_API
-        .get_or_init(load_api)
+        .get_or_init(|| load_api(0))
         .as_ref()
         .map_err(Clone::clone)
 }
 
-fn load_api() -> Result<NvdecApi, String> {
+#[cfg(feature = "wgpu-interop")]
+pub(crate) fn matched_api(ordinal: i32, count: i32) -> Option<&'static NvdecApi> {
+    if ordinal == 0 {
+        return api().ok();
+    }
+    // As with the default decoder, keep one primary context per GPU alive
+    // while any decoder, staging buffer or renderer may reference it.
+    static OTHERS: OnceLock<Vec<OnceLock<Result<NvdecApi, String>>>> = OnceLock::new();
+    OTHERS
+        .get_or_init(|| (0..count).map(|_| OnceLock::new()).collect())
+        .get(ordinal as usize)?
+        .get_or_init(|| load_api(ordinal))
+        .as_ref()
+        .ok()
+}
+
+fn load_api(ordinal: c_int) -> Result<NvdecApi, String> {
     // SAFETY: Dynamically loading standard NVIDIA driver libraries on Linux.
     let cuda = unsafe { Library::new("libcuda.so.1") }
         .map_err(|e| format!("libcuda.so.1 unavailable: {e}"))?;
@@ -407,8 +424,8 @@ fn load_api() -> Result<NvdecApi, String> {
             return Err("no CUDA devices available".into());
         }
         let mut device: c_int = 0;
-        if cu_dev_get(&mut device, 0) != CUDA_SUCCESS {
-            return Err("cuDeviceGet(0) failed".into());
+        if cu_dev_get(&mut device, ordinal) != CUDA_SUCCESS {
+            return Err("cuDeviceGet failed".into());
         }
         let mut ctx: *mut c_void = ptr::null_mut();
         if cu_primary_retain(&mut ctx, device) != CUDA_SUCCESS || ctx.is_null() {
@@ -485,14 +502,54 @@ struct ParserState {
     bit_depth: u8,
     surface_height: u32,
     color: ColorTags,
-    pinned_ptr: *mut u8,
-    pinned_len: usize,
-    fallback_staging: Vec<u8>,
-    out_frames: Vec<VideoFrame>,
+    draft: bool,
+    output_width: u32,
+    output_height: u32,
+    buffers: Vec<Arc<HostBuffer>>,
+    #[cfg(feature = "wgpu-interop")]
+    gpu_interop: Option<crate::cuda_vk_interop::VulkanCudaInterop>,
+    #[cfg(feature = "wgpu-interop")]
+    gpu_slots: Vec<Arc<crate::cuda_vk_interop::SharedVramSlot>>,
+    #[cfg(feature = "wgpu-interop")]
+    gpu_cursor: usize,
+    out_frames: Vec<PlaybackFrame>,
     error: Option<String>,
 }
 
-impl ParserState {
+struct HostBuffer {
+    api: &'static NvdecApi,
+    pinned_ptr: *mut u8,
+    pinned_len: usize,
+    fallback_staging: Vec<u8>,
+}
+
+// SAFETY: Host memory is accessible from any CPU thread. Only an exclusive
+// borrow can write it, and CUDA copies finish before publishing the Arc.
+unsafe impl Send for HostBuffer {}
+// SAFETY: Shared access exposes only immutable, initialized bytes.
+unsafe impl Sync for HostBuffer {}
+
+impl AsRef<[u8]> for HostBuffer {
+    fn as_ref(&self) -> &[u8] {
+        if self.pinned_ptr.is_null() {
+            return &self.fallback_staging;
+        }
+        // SAFETY: The allocation is initialized on creation and lives until Drop.
+        unsafe { std::slice::from_raw_parts(self.pinned_ptr, self.pinned_len) }
+    }
+}
+
+impl Drop for HostBuffer {
+    fn drop(&mut self) {
+        if !self.pinned_ptr.is_null()
+            && let Ok(_guard) = CtxGuard::push(self.api)
+        {
+            self.free_pinned();
+        }
+    }
+}
+
+impl HostBuffer {
     fn free_pinned(&mut self) {
         if !self.pinned_ptr.is_null() {
             if let Some(free_fn) = self.api.cu_mem_free_host {
@@ -512,6 +569,8 @@ impl ParserState {
                 // SAFETY: CUDA context is active; allocating page-locked host DMA buffer.
                 if unsafe { alloc_fn(&mut raw, needed) } == CUDA_SUCCESS && !raw.is_null() {
                     self.pinned_ptr = raw.cast::<u8>();
+                    // SAFETY: The successful allocation holds exactly needed writable bytes.
+                    unsafe { self.pinned_ptr.write_bytes(0, needed) };
                     self.pinned_len = needed;
                 }
             }
@@ -524,9 +583,11 @@ impl ParserState {
         }
         self.fallback_staging.as_mut_ptr()
     }
+}
 
+impl ParserState {
     fn destroy_decoder(&mut self) {
-        self.free_pinned();
+        self.buffers.clear();
         if !self.decoder.is_null() {
             // SAFETY: Called while CUDA context is active; `self.decoder` was created by `cuvidCreateDecoder`.
             let _ = unsafe { (self.api.destroy_decoder)(self.decoder) };
@@ -572,7 +633,20 @@ impl ParserState {
             height: if disp_h > 0 { disp_h } else { coded_h },
         };
 
-        let needs_recreate = self.decoder.is_null()
+        // Scale on the GPU before readback for the desktop draft preview.
+        // Leave cropped streams at coded resolution to preserve crop semantics.
+        #[cfg(feature = "wgpu-interop")]
+        let readback = self.gpu_interop.is_none();
+        #[cfg(not(feature = "wgpu-interop"))]
+        let readback = true;
+        let (out_w, out_h) = if self.draft && readback && crop == CropRect::full(coded_w, coded_h) {
+            preview_size(coded_w, coded_h)
+        } else {
+            (coded_w, coded_h)
+        };
+        let needs_recreate = self.output_width != out_w
+            || self.output_height != out_h
+            || self.decoder.is_null()
             || self.coded_width != coded_w
             || self.coded_height != coded_h
             || self.bit_depth != bit_depth;
@@ -585,7 +659,7 @@ impl ParserState {
                 cudaVideoSurfaceFormat_NV12
             };
             // Align surface height to 2 for 4:2:0 chroma plane placement.
-            let target_h = coded_h.next_multiple_of(2);
+            let target_h = out_h.next_multiple_of(2);
             let mut info: CuvidDecodeCreateInfo =
                 // SAFETY: Plain C struct where zero-initialization is valid.
                 unsafe { std::mem::zeroed() };
@@ -606,10 +680,14 @@ impl ParserState {
             };
             info.OutputFormat = output_format;
             info.DeinterlaceMode = cudaVideoDeinterlaceMode_Weave;
-            info.ulTargetWidth = c_ulong::from(coded_w);
+            info.ulTargetWidth = c_ulong::from(out_w);
             info.ulTargetHeight = c_ulong::from(target_h);
             info.ulNumOutputSurfaces = 2;
-            info.target_rect = info.display_area;
+            info.target_rect = ShortRect {
+                right: out_w.min(i16::MAX as u32) as i16,
+                bottom: out_h.min(i16::MAX as u32) as i16,
+                ..info.display_area
+            };
 
             let mut decoder: *mut c_void = ptr::null_mut();
             // SAFETY: CUDA context is pushed by the caller of `cuvidParseVideoData`; `info` is valid.
@@ -622,10 +700,16 @@ impl ParserState {
             self.coded_width = coded_w;
             self.coded_height = coded_h;
             self.surface_height = target_h;
+            self.output_width = out_w;
+            self.output_height = out_h;
             self.bit_depth = bit_depth;
         }
 
-        self.crop = crop;
+        self.crop = if (out_w, out_h) == (coded_w, coded_h) {
+            crop
+        } else {
+            CropRect::full(out_w, out_h)
+        };
         let sig = fmt.video_signal_description;
         if sig.color_primaries != 0
             || sig.transfer_characteristics != 0
@@ -703,14 +787,18 @@ impl ParserState {
         dev_ptr: u64,
         src_pitch: usize,
         pts: i64,
-    ) -> Result<VideoFrame, String> {
+    ) -> Result<PlaybackFrame, String> {
         let bytes_per_sample = if self.bit_depth > 8 { 2usize } else { 1usize };
-        let row_bytes = usize::try_from(self.coded_width)
+        let row_bytes = usize::try_from(self.output_width)
             .ok()
+            .and_then(|w| w.checked_next_multiple_of(2))
             .and_then(|w| w.checked_mul(bytes_per_sample))
             .ok_or("NVDEC row byte size overflow")?;
-        let y_h = usize::try_from(self.coded_height).map_err(|_| "NVDEC height overflow")?;
-        let uv_h = usize::try_from(self.coded_height.div_ceil(2))
+        if row_bytes == 0 || row_bytes > src_pitch {
+            return Err("invalid NVDEC source pitch".into());
+        }
+        let y_h = usize::try_from(self.output_height).map_err(|_| "NVDEC height overflow")?;
+        let uv_h = usize::try_from(self.output_height.div_ceil(2))
             .map_err(|_| "NVDEC chroma height overflow")?;
         let surf_h = usize::try_from(self.surface_height).map_err(|_| "NVDEC surface overflow")?;
 
@@ -723,7 +811,43 @@ impl ParserState {
         let total_len = y_len
             .checked_add(uv_len)
             .ok_or("NVDEC staging buffer overflow")?;
-        let staging_ptr = self.ensure_staging_buf(total_len);
+
+        #[cfg(feature = "wgpu-interop")]
+        if self.gpu_interop.is_some()
+            && self.crop == CropRect::full(self.output_width, self.output_height)
+            && self.output_width.is_multiple_of(2)
+        {
+            match self.copy_to_gpu_slot(dev_ptr, src_pitch, row_bytes, y_h, uv_h, surf_h, pts) {
+                Ok(Some(frame)) => return Ok(frame),
+                Ok(None) => {} // Read back just this picture while all slots are busy.
+                Err(_) => {
+                    // Disable zero-copy interop on allocation/import failure and fall back cleanly.
+                    self.gpu_interop = None;
+                    self.gpu_slots.clear();
+                }
+            }
+        }
+
+        // Keep at most eight reusable slots. Transient overflow pictures
+        // (e.g. delayed output during a seek) must not grow the pool forever.
+        self.buffers.truncate(8);
+        let index = self
+            .buffers
+            .iter()
+            .position(|buf| Arc::strong_count(buf) == 1)
+            .unwrap_or_else(|| {
+                self.buffers.push(Arc::new(HostBuffer {
+                    api: self.api,
+                    pinned_ptr: ptr::null_mut(),
+                    pinned_len: 0,
+                    fallback_staging: Vec::new(),
+                }));
+                self.buffers.len() - 1
+            });
+        let buffer = &mut self.buffers[index];
+        let staging_ptr = Arc::get_mut(buffer)
+            .ok_or("NVDEC buffer still in use")?
+            .ensure_staging_buf(total_len);
 
         let mut cp_y: CUDA_MEMCPY2D =
             // SAFETY: Plain C struct where zero-initialization is valid.
@@ -735,62 +859,151 @@ impl ParserState {
         cp_y.dstHost = staging_ptr.cast();
         cp_y.dstPitch = row_bytes;
         cp_y.WidthInBytes = row_bytes;
-        cp_y.Height = y_h;
+        // A normal even-height surface has the same pitch for both planes.
+        // Transfer them in one synchronous DMA instead of paying two fences.
+        cp_y.Height = if surf_h == y_h { y_h + uv_h } else { y_h };
 
-        // SAFETY: `staging_ptr` has `total_len` writable bytes; `dev_ptr` is mapped.
+        // SAFETY: The mapped rows share src_pitch and the destination has
+        // total_len writable bytes, including chroma when there is no gap.
         let rc = unsafe { (self.api.cu_memcpy_2d)(&cp_y) };
         if rc != CUDA_SUCCESS {
-            return Err(format!("cuMemcpy2D_v2 (luma) failed ({rc})"));
+            return Err(format!("cuMemcpy2D_v2 (video) failed ({rc})"));
+        }
+        if surf_h != y_h {
+            // Odd heights have a padding row before chroma.
+            cp_y.srcY = surf_h;
+            cp_y.dstY = y_h;
+            cp_y.Height = uv_h;
+            // SAFETY: Skip the padded luma row on the mapped surface and
+            // write uv_len bytes after the initialized y_len bytes.
+            let rc = unsafe { (self.api.cu_memcpy_2d)(&cp_y) };
+            if rc != CUDA_SUCCESS {
+                return Err(format!("cuMemcpy2D_v2 (chroma) failed ({rc})"));
+            }
         }
 
-        let uv_offset = u64::try_from(
-            src_pitch
-                .checked_mul(surf_h)
-                .ok_or("NVDEC UV offset overflow")?,
-        )
-        .map_err(|_| "NVDEC UV offset u64 overflow")?;
-        let mut cp_uv: CUDA_MEMCPY2D =
-            // SAFETY: Plain C struct where zero-initialization is valid.
-            unsafe { std::mem::zeroed() };
-        cp_uv.srcMemoryType = CU_MEMORYTYPE_DEVICE;
-        cp_uv.srcDevice = dev_ptr
-            .checked_add(uv_offset)
-            .ok_or("NVDEC UV device pointer overflow")?;
-        cp_uv.srcPitch = src_pitch;
-        cp_uv.dstMemoryType = CU_MEMORYTYPE_HOST;
-        // SAFETY: `y_len <= total_len` within the allocated staging buffer.
-        cp_uv.dstHost = unsafe { staging_ptr.add(y_len) }.cast();
-        cp_uv.dstPitch = row_bytes;
-        cp_uv.WidthInBytes = row_bytes;
-        cp_uv.Height = uv_h;
-
-        // SAFETY: `staging_ptr + y_len` has `uv_len` writable bytes; `dev_ptr + uv_offset` is mapped.
-        let rc = unsafe { (self.api.cu_memcpy_2d)(&cp_uv) };
-        if rc != CUDA_SUCCESS {
-            return Err(format!("cuMemcpy2D_v2 (chroma) failed ({rc})"));
+        if self.crop == CropRect::full(self.output_width, self.output_height)
+            && self.output_width.is_multiple_of(2)
+        {
+            return Ok(PlaybackFrame::Biplanar(PlaybackSurface {
+                data: buffer.clone(),
+                y_offset: 0,
+                uv_offset: y_len,
+                y_stride: row_bytes,
+                uv_stride: row_bytes,
+                crop: self.crop,
+                width: self.output_width,
+                height: self.output_height,
+                color: self.color,
+                pts,
+                p010: self.bit_depth > 8,
+            }));
         }
-
-        // SAFETY: `staging_ptr` is valid and initialized for `y_len + uv_len` bytes after `cuMemcpy2D_v2`.
-        let (y_host, uv_host) = unsafe {
-            let all = std::slice::from_raw_parts(staging_ptr, total_len);
-            all.split_at(y_len)
-        };
+        let (y_host, uv_host) = buffer.as_ref().as_ref()[..total_len].split_at(y_len);
         let surface = BiplanarSurface {
             y_plane: y_host,
             y_stride: row_bytes,
             uv_plane: uv_host,
             uv_stride: row_bytes,
-            coded_width: self.coded_width,
-            coded_height: self.coded_height,
+            coded_width: self.output_width,
+            coded_height: self.output_height,
             crop: self.crop,
             color: self.color,
             pts,
         };
-        if self.bit_depth > 8 {
-            p010_to_video_frame(&surface)
+        PlaybackSurface::stage(&surface, self.bit_depth > 8)
+    }
+
+    #[cfg(feature = "wgpu-interop")]
+    #[allow(clippy::too_many_arguments)]
+    fn copy_to_gpu_slot(
+        &mut self,
+        dev_ptr: u64,
+        src_pitch: usize,
+        row_bytes: usize,
+        y_h: usize,
+        uv_h: usize,
+        surf_h: usize,
+        pts: i64,
+    ) -> Result<Option<PlaybackFrame>, String> {
+        let p010 = self.bit_depth > 8;
+        let w = self.output_width;
+        let h = self.output_height;
+        self.gpu_slots.retain(|slot| slot.matches(w, h, p010));
+        let interop = self
+            .gpu_interop
+            .as_ref()
+            .ok_or("Vulkan-CUDA interop unavailable")?;
+        let Some(slot) = crate::cuda_vk_interop::acquire_slot(
+            &mut self.gpu_slots,
+            &mut self.gpu_cursor,
+            || interop.allocate_slot(w, h, p010),
+        )?
+        else {
+            return Ok(None);
+        };
+        let dst_pitch = slot.pitch() as usize;
+        let dst_y = slot.cuda_dev_ptr();
+        let dst_uv = dst_y
+            .checked_add(slot.uv_offset())
+            .ok_or("shared VRAM UV pointer overflow")?;
+
+        let mut cp_y: CUDA_MEMCPY2D =
+            // SAFETY: Plain C struct where zero-initialization is valid.
+            unsafe { std::mem::zeroed() };
+        cp_y.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+        cp_y.srcDevice = dev_ptr;
+        cp_y.srcPitch = src_pitch;
+        cp_y.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+        cp_y.dstDevice = dst_y;
+        cp_y.dstPitch = dst_pitch;
+        cp_y.WidthInBytes = row_bytes;
+        let contiguous = surf_h == y_h && src_pitch == dst_pitch;
+        cp_y.Height = if contiguous {
+            y_h.checked_add(uv_h).ok_or("surface height overflow")?
         } else {
-            nv12_to_video_frame(&surface)
+            y_h
+        };
+
+        // SAFETY: Both `dev_ptr` and `dst_y` are valid device pointers on the active CUDA context.
+        let rc = unsafe { (self.api.cu_memcpy_2d)(&cp_y) };
+        if rc != CUDA_SUCCESS {
+            return Err(format!("cuMemcpy2D_v2 (device->device Y) failed ({rc})"));
         }
+
+        if !contiguous {
+            let mut cp_uv: CUDA_MEMCPY2D =
+            // SAFETY: Plain C struct where zero-initialization is valid.
+            unsafe { std::mem::zeroed() };
+            cp_uv.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+            cp_uv.srcDevice = dev_ptr;
+            cp_uv.srcY = surf_h;
+            cp_uv.srcPitch = src_pitch;
+            cp_uv.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+            cp_uv.dstDevice = dst_uv;
+            cp_uv.dstPitch = dst_pitch;
+            cp_uv.WidthInBytes = row_bytes;
+            cp_uv.Height = uv_h;
+
+            // SAFETY: Chroma starts at row `surf_h` in NVDEC surface and at `dst_uv` in the shared VRAM buffer.
+            let rc = unsafe { (self.api.cu_memcpy_2d)(&cp_uv) };
+            if rc != CUDA_SUCCESS {
+                return Err(format!("cuMemcpy2D_v2 (device->device UV) failed ({rc})"));
+            }
+        }
+        // Flush CUDA writes in VRAM before Vulkan (`wgpu`) reads from the shared buffer.
+        slot.sync_cuda()?;
+
+        Ok(Some(PlaybackFrame::GpuBuffer(
+            crate::cuda_vk_interop::GpuBiplanarFrame {
+                slot,
+                width: w,
+                height: h,
+                color: self.color,
+                pts,
+                p010,
+            },
+        )))
     }
 }
 
@@ -848,10 +1061,12 @@ unsafe impl Send for NvdecDecoder {}
 
 impl NvdecDecoder {
     pub fn new(spec: &StreamSpec) -> Result<Self, String> {
+        Self::on_device(spec, api()?)
+    }
+    fn on_device(spec: &StreamSpec, api: &'static NvdecApi) -> Result<Self, String> {
         if !matches!(spec.bit_depth, 8 | 10) {
             return Err(format!("NVDEC unsupported bit depth {}", spec.bit_depth));
         }
-        let api = api()?;
         let caps = query_caps(api, spec.codec, spec.bit_depth)?;
         if caps.bIsSupported == 0 {
             return Err(format!(
@@ -880,9 +1095,16 @@ impl NvdecDecoder {
             bit_depth: spec.bit_depth,
             surface_height: spec.height.next_multiple_of(2),
             color: spec.color,
-            pinned_ptr: ptr::null_mut(),
-            pinned_len: 0,
-            fallback_staging: Vec::new(),
+            output_width: 0,
+            output_height: 0,
+            draft: false,
+            buffers: Vec::new(),
+            #[cfg(feature = "wgpu-interop")]
+            gpu_interop: None,
+            #[cfg(feature = "wgpu-interop")]
+            gpu_slots: Vec::new(),
+            #[cfg(feature = "wgpu-interop")]
+            gpu_cursor: 0,
             out_frames: Vec::new(),
             error: None,
         });
@@ -921,12 +1143,46 @@ impl NvdecDecoder {
     }
 }
 
+fn preview_size(width: u32, height: u32) -> (u32, u32) {
+    let edge = width.max(height);
+    if edge <= 1440 {
+        return (width, height);
+    }
+    let scale =
+        |n: u32| ((u64::from(n) * 720 + u64::from(edge) / 2) / u64::from(edge)).max(1) as u32 * 2;
+    (scale(width), scale(height))
+}
+
 impl HwDecoder for NvdecDecoder {
+    fn set_draft(&mut self, draft: bool) {
+        self.state.draft = draft;
+    }
+
+    #[cfg(feature = "wgpu-interop")]
+    fn set_gpu_interop(&mut self, interop: Option<crate::cuda_vk_interop::VulkanCudaInterop>) {
+        self.state.gpu_slots.clear();
+        self.state.gpu_interop = None;
+        if let Some(handle) = interop {
+            if !std::ptr::eq(self.api, handle.nvdec) {
+                // A live parser cannot switch CUDA contexts mid-GOP.
+                if self.primed {
+                    return;
+                }
+                let Ok(mut decoder) = Self::on_device(&self.spec, handle.nvdec) else {
+                    return;
+                };
+                decoder.state.draft = self.state.draft;
+                *self = decoder;
+            }
+            self.state.gpu_interop = Some(handle);
+        }
+    }
+
     fn backend(&self) -> HardwareBackend {
         HardwareBackend::Nvdec
     }
 
-    fn decode(&mut self, packet: &[u8], pts: i64) -> Result<Vec<VideoFrame>, String> {
+    fn decode_playback(&mut self, packet: &[u8], pts: i64) -> Result<Vec<PlaybackFrame>, String> {
         let converted;
         let payload: &[u8] = match self.spec.codec {
             HwCodec::H264 | HwCodec::Hevc => {
@@ -953,11 +1209,24 @@ impl HwDecoder for NvdecDecoder {
         if rc != CUDA_SUCCESS {
             return Err(format!("cuvidParseVideoData failed ({rc})"));
         }
+        // VP9 has no display reordering. With zero display delay CUVID reports
+        // the shown picture synchronously, but may attach a stale timestamp
+        // after invisible reference pictures in a Matroska superframe.
+        if self.spec.codec == HwCodec::Vp9
+            && let [frame] = self.state.out_frames.as_mut_slice()
+        {
+            match frame {
+                PlaybackFrame::Planar(f) => f.pts = Some(pts),
+                PlaybackFrame::Biplanar(f) => f.pts = pts,
+                #[cfg(feature = "wgpu-interop")]
+                PlaybackFrame::GpuBuffer(f) => f.pts = pts,
+            }
+        }
         Ok(std::mem::take(&mut self.state.out_frames))
     }
 
-    fn flush(&mut self) -> Result<Vec<VideoFrame>, String> {
-        let _guard = CtxGuard::push(self.api)?;
+    fn flush_playback(&mut self) -> Result<Vec<PlaybackFrame>, crate::VideoError> {
+        let _guard = CtxGuard::push(self.api).map_err(crate::VideoError::Unsupported)?;
         self.state.error = None;
         let mut pkt = CuvidSourceDataPacket {
             flags: CUVID_PKT_ENDOFSTREAM,
@@ -968,10 +1237,12 @@ impl HwDecoder for NvdecDecoder {
         // SAFETY: `self.parser` is valid and CUDA context is active.
         let rc = unsafe { (self.api.parse_data)(self.parser, &mut pkt) };
         if let Some(err) = self.state.error.take() {
-            return Err(err);
+            return Err(crate::VideoError::Malformed(err));
         }
         if rc != CUDA_SUCCESS {
-            return Err(format!("cuvidParseVideoData(EOS) failed ({rc})"));
+            return Err(crate::VideoError::Malformed(format!(
+                "cuvidParseVideoData(EOS) failed ({rc})"
+            )));
         }
         Ok(std::mem::take(&mut self.state.out_frames))
     }
@@ -1006,5 +1277,16 @@ impl Drop for NvdecDecoder {
             self.parser = ptr::null_mut();
         }
         self.state.destroy_decoder();
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn nvdec_preview_preserves_orientation_and_chroma_alignment() {
+        assert_eq!(preview_size(3840, 2160), (1440, 810));
+        assert_eq!(preview_size(2160, 3840), (810, 1440));
+        assert_eq!(preview_size(1280, 720), (1280, 720));
+        assert_eq!(preview_size(4096, 1), (1440, 2));
     }
 }
