@@ -167,9 +167,9 @@ pub(crate) fn prepare_hdr_image(image: Image) -> Option<PreparedHdrImage> {
             }
             let one = F16_ONE_BITS.to_ne_bytes();
             let mut packed = Vec::with_capacity(rgba16f_bytes_len);
-            for px in raw.chunks_exact(6) {
-                for ch in px.chunks_exact(2) {
-                    let bits = sanitize_f16_bits(u16::from_ne_bytes([ch[0], ch[1]]));
+            for px in raw.as_chunks::<6>().0 {
+                for ch in px.as_chunks::<2>().0 {
+                    let bits = sanitize_f16_bits(u16::from_ne_bytes(*ch));
                     packed.extend_from_slice(&bits.to_ne_bytes());
                 }
                 packed.extend_from_slice(&one);
@@ -182,8 +182,8 @@ pub(crate) fn prepare_hdr_image(image: Image) -> Option<PreparedHdrImage> {
                 return None;
             }
             let mut packed = Vec::with_capacity(rgba16f_bytes_len);
-            for ch in raw.chunks_exact(4) {
-                let v = f32::from_ne_bytes([ch[0], ch[1], ch[2], ch[3]]);
+            for ch in raw.as_chunks::<4>().0 {
+                let v = f32::from_ne_bytes(*ch);
                 packed.extend_from_slice(&f32_to_f16(v).to_ne_bytes());
             }
             PreparedHdrBytes::Packed(packed)
@@ -195,9 +195,9 @@ pub(crate) fn prepare_hdr_image(image: Image) -> Option<PreparedHdrImage> {
             }
             let one = F16_ONE_BITS.to_ne_bytes();
             let mut packed = Vec::with_capacity(rgba16f_bytes_len);
-            for px in raw.chunks_exact(12) {
-                for ch in px.chunks_exact(4) {
-                    let v = f32::from_ne_bytes([ch[0], ch[1], ch[2], ch[3]]);
+            for px in raw.as_chunks::<12>().0 {
+                for ch in px.as_chunks::<4>().0 {
+                    let v = f32::from_ne_bytes(*ch);
                     packed.extend_from_slice(&f32_to_f16(v).to_ne_bytes());
                 }
                 packed.extend_from_slice(&one);
@@ -469,14 +469,16 @@ fn sanitize_f16_bits(bits: u16) -> u16 {
 }
 
 fn contains_non_finite_f16(raw: &[u8]) -> bool {
-    raw.chunks_exact(2)
-        .any(|c| (u16::from_ne_bytes([c[0], c[1]]) & 0x7C00) == 0x7C00)
+    raw.as_chunks::<2>()
+        .0
+        .iter()
+        .any(|c| (u16::from_ne_bytes(*c) & 0x7C00) == 0x7C00)
 }
 
 fn sanitize_f16_bytes(raw: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(raw.len());
-    for c in raw.chunks_exact(2) {
-        let bits = sanitize_f16_bits(u16::from_ne_bytes([c[0], c[1]]));
+    for c in raw.as_chunks::<2>().0 {
+        let bits = sanitize_f16_bits(u16::from_ne_bytes(*c));
         out.extend_from_slice(&bits.to_ne_bytes());
     }
     out
