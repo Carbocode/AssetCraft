@@ -908,7 +908,9 @@ fn orbit_reprojects_geometry_and_environment_lights_the_scene() {
     assert_eq!(wide.dimensions(), (192, 96));
     let wide_pixels = wide.to_rgba8();
     let center_rows: Vec<_> = wide_pixels
-        .chunks_exact(192 * 4)
+        .as_chunks::<{ 192 * 4 }>()
+        .0
+        .iter()
         .flat_map(|row| row[48 * 4..144 * 4].iter().copied())
         .collect();
     assert_eq!(center_rows, first);
