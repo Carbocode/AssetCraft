@@ -587,21 +587,43 @@ fn video_playback_keeps_presentation_order_after_seeking_backwards() {
         FrameUpdate::Ready(Some(image)) => image,
         _ => panic!("expected a newly decoded frame"),
     };
-    let opening = ready(stream.frame(0, true, Quality::Still, &cancel).unwrap());
+    let opening = ready(
+        stream
+            .frame(0, true, Quality::Still, &cancel, desktop_video::poster)
+            .unwrap(),
+    );
     let middle = ready(
         stream
-            .frame(42_000_000, false, Quality::Playback, &cancel)
+            .frame(
+                42_000_000,
+                false,
+                Quality::Playback(1440),
+                &cancel,
+                desktop_video::poster,
+            )
             .unwrap(),
     );
     let last = ready(
         stream
-            .frame(121_000_000, false, Quality::Playback, &cancel)
+            .frame(
+                121_000_000,
+                false,
+                Quality::Playback(1440),
+                &cancel,
+                desktop_video::poster,
+            )
             .unwrap(),
     );
     assert!(opening.dimensions().0 > last.dimensions().0);
     let paused = ready(
         stream
-            .frame(121_000_000, false, Quality::Still, &cancel)
+            .frame(
+                121_000_000,
+                false,
+                Quality::Still,
+                &cancel,
+                desktop_video::poster,
+            )
             .unwrap(),
     );
     assert_eq!(paused.dimensions(), opening.dimensions());
@@ -609,10 +631,101 @@ fn video_playback_keeps_presentation_order_after_seeking_backwards() {
     assert!(middle.to_rgba8()[0] < last.to_rgba8()[0]);
     let returned = ready(
         stream
-            .frame(30_000_000, true, Quality::Still, &cancel)
+            .frame(
+                30_000_000,
+                true,
+                Quality::Still,
+                &cancel,
+                desktop_video::poster,
+            )
             .unwrap(),
     );
     assert_eq!(returned.to_rgba8(), opening.to_rgba8());
+    let target = marks[1];
+    let FrameUpdate::Ready(Some(display)) =
+        stream.playback_picture(target, true, 321, &cancel).unwrap()
+    else {
+        panic!("no display frame");
+    };
+    assert_eq!(display.timestamp(-1), target);
+    let reference = ready(
+        stream
+            .frame(
+                target,
+                true,
+                Quality::Playback(321),
+                &cancel,
+                desktop_video::poster,
+            )
+            .unwrap(),
+    );
+    // The converter may still own this picture while the decoder advances.
+    let later = stream
+        .playback_picture(marks[2], false, 321, &cancel)
+        .unwrap();
+    assert!(matches!(later, FrameUpdate::Ready(Some(_))));
+    let display = display.pixels().unwrap();
+    assert_eq!(display.size[0], 321);
+    assert_eq!(display.size[1], reference.dimensions().1 as usize);
+    let reference_rgba = reference.to_rgba8();
+    for (pixel, expected) in display.pixels.iter().zip(reference_rgba.as_chunks::<4>().0) {
+        assert!(
+            pixel
+                .to_array()
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| a.abs_diff(*b) <= 1)
+        );
+    }
+}
+
+#[test]
+fn eight_bit_player_texture_preserves_chroma_range_and_odd_dimensions() {
+    use craft::video::frame::{ColorFamily, Plane, Samples, Subsampling, VideoFrame};
+
+    let plane = |w, h, stride, bytes| Plane::new(w, h, stride, 8, Samples::U8(bytes)).unwrap();
+    let mut frame = VideoFrame::new(
+        5,
+        3,
+        ColorFamily::YCbCr,
+        Subsampling::S420,
+        vec![
+            plane(
+                5,
+                3,
+                6,
+                vec![
+                    5, 23, 45, 70, 90, 0, 115, 140, 155, 175, 195, 0, 210, 221, 229, 240, 253, 0,
+                ],
+            ),
+            plane(3, 2, 4, vec![16, 55, 128, 0, 202, 234, 73, 0]),
+            plane(3, 2, 4, vec![215, 15, 140, 0, 49, 189, 121, 0]),
+        ],
+        None,
+    )
+    .unwrap();
+    for full_range in [false, true] {
+        frame.color.full_range = full_range;
+        for matrix in [1, 5, 9] {
+            frame.color.matrix = matrix;
+            let texture = desktop_video::player_pixels(&frame, 0, 4).unwrap();
+            let reference = desktop_video::poster(&frame, 0, 4).unwrap();
+            assert_eq!(texture.size, [4, 2]);
+            for (pixel, expected) in texture
+                .pixels
+                .iter()
+                .zip(reference.data().as_chunks::<4>().0)
+            {
+                assert!(
+                    pixel
+                        .to_array()
+                        .iter()
+                        .zip(expected)
+                        .all(|(a, b)| a.abs_diff(*b) <= 1)
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -769,7 +882,7 @@ fn orbit_reprojects_geometry_and_environment_lights_the_scene() {
         ..Default::default()
     };
     let first = scene
-        .render(view, None, 96, Quality::Settled, &cancel)
+        .render(view, None, [96; 2], Quality::Settled, &cancel)
         .unwrap()
         .to_rgba8();
     let orbit = scene
@@ -779,15 +892,38 @@ fn orbit_reprojects_geometry_and_environment_lights_the_scene() {
                 ..view
             },
             None,
-            96,
+            [96; 2],
             Quality::Settled,
             &cancel,
         )
         .unwrap()
         .to_rgba8();
     assert_ne!(first, orbit);
+
+    // With the same shorter side, widening the viewport adds room around the
+    // model without changing its scale or projection in the overlapping area.
+    let wide = scene
+        .render(view, None, [192, 96], Quality::Settled, &cancel)
+        .unwrap();
+    assert_eq!(wide.dimensions(), (192, 96));
+    let wide_pixels = wide.to_rgba8();
+    let center_rows: Vec<_> = wide_pixels
+        .as_chunks::<{ 192 * 4 }>()
+        .0
+        .iter()
+        .flat_map(|row| row[48 * 4..144 * 4].iter().copied())
+        .collect();
+    assert_eq!(center_rows, first);
+
+    let front = Orbit {
+        azimuth: 0.0,
+        elevation: 0.0,
+        ..view
+    };
+    let [x, y, z] = front.projected_axes();
+    assert!(x[0] > 0.0 && y[1] < 0.0 && z[2] > 0.0);
     let larger = scene
-        .render(view, None, 1024, Quality::Settled, &cancel)
+        .render(view, None, [1024; 2], Quality::Settled, &cancel)
         .unwrap();
     assert!(larger.dimensions().0 > 640);
     assert!(
@@ -823,7 +959,7 @@ fn orbit_reprojects_geometry_and_environment_lights_the_scene() {
     );
     let environment = Environment::open(&fixture.0.join("environment.hdr"), &cancel).unwrap();
     let lit = scene
-        .render(view, Some(&environment), 96, Quality::Settled, &cancel)
+        .render(view, Some(&environment), [96; 2], Quality::Settled, &cancel)
         .unwrap()
         .to_rgba8();
     let rotated = scene
@@ -833,7 +969,7 @@ fn orbit_reprojects_geometry_and_environment_lights_the_scene() {
                 ..view
             },
             Some(&environment),
-            96,
+            [96; 2],
             Quality::Settled,
             &cancel,
         )
@@ -852,7 +988,7 @@ fn orbit_reprojects_geometry_and_environment_lights_the_scene() {
         ..view
     };
     let image = scene
-        .render(dark, Some(&environment), 96, Quality::Settled, &cancel)
+        .render(dark, Some(&environment), [96; 2], Quality::Settled, &cancel)
         .unwrap()
         .to_rgba8();
     assert_eq!(&image[..4], &[22, 24, 28, 255]);
@@ -864,7 +1000,7 @@ fn orbit_reprojects_geometry_and_environment_lights_the_scene() {
                 ..dark
             },
             Some(&environment),
-            96,
+            [96; 2],
             Quality::Settled,
             &cancel,
         )
@@ -901,7 +1037,7 @@ fn perspective_scales_geometry_by_depth() {
     const EDGE: u32 = 256;
     let projected_areas = |view| {
         let rgba = scene
-            .render(view, None, EDGE, Quality::Settled, &cancel)
+            .render(view, None, [EDGE; 2], Quality::Settled, &cancel)
             .unwrap()
             .to_rgba8();
         let mut areas = [0usize; 2];
@@ -918,11 +1054,11 @@ fn perspective_scales_geometry_by_depth() {
     let [near, far] = projected_areas(perspective);
     assert!(far > 0 && near * 2 > far * 3, "{near} vs {far}");
     let quick = scene
-        .render(perspective, None, 96, Quality::Interactive, &cancel)
+        .render(perspective, None, [96; 2], Quality::Interactive, &cancel)
         .unwrap()
         .to_rgba8();
     let settled = scene
-        .render(perspective, None, 96, Quality::Settled, &cancel)
+        .render(perspective, None, [96; 2], Quality::Settled, &cancel)
         .unwrap()
         .to_rgba8();
     let colors: std::collections::HashSet<_> = quick.as_chunks::<4>().0.iter().collect();
@@ -1135,6 +1271,8 @@ fn video_seek_resumes_after_exhausting_its_packet_budget() {
     let mut encoder = Encoder::new(Profile::Standard, 32, 32);
     frame.y.fill(200);
     let dark = encoder.encode(&frame).unwrap();
+    frame.y.fill(460);
+    let mid = encoder.encode(&frame).unwrap();
     frame.y.fill(800);
     let light = encoder.encode(&frame).unwrap();
     for i in 0..405 {
@@ -1142,7 +1280,13 @@ fn video_seek_resumes_after_exhausting_its_packet_budget() {
             .write_sample(
                 track,
                 WriteSample {
-                    data: if i < 400 { &dark } else { &light },
+                    data: if i < 4 {
+                        &dark
+                    } else if i < 400 {
+                        &mid
+                    } else {
+                        &light
+                    },
                     duration: 20,
                     composition_offset: 0,
                     is_sync: i == 0,
@@ -1154,16 +1298,45 @@ fn video_seek_resumes_after_exhausting_its_packet_budget() {
     let cancel = Cancel::new();
     let mut video = Video::open(&fixture.0.join("long-gop.mov"), Format::Mov, &cancel).unwrap();
     let target = 8_000_000_000;
+    let FrameUpdate::Ready(Some(opening)) = video
+        .frame(0, false, Quality::Still, &cancel, desktop_video::poster)
+        .unwrap()
+    else {
+        panic!("the first keyframe was unavailable");
+    };
+    let FrameUpdate::Progress(progress) = video
+        .frame(
+            target,
+            false,
+            Quality::Playback(1440),
+            &cancel,
+            desktop_video::poster,
+        )
+        .unwrap()
+    else {
+        panic!("playback held back decoded frames while catching up");
+    };
+    assert!(opening.to_rgba8()[0] < progress.to_rgba8()[0]);
     assert!(matches!(
-        video.frame(target, true, Quality::Still, &cancel).unwrap(),
+        video
+            .frame(target, true, Quality::Still, &cancel, desktop_video::poster)
+            .unwrap(),
         FrameUpdate::Pending
     ));
-    let FrameUpdate::Ready(Some(image)) =
-        video.frame(target, false, Quality::Still, &cancel).unwrap()
+    let FrameUpdate::Ready(Some(image)) = video
+        .frame(
+            target,
+            false,
+            Quality::Still,
+            &cancel,
+            desktop_video::poster,
+        )
+        .unwrap()
     else {
         panic!("seek did not resume at the previous decoder cursor");
     };
     assert!(image.to_rgba8()[0] > 150);
+    assert!(progress.to_rgba8()[0] < image.to_rgba8()[0]);
 }
 
 fn make_multipage_test_pdf(pages: &[(u32, u32, [f32; 3], &str)]) -> Vec<u8> {
@@ -1601,11 +1774,11 @@ fn pbr_glb_renders_diffuse_normal_metallic_roughness_emissive_alpha_and_modes() 
         Scene::open(&fixture.0.join("textured.glb"), Format::Glb, &cancel).unwrap();
     let flat_scene = Scene::open(&fixture.0.join("flat.glb"), Format::Glb, &cancel).unwrap();
     let pbr_img = textured_scene
-        .render(front, None, 96, Quality::Interactive, &cancel)
+        .render(front, None, [96; 2], Quality::Interactive, &cancel)
         .unwrap()
         .to_rgba8();
     let flat_img = flat_scene
-        .render(front, None, 96, Quality::Interactive, &cancel)
+        .render(front, None, [96; 2], Quality::Interactive, &cancel)
         .unwrap()
         .to_rgba8();
     let base_img = textured_scene
@@ -1615,7 +1788,7 @@ fn pbr_glb_renders_diffuse_normal_metallic_roughness_emissive_alpha_and_modes() 
                 ..front
             },
             None,
-            96,
+            [96; 2],
             Quality::Interactive,
             &cancel,
         )
@@ -1628,7 +1801,7 @@ fn pbr_glb_renders_diffuse_normal_metallic_roughness_emissive_alpha_and_modes() 
                 ..front
             },
             None,
-            96,
+            [96; 2],
             Quality::Interactive,
             &cancel,
         )
@@ -1641,7 +1814,7 @@ fn pbr_glb_renders_diffuse_normal_metallic_roughness_emissive_alpha_and_modes() 
                 ..front
             },
             None,
-            96,
+            [96; 2],
             Quality::Interactive,
             &cancel,
         )
@@ -1719,7 +1892,7 @@ fn pbr_glb_renders_diffuse_normal_metallic_roughness_emissive_alpha_and_modes() 
                 ..front
             },
             None,
-            96,
+            [96; 2],
             Quality::Interactive,
             &cancel,
         )
@@ -1732,7 +1905,7 @@ fn pbr_glb_renders_diffuse_normal_metallic_roughness_emissive_alpha_and_modes() 
                 ..front
             },
             None,
-            96,
+            [96; 2],
             Quality::Interactive,
             &cancel,
         )
@@ -1785,12 +1958,12 @@ fn pbr_glb_renders_diffuse_normal_metallic_roughness_emissive_alpha_and_modes() 
     fixture.write("dielectric.glb", &dielectric_glb);
     let metal_img = Scene::open(&fixture.0.join("metal.glb"), Format::Glb, &cancel)
         .unwrap()
-        .render(front, None, 96, Quality::Interactive, &cancel)
+        .render(front, None, [96; 2], Quality::Interactive, &cancel)
         .unwrap()
         .to_rgba8();
     let dielectric_img = Scene::open(&fixture.0.join("dielectric.glb"), Format::Glb, &cancel)
         .unwrap()
-        .render(front, None, 96, Quality::Interactive, &cancel)
+        .render(front, None, [96; 2], Quality::Interactive, &cancel)
         .unwrap()
         .to_rgba8();
     assert_ne!(metal_img, dielectric_img);
@@ -1826,7 +1999,7 @@ fn pbr_glb_renders_diffuse_normal_metallic_roughness_emissive_alpha_and_modes() 
                 ..front
             },
             None,
-            96,
+            [96; 2],
             Quality::Interactive,
             &cancel,
         )
@@ -1870,7 +2043,7 @@ fn pbr_glb_renders_diffuse_normal_metallic_roughness_emissive_alpha_and_modes() 
     fixture.write("mask.glb", &mask_glb);
     let mask_img = Scene::open(&fixture.0.join("mask.glb"), Format::Glb, &cancel)
         .unwrap()
-        .render(front, None, 96, Quality::Interactive, &cancel)
+        .render(front, None, [96; 2], Quality::Interactive, &cancel)
         .unwrap()
         .to_rgba8();
     let mask_left = &mask_img[(48 * 96 + 34) * 4..(48 * 96 + 34) * 4 + 4];
@@ -1949,7 +2122,7 @@ fn pbr_glb_renders_diffuse_normal_metallic_roughness_emissive_alpha_and_modes() 
     fixture.write("blend.glb", &blend_glb);
     let blend_img = Scene::open(&fixture.0.join("blend.glb"), Format::Glb, &cancel)
         .unwrap()
-        .render(front, None, 96, Quality::Interactive, &cancel)
+        .render(front, None, [96; 2], Quality::Interactive, &cancel)
         .unwrap()
         .to_rgba8();
     let blend_center = &blend_img[(48 * 96 + 48) * 4..(48 * 96 + 48) * 4 + 4];
@@ -2038,7 +2211,7 @@ fn pbr_obj_mtl_loads_local_maps_rejects_traversal_and_handles_corrupt_and_manage
     fixture.write("sub/mat.mtl", mtl_local);
     let local_img = Scene::open(&fixture.0.join("sub/card.obj"), Format::Obj, &cancel)
         .unwrap()
-        .render(front, None, 96, Quality::Interactive, &cancel)
+        .render(front, None, [96; 2], Quality::Interactive, &cancel)
         .unwrap()
         .to_rgba8();
     let local_center = &local_img[(48 * 96 + 48) * 4..(48 * 96 + 48) * 4 + 4];
@@ -2051,7 +2224,7 @@ fn pbr_obj_mtl_loads_local_maps_rejects_traversal_and_handles_corrupt_and_manage
     fixture.write("sub/mat.mtl", mtl_traversal);
     let traversal_img = Scene::open(&fixture.0.join("sub/card.obj"), Format::Obj, &cancel)
         .unwrap()
-        .render(front, None, 96, Quality::Interactive, &cancel)
+        .render(front, None, [96; 2], Quality::Interactive, &cancel)
         .unwrap()
         .to_rgba8();
     let traversal_center = &traversal_img[(48 * 96 + 48) * 4..(48 * 96 + 48) * 4 + 4];
@@ -2064,13 +2237,13 @@ fn pbr_obj_mtl_loads_local_maps_rejects_traversal_and_handles_corrupt_and_manage
     fixture.write("sub/mat.mtl", mtl_corrupt);
     let corrupt_img = Scene::open(&fixture.0.join("sub/card.obj"), Format::Obj, &cancel)
         .unwrap()
-        .render(front, None, 96, Quality::Interactive, &cancel)
+        .render(front, None, [96; 2], Quality::Interactive, &cancel)
         .unwrap()
         .to_rgba8();
     fixture.write("sub/mat.mtl", mtl_missing);
     let missing_img = Scene::open(&fixture.0.join("sub/card.obj"), Format::Obj, &cancel)
         .unwrap()
-        .render(front, None, 96, Quality::Interactive, &cancel)
+        .render(front, None, [96; 2], Quality::Interactive, &cancel)
         .unwrap()
         .to_rgba8();
     assert_eq!(corrupt_img, missing_img);
@@ -2082,7 +2255,7 @@ fn pbr_obj_mtl_loads_local_maps_rejects_traversal_and_handles_corrupt_and_manage
         fixture.write("sub/mat.mtl", b"newmtl card\nKd 1 1 1\nmap_Kd escape.png\n");
         let symlink_img = Scene::open(&fixture.0.join("sub/card.obj"), Format::Obj, &cancel)
             .unwrap()
-            .render(front, None, 96, Quality::Interactive, &cancel)
+            .render(front, None, [96; 2], Quality::Interactive, &cancel)
             .unwrap()
             .to_rgba8();
         assert_eq!(symlink_img, missing_img);
@@ -2116,7 +2289,7 @@ fn pbr_obj_mtl_loads_local_maps_rejects_traversal_and_handles_corrupt_and_manage
             .expect("compound OBJ should materialize a preview folder");
         let rendered = Scene::open(&preview, Format::Obj, &cancel)
             .unwrap()
-            .render(front, None, 96, Quality::Interactive, &cancel)
+            .render(front, None, [96; 2], Quality::Interactive, &cancel)
             .unwrap()
             .to_rgba8();
         catalog.close().await.unwrap();

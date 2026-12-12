@@ -37,6 +37,32 @@ pub struct ReconcileReport {
     pub stale_semantic: usize,
 }
 
+/// Outcome of an OCR batch. Skipped assets retain their pending stage for a later retry.
+#[derive(Debug, Default)]
+pub struct OcrBatchReport {
+    pub processed: usize,
+    pub skipped: usize,
+    pub first_skip: Option<String>,
+}
+
+impl OcrBatchReport {
+    fn record_skip(&mut self, asset: &Asset, reason: impl std::fmt::Display) {
+        self.skipped += 1;
+        self.first_skip
+            .get_or_insert_with(|| format!("{}: {reason}", asset.display_name));
+    }
+
+    /// Preserves the count-only OCR API's error when every attempted asset was skipped.
+    pub fn processed_or_error(&self) -> Result<usize, Error> {
+        if self.processed == 0
+            && let Some(message) = &self.first_skip
+        {
+            return Err(Error::Io(std::io::Error::other(message.clone())));
+        }
+        Ok(self.processed)
+    }
+}
+
 pub(crate) fn file_fingerprint(path: &Path) -> Option<(i64, i64)> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() {
@@ -959,13 +985,11 @@ impl Catalog {
         limit: usize,
         max_pdf_pages: usize,
     ) -> Result<usize, Error> {
-        let mut skipped = HashSet::new();
-        self.ocr_batch_skipping(engine, limit, max_pdf_pages, false, &mut skipped)
-            .await
+        self.ocr_batch(engine, limit, max_pdf_pages, false).await
     }
 
     /// Run OCR on up to `limit` pending OCR-eligible non-trashed assets, paging past unreadable
-    /// candidates recorded in `skip_ids` so one bad file never stalls the rest of the library.
+    /// candidates recorded in `skip_ids`.
     pub async fn ocr_unindexed_skipping(
         &mut self,
         engine: &dyn OcrEngine,
@@ -973,6 +997,19 @@ impl Catalog {
         max_pdf_pages: usize,
         skip_ids: &mut HashSet<Uuid>,
     ) -> Result<usize, Error> {
+        self.ocr_unindexed_report(engine, limit, max_pdf_pages, skip_ids)
+            .await?
+            .processed_or_error()
+    }
+
+    /// Report successes and unreadable assets separately while retaining skips across batches.
+    pub async fn ocr_unindexed_report(
+        &mut self,
+        engine: &dyn OcrEngine,
+        limit: usize,
+        max_pdf_pages: usize,
+        skip_ids: &mut HashSet<Uuid>,
+    ) -> Result<OcrBatchReport, Error> {
         self.ocr_batch_skipping(engine, limit, max_pdf_pages, false, skip_ids)
             .await
     }
@@ -987,6 +1024,19 @@ impl Catalog {
         max_pdf_pages: usize,
         force: bool,
     ) -> Result<usize, Error> {
+        self.ocr_batch_report(engine, limit, max_pdf_pages, force)
+            .await?
+            .processed_or_error()
+    }
+
+    /// Run a batch with the same refresh policy as `ocr_batch`, including skip diagnostics.
+    pub async fn ocr_batch_report(
+        &mut self,
+        engine: &dyn OcrEngine,
+        limit: usize,
+        max_pdf_pages: usize,
+        force: bool,
+    ) -> Result<OcrBatchReport, Error> {
         let mut skipped = HashSet::new();
         self.ocr_batch_skipping(engine, limit, max_pdf_pages, force, &mut skipped)
             .await
@@ -999,9 +1049,9 @@ impl Catalog {
         max_pdf_pages: usize,
         force: bool,
         skip_ids: &mut HashSet<Uuid>,
-    ) -> Result<usize, Error> {
+    ) -> Result<OcrBatchReport, Error> {
         if limit == 0 {
-            return Ok(0);
+            return Ok(OcrBatchReport::default());
         }
         if force {
             self.mark_ocr_stale().await?;
@@ -1013,16 +1063,15 @@ impl Catalog {
             .map(Format::as_str)
             .collect();
         if ocr_formats.is_empty() {
-            return Ok(0);
+            return Ok(OcrBatchReport::default());
         }
 
         let page_size = limit.clamp(16, 64) as i64;
         let managed_root = self.managed_root.clone();
         let mut cursor: Option<(i64, Vec<u8>)> = None;
-        let mut processed = 0usize;
-        let mut first_error: Option<String> = None;
+        let mut report = OcrBatchReport::default();
 
-        while processed < limit {
+        while report.processed < limit {
             let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
                 "SELECT a.*,
                         SUBSTR(COALESCE(t.native_text, ''), 1, 256) AS native_text_prefix,
@@ -1092,7 +1141,7 @@ impl Catalog {
             for (asset, native_prefix, forced_refresh, refresh_fp, observed_revision) in
                 page_candidates
             {
-                if processed >= limit {
+                if report.processed >= limit {
                     break;
                 }
                 if skip_ids.contains(&asset.id) {
@@ -1133,9 +1182,7 @@ impl Catalog {
                     // Never report a PDF as processed (or drop its refresh marker) when no page
                     // was actually inspected.
                     skip_ids.insert(asset.id);
-                    if first_error.is_none() {
-                        first_error = Some("PDF OCR page limit must be at least 1".to_owned());
-                    }
+                    report.record_skip(&asset, "PDF OCR page limit must be at least 1");
                     continue;
                 }
 
@@ -1153,9 +1200,7 @@ impl Catalog {
                         // a later run, but defer it for the rest of this run so older readable
                         // assets proceed.
                         skip_ids.insert(asset.id);
-                        if first_error.is_none() {
-                            first_error = Some(err.to_string());
-                        }
+                        report.record_skip(&asset, err);
                         continue;
                     }
                 };
@@ -1166,9 +1211,7 @@ impl Catalog {
                 {
                     tx.rollback().await?;
                     skip_ids.insert(asset.id);
-                    if first_error.is_none() {
-                        first_error = Some("OCR input changed while reading".to_owned());
-                    }
+                    report.record_skip(&asset, "OCR input changed while reading");
                     continue;
                 }
                 if ocr_stage_revision(&mut tx, asset.id).await? != observed_revision {
@@ -1209,19 +1252,14 @@ impl Catalog {
                 }
                 sync_fts_asset(&mut tx, asset.id).await?;
                 tx.commit().await?;
-                processed += 1;
+                report.processed += 1;
             }
 
             if fetched < page_size {
                 break;
             }
         }
-        if processed == 0
-            && let Some(err_msg) = first_error
-        {
-            return Err(Error::Io(std::io::Error::other(err_msg)));
-        }
-        Ok(processed)
+        Ok(report)
     }
 
     /// Clear extracted OCR text and OCR stage markers so OCR can run fresh on all assets

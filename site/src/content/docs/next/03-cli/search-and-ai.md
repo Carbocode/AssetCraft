@@ -12,7 +12,7 @@ All AI CLI subcommands run 100% locally and never download model weights unless 
 
 ## Local OCR (`ocr`)
 
-Extract searchable text from raster images and scanned PDFs using pure-Rust `ocrs` + `rten`:
+Extract searchable text from raster images, including RGB JPEG-LS with interleaved scans, and scanned PDFs using pure-Rust `ocrs` + `rten`:
 
 ```sh
 assetcraft-cli ocr ./studio.sqlite --download-models
@@ -26,6 +26,8 @@ assetcraft-cli ocr ./studio.sqlite --limit 50 --max-pages 20
 - `--asset <uuid>` — target a single asset.
 - `--limit <n>` — maximum number of pending assets to process.
 - `--max-pages <n>` — maximum PDF pages rendered per scanned document (default: `20`).
+
+When a batch processes readable assets and skips others, it prints the skipped count and the first skipped asset with its reason to standard error. Skipped files remain pending. A batch that skips every attempted asset exits with an error.
 
 ## Multimodal Semantic Embeddings (`embed`)
 
@@ -65,6 +67,8 @@ assetcraft-cli suggest-tags ./studio.sqlite <asset-uuid> --library-only --model 
 ```
 
 Pass `--library-only` to restrict suggestions strictly to tags already present in the library.
+
+For 3D assets, the CLI ranks tags against visual embeddings for the selected semantic model. Generate those embeddings in AssetCraft Desktop before requesting suggestions at the command line.
 
 ## Duplicates, Smart Folders & FTS Rebuild
 

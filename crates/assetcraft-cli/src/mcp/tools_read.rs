@@ -11,6 +11,7 @@ use assetcraft::{
     decode_external_image_rgb8, discover_shared_model_folders, format_palette, ocrs_model_status,
     semantic_model_status,
 };
+use craft::image_codecs::{self, EncodeOptions};
 use futures_executor::block_on;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -545,6 +546,68 @@ impl AssetCraftTools {
                 "comments": comments_json,
             }))
         })
+    }
+
+    pub(super) fn tool_read_text_preview(&self, args: &Value) -> Result<Value, String> {
+        let asset = self.preview_asset(args)?;
+        if asset.format != assetcraft::Format::Text {
+            return Err("The asset is not a plain-text document".to_owned());
+        }
+        let file = self.open_preview_source(&asset)?;
+        let preview =
+            assetcraft::text_preview::TextPreview::read(file).map_err(|err| err.to_string())?;
+        Ok(json!({
+            "asset_id": asset.id.to_string(),
+            "text": preview.text,
+            "truncated": preview.truncated,
+        }))
+    }
+
+    pub(super) fn tool_read_blender_preview(&self, args: &Value) -> Result<Value, String> {
+        let asset = self.preview_asset(args)?;
+        if asset.format != assetcraft::Format::Blend {
+            return Err("The asset is not a Blender project".to_owned());
+        }
+        let file = self.open_preview_source(&asset)?;
+        let image = assetcraft::blender_preview::thumbnail(file)
+            .map_err(|err| err.to_string())?
+            .ok_or_else(|| "No preview was saved in this Blender file".to_owned())?;
+        let (width, height) = image.dimensions();
+        let png =
+            image_codecs::encode(&image, image_codecs::Format::Png, &EncodeOptions::default())
+                .map_err(|err| err.to_string())?;
+        Ok(craft::mcp_server::image_result(
+            &png,
+            "image/png",
+            format!(
+                "Saved Blender thumbnail for asset {} ({width} × {height})",
+                asset.id
+            ),
+        ))
+    }
+
+    fn preview_asset(&self, args: &Value) -> Result<Asset, String> {
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), false)?;
+        let asset_id = parse_required_uuid(args, "asset_id")?;
+        block_on(async move {
+            let mut catalog = catalog_ref.open_read_only().await?;
+            let found = catalog.asset(asset_id).await.map_err(|err| err.to_string());
+            let closed = catalog.close().await.map_err(|err| err.to_string());
+            let (asset, _) = found?.ok_or_else(|| format!("Asset `{asset_id}` not found"))?;
+            closed?;
+            Ok(asset)
+        })
+    }
+
+    fn open_preview_source(&self, asset: &Asset) -> Result<std::fs::File, String> {
+        let path = asset
+            .path
+            .canonicalize()
+            .map_err(|err| format!("Preview source is not accessible: {err}"))?;
+        let root = Self::best_matching_root(&path, &self.config.read_roots).ok_or_else(|| {
+            "Access denied: preview source is outside the authorized --automation-read-root boundaries.".to_owned()
+        })?;
+        root.open_read_file(&path).map_err(|err| err.to_string())
     }
 
     pub(super) fn tool_export_palette(&self, args: &Value) -> Result<Value, String> {

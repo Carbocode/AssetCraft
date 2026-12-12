@@ -10,11 +10,15 @@ version: next
 
 Once a Linked or Managed library is open, the sidebar displays its standard views (**All assets**, **Random**, **Recently added**, **Favorites**, **Untagged**, **All Tags**, **Trash**), followed by **Smart Folders** and **Categories**.
 
+Use the **Navigation** and **Inspector** toggles at opposite ends of the top bar to show or hide each sidebar. A highlighted button indicates an open panel.
+
+At startup, AssetCraft checks the catalog files of recent libraries. If any are missing, choose **Remove references** to remove those entries from the library list, or **Keep references** to leave them available for later, for example when a drive is disconnected.
+
 ## Importing Files & Watched Folders
 
 - Click **Add files** in the toolbar, drag and drop files directly from your OS file manager into the window, use **Add to active library** from the File Browser, or press **`Ctrl/Cmd + V`** to paste files or raw images directly from the OS clipboard (including screenshots or files copied from the File Browser).
 - Use **Import from Eagle…** in the Library menu to non-destructively import an Eagle 1.x–4.x `.library` folder or `.eaglepack` archive.
-- Open **Watched Folders…** from the library menu to register local directories for automatic background import (with optional target category, recursive subfolder scanning, enable/disable toggle, and **Scan now**). While the library is open, AssetCraft monitors enabled watched folders in the background with debouncing and automatically imports and indexes newly completed files without blocking the UI.
+- Open **Watched Folders…** from the library menu to register local directories for automatic background import (with optional target category, recursive subfolder scanning, enable/disable toggle, and **Scan now**). While the library is open, AssetCraft monitors enabled watched folders in the background with debouncing and automatically imports and indexes newly completed supported files, including text files, without blocking the UI.
 - If a category is currently selected during manual import, newly imported assets are automatically assigned to that category.
 - Every imported asset is immediately queued for background metadata, C2PA/AI provenance, OkLab color palette, dHash, and native SVG/PDF text extraction.
 

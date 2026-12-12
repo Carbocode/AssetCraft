@@ -11,5 +11,6 @@ mod phase4_suite;
 mod property_oracles;
 mod provenance;
 mod relink;
+mod text_preview;
 mod timed_comments;
 mod watch_folders;

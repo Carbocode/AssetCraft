@@ -90,3 +90,6 @@ opt-level = 3
 
 [profile.dev.package.ocrs]
 opt-level = 2
+
+[profile.dev.package.craft-video]
+opt-level = 3

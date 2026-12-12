@@ -491,7 +491,7 @@ pub fn asset_kind_for_format(format: Format) -> &'static str {
         "mesh"
     } else if format.is_cad() {
         "cad"
-    } else if matches!(format, Format::Pdf) {
+    } else if matches!(format, Format::Pdf | Format::Text) {
         "document"
     } else if matches!(format, Format::MaterialX | Format::Gpl) {
         "material"

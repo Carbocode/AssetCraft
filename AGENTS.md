@@ -8,6 +8,7 @@ Use the [Craft repository agent rules](https://github.com/storytold/craft-contri
 
 - Agree every technical or visual choice with the user before implementing it; never follow an unapproved idea. Prefer reuse of existing components and visual consistency.
 - Read [docs/ai-development-guide.md](docs/ai-development-guide.md) before making architectural or cross-platform changes.
+- Read [docs/desktop-ui-guide.md](docs/desktop-ui-guide.md) before changing Desktop GUI layout, controls, dialogs, or notifications.
 - **Managed and Linked libraries are strictly equal first-class citizens.** Never degrade, skip, or special-case away functionality for one library kind compared to the other (import, preview, reveal/open, trash/restore, compaction, relink/diagnostics, background jobs).
 - **MCP coverage is mandatory for every compatible feature.** Whenever a new non-destructive capability can be exposed via MCP (`assetcraft-cli mcp`), expose it in `crates/assetcraft-cli/src/mcp/` (respecting read-only vs `--allow-write`, `--automation-read-root`/`--automation-write-root` containment, and Linked + Managed tests) as part of the same feature.
 - `crates/assetcraft-core` (lib `assetcraft`) owns catalog behavior shared by the CLI (`crates/assetcraft-cli`) and the desktop app (`crates/assetcraft-desktop`).

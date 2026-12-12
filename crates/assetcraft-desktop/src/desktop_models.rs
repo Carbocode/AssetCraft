@@ -940,7 +940,7 @@ fn project_scene(
 }
 
 pub(crate) struct Poster {
-    edge: usize,
+    size: [usize; 2],
     pub(crate) color: Vec<u8>,
     depth: Vec<f32>,
     work_left: usize,
@@ -948,21 +948,22 @@ pub(crate) struct Poster {
 
 impl Poster {
     pub(crate) fn new(edge: u32) -> Self {
-        Self::with_work_budget(edge, MAX_DRAW_WORK, [0; 4])
+        Self::with_work_budget([edge; 2], MAX_DRAW_WORK, [0; 4])
     }
 
-    pub(crate) fn with_work_budget(edge: u32, work_left: usize, background: [u8; 4]) -> Self {
-        let edge = edge as usize;
+    pub(crate) fn with_work_budget(size: [u32; 2], work_left: usize, background: [u8; 4]) -> Self {
+        let size = size.map(|side| side as usize);
+        let pixels = size[0] * size[1];
         Self {
-            edge,
-            color: background.repeat(edge * edge),
-            depth: vec![f32::NEG_INFINITY; edge * edge],
+            size,
+            color: background.repeat(pixels),
+            depth: vec![f32::NEG_INFINITY; pixels],
             work_left,
         }
     }
 
     pub(crate) fn pixel(&mut self, x: usize, y: usize, depth: f64, rgb: [u8; 3]) {
-        let i = y * self.edge + x;
+        let i = y * self.size[0] + x;
         let depth = depth as f32;
         if self.depth[i] < depth {
             self.depth[i] = depth;
@@ -972,7 +973,7 @@ impl Poster {
     }
 
     pub(crate) fn pixel_blend(&mut self, x: usize, y: usize, depth: f64, rgb: [u8; 3], alpha: f32) {
-        let i = y * self.edge + x;
+        let i = y * self.size[0] + x;
         let depth = depth as f32;
         if self.depth[i] >= depth || alpha <= 0.0 {
             return;
@@ -988,7 +989,7 @@ impl Poster {
     }
 
     pub(crate) fn covered(&self, x: usize, y: usize) -> bool {
-        self.depth[y * self.edge + x].is_finite()
+        self.depth[y * self.size[0] + x].is_finite()
     }
 
     pub(crate) fn triangle_shaded(
@@ -1006,7 +1007,6 @@ impl Poster {
         if area.abs() < 1e-9 {
             return Ok(());
         }
-        let last = (self.edge - 1) as f64;
         let range = |axis| {
             let low = [a, b, c]
                 .map(|p: [f64; 3]| p[axis])
@@ -1017,7 +1017,7 @@ impl Poster {
                 .into_iter()
                 .fold(f64::NEG_INFINITY, f64::max);
             let start = (low - 0.5).ceil().max(0.0);
-            let end = (high - 0.5).floor().min(last);
+            let end = (high - 0.5).floor().min((self.size[axis] - 1) as f64);
             (start <= end).then_some((start as usize, end as usize))
         };
         let (Some((x0, x1)), Some((y0, y1))) = (range(0), range(1)) else {
@@ -1044,7 +1044,7 @@ impl Poster {
                 let w = 1.0 - u - v;
                 if u >= 0.0 && v >= 0.0 && w >= 0.0 {
                     let depth = u * a[2] + v * b[2] + w * c[2];
-                    let idx = y * self.edge + x;
+                    let idx = y * self.size[0] + x;
                     if self.depth[idx] < depth as f32 {
                         let weights = if perspective {
                             let inv_w = depth;
@@ -1095,7 +1095,6 @@ impl Poster {
         if area.abs() < 1e-9 {
             return Ok(());
         }
-        let last = (self.edge - 1) as f64;
         let range = |axis| {
             let low = [a, b, c]
                 .map(|p: [f64; 3]| p[axis])
@@ -1106,7 +1105,7 @@ impl Poster {
                 .into_iter()
                 .fold(f64::NEG_INFINITY, f64::max);
             let start = (low - 0.5).ceil().max(0.0);
-            let end = (high - 0.5).floor().min(last);
+            let end = (high - 0.5).floor().min((self.size[axis] - 1) as f64);
             (start <= end).then_some((start as usize, end as usize))
         };
         let (Some((x0, x1)), Some((y0, y1))) = (range(0), range(1)) else {

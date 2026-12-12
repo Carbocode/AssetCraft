@@ -433,13 +433,22 @@ async fn run(args: &[OsString]) -> Result<ExitCode, Box<dyn Error>> {
                 println!("{text}");
             } else {
                 let _ = catalog.reconcile_library().await?;
-                let processed = catalog.ocr_batch(&engine, limit, max_pages, force).await;
+                let report = catalog
+                    .ocr_batch_report(&engine, limit, max_pages, force)
+                    .await;
                 let remaining = catalog.ocr_pending_count().await;
                 let closed = catalog.close().await;
-                let processed = processed?;
+                let report = report?;
+                let processed = report.processed_or_error()?;
                 let remaining = remaining?;
                 closed?;
                 println!("ocr\t{processed}\tremaining\t{remaining}");
+                if let Some(first) = report.first_skip {
+                    eprintln!(
+                        "Skipped {} assets. First skipped asset: {first}",
+                        report.skipped
+                    );
+                }
                 if force && remaining > 0 {
                     eprintln!(
                         "Note: {remaining} assets still need OCR refresh; re-run without --force to continue."

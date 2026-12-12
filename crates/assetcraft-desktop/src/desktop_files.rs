@@ -100,9 +100,14 @@ pub(super) fn preview_format(path: &Path) -> io::Result<Option<Format>> {
     let mut file = local_file::open_read(path)?;
     let mut bytes = Vec::new();
     (&mut file)
-        .take(craft::sniff::HEAD as u64)
+        .take((craft::sniff::HEAD + 4) as u64)
         .read_to_end(&mut bytes)?;
-    if let Some(format) = Format::detect(path, &bytes) {
+    if let Some(format) = Format::detect(path, &bytes)
+        && (format != Format::Text
+            || !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json")))
+    {
         return Ok(Some(format));
     }
     // Some container and text formats need more than a signature to identify.
