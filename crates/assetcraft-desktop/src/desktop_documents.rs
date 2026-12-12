@@ -1127,7 +1127,7 @@ fn specimen(bytes: &[u8], index: u32) -> Result<Image, ThumbError> {
     let mut data = pixmap.take();
     // tiny_skia outputs premultiplied RGBA; restore straight white RGB for the
     // alpha mask so downscaling and GPU theme tinting stay halo-free.
-    for pixel in data.chunks_exact_mut(4) {
+    for pixel in data.as_chunks_mut::<4>().0 {
         if pixel[3] > 0 {
             pixel[0] = 255;
             pixel[1] = 255;

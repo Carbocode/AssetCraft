@@ -360,8 +360,8 @@ pub(crate) fn create_uniform_buffer(device: &wgpu::Device, label: &str, size: u6
 
 pub(crate) fn pack_u32x4(words: [u32; 4]) -> [u8; 16] {
     let mut out = [0u8; 16];
-    for (chunk, word) in out.chunks_exact_mut(4).zip(words) {
-        chunk.copy_from_slice(&word.to_ne_bytes());
+    for (chunk, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+        *chunk = word.to_ne_bytes();
     }
     out
 }
@@ -369,8 +369,8 @@ pub(crate) fn pack_u32x4(words: [u32; 4]) -> [u8; 16] {
 pub(crate) fn pack_f32_array<const BYTES: usize>(values: &[f32]) -> [u8; BYTES] {
     debug_assert_eq!(values.len() * 4, BYTES);
     let mut out = [0u8; BYTES];
-    for (chunk, &val) in out.chunks_exact_mut(4).zip(values) {
-        chunk.copy_from_slice(&val.to_ne_bytes());
+    for (chunk, &val) in out.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+        *chunk = val.to_ne_bytes();
     }
     out
 }

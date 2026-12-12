@@ -979,9 +979,9 @@ impl Av1VaapiDecoder {
             &slice_pairs,
         )?;
 
-        for slot in 0..8 {
+        for (slot, ref_slot) in self.refs.iter_mut().enumerate() {
             if (completed.refresh_frame_flags & (1 << slot)) != 0 {
-                self.refs[slot] = Some(RefSlotMeta {
+                *ref_slot = Some(RefSlotMeta {
                     surface_idx: completed.target_surface_idx,
                     width: completed.width,
                     height: completed.height,
@@ -1111,10 +1111,8 @@ fn parse_av1_tile_info(
     let uniform = br.read_bit().ok_or("truncated uniform_tile_spacing_flag")?;
     let mut width_in_sbs_m1 = [0u16; 63];
     let mut height_in_sbs_m1 = [0u16; 63];
-    let tile_cols: u16;
-    let tile_rows: u16;
 
-    if uniform {
+    let (tile_cols, tile_rows) = if uniform {
         let mut log2_cols = min_log2_cols;
         while log2_cols < max_log2_cols && br.read_bit().ok_or("truncated inc_tile_cols")? {
             log2_cols += 1;
@@ -1130,7 +1128,6 @@ fn parse_av1_tile_info(
             start += tile_w_sb;
             cols += 1;
         }
-        tile_cols = cols as u16;
 
         let min_log2_rows = min_log2_tiles.saturating_sub(log2_cols);
         let mut log2_rows = min_log2_rows;
@@ -1148,7 +1145,7 @@ fn parse_av1_tile_info(
             rstart += tile_h_sb;
             rows += 1;
         }
-        tile_rows = rows as u16;
+        (cols as u16, rows as u16)
     } else {
         let mut widest = 0u32;
         let mut start = 0u32;
@@ -1163,7 +1160,6 @@ fn parse_av1_tile_info(
             start += w;
             cols += 1;
         }
-        tile_cols = cols as u16;
         let max_tile_h_sb = (max_tile_area_sb / widest.max(1)).max(1);
         let mut rstart = 0u32;
         let mut rows = 0usize;
@@ -1176,8 +1172,8 @@ fn parse_av1_tile_info(
             rstart += h;
             rows += 1;
         }
-        tile_rows = rows as u16;
-    }
+        (cols as u16, rows as u16)
+    };
 
     let (ctx_tile_id, tile_size_bytes) = if tile_cols > 1 || tile_rows > 1 {
         let cols_log2 = tile_log2(1, u32::from(tile_cols));
@@ -1575,21 +1571,21 @@ fn parse_av1_film_grain(
         num_pos_luma
     };
     if fg.num_y_points > 0 {
-        for i in 0..num_pos_luma.min(24) {
+        for coeff in fg.ar_coeffs_y.iter_mut().take(num_pos_luma.min(24)) {
             let v = br.read_bits(8).ok_or("truncated ar_coeffs_y")? as i32 - 128;
-            fg.ar_coeffs_y[i] = v as i8;
+            *coeff = v as i8;
         }
     }
     if chroma_scaling_from_luma || fg.num_cb_points > 0 {
-        for i in 0..num_pos_chroma.min(25) {
+        for coeff in fg.ar_coeffs_cb.iter_mut().take(num_pos_chroma.min(25)) {
             let v = br.read_bits(8).ok_or("truncated ar_coeffs_cb")? as i32 - 128;
-            fg.ar_coeffs_cb[i] = v as i8;
+            *coeff = v as i8;
         }
     }
     if chroma_scaling_from_luma || fg.num_cr_points > 0 {
-        for i in 0..num_pos_chroma.min(25) {
+        for coeff in fg.ar_coeffs_cr.iter_mut().take(num_pos_chroma.min(25)) {
             let v = br.read_bits(8).ok_or("truncated ar_coeffs_cr")? as i32 - 128;
-            fg.ar_coeffs_cr[i] = v as i8;
+            *coeff = v as i8;
         }
     }
     let ar_coeff_shift_minus_6 = br.read_bits(2).ok_or("truncated ar_coeff_shift_minus_6")?;

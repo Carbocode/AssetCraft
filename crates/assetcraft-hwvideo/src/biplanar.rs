@@ -103,7 +103,9 @@ pub fn nv12_to_video_frame(surface: &BiplanarSurface<'_>) -> Result<VideoFrame, 
             .get(src_row..end)
             .ok_or("NV12 chroma buffer shorter than declared dimensions")?;
         for ((pair, cb), cr) in slice
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .zip(cb_row.iter_mut())
             .zip(cr_row.iter_mut())
         {
@@ -156,8 +158,8 @@ pub fn p010_to_video_frame(surface: &BiplanarSurface<'_>) -> Result<VideoFrame, 
             .y_plane
             .get(src_row..end)
             .ok_or("P010 luma buffer shorter than declared dimensions")?;
-        for (sample, dst) in slice.chunks_exact(2).zip(dst_row.iter_mut()) {
-            *dst = u16::from_le_bytes([sample[0], sample[1]]) >> 6;
+        for (sample, dst) in slice.as_chunks::<2>().0.iter().zip(dst_row.iter_mut()) {
+            *dst = u16::from_le_bytes(*sample) >> 6;
         }
     }
 
@@ -190,7 +192,9 @@ pub fn p010_to_video_frame(surface: &BiplanarSurface<'_>) -> Result<VideoFrame, 
             .get(src_row..end)
             .ok_or("P010 chroma buffer shorter than declared dimensions")?;
         for ((pair, cb), cr) in slice
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .zip(cb_row.iter_mut())
             .zip(cr_row.iter_mut())
         {
