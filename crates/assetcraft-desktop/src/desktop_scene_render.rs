@@ -11,7 +11,7 @@ use craft::image_codecs::{self, DecodeOptions, Image};
 use craft::mesh;
 
 use crate::desktop_documents::{failed, rgba};
-use crate::desktop_models::{PbrMaterial, Poster, Texture, VIEWER_TEXTURE_EDGE, load_model};
+use crate::desktop_models::{Model, PbrMaterial, Poster, Texture, VIEWER_TEXTURE_EDGE, load_model};
 
 const FILE_BUDGET: usize = 512 << 20;
 const VERTEX_BUDGET: usize = 5_000_000;
@@ -134,6 +134,10 @@ impl Scene {
     pub fn open(path: &Path, format: Format, cancel: &Cancel) -> Result<Self, ThumbError> {
         let bytes = local_bytes(path)?;
         let model = load_model(path, format, &bytes, VIEWER_TEXTURE_EDGE, cancel)?;
+        Self::from_model(model, cancel)
+    }
+
+    pub(crate) fn from_model(model: Model, cancel: &Cancel) -> Result<Self, ThumbError> {
         let mut result = Self {
             materials: model.materials,
             textures: model.textures,

@@ -402,52 +402,109 @@ fn model(
     cancel: &Cancel,
 ) -> Result<StillPreview, ThumbError> {
     let model = load_model(path, format, bytes, THUMB_TEXTURE_EDGE, cancel)?;
-    let Model {
-        scene,
-        units,
-        axis,
-        z_up,
-        instances,
-        materials,
-        textures,
-    } = model;
-    let vertices: usize = scene.meshes.iter().map(|mesh| mesh.positions.len()).sum();
-    let triangles: usize = scene.meshes.iter().map(mesh::Mesh::triangle_count).sum();
+    let vertices: usize = model
+        .scene
+        .meshes
+        .iter()
+        .map(|mesh| mesh.positions.len())
+        .sum();
+    let triangles: usize = model
+        .scene
+        .meshes
+        .iter()
+        .map(mesh::Mesh::triangle_count)
+        .sum();
     let mut preview = StillPreview::new(Err(ThumbError::Unsupported));
     for (name, count) in [
-        ("Meshes", scene.meshes.len()),
+        ("Meshes", model.scene.meshes.len()),
         ("Vertices", vertices),
         ("Triangles", triangles),
-        ("Instances", instances.len()),
+        ("Instances", model.instances.len()),
     ] {
         preview.properties.push((name, count.to_string()));
     }
-    if let Some(units) = units {
-        preview.properties.push(("Model units", units));
+    if let Some(units) = &model.units {
+        preview.properties.push(("Model units", units.clone()));
     }
-    if !scene.external.is_empty() {
+    if !model.scene.external.is_empty() {
         preview
             .properties
-            .push(("Linked resources", scene.external.len().to_string()));
+            .push(("Linked resources", model.scene.external.len().to_string()));
     }
-    if !scene.warnings.is_empty() {
+    if !model.scene.warnings.is_empty() {
         preview
             .properties
-            .push(("Model warnings", scene.warnings.join(" · ")));
+            .push(("Model warnings", model.scene.warnings.join(" · ")));
     }
-    preview.image = match project_scene(&scene, &instances, z_up, &axis, cancel) {
-        Ok(mut geometry) => {
-            if let Some([x, y, z]) = geometry.world.extent() {
-                preview
-                    .properties
-                    .push(("Model size", format!("{x:.4} × {y:.4} × {z:.4}")));
-            }
-            raster_model(&scene, &materials, &textures, &mut geometry, edge, cancel)
+    if let Ok(mut geometry) = project_scene(
+        &model.scene,
+        &model.instances,
+        model.z_up,
+        &model.axis,
+        cancel,
+    ) {
+        if let Some([x, y, z]) = geometry.world.extent() {
+            preview
+                .properties
+                .push(("Model size", format!("{x:.4} × {y:.4} × {z:.4}")));
         }
-        Err(error) => Err(error),
-    };
+        if let Some(gpu_mutex) = gpu_thumb_renderer() {
+            preview.image = match crate::desktop_scene_render::Scene::from_model(model, cancel) {
+                Ok(render_scene) => {
+                    let gpu_img = gpu_mutex
+                        .lock()
+                        .ok()
+                        .and_then(|mut gpu| gpu.render_thumbnail(&render_scene, edge));
+                    match gpu_img {
+                        Some(img) => Ok(img),
+                        None => render_scene.render(
+                            crate::desktop_scene_render::Orbit::default(),
+                            None,
+                            [edge, edge],
+                            crate::desktop_scene_render::Quality::Interactive,
+                            cancel,
+                        ),
+                    }
+                }
+                Err(error) => Err(error),
+            };
+        } else {
+            let Model {
+                scene,
+                materials,
+                textures,
+                ..
+            } = model;
+            preview.image =
+                raster_model(&scene, &materials, &textures, &mut geometry, edge, cancel);
+        }
+    } else if let Err(error) = project_scene(
+        &model.scene,
+        &model.instances,
+        model.z_up,
+        &model.axis,
+        cancel,
+    ) {
+        preview.image = Err(error);
+    }
     record_preview_error(&mut preview);
     Ok(preview)
+}
+
+fn gpu_thumb_renderer()
+-> Option<&'static std::sync::Mutex<crate::desktop_scene_gpu_thumb::SceneGpuThumbRenderer>> {
+    use std::sync::{Mutex, OnceLock};
+    if std::env::var_os("ASSETCRAFT_DISABLE_GPU_THUMBS").is_some() {
+        return None;
+    }
+    static RENDERER: OnceLock<
+        Option<Mutex<crate::desktop_scene_gpu_thumb::SceneGpuThumbRenderer>>,
+    > = OnceLock::new();
+    RENDERER
+        .get_or_init(|| {
+            crate::desktop_scene_gpu_thumb::SceneGpuThumbRenderer::new_headless().map(Mutex::new)
+        })
+        .as_ref()
 }
 
 pub(crate) struct Model {
