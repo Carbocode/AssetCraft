@@ -464,7 +464,14 @@ fn lottie_layers(
         let transform = transform.post_concat(scope.transform);
         if let Some(shapes) = layer["shapes"].as_array() {
             let group = work.group(scope.group, opacity, None);
-            lottie_shapes(shapes, frame, LottieScope { transform, group }, 0, work);
+            lottie_shapes(
+                shapes,
+                frame,
+                LottieScope { transform, group },
+                0,
+                work,
+                composition.cancel,
+            )?;
         } else if layer["ty"] == 0
             && let Some(layers) = layer["refId"]
                 .as_str()
@@ -882,9 +889,10 @@ fn lottie_shapes(
     scope: LottieScope,
     depth: usize,
     work: &mut LottieWork,
-) -> Vec<LottiePath> {
+    cancel: &Cancel,
+) -> Result<Vec<LottiePath>, ThumbError> {
     if depth >= 24 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut paths: Vec<LottiePath> = Vec::new();
     let transformed = |shape: ShapePath| {
@@ -893,11 +901,17 @@ fn lottie_shapes(
             group: scope.group,
         })
     };
-    for item in items.iter().filter(|item| item["hd"] != true) {
+    for item in items {
+        if cancel.is_cancelled() {
+            return Err(ThumbError::Cancelled);
+        }
         let Some(left) = work.segments_left.checked_sub(1) else {
             break;
         };
         work.segments_left = left;
+        if item["hd"] == true {
+            continue;
+        }
         match item["ty"].as_str() {
             Some(kind @ ("el" | "rc")) => {
                 let [x, y] = lottie_pair(&item["p"], frame, [0.0; 2]);
@@ -984,9 +998,26 @@ fn lottie_shapes(
             }
             Some("gr") => {
                 if let Some(children) = item["it"].as_array() {
-                    let (pose, alpha) = children
-                        .iter()
-                        .find(|child| child["ty"] == "tr")
+                    let mut transform_item = None;
+                    let mut exhausted = false;
+                    for child in children {
+                        if cancel.is_cancelled() {
+                            return Err(ThumbError::Cancelled);
+                        }
+                        let Some(left) = work.segments_left.checked_sub(1) else {
+                            exhausted = true;
+                            break;
+                        };
+                        work.segments_left = left;
+                        if child["ty"] == "tr" {
+                            transform_item = Some(child);
+                            break;
+                        }
+                    }
+                    if exhausted {
+                        break;
+                    }
+                    let (pose, alpha) = transform_item
                         .map_or((Transform::identity(), 1.0), |child| {
                             lottie_pose(child, frame)
                         });
@@ -1003,13 +1034,14 @@ fn lottie_shapes(
                         },
                         depth + 1,
                         work,
-                    ));
+                        cancel,
+                    )?);
                 }
             }
             _ => {}
         }
     }
-    paths
+    Ok(paths)
 }
 
 fn sketch(bytes: &[u8], limits: Limits) -> Result<StillPreview, ThumbError> {
