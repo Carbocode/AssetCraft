@@ -41,6 +41,7 @@ impl Drop for Apartment {
 }
 
 /// Resolve the executable of the default `open` association for a file extension.
+#[allow(dead_code)] // Used by the desktop binary (`desktop_associated_icons_windows`), not the integration test crate.
 pub(super) fn associated_executable(extension: &OsStr) -> io::Result<PathBuf> {
     use windows::Win32::UI::Shell::{
         ASSOCF_INIT_IGNOREUNKNOWN, ASSOCF_NOFIXUPS, ASSOCF_REMAPRUNDLL, ASSOCSTR_EXECUTABLE,
