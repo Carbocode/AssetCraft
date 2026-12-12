@@ -16,7 +16,12 @@ use craft::egui;
 use craft::video::frame::{ColorFamily, Samples, VideoFrame};
 use eframe::egui_wgpu::{RenderState, wgpu};
 
-const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+use crate::desktop_gpu_common::{
+    GpuOutputTarget, build_fullscreen_pipeline, create_linear_sampler, create_uniform_buffer,
+    fit_edge, is_hardware_adapter, sampler_bgl_entry, shared_device_lost_flag, tex_bgl_entry,
+    uniform_bgl_entry,
+};
+
 const MAX_VIDEO_EDGE: u32 = 4096;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -41,30 +46,16 @@ impl VideoPipelines {
             source: wgpu::ShaderSource::Wgsl(include_str!("desktop_video_gpu.wgsl").into()),
         });
 
-        let uniform_entry = wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
+        let uniform_entry = uniform_bgl_entry(0);
 
         let bgl_u8 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("video-yuv-u8-bgl"),
             entries: &[
                 uniform_entry,
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                tex_entry(2, wgpu::TextureSampleType::Float { filterable: true }),
-                tex_entry(3, wgpu::TextureSampleType::Float { filterable: true }),
-                tex_entry(4, wgpu::TextureSampleType::Float { filterable: true }),
+                sampler_bgl_entry(1),
+                tex_bgl_entry(2, wgpu::TextureSampleType::Float { filterable: true }),
+                tex_bgl_entry(3, wgpu::TextureSampleType::Float { filterable: true }),
+                tex_bgl_entry(4, wgpu::TextureSampleType::Float { filterable: true }),
             ],
         });
         let layout_u8 = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -72,7 +63,7 @@ impl VideoPipelines {
             bind_group_layouts: &[Some(&bgl_u8)],
             immediate_size: 0,
         });
-        let pipeline_u8 = build_pipeline(
+        let pipeline_u8 = build_fullscreen_pipeline(
             device,
             "video-yuv-u8-pipeline",
             &layout_u8,
@@ -84,9 +75,9 @@ impl VideoPipelines {
             label: Some("video-yuv-u16-bgl"),
             entries: &[
                 uniform_entry,
-                tex_entry(5, wgpu::TextureSampleType::Uint),
-                tex_entry(6, wgpu::TextureSampleType::Uint),
-                tex_entry(7, wgpu::TextureSampleType::Uint),
+                tex_bgl_entry(5, wgpu::TextureSampleType::Uint),
+                tex_bgl_entry(6, wgpu::TextureSampleType::Uint),
+                tex_bgl_entry(7, wgpu::TextureSampleType::Uint),
             ],
         });
         let layout_u16 = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -94,7 +85,7 @@ impl VideoPipelines {
             bind_group_layouts: &[Some(&bgl_u16)],
             immediate_size: 0,
         });
-        let pipeline_u16 = build_pipeline(
+        let pipeline_u16 = build_fullscreen_pipeline(
             device,
             "video-yuv-u16-pipeline",
             &layout_u16,
@@ -102,20 +93,8 @@ impl VideoPipelines {
             "fs_main_u16",
         );
 
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("video-yuv-sampler"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            ..Default::default()
-        });
-        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("video-yuv-uniforms"),
-            size: 32,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let sampler = create_linear_sampler(device, "video-yuv-sampler");
+        let uniform_buf = create_uniform_buffer(device, "video-yuv-uniforms", 32);
         Self {
             pipeline_u8,
             bgl_u8,
@@ -124,53 +103,6 @@ impl VideoPipelines {
             sampler,
             uniform_buf,
         }
-    }
-}
-
-fn build_pipeline(
-    device: &wgpu::Device,
-    label: &str,
-    layout: &wgpu::PipelineLayout,
-    shader: &wgpu::ShaderModule,
-    frag_entry: &str,
-) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(label),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module: shader,
-            entry_point: Some("vs_main"),
-            buffers: &[],
-            compilation_options: Default::default(),
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: shader,
-            entry_point: Some(frag_entry),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: TARGET_FORMAT,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-            compilation_options: Default::default(),
-        }),
-        primitive: wgpu::PrimitiveState::default(),
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
-        multiview_mask: None,
-        cache: None,
-    })
-}
-
-fn tex_entry(binding: u32, sample_type: wgpu::TextureSampleType) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
-        ty: wgpu::BindingType::Texture {
-            sample_type,
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
-        },
-        count: None,
     }
 }
 
@@ -184,38 +116,22 @@ struct PlaneTextures {
     bind_group: wgpu::BindGroup,
 }
 
-struct OutputTarget {
-    size: [u32; 2],
-    _texture: wgpu::Texture,
-    view: wgpu::TextureView,
-    texture_id: egui::TextureId,
-}
-
 pub(crate) struct VideoGpu {
     state: RenderState,
     lost: Arc<AtomicBool>,
     pipelines: OnceLock<VideoPipelines>,
     planes: Option<PlaneTextures>,
-    output: Option<OutputTarget>,
+    output: Option<GpuOutputTarget>,
 }
 
 impl VideoGpu {
     pub(crate) fn new(state: &RenderState, ctx: &egui::Context) -> Option<Self> {
-        let info = state.adapter.get_info();
-        if matches!(info.device_type, wgpu::DeviceType::Cpu) || info.backend == wgpu::Backend::Noop
-        {
+        if !is_hardware_adapter(state) {
             return None;
         }
-        let lost = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&lost);
-        let ctx = ctx.clone();
-        state.device.set_device_lost_callback(move |_, _| {
-            flag.store(true, Ordering::Relaxed);
-            ctx.request_repaint();
-        });
         Some(Self {
             state: state.clone(),
-            lost,
+            lost: shared_device_lost_flag(state, ctx),
             pipelines: OnceLock::new(),
             planes: None,
             output: None,
@@ -223,9 +139,7 @@ impl VideoGpu {
     }
 
     pub(crate) fn clear(&mut self) {
-        if let Some(output) = self.output.take() {
-            self.state.renderer.write().free_texture(&output.texture_id);
-        }
+        GpuOutputTarget::clear(&mut self.output, &self.state);
         self.planes = None;
     }
 
@@ -280,17 +194,7 @@ impl VideoGpu {
         } else {
             (y_size[1], y_size[0])
         };
-        let limit = max_edge.clamp(1, MAX_VIDEO_EDGE);
-        let longest = disp_w.max(disp_h);
-        let (out_w, out_h) = if longest > limit {
-            let scale = f64::from(limit) / f64::from(longest);
-            (
-                ((f64::from(disp_w) * scale).round() as u32).max(1),
-                ((f64::from(disp_h) * scale).round() as u32).max(1),
-            )
-        } else {
-            (disp_w, disp_h)
-        };
+        let out_size = fit_edge(disp_w, disp_h, max_edge, MAX_VIDEO_EDGE);
 
         let device = &self.state.device;
         let queue = &self.state.queue;
@@ -388,39 +292,9 @@ impl VideoGpu {
             });
         }
 
-        let out_size = [out_w, out_h];
-        if self.output.as_ref().is_none_or(|o| o.size != out_size) {
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("video-rgba-out"),
-                size: wgpu::Extent3d {
-                    width: out_w,
-                    height: out_h,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: TARGET_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            });
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            let mut renderer = self.state.renderer.write();
-            let texture_id =
-                renderer.register_native_texture(device, &view, wgpu::FilterMode::Linear);
-            if let Some(prev) = self.output.replace(OutputTarget {
-                size: out_size,
-                _texture: texture,
-                view,
-                texture_id,
-            }) {
-                renderer.free_texture(&prev.texture_id);
-            }
-        }
-
+        let output =
+            GpuOutputTarget::ensure(&mut self.output, &self.state, "video-rgba-out", out_size);
         let plane_tex = self.planes.as_ref()?;
-        let output = self.output.as_ref()?;
 
         match (
             planes[0].samples(),
@@ -491,7 +365,7 @@ impl VideoGpu {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("video-yuv-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &output.view,
+                    view: output.view(),
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -514,7 +388,7 @@ impl VideoGpu {
         }
         queue.submit(Some(encoder.finish()));
 
-        Some((output.texture_id, out_size))
+        Some((output.texture_id(), out_size))
     }
 }
 

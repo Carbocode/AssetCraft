@@ -4,6 +4,7 @@
 mod desktop_apng;
 mod desktop_audio;
 mod desktop_background_jobs;
+mod desktop_cad_gpu;
 mod desktop_clipboard;
 mod desktop_command;
 mod desktop_comments;
@@ -19,6 +20,8 @@ mod desktop_file_transfer_linux;
 #[cfg(target_os = "macos")]
 mod desktop_file_transfer_macos;
 mod desktop_files;
+mod desktop_gpu_common;
+mod desktop_hdr_gpu;
 mod desktop_models;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod desktop_move_recovery;
@@ -28,6 +31,7 @@ mod desktop_operations;
 mod desktop_player;
 mod desktop_recents;
 mod desktop_scene_gpu;
+mod desktop_scene_gpu_thumb;
 mod desktop_scene_render;
 mod desktop_scene_viewer;
 mod desktop_semantic;
@@ -35,6 +39,7 @@ mod desktop_shell;
 mod desktop_sound;
 mod desktop_text_page;
 mod desktop_text_syntax;
+mod desktop_texture_gpu;
 mod desktop_textures;
 mod desktop_thumbnails;
 mod desktop_transport;
