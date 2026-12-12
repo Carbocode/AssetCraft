@@ -1,6 +1,9 @@
 #![deny(unsafe_code)]
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod desktop_animation;
+#[path = "desktop_animation/presentation.rs"]
+mod desktop_animation_presentation;
 mod desktop_apng;
 mod desktop_audio;
 mod desktop_background_jobs;
@@ -10658,7 +10661,7 @@ impl ShellApp for Desktop {
     }
 
     fn ui(&mut self, ui: &mut Ui) {
-        self.previews.begin_frame();
+        self.previews.begin_frame(ui.ctx());
         let opened = !self.browsing_files && self.library.is_some();
         let file_viewing = self.browsing_files && self.files.open_file.is_some();
         let viewing = file_viewing || (opened && self.viewed_position().is_some());

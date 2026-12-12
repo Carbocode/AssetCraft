@@ -126,12 +126,21 @@ fn extended_assets_keep_previews_after_migrating_a_version_twelve_catalog() {
     );
     assert!(wav.properties.contains(&("Duration", "1.000 s".into())));
     let waveform = wav.image.unwrap().to_rgba8();
+    let waveform_pixels = waveform.as_chunks::<4>().0;
+    assert_eq!(
+        waveform_pixels[0],
+        [0, 0, 0, 0],
+        "audio waveform thumbnail background should be transparent for theme-aware tinting"
+    );
     assert!(
-        waveform
-            .as_chunks::<4>()
-            .0
+        waveform_pixels.contains(&[255, 255, 255, 255]),
+        "audio waveform thumbnail should render a white alpha mask"
+    );
+    assert!(
+        waveform_pixels
             .iter()
-            .any(|pixel| pixel != &waveform[..4])
+            .all(|pixel| *pixel == [0, 0, 0, 0] || *pixel == [255, 255, 255, 255]),
+        "audio waveform thumbnail should contain only transparent background and white mask pixels"
     );
     let pcm_16k = desktop_audio::decode_pcm_16k_mono(
         fs::File::open(fixture.0.join("recording.wav")).unwrap(),

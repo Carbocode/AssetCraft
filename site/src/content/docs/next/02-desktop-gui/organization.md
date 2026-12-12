@@ -32,7 +32,7 @@ At startup, AssetCraft checks the catalog files of recent libraries. If any are 
 
 - Switch between **Justified**, **Grid**, and **List** layouts from the top bar.
 - Use the bottom zoom slider (or smaller/larger grid buttons) to resize thumbnails smoothly, and toggle captions on or off.
-- **Animated Grid Hover Preview:** Hovering an animated GIF, animated WebP, or video tile in a Linked library, Managed library, or File Browser grid plays a lightweight, memory- and frame-rate-bounded preview directly inside the tile and stops immediately when the pointer leaves. Toggle **Animated hover previews** in the Library actions menu to disable or re-enable this behavior (enabled by default).
+- **Animated Grid Hover Preview:** Hovering an animated GIF, WebP, PNG, Lottie, dotLottie, or video tile in a Linked library, Managed library, or File Browser grid plays a lightweight, memory- and frame-rate-bounded preview directly inside the tile and stops immediately when the pointer leaves. For animated images, Desktop samples up to 24 frames across the full animation, with a maximum edge of 256 pixels and an 8 MiB preview budget. Toggle **Animated hover previews** in the Library actions menu to disable or re-enable this behavior (enabled by default).
 - **Nested category sections:** Opening a parent category displays its direct assets followed by ordered collapsible sections for each descendant category. Click a section header to collapse/expand a branch, or toggle **Hide subcategories** in the toolbar to view only direct items.
 - Selecting a category in the sidebar while inside an asset viewer closes the viewer and opens that category immediately.
 

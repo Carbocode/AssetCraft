@@ -7,11 +7,37 @@ use super::{
     mpegts, mxf, open_movie, playback_decoder, playback_packet_safe, supported,
 };
 use assetcraft::local_file;
+use assetcraft_hwvideo::PlaybackFrame;
 
 const VIDEO_READ_BYTES: usize = 1 << 30;
 const MAX_PACKETS_PER_UPDATE: usize = 360;
 const MAX_PACKETS_PER_PLAYBACK_UPDATE: usize = 8;
 const MAX_BUFFERED_FRAMES: usize = 32;
+// Stop requesting more packets at this threshold. Retain the final decoder
+// batch intact, since delayed pictures cannot be requested again individually.
+const MAX_BUFFERED_BYTES: usize = 128 << 20;
+fn frame_bytes(frame: &PlaybackFrame) -> usize {
+    match frame {
+        PlaybackFrame::Planar(f) => f
+            .planes()
+            .iter()
+            .chain(f.alpha())
+            .map(|p| {
+                use craft::video::frame::Samples;
+                match p.samples() {
+                    Samples::U8(v) => v.len(),
+                    Samples::U16(v) => v.len().saturating_mul(2),
+                }
+            })
+            .fold(0usize, usize::saturating_add),
+        PlaybackFrame::Biplanar(f) => {
+            let v = f.view();
+            v.y_plane.len().saturating_add(v.uv_plane.len())
+        }
+        #[cfg(target_os = "linux")]
+        PlaybackFrame::GpuBuffer(f) => usize::try_from(f.buffer().size()).unwrap_or(usize::MAX),
+    }
+}
 const DEFAULT_FRAME_NS: i64 = 33_333_333;
 const PLAYBACK_EDGE: u32 = 1440;
 const STILL_EDGE: u32 = 2160;
@@ -61,12 +87,14 @@ pub struct Video {
     cursor: usize,
     decoder: Option<HybridVideoDecoder>,
     entry: u32,
-    ready: VecDeque<Arc<VideoFrame>>,
-    current: Option<Arc<VideoFrame>>,
+    ready: VecDeque<Arc<PlaybackFrame>>,
+    current: Option<Arc<PlaybackFrame>>,
     presented: Option<(i64, Quality)>,
     large: bool,
     draft: bool,
     drained: bool,
+    #[cfg(target_os = "linux")]
+    gpu_interop: Option<assetcraft_hwvideo::VulkanCudaInterop>,
 }
 
 pub enum FrameUpdate<T> {
@@ -76,18 +104,36 @@ pub enum FrameUpdate<T> {
 }
 
 pub(crate) struct PlaybackPicture {
-    pub(crate) frame: Arc<VideoFrame>,
+    pub(crate) frame: Arc<PlaybackFrame>,
     pub(crate) rotation: u8,
     pub(crate) edge: u32,
 }
 
+fn render_planar<T>(
+    picture: &PlaybackFrame,
+    rotation: u8,
+    edge: u32,
+    render: fn(&VideoFrame, u8, u32) -> Result<T, ThumbError>,
+) -> Result<T, ThumbError> {
+    match picture {
+        PlaybackFrame::Planar(frame) => render(frame, rotation, edge),
+        PlaybackFrame::Biplanar(surface) => {
+            render(&surface.to_planar().map_err(failed)?, rotation, edge)
+        }
+        #[cfg(target_os = "linux")]
+        PlaybackFrame::GpuBuffer(gpu_frame) => {
+            render(&gpu_frame.to_planar().map_err(failed)?, rotation, edge)
+        }
+    }
+}
+
 impl PlaybackPicture {
     pub fn pixels(&self) -> Result<craft::egui::ColorImage, ThumbError> {
-        super::player_pixels(&self.frame, self.rotation, self.edge)
+        render_planar(&self.frame, self.rotation, self.edge, super::player_pixels)
     }
 
     pub fn timestamp(&self, fallback: i64) -> i64 {
-        self.frame.pts.unwrap_or(fallback)
+        self.frame.pts().unwrap_or(fallback)
     }
 }
 
@@ -222,7 +268,18 @@ impl Video {
             large,
             draft: false,
             drained: false,
+            #[cfg(target_os = "linux")]
+            gpu_interop: None,
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code)]
+    pub fn set_gpu_interop(&mut self, interop: Option<assetcraft_hwvideo::VulkanCudaInterop>) {
+        self.gpu_interop = interop.clone();
+        if let Some(decoder) = &mut self.decoder {
+            decoder.set_gpu_interop(interop);
+        }
     }
 
     pub fn timeline(&self) -> Arc<[i64]> {
@@ -245,7 +302,7 @@ impl Video {
         render: fn(&VideoFrame, u8, u32) -> Result<T, ThumbError>,
     ) -> Result<FrameUpdate<T>, ThumbError> {
         self.frame_with(target, seek, quality, cancel, |picture, rotation, edge| {
-            render(picture, rotation, edge)
+            render_planar(picture, rotation, edge, render)
         })
     }
 
@@ -261,23 +318,29 @@ impl Video {
             seek,
             Quality::Playback(edge),
             cancel,
-            |frame, rotation, edge| {
+            |frame, rotation, preview_edge| {
+                #[cfg(target_os = "linux")]
+                let preview_edge = if matches!(frame.as_ref(), PlaybackFrame::GpuBuffer(_)) {
+                    edge
+                } else {
+                    preview_edge
+                };
                 Ok(PlaybackPicture {
                     frame: Arc::clone(frame),
                     rotation,
-                    edge,
+                    edge: preview_edge,
                 })
             },
         )
     }
 
-    fn frame_with<T>(
+    pub(crate) fn frame_with<T>(
         &mut self,
         target: i64,
         seek: bool,
         quality: Quality,
         cancel: &Cancel,
-        render: impl Fn(&Arc<VideoFrame>, u8, u32) -> Result<T, ThumbError>,
+        render: impl Fn(&Arc<PlaybackFrame>, u8, u32) -> Result<T, ThumbError>,
     ) -> Result<FrameUpdate<T>, ThumbError> {
         let target = target.clamp(self.timeline[0], self.duration.saturating_sub(1));
         let expected = self.timeline[self
@@ -302,7 +365,11 @@ impl Video {
                 let params = self.container.params(self.track, sample.entry);
                 if let Ok(bytes) = self.container.packet(&src, self.track, index)
                     && let Ok(frame) = decode_keyframe(&params, &bytes, expected)
-                    && let Ok(image) = render(&Arc::new(frame), self.rotation, quality.edge())
+                    && let Ok(image) = render(
+                        &Arc::new(PlaybackFrame::Planar(frame)),
+                        self.rotation,
+                        quality.edge(),
+                    )
                 {
                     self.presented = Some((expected, quality));
                     return Ok(FrameUpdate::Ready(Some(Box::new(image))));
@@ -315,7 +382,7 @@ impl Video {
             .partition_point(|&(pts, _)| pts <= target)
             .saturating_sub(1)]
         .1;
-        let current = self.current.as_ref().and_then(|frame| frame.pts);
+        let current = self.current.as_ref().and_then(|frame| frame.pts());
         if seek {
             self.presented = None;
         }
@@ -355,16 +422,27 @@ impl Video {
             while self
                 .ready
                 .front()
-                .is_some_and(|frame| frame.pts.unwrap_or(0) <= target)
+                .is_some_and(|frame| frame.pts().unwrap_or(0) <= target)
             {
                 let next = self.ready.pop_front();
-                if next.as_ref().and_then(|frame| frame.pts)
-                    >= self.current.as_ref().and_then(|frame| frame.pts)
+                if next.as_ref().and_then(|frame| frame.pts())
+                    >= self.current.as_ref().and_then(|frame| frame.pts())
                 {
                     self.current = next;
                 }
             }
-            if self.current.as_ref().and_then(|frame| frame.pts) == Some(expected) || self.drained {
+            // An invisible or dropped picture can leave a timeline mark without a
+            // matching output. Bound lookahead even if the decoder skips that PTS.
+            if self.current.as_ref().and_then(|frame| frame.pts()) == Some(expected)
+                || self.drained
+                || self.ready.len() >= MAX_BUFFERED_FRAMES
+                || self
+                    .ready
+                    .iter()
+                    .map(|f| frame_bytes(f))
+                    .fold(0usize, usize::saturating_add)
+                    >= MAX_BUFFERED_BYTES
+            {
                 break true;
             }
             if batches == packet_budget {
@@ -399,6 +477,8 @@ impl Video {
                     };
                     let mut decoder = playback_decoder(&params, threads)?;
                     decoder.set_draft(draft);
+                    #[cfg(target_os = "linux")]
+                    decoder.set_gpu_interop(self.gpu_interop.clone());
                     self.decoder = Some(decoder);
                     self.entry = sample.entry;
                 }
@@ -406,20 +486,22 @@ impl Video {
                     return Err(ThumbError::Unsupported);
                 };
                 self.cursor += 1;
-                decoder.decode(&bytes, sample.ns).map_err(failed)?
+                decoder.decode_playback(&bytes, sample.ns).map_err(failed)?
             } else {
                 self.drained = true;
                 self.decoder
                     .as_mut()
                     .ok_or(ThumbError::Unsupported)?
-                    .flush()
+                    .flush_playback()
                     .map_err(failed)?
             };
             if self.ready.len().saturating_add(frames.len()) > MAX_BUFFERED_FRAMES * 2 {
                 return Err(failed("Too many buffered video frames"));
             }
             self.ready.extend(frames.into_iter().map(Arc::new));
-            self.ready.make_contiguous().sort_by_key(|frame| frame.pts);
+            self.ready
+                .make_contiguous()
+                .sort_by_key(|frame| frame.pts());
         };
         let frame = self.current.as_ref().or_else(|| self.ready.front());
         let Some(frame) = frame else {
@@ -429,7 +511,7 @@ impl Video {
                 Ok(FrameUpdate::Pending)
             };
         };
-        let ns = frame.pts.unwrap_or(target);
+        let ns = frame.pts().unwrap_or(target);
         if self.presented == Some((ns, quality)) {
             return Ok(if complete {
                 FrameUpdate::Ready(None)

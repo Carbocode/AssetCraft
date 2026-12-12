@@ -1,3 +1,8 @@
+mod animations;
+#[path = "../../src/desktop_animation.rs"]
+mod desktop_animation;
+#[path = "../../src/desktop_apng.rs"]
+mod desktop_apng;
 use assetcraft::Catalog;
 use futures_executor::block_on;
 use sqlx::{

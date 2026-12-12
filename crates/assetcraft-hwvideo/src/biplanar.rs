@@ -1,5 +1,7 @@
 //! Safe conversion from hardware biplanar NV12 / P010 surfaces to planar `craft::video::frame::VideoFrame`.
 
+use std::sync::{Arc, Mutex};
+
 use craft::video::frame::{ColorFamily, ColorTags, Plane, Samples, Subsampling, VideoFrame};
 
 /// Crop rectangle `(left, top, width, height)` in luma pixels.
@@ -250,4 +252,229 @@ pub fn u16_slice_as_ne_bytes(samples: &[u16]) -> &[u8] {
     // SAFETY: `u16` has no padding or uninitialized bytes and `u8` has alignment 1;
     // the returned slice borrows `samples` for the same lifetime.
     unsafe { std::slice::from_raw_parts(samples.as_ptr().cast::<u8>(), byte_len) }
+}
+
+/// Shared readback allocation. A decoder may recycle it only after every
+/// queued picture and the renderer have released their references.
+pub struct PlaybackSurface {
+    pub(crate) data: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
+    pub(crate) y_offset: usize,
+    pub(crate) uv_offset: usize,
+    pub(crate) y_stride: usize,
+    pub(crate) uv_stride: usize,
+    pub(crate) crop: CropRect,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) color: ColorTags,
+    pub(crate) pts: i64,
+    pub(crate) p010: bool,
+}
+
+impl PlaybackSurface {
+    pub fn is_p010(&self) -> bool {
+        self.p010
+    }
+
+    pub fn view(&self) -> BiplanarSurface<'_> {
+        let data = self.data.as_ref().as_ref();
+        BiplanarSurface {
+            y_plane: &data[self.y_offset..self.uv_offset],
+            uv_plane: &data[self.uv_offset..],
+            y_stride: self.y_stride,
+            uv_stride: self.uv_stride,
+            coded_width: self.width,
+            coded_height: self.height,
+            crop: self.crop,
+            color: self.color,
+            pts: self.pts,
+        }
+    }
+
+    pub fn to_planar(&self) -> Result<VideoFrame, String> {
+        if self.p010 {
+            p010_to_video_frame(&self.view())
+        } else {
+            nv12_to_video_frame(&self.view())
+        }
+    }
+}
+
+const MAX_IDLE_BYTES: usize = 96 << 20;
+static FREE: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+struct Staging(Vec<u8>);
+impl AsRef<[u8]> for Staging {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+impl Drop for Staging {
+    fn drop(&mut self) {
+        if let Ok(mut pool) = FREE.lock()
+            && pool.len() < 8
+            && pool
+                .iter()
+                .map(Vec::capacity)
+                .sum::<usize>()
+                .saturating_add(self.0.capacity())
+                <= MAX_IDLE_BYTES
+        {
+            pool.push(std::mem::take(&mut self.0));
+        }
+    }
+}
+
+impl PlaybackSurface {
+    /// Pack visible rows while the native mapping is locked. The GPU uploader
+    /// expects the visible origin at byte zero and no coded border.
+    pub(crate) fn stage(
+        src: &BiplanarSurface<'_>,
+        p010: bool,
+    ) -> Result<crate::PlaybackFrame, String> {
+        let (x, y, width, height) = normalize_crop(src.coded_width, src.coded_height, src.crop)?;
+        let b = if p010 { 2 } else { 1 };
+        let row = |w: u32, bytes: usize| (w as usize).checked_mul(bytes).ok_or("row overflow");
+        let y_stride = row(width, b)?;
+        let uv_stride = row(width.div_ceil(2), 2 * b)?;
+        let h = height as usize;
+        let uv_offset = y_stride.checked_mul(h).ok_or("luma overflow")?;
+        let size = uv_stride
+            .checked_mul(h.div_ceil(2))
+            .and_then(|n| n.checked_add(uv_offset))
+            .ok_or("surface overflow")?;
+        let planes = [
+            (
+                src.y_plane,
+                src.y_stride,
+                row(x, b)?,
+                y as usize,
+                y_stride,
+                h,
+            ),
+            (
+                src.uv_plane,
+                src.uv_stride,
+                row(x / 2, 2 * b)?,
+                y as usize / 2,
+                uv_stride,
+                h.div_ceil(2),
+            ),
+        ];
+        for (src, stride, left, top, n, rows) in planes {
+            let end = left.checked_add(n).ok_or("row overflow")?;
+            if end > stride
+                || (top + rows - 1)
+                    .checked_mul(stride)
+                    .and_then(|v| v.checked_add(end))
+                    .is_none_or(|v| v > src.len())
+            {
+                return Err("truncated biplanar surface".into());
+            }
+        }
+        let mut data = FREE
+            .lock()
+            .ok()
+            .and_then(|mut pool| {
+                // A tiny preview should not pin a previous 8K allocation.
+                let i = pool
+                    .iter()
+                    .position(|v| v.capacity() >= size && v.capacity() <= size.saturating_mul(2))?;
+                Some(pool.swap_remove(i))
+            })
+            .unwrap_or_default();
+        data.clear();
+        data.try_reserve_exact(size).map_err(|e| e.to_string())?;
+        for (src, stride, left, top, n, rows) in planes {
+            for i in top..top + rows {
+                let start = i * stride + left;
+                data.extend_from_slice(&src[start..start + n]);
+            }
+        }
+        Ok(crate::PlaybackFrame::Biplanar(Self {
+            data: Arc::new(Staging(data)),
+            y_offset: 0,
+            uv_offset,
+            y_stride,
+            uv_stride,
+            width,
+            height,
+            crop: CropRect::full(width, height),
+            color: src.color,
+            pts: src.pts,
+            p010,
+        }))
+    }
+}
+
+#[test]
+fn playback_uses_offsets_independent_strides_and_visible_crop() {
+    for p010 in [false, true] {
+        let scale = if p010 { 2 } else { 1 };
+        let mut bytes = vec![0; 64 * scale];
+        for (i, v) in [
+            (17, 11u8),
+            (18, 12),
+            (24, 13),
+            (25, 14),
+            (44, 90),
+            (45, 180),
+        ] {
+            if p010 {
+                bytes[2 * i..2 * i + 2].copy_from_slice(&(u16::from(v) << 6).to_le_bytes())
+            } else {
+                bytes[i] = v
+            }
+        }
+        let src = PlaybackSurface {
+            data: Arc::new(bytes),
+            y_offset: scale,
+            uv_offset: 33 * scale,
+            y_stride: 7 * scale,
+            uv_stride: 9 * scale,
+            width: 4,
+            height: 4,
+            crop: CropRect {
+                left: 2,
+                top: 2,
+                width: 2,
+                height: 2,
+            },
+            color: ColorTags::UNSPECIFIED,
+            pts: -301,
+            p010,
+        };
+        let view = src.view();
+        assert_eq!(view.y_stride, 7 * scale);
+        assert_eq!(view.uv_stride, 9 * scale);
+        let crate::PlaybackFrame::Biplanar(staged) = PlaybackSurface::stage(&view, p010).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(staged.view().crop, CropRect::full(2, 2));
+        let frame = staged.to_planar().unwrap();
+        assert_eq!(frame.pts, Some(-301));
+        assert_eq!(src.to_planar().unwrap().planes(), frame.planes());
+        if p010 {
+            assert_eq!(
+                frame.planes()[0].samples(),
+                &Samples::U16(vec![11, 12, 13, 14])
+            );
+            assert_eq!(frame.planes()[2].samples(), &Samples::U16(vec![180]));
+        } else {
+            assert_eq!(
+                frame.planes()[0].samples(),
+                &Samples::U8(vec![11, 12, 13, 14])
+            );
+            assert_eq!(frame.planes()[1].samples(), &Samples::U8(vec![90]));
+        }
+        assert!(
+            PlaybackSurface::stage(
+                &BiplanarSurface {
+                    uv_plane: &[],
+                    ..view
+                },
+                p010
+            )
+            .is_err()
+        );
+    }
 }

@@ -1,6 +1,6 @@
 use crate::desktop_documents::{self, StillPreview};
 use crate::desktop_text_page::TextPage;
-use crate::{desktop_apng, desktop_models, desktop_video};
+use crate::{desktop_animation::Animation, desktop_models, desktop_video};
 use assetcraft::{Format, local_file, text_preview::TextPreview};
 use craft::behavior::{IconId, PixelSize};
 use craft::browse::thumbs::{
@@ -16,9 +16,7 @@ use craft::egui::{
 use craft::host::queue::{Cancel, JobQueue, Priority as JobPriority, QueueOptions};
 use craft::host::{Host, Wake};
 use craft::image_codecs::{
-    AnimationFrame, ChannelLayout, CodecError, DecodeOptions, DecodeWarning, Image, Limits,
-    decode_as_with, decode_gif_frames, decode_webp_frames, has_unretained_source_data,
-    webp_is_animated,
+    ChannelLayout, CodecError, DecodeOptions, Image, Limits, decode_as_with,
 };
 use craft::theme::{Srgba, TypeRole};
 use craft::ui::primitives::textures::{
@@ -26,10 +24,10 @@ use craft::ui::primitives::textures::{
     fit_rect, thumb_image,
 };
 use craft::ui::primitives::{ContentPainterCx, IconSpec, PaintShape, TextRun};
-use craft::ui::style::UiTokens;
+use craft::ui::style::{DataColor, UiTokens};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufReader, Cursor, ErrorKind, Read, Seek, SeekFrom};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -46,6 +44,10 @@ pub(crate) const HOVER_MAX_FRAME_DELAY_MS: u32 = 1000;
 pub(crate) const HOVER_VIDEO_SAMPLE_FRAMES: usize = 12;
 pub(crate) const HOVER_VIDEO_FRAME_DELAY_MS: u32 = 250;
 pub(crate) const HOVER_DEBOUNCE_MS: u64 = 120;
+const MIN_THUMB_BUCKET: u32 = 64;
+const MAX_THUMB_BUCKET: u32 = 512;
+const RESIZE_DEBOUNCE_MS: u64 = 180;
+const RESIZE_EPSILON_PT: f32 = 0.5;
 
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const LIMITS: Limits = Limits {
@@ -89,7 +91,9 @@ impl ImageDecoder {
         );
         if let Ok(mut bundles) = self.bundles.lock() {
             const MAX_CACHED_BUNDLES: usize = 16;
-            if bundles.len() >= MAX_CACHED_BUNDLES {
+            if let Some(pos) = bundles.iter().position(|(key, _)| *key == preview) {
+                bundles.remove(pos);
+            } else if bundles.len() >= MAX_CACHED_BUNDLES {
                 bundles.pop_front();
             }
             bundles.push_back((preview, std::sync::Arc::clone(&prepared)));
@@ -129,6 +133,8 @@ struct Original {
     dimensions: Option<PixelSize>,
     properties: Vec<(&'static str, String)>,
     text_page: Option<Arc<TextPage>>,
+    unsupported: bool,
+    animated: Option<bool>,
 }
 
 impl ThumbDecoder for ImageDecoder {
@@ -177,11 +183,35 @@ impl ThumbDecoder for ImageDecoder {
         if format == Some(Format::Text) {
             return self.decode_text_page(path, source_path, name, stat, cancel);
         }
-        let (source, opened_stat) = read_asset_source(source_path, format, cancel)?;
+        let (source, opened_stat) = match read_asset_source(source_path, format, cancel) {
+            Ok(loaded) => loaded,
+            Err(ThumbError::Unsupported) => {
+                if let Ok(mut originals) = self.originals.lock()
+                    && let Some(original) = originals.get_mut(path)
+                    && (original.stat.is_none() || original.stat == Some(stat))
+                {
+                    original.stat = Some(stat);
+                    original.unsupported = true;
+                }
+                return Err(ThumbError::Unsupported);
+            }
+            Err(error) => return Err(error),
+        };
         let edge = request.side.clamp(1, desktop_documents::VIEWER_EDGE);
         if working.is_none() && opened_stat != stat {
             return Err(ThumbError::Cancelled);
         }
+        let detected_format = match &source {
+            AssetSource::Media(_, format) => Some(*format),
+            AssetSource::Blender(_) => Some(Format::Blend),
+            AssetSource::Text => Some(Format::Text),
+            AssetSource::Image(_, format) => Some(*format),
+        };
+        let detected_animated = match &source {
+            AssetSource::Image(bytes, Format::Png) => Some(png_bytes_is_animated(bytes)),
+            AssetSource::Image(bytes, Format::WebP) => Some(webp_bytes_is_animated(bytes)),
+            _ => None,
+        };
         let preview = match source {
             AssetSource::Media(file, format) => decode_media(file, format, edge, cancel),
             AssetSource::Blender(file) => decode_blender(file),
@@ -197,42 +227,41 @@ impl ThumbDecoder for ImageDecoder {
         }
         if let Ok(mut originals) = self.originals.lock()
             && let Some(original) = originals.get_mut(path)
-            && original.stat == Some(stat)
+            && (original.stat.is_none() || original.stat == Some(stat))
         {
+            original.stat = Some(stat);
+            if original.format.is_none() {
+                original.format = detected_format;
+            }
             original.dimensions = preview.dimensions;
             original.properties = preview.properties;
-            if matches!(preview.image, Err(ThumbError::Unsupported))
-                && !original
+            if let Some(is_animated) = detected_animated {
+                original.animated = Some(is_animated);
+            }
+            if matches!(preview.image, Err(ThumbError::Unsupported)) {
+                original.unsupported = true;
+                if !original
                     .properties
                     .iter()
                     .any(|(label, _)| *label == "Preview")
-            {
-                original
-                    .properties
-                    .push(("Preview", "Unavailable for this file".to_owned()));
+                {
+                    original
+                        .properties
+                        .push(("Preview", "Unavailable for this file".to_owned()));
+                }
             }
         }
         let image = preview.image?;
         let (width, height) = image.dimensions();
-        let size = PixelSize::new(width, height);
-        let rgba = image.to_rgba8();
-        let thumb = thumb_image(size, request.side.min(width.max(height)), |x, y| {
-            let start = (y as usize * width as usize + x as usize) * 4;
-            [
-                rgba[start],
-                rgba[start + 1],
-                rgba[start + 2],
-                rgba[start + 3],
-            ]
-        });
+        if width == 0 || height == 0 {
+            return Err(ThumbError::Unsupported);
+        }
+        let (thumb_width, thumb_height, rgba) =
+            downscale_rgba(&image, request.side.min(width.max(height)));
         Ok(DecodedThumb {
-            width: thumb.size[0] as u32,
-            height: thumb.size[1] as u32,
-            rgba: thumb
-                .pixels
-                .into_iter()
-                .flat_map(|pixel| pixel.to_srgba_unmultiplied())
-                .collect(),
+            width: thumb_width,
+            height: thumb_height,
+            rgba,
         })
     }
 }
@@ -255,9 +284,13 @@ impl ImageDecoder {
         }
         if let Ok(mut originals) = self.originals.lock()
             && let Some(original) = originals.get_mut(path)
-            && original.stat == Some(stat)
+            && (original.stat.is_none() || original.stat == Some(stat))
             && original.display_name.as_deref().map_or(path, Path::new) == name
         {
+            original.stat = Some(stat);
+            if page.is_none() {
+                original.unsupported = true;
+            }
             original.text_page = page;
         }
         // The A4 page is painted with the active theme when it is visible.
@@ -265,9 +298,99 @@ impl ImageDecoder {
     }
 }
 
-pub struct ImagePreview {
-    pub image: Image,
-    pub animation: Result<Vec<AnimationFrame>, CodecError>,
+fn downscale_rgba(image: &Image, max_edge: u32) -> (u32, u32, Vec<u8>) {
+    let (width, height) = image.dimensions();
+    let converted;
+    let (data, channels) = match (image.layout(), image.as_u8()) {
+        (ChannelLayout::Rgb, Some(data)) => (data, 3usize),
+        (ChannelLayout::Rgba, Some(data)) => (data, 4usize),
+        _ => {
+            converted = image.to_rgba8();
+            (converted.as_slice(), 4usize)
+        }
+    };
+    let max_dim = width.max(height);
+    let edge = max_edge.max(1);
+    if max_dim <= edge {
+        let rgba = if channels == 4 {
+            data.to_vec()
+        } else {
+            let mut out = Vec::with_capacity(width as usize * height as usize * 4);
+            for pixel in data.chunks_exact(3) {
+                out.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
+            }
+            out
+        };
+        return (width, height, rgba);
+    }
+    let scale = f64::from(edge) / f64::from(max_dim);
+    let out_w = ((f64::from(width) * scale).round() as u32).max(1);
+    let out_h = ((f64::from(height) * scale).round() as u32).max(1);
+    let w = width as usize;
+    let h = height as usize;
+    let ow = out_w as usize;
+    let oh = out_h as usize;
+    let mut rgba = Vec::with_capacity(ow * oh * 4);
+    for oy in 0..oh {
+        let y0 = oy * h / oh;
+        let y1 = ((oy + 1) * h / oh).max(y0 + 1).min(h);
+        for ox in 0..ow {
+            let x0 = ox * w / ow;
+            let x1 = ((ox + 1) * w / ow).max(x0 + 1).min(w);
+            let count = ((x1 - x0) * (y1 - y0)) as u64;
+            if channels == 3 {
+                let mut r = 0u64;
+                let mut g = 0u64;
+                let mut b = 0u64;
+                for y in y0..y1 {
+                    let row = y * w;
+                    for x in x0..x1 {
+                        let i = (row + x) * 3;
+                        r += u64::from(data[i]);
+                        g += u64::from(data[i + 1]);
+                        b += u64::from(data[i + 2]);
+                    }
+                }
+                let half = count / 2;
+                rgba.push(((r + half) / count) as u8);
+                rgba.push(((g + half) / count) as u8);
+                rgba.push(((b + half) / count) as u8);
+                rgba.push(255);
+            } else {
+                let mut r = 0u64;
+                let mut g = 0u64;
+                let mut b = 0u64;
+                let mut a = 0u64;
+                for y in y0..y1 {
+                    let row = y * w;
+                    for x in x0..x1 {
+                        let i = (row + x) * 4;
+                        let alpha = u64::from(data[i + 3]);
+                        r += u64::from(data[i]) * alpha;
+                        g += u64::from(data[i + 1]) * alpha;
+                        b += u64::from(data[i + 2]) * alpha;
+                        a += alpha;
+                    }
+                }
+                let out_a = ((a + count / 2) / count) as u8;
+                if a > 0 {
+                    let half = a / 2;
+                    rgba.push(((r + half) / a) as u8);
+                    rgba.push(((g + half) / a) as u8);
+                    rgba.push(((b + half) / a) as u8);
+                    rgba.push(out_a);
+                } else {
+                    rgba.extend_from_slice(&[0, 0, 0, 0]);
+                }
+            }
+        }
+    }
+    (out_w, out_h, rgba)
+}
+
+pub(crate) enum DetailPreview {
+    Still(Box<Image>, Option<String>),
+    Streaming(Animation),
 }
 
 fn decode_still(
@@ -289,7 +412,7 @@ fn decode_still(
             cancel,
         );
     };
-    let image = decode_image(&bytes, codec, cancel);
+    let image = decode_image(&bytes, codec, edge, cancel);
     let dimensions = image.as_ref().ok().map(|image| {
         let (width, height) = image.dimensions();
         PixelSize::new(width, height)
@@ -324,131 +447,68 @@ fn decode_blender(file: File) -> StillPreview {
     }
 }
 
-pub fn decode_preview(
+pub fn decode_poster(path: &Path, format: Format, cancel: &Cancel) -> Result<Image, ThumbError> {
+    poster(
+        path,
+        read_asset_source(path, Some(format), cancel)?.0,
+        cancel,
+    )
+}
+
+pub(crate) fn decode_detail(
     path: &Path,
     format: Format,
     cancel: &Cancel,
-) -> Result<ImagePreview, ThumbError> {
-    let (bytes, format) = match read_asset_source(path, Some(format), cancel)?.0 {
-        AssetSource::Media(file, format) => {
-            let preview = decode_media(file, format, desktop_documents::VIEWER_EDGE, cancel);
-            return Ok(ImagePreview {
-                image: preview.image?,
-                animation: Ok(Vec::new()),
-            });
-        }
-        AssetSource::Blender(file) => {
-            let image = assetcraft::blender_preview::thumbnail(file)
-                .map_err(desktop_documents::failed)?
-                .ok_or_else(|| {
-                    desktop_documents::failed("No preview was saved in this Blender file")
-                })?;
-            return Ok(ImagePreview {
-                image,
-                animation: Ok(Vec::new()),
-            });
-        }
-        AssetSource::Image(bytes, format) => (bytes, format),
-        AssetSource::Text => return Err(ThumbError::Unsupported),
-    };
-    if matches!(format, Format::Lottie | Format::DotLottie) {
-        match crate::desktop_extra::lottie_frames(&bytes, format, 768, 96 << 20, 360, cancel) {
-            Ok(frames) if !frames.is_empty() => {
-                return Ok(ImagePreview {
-                    image: frames[0].image.clone(),
-                    animation: Ok(frames),
-                });
-            }
+) -> Result<DetailPreview, ThumbError> {
+    let source = read_asset_source(path, Some(format), cancel)?.0;
+    let mut error = None;
+    if let AssetSource::Image(bytes, format) = &source {
+        match Animation::prepare(bytes, *format, 768, cancel) {
+            Ok(Some(animation)) => return Ok(DetailPreview::Streaming(animation)),
+            Ok(None) => {}
             Err(ThumbError::Cancelled) => return Err(ThumbError::Cancelled),
-            _ => {}
+            Err(ThumbError::Failed(s)) => error = Some(s),
+            Err(_) => error = Some("Unsupported animation".into()),
         }
     }
-    let Some(codec) = format.codec() else {
-        let preview = decode_still(path, bytes, format, desktop_documents::VIEWER_EDGE, cancel);
-        if cancel.is_cancelled() {
-            return Err(ThumbError::Cancelled);
+    Ok(DetailPreview::Still(
+        Box::new(poster(path, source, cancel)?),
+        error,
+    ))
+}
+
+fn poster(path: &Path, source: AssetSource, cancel: &Cancel) -> Result<Image, ThumbError> {
+    let preview = match source {
+        AssetSource::Media(file, format) => {
+            decode_media(file, format, desktop_documents::VIEWER_EDGE, cancel)
         }
-        let image = preview.image.map_err(|error| {
-            if matches!(error, ThumbError::Unsupported)
-                && let Some((_, reason)) = preview
-                    .properties
-                    .into_iter()
-                    .find(|(name, _)| *name == "Preview")
-            {
-                ThumbError::Failed(reason)
-            } else {
-                error
-            }
-        })?;
-        return Ok(ImagePreview {
-            image,
-            animation: Ok(Vec::new()),
-        });
-    };
-    let image = decode_image(&bytes, codec, cancel)?;
-    let options = DecodeOptions {
-        limits: Limits {
-            max_alloc: 128 * 1024 * 1024,
-            ..LIMITS
-        },
-        ..DecodeOptions::default()
-    };
-    let animation = match format {
-        Format::Png => desktop_apng::decode(Cursor::new(&bytes), options.limits, 501, cancel)
-            .and_then(|frames| {
-                if frames.len() > 500 {
-                    return Err(CodecError::LimitExceeded(
-                        "Animated PNG preview frame limit".into(),
-                    ));
-                }
-                Ok(frames)
-            }),
-        Format::Gif => has_unretained_source_data(&bytes).and_then(|animated| {
-            if animated {
-                decode_gif_frames(&bytes, &options)
-            } else {
-                Ok(Vec::new())
-            }
-        }),
-        Format::WebP if webp_is_animated(&bytes) => {
-            let orientation =
-                craft::image_codecs::webp_probe::header(&bytes).map_or(1, |(_, _, value)| value);
-            decode_webp_frames(&bytes, &options).and_then(|frames| {
-                frames
-                    .into_iter()
-                    .map(|mut frame| {
-                        frame.image = frame.image.oriented(orientation)?;
-                        Ok(frame)
-                    })
-                    .collect()
-            })
+        AssetSource::Blender(file) => decode_blender(file),
+        AssetSource::Image(bytes, format) => {
+            decode_still(path, bytes, format, desktop_documents::VIEWER_EDGE, cancel)
         }
-        _ => Ok(Vec::new()),
+        AssetSource::Text => return Err(ThumbError::Unsupported),
     };
     if cancel.is_cancelled() {
         return Err(ThumbError::Cancelled);
     }
-    let animation = animation.and_then(|frames| {
-        if frames.first().is_some_and(|frame| {
-            frame
-                .image
-                .warnings
-                .iter()
-                .any(|warning| matches!(warning, DecodeWarning::Truncated { .. }))
-        }) {
-            return Err(CodecError::Malformed {
-                format: codec,
-                message: "The animation is incomplete".into(),
-            });
+    preview.image.map_err(|error| {
+        if matches!(error, ThumbError::Unsupported)
+            && let Some((_, reason)) = preview
+                .properties
+                .into_iter()
+                .find(|(name, _)| *name == "Preview")
+        {
+            ThumbError::Failed(reason)
+        } else {
+            error
         }
-        Ok(frames)
-    });
-    Ok(ImagePreview { image, animation })
+    })
 }
 
 fn decode_image(
     bytes: &[u8],
     format: craft::image_codecs::Format,
+    edge: u32,
     cancel: &Cancel,
 ) -> Result<Image, ThumbError> {
     if matches!(
@@ -457,7 +517,8 @@ fn decode_image(
     ) && let Ok(decoded) = assetcraft_hwvideo::still_image::decode_avif_or_heif(bytes)
         && decoded.backend.is_hardware()
         && decoded.mirror.is_none()
-        && let Ok(image) = desktop_video::poster(&decoded.frame, decoded.rotation, 4096)
+        && let Ok(image) =
+            desktop_video::poster(&decoded.frame, decoded.rotation, edge.clamp(1, 4096))
     {
         if cancel.is_cancelled() {
             return Err(ThumbError::Cancelled);
@@ -642,7 +703,9 @@ pub enum PreviewSurface {
 }
 
 pub(crate) struct HoverFrame {
-    pub(crate) image: ColorImage,
+    orientation: u16,
+    pub(crate) image: Option<ColorImage>,
+    texture: Option<TextureHandle>,
     pub(crate) delay: Duration,
     pub(crate) bytes: usize,
 }
@@ -661,11 +724,8 @@ struct HoverPreviewState {
     pending_key: Option<u64>,
     next_key: u64,
     frames: Vec<HoverFrame>,
-    total_bytes: usize,
     frame_index: usize,
     last_advance: Instant,
-    texture: Option<TextureHandle>,
-    uploaded_index: Option<usize>,
 }
 
 impl HoverPreviewState {
@@ -679,11 +739,8 @@ impl HoverPreviewState {
             pending_key: None,
             next_key: 0,
             frames: Vec::new(),
-            total_bytes: 0,
             frame_index: 0,
             last_advance: Instant::now(),
-            texture: None,
-            uploaded_index: None,
         }
     }
 
@@ -691,10 +748,7 @@ impl HoverPreviewState {
         self.active_path = None;
         self.pending_key = None;
         self.frames.clear();
-        self.total_bytes = 0;
         self.frame_index = 0;
-        self.texture = None;
-        self.uploaded_index = None;
     }
 
     fn stop_all(&mut self) {
@@ -713,12 +767,49 @@ impl HoverPreviewState {
         if elapsed >= current_delay {
             self.frame_index = (self.frame_index + 1) % self.frames.len();
             self.last_advance = now;
-            self.uploaded_index = None;
             Some(self.frames[self.frame_index].delay)
         } else {
             Some(current_delay.saturating_sub(elapsed))
         }
     }
+}
+
+#[derive(Default)]
+struct ResizeDebounceState {
+    last_viewport_size: Option<craft::egui::Vec2>,
+    hold_until: Option<Instant>,
+}
+
+impl ResizeDebounceState {
+    fn update(
+        &mut self,
+        viewport_size: craft::egui::Vec2,
+        now: Instant,
+    ) -> (bool, Option<Duration>) {
+        let changed = self.last_viewport_size.is_some_and(|prev| {
+            (prev.x - viewport_size.x).abs() > RESIZE_EPSILON_PT
+                || (prev.y - viewport_size.y).abs() > RESIZE_EPSILON_PT
+        });
+        self.last_viewport_size = Some(viewport_size);
+        if changed {
+            let wait = Duration::from_millis(RESIZE_DEBOUNCE_MS);
+            self.hold_until = Some(now + wait);
+            return (true, Some(wait));
+        }
+        if let Some(until) = self.hold_until {
+            if now < until {
+                return (true, Some(until.saturating_duration_since(now)));
+            }
+            self.hold_until = None;
+        }
+        (false, None)
+    }
+}
+
+fn power_of_two_thumb_side(raw_side: u32) -> u32 {
+    raw_side
+        .clamp(MIN_THUMB_BUCKET, MAX_THUMB_BUCKET)
+        .next_power_of_two()
 }
 
 pub struct Previews {
@@ -728,6 +819,7 @@ pub struct Previews {
     associated_icons: AssociatedIcons,
     hover: Mutex<HoverPreviewState>,
     hover_jobs: JobQueue<u64, HoverDecodeResult>,
+    resize: Mutex<ResizeDebounceState>,
 }
 
 impl Previews {
@@ -748,6 +840,7 @@ impl Previews {
                     ..QueueOptions::default()
                 },
             ),
+            resize: Mutex::new(ResizeDebounceState::default()),
         }
     }
 
@@ -761,7 +854,9 @@ impl Previews {
         }
     }
 
-    pub fn begin_frame(&self) {
+    pub fn begin_frame(&self, ctx: &Context) {
+        self.associated_icons.receive(ctx);
+        self.update_resize_hold(ctx);
         let Ok(mut hover) = self.hover.lock() else {
             return;
         };
@@ -775,16 +870,33 @@ impl Previews {
                 continue;
             }
             if job.result.frames.len() >= 2 {
-                hover.total_bytes = job.result.frames.iter().map(|f| f.bytes).sum();
                 hover.frames = job.result.frames;
                 hover.frame_index = 0;
                 hover.last_advance = Instant::now();
-                hover.uploaded_index = None;
                 hover.failed_path = None;
             } else {
                 hover.failed_path = Some(job.result.path);
                 hover.clear_playback();
             }
+        }
+    }
+
+    fn update_resize_hold(&self, ctx: &Context) {
+        let viewport_size = ctx.content_rect().size();
+        if !(viewport_size.x.is_finite()
+            && viewport_size.y.is_finite()
+            && viewport_size.x > 0.0
+            && viewport_size.y > 0.0)
+        {
+            return;
+        }
+        let Ok(mut resize) = self.resize.lock() else {
+            return;
+        };
+        let (hold, repaint_after) = resize.update(viewport_size, Instant::now());
+        self.textures.hold(hold);
+        if let Some(wait) = repaint_after {
+            ctx.request_repaint_after(wait);
         }
     }
 
@@ -916,6 +1028,8 @@ impl Previews {
             dimensions: None,
             properties: Vec::new(),
             text_page: None,
+            unsupported: false,
+            animated: None,
         });
         let name_changed =
             display_name.is_some_and(|name| original.display_name.as_deref() != Some(name));
@@ -926,11 +1040,17 @@ impl Previews {
             }
         }
         let format = format.or(original.format);
-        if original.stat != stat
+        let stat_changed = original.stat != stat;
+        let managed_changed = original.managed != managed;
+        if stat_changed
             || original.format != format
-            || original.managed != managed
+            || managed_changed
             || (name_changed && format == Some(Format::Text))
         {
+            let evict_old = (stat_changed || managed_changed)
+                .then(|| original.managed.clone())
+                .flatten();
+            let evict_new = stat_changed.then(|| managed.clone()).flatten();
             *original = Original {
                 catalog_row: original.catalog_row,
                 display_name: original.display_name.take(),
@@ -940,7 +1060,17 @@ impl Previews {
                 dimensions: None,
                 properties: Vec::new(),
                 text_page: None,
+                unsupported: false,
+                animated: None,
             };
+            drop(originals);
+            if (evict_old.is_some() || evict_new.is_some())
+                && let Ok(mut bundles) = self.decoder.bundles.lock()
+            {
+                bundles.retain(|(key, _)| {
+                    evict_old.as_ref() != Some(key) && evict_new.as_ref() != Some(key)
+                });
+            }
             self.files.invalidate(path);
         }
     }
@@ -967,6 +1097,10 @@ impl Previews {
         if let Ok(mut bundles) = self.decoder.bundles.lock() {
             bundles.clear();
         }
+        if let Ok(mut resize) = self.resize.lock() {
+            resize.hold_until = None;
+        }
+        self.textures.hold(false);
     }
 
     pub fn paint(
@@ -978,6 +1112,10 @@ impl Previews {
     ) -> bool {
         if let Some(page) = self.text_page(path) {
             page.paint(cx, rect);
+            return true;
+        }
+        if self.is_unsupported(path) {
+            self.paint_fallback_icon(cx, rect, path, self.is_text(path));
             return true;
         }
         if self.is_text(path) {
@@ -993,19 +1131,19 @@ impl Previews {
             self.paint_fallback_icon(cx, rect, path, false);
             return true;
         }
+        let tint = self.preview_tint(cx, path);
         self.textures.paint(
             cx,
             rect,
             &state,
-            &ThumbPaint::default().fit(ThumbFit::Contain).checker(false),
+            &ThumbPaint::default()
+                .fit(ThumbFit::Contain)
+                .checker(false)
+                .tint(DataColor::new(tint)),
         )
     }
 
-    fn associated_icon(
-        &self,
-        ctx: &Context,
-        path: &Path,
-    ) -> (Option<Arc<str>>, Option<TextureHandle>) {
+    fn associated_icon(&self, path: &Path) -> (Option<Arc<str>>, Option<TextureHandle>) {
         let name = self
             .decoder
             .originals
@@ -1013,7 +1151,6 @@ impl Previews {
             .ok()
             .and_then(|originals| originals.get(path)?.display_name.clone());
         let path_name = name.as_deref().map_or(path, Path::new);
-        self.associated_icons.receive(ctx);
         let icon = self.associated_icons.get(path, path_name);
         (name, icon)
     }
@@ -1022,7 +1159,7 @@ impl Previews {
         if rect.width() <= 0.0 || rect.height() <= 0.0 {
             return;
         }
-        let (name, icon) = self.associated_icon(cx.painter.ctx(), path);
+        let (name, icon) = self.associated_icon(path);
         if let Some(icon) = icon {
             let fitted = fit_rect(file_icon_rect(cx, rect), icon.size_vec2());
             cx.painter.image(
@@ -1058,21 +1195,87 @@ impl Previews {
         known == Some(Format::Text)
     }
 
+    fn preview_tint(&self, cx: &ContentPainterCx<'_>, path: &Path) -> Color32 {
+        let format = self
+            .decoder
+            .originals
+            .lock()
+            .ok()
+            .and_then(|originals| originals.get(path)?.format);
+        let tokens = &cx.style_cx().tokens;
+        let is_font = format.map_or_else(
+            || {
+                path.extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        matches!(
+                            ext.to_ascii_lowercase().as_str(),
+                            "ttf" | "otf" | "ttc" | "woff" | "woff2"
+                        )
+                    })
+            },
+            Format::is_font,
+        );
+        if is_font {
+            return Color32::from(Srgba::from(tokens.color.text.normal));
+        }
+        let is_audio = format.map_or_else(
+            || {
+                path.extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        matches!(
+                            ext.to_ascii_lowercase().as_str(),
+                            "wav"
+                                | "aiff"
+                                | "aif"
+                                | "flac"
+                                | "mp3"
+                                | "m4a"
+                                | "ogg"
+                                | "oga"
+                                | "opus"
+                                | "aac"
+                                | "wma"
+                        )
+                    })
+            },
+            Format::is_audio,
+        );
+        if is_audio {
+            return Color32::from(Srgba::from(tokens.color.accent.strong));
+        }
+        Color32::WHITE
+    }
+
+    fn is_unsupported(&self, path: &Path) -> bool {
+        self.decoder
+            .originals
+            .lock()
+            .ok()
+            .and_then(|originals| originals.get(path).map(|original| original.unsupported))
+            .unwrap_or(false)
+    }
+
     fn paint_hover_if_active(&self, cx: &ContentPainterCx<'_>, rect: Rect, path: &Path) -> bool {
         let ctx = cx.painter.ctx();
+        if craft::ui::runtime::measure::active(ctx) {
+            return false;
+        }
         let Some(pointer) = ctx.pointer_hover_pos() else {
             return false;
         };
         if !rect.contains(pointer) || !cx.painter.clip_rect().contains(pointer) {
             return false;
         }
-        let known_format = self
+        let (known_format, known_animated) = self
             .decoder
             .originals
             .lock()
             .ok()
-            .and_then(|originals| originals.get(path).and_then(|o| o.format));
-        if !is_hover_preview_candidate(path, known_format) {
+            .and_then(|originals| originals.get(path).map(|o| (o.format, o.animated)))
+            .unwrap_or((None, None));
+        if known_animated == Some(false) || !is_hover_preview_candidate(path, known_format) {
             return false;
         }
         let Ok(mut hover) = self.hover.lock() else {
@@ -1089,34 +1292,38 @@ impl Previews {
             ctx.request_repaint_after(next_wait);
         }
         let index = hover.frame_index;
-        let needs_upload = hover.uploaded_index != Some(index) || hover.texture.is_none();
-        if needs_upload {
-            let pixels = hover.frames[index].image.clone();
-            if let Some(texture) = &mut hover.texture {
-                texture.set(pixels, TextureOptions::LINEAR);
-            } else {
-                hover.texture = Some(ctx.load_texture(
-                    "assetcraft-hover-preview",
-                    pixels,
-                    TextureOptions::LINEAR,
-                ));
-            }
-            hover.uploaded_index = Some(index);
+        let frame = &mut hover.frames[index];
+        if frame.texture.is_none()
+            && let Some(pixels) = frame.image.take()
+        {
+            frame.texture = Some(ctx.load_texture(
+                format!("assetcraft-hover-preview-{index}"),
+                pixels,
+                TextureOptions::LINEAR,
+            ));
         }
-        let Some(texture) = &hover.texture else {
+        let Some(texture) = &frame.texture else {
             return false;
         };
-        let aspect = texture.size_vec2();
-        if aspect.x <= 0.0 || aspect.y <= 0.0 {
+        let orientation = frame.orientation;
+        let mut aspect = texture.size_vec2();
+        if (5..=8).contains(&orientation) {
+            aspect = vec2(aspect.y, aspect.x)
+        }
+        if aspect.x <= 0. || aspect.y <= 0. {
             return false;
         }
         let target = fit_rect(rect, aspect);
-        cx.painter.image(
-            texture.id(),
-            target,
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            Color32::WHITE,
-        );
+        cx.painter.add(crate::desktop_animation_presentation::quad(
+            texture,
+            [
+                target.left_top(),
+                target.right_top(),
+                target.right_bottom(),
+                target.left_bottom(),
+            ],
+            orientation,
+        ));
         true
     }
 
@@ -1170,7 +1377,7 @@ impl Previews {
             let center = rect.center() + vec2(x, y) * offset;
             let slot = Rect::from_center_size(center, size).shrink(gap);
             let texture = path.and_then(|path| {
-                (!self.is_text(path))
+                (!self.is_text(path) && !self.is_unsupported(path))
                     .then(|| self.state(cx, slot, path, surface).shown())
                     .flatten()
             });
@@ -1195,6 +1402,7 @@ impl Previews {
                 Stroke::new(style.tokens.stroke.thin, edge),
             ));
             if let Some(texture) = texture {
+                let tint = path.map_or(Color32::WHITE, |path| self.preview_tint(cx, path));
                 let uv = texture.uv();
                 let feather = (1.0 / cx.painter.pixels_per_point()).min(picture.size().min_elem());
                 let mut outline = PaintPath::default();
@@ -1209,7 +1417,7 @@ impl Previews {
                 // by one physical pixel and keep its UVs inside this thumbnail's atlas region.
                 outline.fill_with_uv(
                     feather,
-                    Color32::WHITE,
+                    tint,
                     texture.id,
                     |at| {
                         let xy = (at - picture.min) / picture.size();
@@ -1247,20 +1455,17 @@ impl Previews {
         cx: &ContentPainterCx<'_>,
         rect: Rect,
         path: &Path,
-        surface: PreviewSurface,
+        _surface: PreviewSurface,
     ) -> TextureState {
         let ctx = cx.painter.ctx();
-        let request =
+        let mut request =
             ThumbRequest::for_cell(rect.width().max(rect.height()), ctx.pixels_per_point());
-        // Independent resolutions keep the preview surfaces from invalidating each other's cached thumbnails.
-        let variant = match surface {
-            PreviewSurface::Grid => 0,
-            PreviewSurface::Inspector => 1,
-            PreviewSurface::Drag => 2,
-        };
+        request.side = power_of_two_thumb_side(request.side);
+        // Key by the power-of-2 bucket so Grid, Inspector, and Drag share a single cached thumbnail
+        // whenever they snap to the same resolution, while distinct buckets never evict each other.
         let key = FileThumbKey {
             path: path.to_path_buf(),
-            variant,
+            variant: u64::from(request.side.trailing_zeros()),
         };
         self.textures
             .state(ctx, &self.files, &key, &request, Priority::VISIBLE)
@@ -1394,6 +1599,7 @@ pub(crate) fn is_hover_preview_candidate(path: &Path, format: Option<Format>) ->
             | "apng"
             | "lottie"
             | "dotlottie"
+            | "json"
             | "mp4"
             | "mov"
             | "webm"
@@ -1435,43 +1641,156 @@ fn downscale_hover_frame(image: &Image, delay_ms: u32) -> Option<HoverFrame> {
         return None;
     }
     let size = PixelSize::new(width, height);
-    let rgba = image.to_rgba8();
+    let converted;
+    let (data, channels) = match (image.layout(), image.as_u8()) {
+        (ChannelLayout::Rgb, Some(data)) => (data, 3),
+        (ChannelLayout::Rgba, Some(data)) => (data, 4),
+        _ => {
+            converted = image.to_rgba8();
+            (converted.as_slice(), 4)
+        }
+    };
     let edge = HOVER_MAX_EDGE.min(width.max(height));
     let color_image = thumb_image(size, edge, |x, y| {
-        let start = (y as usize * width as usize + x as usize) * 4;
+        let start = (y as usize * width as usize + x as usize) * channels;
         [
-            rgba[start],
-            rgba[start + 1],
-            rgba[start + 2],
-            rgba[start + 3],
+            data[start],
+            data[start + 1],
+            data[start + 2],
+            if channels == 4 { data[start + 3] } else { 255 },
         ]
     });
     let bytes = color_image.size[0]
         .checked_mul(color_image.size[1])?
         .checked_mul(4)?;
     Some(HoverFrame {
-        image: color_image,
+        orientation: 1,
+        image: Some(color_image),
+        texture: None,
         delay: clamp_hover_delay(delay_ms),
         bytes,
     })
 }
 
-fn collect_bounded_animation(
-    raw_frames: Vec<AnimationFrame>,
+fn webp_bytes_is_animated(bytes: &[u8]) -> bool {
+    bytes.get(12..16) == Some(b"VP8X") && bytes.get(20).is_some_and(|v| v & 2 != 0)
+}
+
+fn png_bytes_is_animated(bytes: &[u8]) -> bool {
+    if bytes.get(..8) != Some(b"\x89PNG\r\n\x1a\n") {
+        return false;
+    }
+    let mut offset = 8usize;
+    for _ in 0..16_384 {
+        let Some(header) = bytes.get(offset..offset.saturating_add(8)) else {
+            return false;
+        };
+        let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        match &header[4..8] {
+            b"acTL" => return true,
+            b"IDAT" | b"IEND" => return false,
+            _ => {}
+        }
+        let Some(next) = offset.checked_add(12).and_then(|o| o.checked_add(len)) else {
+            return false;
+        };
+        offset = next;
+    }
+    false
+}
+
+fn probe_png_animated_file(
+    file: &mut File,
+    head: &[u8],
+    file_len: u64,
+    cancel: &Cancel,
+) -> Result<bool, ThumbError> {
+    if head.get(..8) != Some(b"\x89PNG\r\n\x1a\n") {
+        return Ok(false);
+    }
+    let mut offset: u64 = 8;
+    let mut header = [0u8; 8];
+    for _ in 0..16_384 {
+        if cancel.is_cancelled() {
+            return Err(ThumbError::Cancelled);
+        }
+        if offset.checked_add(8).is_none_or(|end| end > file_len) {
+            return Ok(false);
+        }
+        if let Some(slice) = usize::try_from(offset)
+            .ok()
+            .and_then(|start| head.get(start..start.checked_add(8)?))
+        {
+            header.copy_from_slice(slice);
+        } else if file.seek(SeekFrom::Start(offset)).is_err()
+            || file.read_exact(&mut header).is_err()
+        {
+            return Ok(false);
+        }
+        let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+        match &header[4..8] {
+            b"acTL" => return Ok(true),
+            b"IDAT" | b"IEND" => return Ok(false),
+            _ => {}
+        }
+        let Some(next) = offset.checked_add(12 + u64::from(len)) else {
+            return Ok(false);
+        };
+        offset = next;
+    }
+    Ok(false)
+}
+
+fn record_original_animated(decoder: &ImageDecoder, path: &Path, stat: FileStat, animated: bool) {
+    if let Ok(mut originals) = decoder.originals.lock()
+        && let Some(original) = originals.get_mut(path)
+        && (original.stat.is_none() || original.stat == Some(stat))
+    {
+        original.stat = Some(stat);
+        original.animated = Some(animated);
+    }
+}
+
+fn decode_hover_video(
+    source_path: &Path,
+    format: Format,
     cancel: &Cancel,
 ) -> Result<Vec<HoverFrame>, ThumbError> {
-    if raw_frames.len() < 2 {
+    use crate::desktop_video::stream::{FrameUpdate, Quality, Video};
+    let mut video = Video::open(source_path, format, cancel)?;
+    let marks = video.timeline();
+    if marks.len() < 2 {
         return Ok(Vec::new());
     }
-    let indices = sample_frame_indices(raw_frames.len(), HOVER_MAX_FRAMES);
+    let sample_count = HOVER_VIDEO_SAMPLE_FRAMES.min(HOVER_MAX_FRAMES);
+    let indices = sample_frame_indices(marks.len(), sample_count);
     let mut frames = Vec::with_capacity(indices.len());
     let mut total_bytes = 0usize;
     for idx in indices {
         if cancel.is_cancelled() {
             return Err(ThumbError::Cancelled);
         }
-        let raw = &raw_frames[idx];
-        let Some(frame) = downscale_hover_frame(&raw.image, raw.delay_ms) else {
+        let ts = marks[idx];
+        let mut seek = true;
+        let decoded = loop {
+            if cancel.is_cancelled() {
+                return Err(ThumbError::Cancelled);
+            }
+            match video.frame(
+                ts,
+                std::mem::take(&mut seek),
+                Quality::Playback(HOVER_MAX_EDGE),
+                cancel,
+                crate::desktop_video::poster,
+            )? {
+                FrameUpdate::Ready(frame) => break frame,
+                FrameUpdate::Pending | FrameUpdate::Progress(_) => {}
+            }
+        };
+        let Some(image) = decoded else {
+            continue;
+        };
+        let Some(frame) = downscale_hover_frame(&image, HOVER_VIDEO_FRAME_DELAY_MS) else {
             continue;
         };
         if total_bytes.saturating_add(frame.bytes) > HOVER_MAX_MEMORY_BYTES {
@@ -1479,6 +1798,34 @@ fn collect_bounded_animation(
         }
         total_bytes = total_bytes.saturating_add(frame.bytes);
         frames.push(frame);
+    }
+    Ok(frames)
+}
+
+fn collect_bounded_animation(
+    animation: Animation,
+    cancel: &Cancel,
+) -> Result<Vec<HoverFrame>, ThumbError> {
+    let timeline = &animation.timeline;
+    let indices = sample_frame_indices(timeline.timestamps_ns.len(), HOVER_MAX_FRAMES);
+    let mut stream = animation.stream()?;
+    let mut frames = Vec::with_capacity(indices.len());
+    let mut total = 0;
+    for (i, &idx) in indices.iter().enumerate() {
+        let image = stream.read(idx, cancel)?;
+        let end = indices
+            .get(i + 1)
+            .map_or(timeline.duration_ns, |&j| timeline.timestamps_ns[j]);
+        let delay =
+            ((end - timeline.timestamps_ns[idx]) / 1_000_000).min(i64::from(u32::MAX)) as u32;
+        if let Some(mut frame) = downscale_hover_frame(&image, delay) {
+            if total + frame.bytes > HOVER_MAX_MEMORY_BYTES {
+                break;
+            }
+            total += frame.bytes;
+            frame.orientation = timeline.orientation;
+            frames.push(frame);
+        }
     }
     Ok(frames)
 }
@@ -1491,134 +1838,113 @@ fn decode_hover_frames(
     if cancel.is_cancelled() {
         return Err(ThumbError::Cancelled);
     }
-    let (format, managed) = decoder
+    let (format, managed, known_animated) = decoder
         .originals
         .lock()
         .ok()
         .and_then(|originals| {
             originals
                 .get(path)
-                .map(|original| (original.format, original.managed.clone()))
+                .map(|original| (original.format, original.managed.clone(), original.animated))
         })
-        .unwrap_or_default();
+        .unwrap_or((None, None, None));
+    if known_animated == Some(false) {
+        return Ok(Vec::new());
+    }
     let working = managed
         .map(|preview| decoder.materialized_bundle(preview, cancel))
         .transpose()?;
     let source_path = working.as_ref().map_or(path, |entry| entry.1.as_path());
-    let png_name = source_path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("png") || ext.eq_ignore_ascii_case("apng"));
-    if format == Some(Format::Png) || (format.is_none() && png_name) {
-        let reader =
-            BufReader::new(local_file::open_read(source_path).map_err(desktop_documents::failed)?);
-        let limits = Limits {
-            max_alloc: 32 << 20,
-            ..LIMITS
-        };
-        let raw = desktop_apng::decode(reader, limits, HOVER_MAX_FRAMES, cancel)
-            .map_err(desktop_documents::failed)?;
-        return collect_bounded_animation(raw, cancel);
+    if let Some(video_format) = format.filter(|format| format.is_video()) {
+        return decode_hover_video(source_path, video_format, cancel);
     }
-    let (source, _) = read_asset_source(source_path, format, cancel)?;
-    match source {
-        AssetSource::Media(_file, format) if format.is_video() => {
-            use crate::desktop_video::stream::{FrameUpdate, Quality, Video};
-            let mut video = Video::open(source_path, format, cancel)?;
-            let marks = video.timeline();
-            if marks.len() < 2 {
-                return Ok(Vec::new());
-            }
-            let sample_count = HOVER_VIDEO_SAMPLE_FRAMES.min(HOVER_MAX_FRAMES);
-            let indices = sample_frame_indices(marks.len(), sample_count);
-            let mut frames = Vec::with_capacity(indices.len());
-            let mut total_bytes = 0usize;
-            for idx in indices {
-                if cancel.is_cancelled() {
-                    return Err(ThumbError::Cancelled);
-                }
-                let ts = marks[idx];
-                let mut seek = true;
-                let decoded = loop {
-                    if cancel.is_cancelled() {
-                        return Err(ThumbError::Cancelled);
-                    }
-                    match video.frame(
-                        ts,
-                        std::mem::take(&mut seek),
-                        Quality::Playback(HOVER_MAX_EDGE),
-                        cancel,
-                        crate::desktop_video::poster,
-                    )? {
-                        FrameUpdate::Ready(frame) => break frame,
-                        FrameUpdate::Pending | FrameUpdate::Progress(_) => {}
-                    }
-                };
-                let Some(image) = decoded else {
-                    continue;
-                };
-                let Some(frame) = downscale_hover_frame(&image, HOVER_VIDEO_FRAME_DELAY_MS) else {
-                    continue;
-                };
-                if total_bytes.saturating_add(frame.bytes) > HOVER_MAX_MEMORY_BYTES {
-                    break;
-                }
-                total_bytes = total_bytes.saturating_add(frame.bytes);
-                frames.push(frame);
-            }
-            Ok(frames)
+    let file_error = |error: std::io::Error| {
+        if error.kind() == ErrorKind::NotFound {
+            ThumbError::Missing
+        } else {
+            ThumbError::Failed(error.to_string())
         }
-        AssetSource::Image(bytes, Format::Gif) => {
-            let animated = has_unretained_source_data(&bytes)
-                .map_err(|e| ThumbError::Failed(e.to_string()))?;
-            if !animated {
-                return Ok(Vec::new());
-            }
-            let options = DecodeOptions {
-                limits: Limits {
-                    max_alloc: 32 * 1024 * 1024,
-                    ..LIMITS
-                },
-                ..DecodeOptions::default()
-            };
-            let raw = decode_gif_frames(&bytes, &options)
-                .map_err(|e| ThumbError::Failed(e.to_string()))?;
-            collect_bounded_animation(raw, cancel)
+    };
+    let mut file = local_file::open_read(source_path).map_err(file_error)?;
+    let metadata = file.metadata().map_err(file_error)?;
+    if !metadata.is_file() {
+        return Err(ThumbError::Missing);
+    }
+    let stat = FileStat {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+    };
+    let mut head = Vec::with_capacity(craft::sniff::HEAD);
+    (&mut file)
+        .take((craft::sniff::HEAD + 4) as u64)
+        .read_to_end(&mut head)
+        .map_err(file_error)?;
+    if cancel.is_cancelled() {
+        return Err(ThumbError::Cancelled);
+    }
+    let quick_format = format.or_else(|| Format::detect(source_path, &head));
+    if let Some(video_format) = quick_format.filter(|format| format.is_video()) {
+        drop(file);
+        return decode_hover_video(source_path, video_format, cancel);
+    }
+    if quick_format == Some(Format::WebP) && !webp_bytes_is_animated(&head) {
+        record_original_animated(decoder, path, stat, false);
+        return Ok(Vec::new());
+    }
+    if quick_format == Some(Format::Png) {
+        if !probe_png_animated_file(&mut file, &head, metadata.len(), cancel)? {
+            record_original_animated(decoder, path, stat, false);
+            return Ok(Vec::new());
         }
-        AssetSource::Image(bytes, Format::WebP) if webp_is_animated(&bytes) => {
-            let options = DecodeOptions {
-                limits: Limits {
-                    max_alloc: 32 * 1024 * 1024,
-                    ..LIMITS
-                },
-                ..DecodeOptions::default()
-            };
-            let orientation =
-                craft::image_codecs::webp_probe::header(&bytes).map_or(1, |(_, _, value)| value);
-            let raw = decode_webp_frames(&bytes, &options)
-                .and_then(|frames| {
-                    frames
-                        .into_iter()
-                        .map(|mut frame| {
-                            frame.image = frame.image.oriented(orientation)?;
-                            Ok(frame)
-                        })
-                        .collect()
-                })
-                .map_err(|e| ThumbError::Failed(e.to_string()))?;
-            collect_bounded_animation(raw, cancel)
+        file.seek(SeekFrom::Start(head.len() as u64))
+            .map_err(file_error)?;
+    }
+    if let Some(detected) = quick_format
+        && !matches!(
+            detected,
+            Format::Gif | Format::WebP | Format::Png | Format::Lottie | Format::DotLottie
+        )
+        && !(detected == Format::Text
+            && format.is_none()
+            && source_path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json")))
+    {
+        return Ok(Vec::new());
+    }
+    if metadata.len() > MAX_FILE_BYTES {
+        return Err(ThumbError::Failed(
+            "Original exceeds the preview read limit".into(),
+        ));
+    }
+    let left = MAX_FILE_BYTES + 1 - head.len() as u64;
+    file.take(left).read_to_end(&mut head).map_err(file_error)?;
+    if head.len() as u64 > MAX_FILE_BYTES {
+        return Err(ThumbError::Failed(
+            "Original exceeds the preview read limit".into(),
+        ));
+    }
+    if cancel.is_cancelled() {
+        return Err(ThumbError::Cancelled);
+    }
+    let Some(final_format) = format.or_else(|| Format::detect(source_path, &head)) else {
+        return Ok(Vec::new());
+    };
+    if !matches!(
+        final_format,
+        Format::Gif | Format::WebP | Format::Png | Format::Lottie | Format::DotLottie
+    ) {
+        return Ok(Vec::new());
+    }
+    match Animation::prepare(&head, final_format, HOVER_MAX_EDGE, cancel)? {
+        Some(animation) => {
+            record_original_animated(decoder, path, stat, true);
+            collect_bounded_animation(animation, cancel)
         }
-        AssetSource::Image(bytes, format @ (Format::Lottie | Format::DotLottie)) => {
-            let raw = crate::desktop_extra::lottie_frames(
-                &bytes,
-                format,
-                192,
-                HOVER_MAX_MEMORY_BYTES as u64,
-                HOVER_MAX_FRAMES,
-                cancel,
-            )?;
-            collect_bounded_animation(raw, cancel)
+        None => {
+            record_original_animated(decoder, path, stat, false);
+            Ok(Vec::new())
         }
-        _ => Ok(Vec::new()),
     }
 }
 
@@ -1626,6 +1952,7 @@ fn decode_hover_frames(
 fn hover_preview_bounds_and_pointer_leave_reset_state() {
     assert!(is_hover_preview_candidate(Path::new("clip.mp4"), None));
     assert!(is_hover_preview_candidate(Path::new("loop.GIF"), None));
+    assert!(is_hover_preview_candidate(Path::new("motion.json"), None));
     assert!(is_hover_preview_candidate(Path::new("anim.webp"), None));
     assert!(is_hover_preview_candidate(
         Path::new("animation.apng"),
@@ -1661,13 +1988,14 @@ fn hover_preview_bounds_and_pointer_leave_reset_state() {
     // Playback state advances cleanly and clears immediately on stop_all (pointer leave).
     let mut state = HoverPreviewState::new(true);
     let make_frame = || HoverFrame {
-        image: ColorImage::new([4, 4], vec![Color32::WHITE; 16]),
+        orientation: 1,
+        image: Some(ColorImage::new([4, 4], vec![Color32::WHITE; 16])),
+        texture: None,
         delay: Duration::from_millis(100),
         bytes: 64,
     };
     state.active_path = Some(PathBuf::from("anim.gif"));
     state.frames = vec![make_frame(), make_frame()];
-    state.total_bytes = 128;
     let t0 = Instant::now();
     state.last_advance = t0;
     let wait = state.advance_at(t0 + Duration::from_millis(30)).unwrap();
@@ -1679,8 +2007,6 @@ fn hover_preview_bounds_and_pointer_leave_reset_state() {
     state.stop_all();
     assert!(state.active_path.is_none());
     assert!(state.frames.is_empty());
-    assert_eq!(state.total_bytes, 0);
-    assert!(state.texture.is_none());
 }
 
 #[test]
@@ -1739,6 +2065,8 @@ fn compound_thumbnail_reads_materialized_dependencies_without_an_originals_folde
             dimensions: None,
             properties: Vec::new(),
             text_page: None,
+            unsupported: false,
+            animated: None,
         },
     );
     assert_eq!(decoder.stat(&preview_key).unwrap(), stat);
@@ -1757,4 +2085,223 @@ fn compound_thumbnail_reads_materialized_dependencies_without_an_originals_folde
         )
         .unwrap();
     assert!(thumbnail.width > 0 && thumbnail.height > 0);
+}
+
+#[test]
+fn thumbnail_requests_snap_to_power_of_two_buckets() {
+    assert_eq!(power_of_two_thumb_side(0), 64);
+    assert_eq!(power_of_two_thumb_side(16), 64);
+    assert_eq!(power_of_two_thumb_side(64), 64);
+    assert_eq!(power_of_two_thumb_side(65), 128);
+    assert_eq!(power_of_two_thumb_side(128), 128);
+    assert_eq!(power_of_two_thumb_side(144), 256);
+    assert_eq!(power_of_two_thumb_side(256), 256);
+    assert_eq!(power_of_two_thumb_side(272), 512);
+    assert_eq!(power_of_two_thumb_side(1024), 512);
+    assert_eq!(power_of_two_thumb_side(u32::MAX), 512);
+}
+
+#[test]
+fn resize_debounce_holds_only_after_viewport_changes_until_quiet() {
+    let mut state = ResizeDebounceState::default();
+    let t0 = Instant::now();
+    assert_eq!(state.update(vec2(1280.0, 800.0), t0), (false, None));
+    assert_eq!(
+        state.update(vec2(1280.0, 800.0), t0 + Duration::from_millis(16)),
+        (false, None)
+    );
+    let (hold, wait) = state.update(vec2(1320.0, 800.0), t0 + Duration::from_millis(32));
+    assert!(hold);
+    assert_eq!(wait, Some(Duration::from_millis(RESIZE_DEBOUNCE_MS)));
+
+    let (still_hold, remaining) =
+        state.update(vec2(1320.0, 800.0), t0 + Duration::from_millis(100));
+    assert!(still_hold);
+    assert!(remaining.is_some_and(|d| d > Duration::ZERO));
+
+    assert_eq!(
+        state.update(
+            vec2(1320.0, 800.0),
+            t0 + Duration::from_millis(32 + RESIZE_DEBOUNCE_MS)
+        ),
+        (false, None)
+    );
+}
+
+#[test]
+fn animated_png_hover_reaches_last_and_16_bit_falls_back_to_poster() {
+    let cancel = Cancel::new();
+    let bytes = crate::desktop_apng::fixture(80, true, 8);
+    let clip = Animation::prepare(&bytes, Format::Png, 256, &cancel)
+        .unwrap()
+        .unwrap();
+    let frames = collect_bounded_animation(clip, &cancel).unwrap();
+    assert_eq!(frames.len(), 24);
+    assert_eq!(frames[23].image.as_ref().unwrap().pixels[0].r(), 79);
+    assert!(frames.iter().map(|f| f.bytes).sum::<usize>() <= HOVER_MAX_MEMORY_BYTES);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("blob");
+    std::fs::write(&path, crate::desktop_apng::fixture(3, true, 16)).unwrap();
+    let DetailPreview::Still(image, Some(message)) =
+        decode_detail(&path, Format::Png, &cancel).unwrap()
+    else {
+        panic!("expected a poster")
+    };
+    assert!(message.contains("16-bit"));
+    assert_eq!(image.to_rgba8()[0], 99);
+    assert_eq!(
+        decode_poster(&path, Format::Png, &cancel)
+            .unwrap()
+            .to_rgba8()[0],
+        99
+    );
+}
+
+#[test]
+fn downscale_rgba_handles_rgb_and_rgba_without_roundtrip() {
+    let rgb = Image::from_u8(
+        4,
+        2,
+        ChannelLayout::Rgb,
+        vec![
+            255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0, // row 0
+            255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0, // row 1
+        ],
+    )
+    .unwrap();
+    let (w, h, rgba) = downscale_rgba(&rgb, 8);
+    assert_eq!((w, h), (4, 2));
+    assert_eq!(rgba.len(), 4 * 2 * 4);
+    assert_eq!(&rgba[..4], &[255, 0, 0, 255]);
+
+    let (w, h, rgba) = downscale_rgba(&rgb, 2);
+    assert_eq!((w, h), (2, 1));
+    assert_eq!(rgba.len(), 2 * 4);
+    assert_eq!(&rgba[..4], &[128, 128, 0, 255]);
+
+    let rgba_img = Image::from_u8(
+        2,
+        2,
+        ChannelLayout::Rgba,
+        vec![
+            200, 100, 50, 255, 0, 0, 0, 0, // row 0
+            0, 0, 0, 0, 0, 0, 0, 0, // row 1
+        ],
+    )
+    .unwrap();
+    let (w, h, out) = downscale_rgba(&rgba_img, 1);
+    assert_eq!((w, h), (1, 1));
+    // Alpha-weighted average preserves the non-transparent pixel color without black fringing.
+    assert_eq!(&out, &[200, 100, 50, 64]);
+}
+
+#[test]
+fn static_png_and_webp_hover_probe_records_non_animated_without_full_decode() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = Cancel::new();
+
+    // Minimal valid static PNG (IHDR + IDAT + IEND, no acTL).
+    let png_path = dir.path().join("static.png");
+    let mut png_bytes = Vec::new();
+    {
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+    }
+    std::fs::write(&png_path, &png_bytes).unwrap();
+    assert!(!png_bytes_is_animated(&png_bytes));
+    assert!(png_bytes_is_animated(&crate::desktop_apng::fixture(
+        2, false, 8
+    )));
+
+    let decoder = ImageDecoder::default();
+    decoder.originals.lock().unwrap().insert(
+        png_path.clone(),
+        Original {
+            catalog_row: false,
+            display_name: None,
+            stat: None,
+            format: Some(Format::Png),
+            managed: None,
+            dimensions: None,
+            properties: Vec::new(),
+            text_page: None,
+            unsupported: false,
+            animated: None,
+        },
+    );
+    let frames = decode_hover_frames(&decoder, &png_path, &cancel).unwrap();
+    assert!(frames.is_empty());
+    assert_eq!(
+        decoder
+            .originals
+            .lock()
+            .unwrap()
+            .get(&png_path)
+            .unwrap()
+            .animated,
+        Some(false)
+    );
+
+    // Static WebP VP8X header with animation flag (bit 1) cleared vs set.
+    let mut static_webp = vec![0u8; 32];
+    static_webp[..4].copy_from_slice(b"RIFF");
+    static_webp[8..16].copy_from_slice(b"WEBPVP8X");
+    static_webp[20] = 0;
+    assert!(!webp_bytes_is_animated(&static_webp));
+    static_webp[20] = 2;
+    assert!(webp_bytes_is_animated(&static_webp));
+}
+
+#[test]
+fn original_metadata_and_unsupported_cache_when_stat_is_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = Cancel::new();
+
+    // Binary file observed as Format::Text with stat: None should mark unsupported on TextPreview failure.
+    let bin_path = dir.path().join("binary.txt");
+    std::fs::write(&bin_path, [0u8, 1, 2, 3, 0, 255]).unwrap();
+    let metadata = std::fs::metadata(&bin_path).unwrap();
+    let stat = FileStat {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+    };
+    let decoder = ImageDecoder::default();
+    decoder.originals.lock().unwrap().insert(
+        bin_path.clone(),
+        Original {
+            catalog_row: false,
+            display_name: None,
+            stat: None,
+            format: Some(Format::Text),
+            managed: None,
+            dimensions: None,
+            properties: Vec::new(),
+            text_page: None,
+            unsupported: false,
+            animated: None,
+        },
+    );
+    let result = decoder.decode(
+        &DecodeRequest {
+            key: FileThumbKey {
+                path: bin_path.clone(),
+                variant: 6,
+            },
+            side: 64,
+            len: stat.len,
+            modified: stat.modified,
+        },
+        &cancel,
+    );
+    assert!(matches!(result, Err(ThumbError::Unsupported)));
+    let originals = decoder.originals.lock().unwrap();
+    let orig = originals.get(&bin_path).unwrap();
+    assert_eq!(orig.stat, Some(stat));
+    assert!(orig.unsupported);
+    assert!(orig.text_page.is_none());
 }

@@ -18,6 +18,7 @@ publish = false
 [workspace.dependencies]
 assetcraft-core = { path = "crates/assetcraft-core" }
 assetcraft-hwvideo = { path = "crates/assetcraft-hwvideo" }
+ash = { version = "=0.38.0", default-features = false }
 atomicwrites = "=0.4.4"
 basisu = "=0.1.0"
 burn = { version = "=0.22.1", default-features = false, features = ["std", "wgpu", "fusion", "autotune"] }
@@ -53,6 +54,8 @@ tempfile = "=3.27.0"
 tokenizers = { version = "=0.21.4", default-features = false, features = ["fancy-regex"] }
 ureq = "=3.5.2"
 uuid = { version = "=1.27.0", default-features = false, features = ["v4"] }
+wgpu = { version = "=30.0.2", default-features = false }
+wgpu-hal = { version = "=30.0.2", default-features = false, features = ["vulkan"] }
 windows = { version = "=0.62.2", features = ["Win32_System_Com", "Win32_System_SystemServices", "Win32_UI_Shell_PropertiesSystem"] }
 wuff = { version = "=0.2.10", default-features = false, features = ["brotli"] }
 

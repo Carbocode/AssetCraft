@@ -4,13 +4,15 @@
 //! Supports progressive 8-bit 4:2:0 H.264 (Baseline / Main / High) on AMD (`radeonsi`) and Intel
 //! (`iHD`/`i965`) GPUs without any compile-time `libva-devel` headers or `bindgen`.
 
+use crate::PlaybackFrame;
+
 use craft::media::bitstream::{BitReader, annexb_nals, length_prefixed_nals, unescape_rbsp};
-use craft::video::frame::{ColorTags, VideoFrame};
+use craft::video::frame::ColorTags;
 use craft::video::h264::decode::params::{Pps, Sps};
 
 use crate::bitstream::StreamSpec;
 
-use super::va::{VA_INVALID_SURFACE, VA_PROFILE_H264_HIGH, VA_PROFILE_H264_MAIN, VaSession};
+use super::va::{Param, VA_INVALID_SURFACE, VA_PROFILE_H264_HIGH, VA_PROFILE_H264_MAIN, VaSession};
 
 const SURFACE_POOL_SIZE: usize = 20;
 
@@ -107,12 +109,6 @@ struct VaSliceParameterBufferH264 {
     chroma_weight_l1: [[i16; 2]; 32],
     chroma_offset_l1: [[i16; 2]; 32],
     va_reserved: [u32; 4],
-}
-
-fn struct_as_bytes<T: Copy>(val: &T) -> &[u8] {
-    let ptr = (val as *const T).cast::<u8>();
-    // SAFETY: `val` is a `#[repr(C)]` POD struct initialized in full (including padding via `zeroed`).
-    unsafe { std::slice::from_raw_parts(ptr, std::mem::size_of::<T>()) }
 }
 
 #[derive(Clone, Copy)]
@@ -322,7 +318,7 @@ impl H264VaapiDecoder {
         Err("no free VA-API surface in H.264 pool".into())
     }
 
-    pub fn decode_packet(&mut self, packet: &[u8], pts: i64) -> Result<Vec<VideoFrame>, String> {
+    pub fn decode_packet(&mut self, packet: &[u8], pts: i64) -> Result<Vec<PlaybackFrame>, String> {
         let nals: Vec<&[u8]> = if let Some(len_size) = self.nal_length_size {
             length_prefixed_nals(packet, usize::from(len_size))
                 .map_err(|_| "invalid H.264 length-prefixed NAL")?
@@ -503,10 +499,10 @@ impl H264VaapiDecoder {
             slice_params.push(sp);
         }
 
-        let slice_pairs: Vec<(&[u8], &[u8])> = slice_params
+        let slice_pairs: Vec<(Param<'_>, &[u8])> = slice_params
             .iter()
             .zip(slice_nals.iter())
-            .map(|(sp, (nal, _))| (struct_as_bytes(sp), *nal))
+            .map(|(sp, (nal, _))| (Param::new(sp), *nal))
             .collect();
 
         self.session
@@ -514,8 +510,8 @@ impl H264VaapiDecoder {
             .ok_or("VA-API session missing")?
             .submit_picture_with_slices(
                 surface_idx,
-                struct_as_bytes(&pic_param),
-                Some(struct_as_bytes(&iq)),
+                Param::new(&pic_param),
+                Some(Param::new(&iq)),
                 &slice_pairs,
             )?;
 
@@ -629,7 +625,7 @@ impl H264VaapiDecoder {
         Ok(emitted)
     }
 
-    pub fn flush(&mut self) -> Result<Vec<VideoFrame>, String> {
+    pub fn flush(&mut self) -> Result<Vec<PlaybackFrame>, String> {
         let mut out = Vec::new();
         self.drain_dpb_outputs(&mut out)?;
         self.dpb.clear();
@@ -639,7 +635,7 @@ impl H264VaapiDecoder {
     fn emit_ready_outputs(
         &mut self,
         reorder_depth: usize,
-        out: &mut Vec<VideoFrame>,
+        out: &mut Vec<PlaybackFrame>,
     ) -> Result<(), String> {
         loop {
             let pending = self.dpb.iter().filter(|e| e.needs_output).count();
@@ -670,7 +666,7 @@ impl H264VaapiDecoder {
         Ok(())
     }
 
-    fn drain_dpb_outputs(&mut self, out: &mut Vec<VideoFrame>) -> Result<(), String> {
+    fn drain_dpb_outputs(&mut self, out: &mut Vec<PlaybackFrame>) -> Result<(), String> {
         self.emit_ready_outputs(0, out)
     }
 

@@ -543,6 +543,7 @@ dependencies = [
  "futures-executor",
  "harfrust 0.13.3",
  "image",
+ "image-webp",
  "ktx2",
  "notify",
  "objc2-foundation 0.3.2",
@@ -564,12 +565,15 @@ dependencies = [
 name = "assetcraft-hwvideo"
 version = "0.4.0"
 dependencies = [
+ "ash",
  "craft",
  "libloading 0.8.9",
  "objc2-core-foundation",
  "objc2-core-media",
  "objc2-core-video",
  "objc2-video-toolbox",
+ "wgpu",
+ "wgpu-hal",
  "windows",
 ]
 

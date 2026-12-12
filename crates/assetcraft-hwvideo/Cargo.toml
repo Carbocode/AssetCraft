@@ -14,6 +14,10 @@ unsafe_code = "deny"
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"
 
+[features]
+default = []
+wgpu-interop = ["dep:ash", "dep:wgpu", "dep:wgpu-hal"]
+
 [dependencies]
 craft = { workspace = true, features = [
     "media-isobmff",
@@ -31,7 +35,10 @@ craft = { workspace = true, features = [
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+ash = { workspace = true, optional = true }
 libloading.workspace = true
+wgpu = { workspace = true, optional = true }
+wgpu-hal = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-core-foundation.workspace = true

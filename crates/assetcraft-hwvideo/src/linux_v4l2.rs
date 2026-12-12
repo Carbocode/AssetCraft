@@ -6,6 +6,8 @@
 //! Uses direct Linux `ioctl` / `mmap` / `poll` syscalls with zero compile-time C headers or
 //! `bindgen`, and cleanly reports empty capabilities when no V4L2 M2M decoder node is present.
 
+use crate::PlaybackFrame;
+
 use std::ffi::{c_int, c_long, c_ulong, c_void};
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
@@ -13,11 +15,11 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::ptr;
 
-use craft::video::frame::{ColorTags, VideoFrame};
+use craft::video::frame::ColorTags;
 
 use crate::HardwareBackend;
 use crate::HwDecoder;
-use crate::biplanar::{BiplanarSurface, CropRect, nv12_to_video_frame};
+use crate::biplanar::{BiplanarSurface, CropRect, PlaybackSurface};
 use crate::bitstream::{HwCodec, StreamSpec};
 
 const O_NONBLOCK: c_int = 0x800;
@@ -445,7 +447,7 @@ pub struct V4l2Decoder {
     mplane: bool,
     out_type: u32,
     cap_type: u32,
-    capture_fourcc: u32,
+    timestamps: crate::Timestamps,
     spec: StreamSpec,
     coded_width: u32,
     coded_height: u32,
@@ -544,6 +546,16 @@ impl V4l2Decoder {
         let (coded_width, coded_height, y_stride, uv_stride) = if dev.mplane {
             // SAFETY: `dev.mplane` selects `pix_mp` union variant.
             let mp = unsafe { cap_fmt.fmt.pix_mp };
+            if mp.pixelformat != dev.capture_fourcc
+                || mp.num_planes
+                    != if mp.pixelformat == V4L2_PIX_FMT_NV12M {
+                        2
+                    } else {
+                        1
+                    }
+            {
+                return Err("unexpected V4L2 capture layout".into());
+            }
             let cw = mp.width.max(width);
             let ch = mp.height.max(height);
             let ys = (mp.plane_fmt[0].bytesperline as usize).max(cw as usize);
@@ -556,6 +568,9 @@ impl V4l2Decoder {
         } else {
             // SAFETY: `!dev.mplane` selects `pix` union variant.
             let p = unsafe { cap_fmt.fmt.pix };
+            if p.pixelformat != V4L2_PIX_FMT_NV12 {
+                return Err("unexpected V4L2 capture format".into());
+            }
             let cw = p.width.max(width);
             let ch = p.height.max(height);
             let ys = (p.bytesperline as usize).max(cw as usize);
@@ -572,7 +587,14 @@ impl V4l2Decoder {
             alloc_mmap_queue(fd, cap_type, dev.mplane, CAPTURE_BUF_COUNT, cap_planes)?;
 
         for (idx, buf) in cap_bufs.iter_mut().enumerate() {
-            qbuf(fd, cap_type, dev.mplane, idx as u32, &[], 0)?;
+            qbuf(
+                fd,
+                cap_type,
+                dev.mplane,
+                idx as u32,
+                capture_usage(buf.planes.len())?,
+                0,
+            )?;
             buf.queued = true;
         }
 
@@ -596,7 +618,7 @@ impl V4l2Decoder {
             mplane: dev.mplane,
             out_type,
             cap_type,
-            capture_fourcc: dev.capture_fourcc,
+            timestamps: Default::default(),
             spec: spec.clone(),
             coded_width,
             coded_height,
@@ -611,7 +633,7 @@ impl V4l2Decoder {
 
     fn reclaim_output_buffers(&mut self) {
         let fd = self.file.as_raw_fd();
-        while let Some((idx, _, _)) = dqbuf(fd, self.out_type, self.mplane) {
+        while let Some(Dequeued { idx, .. }) = dqbuf(fd, self.out_type, self.mplane, 1) {
             if let Some(buf) = self.out_bufs.get_mut(idx as usize) {
                 buf.queued = false;
             }
@@ -621,7 +643,7 @@ impl V4l2Decoder {
     fn drain_capture(
         &mut self,
         timeout_ms: c_int,
-        out: &mut Vec<VideoFrame>,
+        out: &mut Vec<PlaybackFrame>,
     ) -> Result<bool, String> {
         let fd = self.file.as_raw_fd();
         let mut saw_last = false;
@@ -635,16 +657,41 @@ impl V4l2Decoder {
         if ready <= 0 {
             return Ok(false);
         }
-        while let Some((idx, flags, pts)) = dqbuf(fd, self.cap_type, self.mplane) {
+        let count = self
+            .cap_bufs
+            .first()
+            .ok_or("missing capture buffers")?
+            .planes
+            .len();
+        while let Some(Dequeued {
+            idx,
+            flags,
+            pts,
+            planes,
+        }) = dqbuf(fd, self.cap_type, self.mplane, count)
+        {
             if let Some(buf) = self.cap_bufs.get_mut(idx as usize) {
                 buf.queued = false;
-                if let Some(frame) = self.read_capture_buffer(idx as usize, pts) {
-                    out.push(frame);
+                let last = flags & V4L2_BUF_FLAG_LAST != 0;
+                if !last || planes[0].bytesused != 0 {
+                    let exact = self
+                        .timestamps
+                        .take(pts)
+                        .ok_or("unmatched V4L2 timestamp")?;
+                    out.push(self.read_capture_buffer(idx as usize, exact, &planes)?);
                 }
-                if (flags & V4L2_BUF_FLAG_LAST) != 0 {
+                if last {
                     saw_last = true;
+                    break;
                 } else {
-                    qbuf(fd, self.cap_type, self.mplane, idx, &[], 0)?;
+                    qbuf(
+                        fd,
+                        self.cap_type,
+                        self.mplane,
+                        idx,
+                        capture_usage(count)?,
+                        0,
+                    )?;
                     self.cap_bufs[idx as usize].queued = true;
                 }
             }
@@ -652,50 +699,49 @@ impl V4l2Decoder {
         Ok(saw_last)
     }
 
-    fn read_capture_buffer(&self, idx: usize, pts: i64) -> Option<VideoFrame> {
-        let buf = self.cap_bufs.get(idx)?;
-        let y_bytes = self.y_stride.saturating_mul(self.coded_height as usize);
-        let uv_bytes = self
-            .uv_stride
-            .saturating_mul((self.coded_height as usize).div_ceil(2));
-
-        let (y_slice, uv_slice) =
-            if self.capture_fourcc == V4L2_PIX_FMT_NV12M && buf.planes.len() >= 2 {
-                if buf.planes[0].len < y_bytes || buf.planes[1].len < uv_bytes {
-                    return None;
-                }
-                // SAFETY: Plane mappings are valid for `plane.len` bytes and owned by `self` while dequeued.
-                let y = unsafe { std::slice::from_raw_parts(buf.planes[0].ptr, y_bytes) };
-                // SAFETY: Plane mappings are valid for `plane.len` bytes and owned by `self` while dequeued.
-                let uv = unsafe { std::slice::from_raw_parts(buf.planes[1].ptr, uv_bytes) };
-                (y, uv)
-            } else {
-                let plane = buf.planes.first()?;
-                if plane.len < y_bytes.saturating_add(uv_bytes) {
-                    return None;
-                }
-                // SAFETY: Single-plane NV12 mapping covers both Y and interleaved UV planes.
-                let all = unsafe { std::slice::from_raw_parts(plane.ptr, y_bytes + uv_bytes) };
-                (&all[..y_bytes], &all[y_bytes..y_bytes + uv_bytes])
-            };
-
-        nv12_to_video_frame(&BiplanarSurface {
-            y_plane: y_slice,
-            y_stride: self.y_stride,
-            uv_plane: uv_slice,
-            uv_stride: self.uv_stride,
-            coded_width: self.coded_width,
-            coded_height: self.coded_height,
-            crop: CropRect {
-                left: 0,
-                top: 0,
-                width: self.spec.width.min(self.coded_width),
-                height: self.spec.height.min(self.coded_height),
+    fn read_capture_buffer(
+        &self,
+        idx: usize,
+        pts: i64,
+        planes: &[V4l2Plane; 2],
+    ) -> Result<PlaybackFrame, String> {
+        let buf = self.cap_bufs.get(idx).ok_or("invalid capture index")?;
+        let payload = |i: usize| -> Result<&[u8], String> {
+            let plane = &buf.planes[i];
+            let range = payload_range(plane.len, planes[i].data_offset, planes[i].bytesused)?;
+            // SAFETY: The buffer is dequeued, the range lies inside the live mapping,
+            // and staging finishes before the next QBUF.
+            Ok(unsafe { std::slice::from_raw_parts(plane.ptr.add(range.start), range.len()) })
+        };
+        let y = payload(0)?;
+        let (y_slice, uv_slice) = if buf.planes.len() == 2 {
+            (y, payload(1)?)
+        } else {
+            let offset = self
+                .y_stride
+                .checked_mul(self.coded_height as usize)
+                .ok_or("NV12 overflow")?;
+            y.split_at_checked(offset).ok_or("short NV12 capture")?
+        };
+        PlaybackSurface::stage(
+            &BiplanarSurface {
+                y_plane: y_slice,
+                y_stride: self.y_stride,
+                uv_plane: uv_slice,
+                uv_stride: self.uv_stride,
+                coded_width: self.coded_width,
+                coded_height: self.coded_height,
+                crop: CropRect {
+                    left: 0,
+                    top: 0,
+                    width: self.spec.width.min(self.coded_width),
+                    height: self.spec.height.min(self.coded_height),
+                },
+                color: self.color,
+                pts,
             },
-            color: self.color,
-            pts,
-        })
-        .ok()
+            false,
+        )
     }
 }
 
@@ -717,7 +763,7 @@ impl HwDecoder for V4l2Decoder {
         HardwareBackend::V4l2
     }
 
-    fn decode(&mut self, packet: &[u8], pts: i64) -> Result<Vec<VideoFrame>, String> {
+    fn decode_playback(&mut self, packet: &[u8], pts: i64) -> Result<Vec<PlaybackFrame>, String> {
         let annexb_buf;
         let payload: &[u8] = if matches!(self.spec.codec, HwCodec::H264 | HwCodec::Hevc) {
             let prepend_ps = !self.sent_param_sets || self.spec.is_keyframe(packet);
@@ -752,8 +798,8 @@ impl HwDecoder for V4l2Decoder {
             self.out_type,
             self.mplane,
             free_idx as u32,
-            &[payload.len() as u32],
-            pts,
+            &[u32::try_from(payload.len()).map_err(|_| "V4L2 payload overflow")?],
+            self.timestamps.insert(pts),
         )?;
         self.out_bufs[free_idx].queued = true;
 
@@ -767,18 +813,24 @@ impl HwDecoder for V4l2Decoder {
         Ok(frames)
     }
 
-    fn flush(&mut self) -> Result<Vec<VideoFrame>, String> {
+    fn flush_playback(&mut self) -> Result<Vec<PlaybackFrame>, crate::VideoError> {
         let fd = self.file.as_raw_fd();
         // SAFETY: Plain C struct zero-initialization for `VIDIOC_DECODER_CMD`.
         let mut cmd: V4l2DecoderCmd = unsafe { std::mem::zeroed() };
         cmd.cmd = V4L2_DEC_CMD_STOP;
         // SAFETY: `fd` is open and `cmd` matches `VIDIOC_DECODER_CMD`.
-        let _ = unsafe { ioctl(fd, VIDIOC_DECODER_CMD, &mut cmd) };
+        if unsafe { ioctl(fd, VIDIOC_DECODER_CMD, &mut cmd) } < 0 {
+            return Err(crate::VideoError::Unsupported(
+                "V4L2 stop command failed".into(),
+            ));
+        }
 
         let mut frames = Vec::new();
         for _ in 0..32 {
             let before = frames.len();
-            let saw_last = self.drain_capture(25, &mut frames)?;
+            let saw_last = self
+                .drain_capture(25, &mut frames)
+                .map_err(crate::VideoError::Malformed)?;
             if saw_last || frames.len() == before {
                 break;
             }
@@ -788,6 +840,7 @@ impl HwDecoder for V4l2Decoder {
 
     fn reset(&mut self) -> Result<(), String> {
         let fd = self.file.as_raw_fd();
+        self.timestamps = Default::default();
         let mut ot = self.out_type;
         let mut ct = self.cap_type;
         // SAFETY: Stopping both queues flushes driver state while keeping `mmap`ped buffers alive.
@@ -799,7 +852,14 @@ impl HwDecoder for V4l2Decoder {
             buf.queued = false;
         }
         for (idx, buf) in self.cap_bufs.iter_mut().enumerate() {
-            qbuf(fd, self.cap_type, self.mplane, idx as u32, &[], 0)?;
+            qbuf(
+                fd,
+                self.cap_type,
+                self.mplane,
+                idx as u32,
+                capture_usage(buf.planes.len())?,
+                0,
+            )?;
             buf.queued = true;
         }
         // SAFETY: Restarting OUTPUT queue after reset.
@@ -941,7 +1001,26 @@ fn qbuf(
     Ok(())
 }
 
-fn dqbuf(fd: c_int, buf_type: u32, mplane: bool) -> Option<(u32, u32, i64)> {
+fn capture_usage(n: usize) -> Result<&'static [u32], String> {
+    match n {
+        1 => Ok(&[0]),
+        2 => Ok(&[0, 0]),
+        _ => Err("invalid capture plane count".into()),
+    }
+}
+fn payload_range(len: usize, offset: u32, used: u32) -> Result<std::ops::Range<usize>, String> {
+    if offset >= used || used as usize > len || used as usize > isize::MAX as usize {
+        return Err("invalid V4L2 capture payload".into());
+    }
+    Ok(offset as usize..used as usize)
+}
+struct Dequeued {
+    idx: u32,
+    flags: u32,
+    pts: i64,
+    planes: [V4l2Plane; 2],
+}
+fn dqbuf(fd: c_int, buf_type: u32, mplane: bool, count: usize) -> Option<Dequeued> {
     // SAFETY: Plain C struct zero-initialization for `VIDIOC_DQBUF`.
     let mut vbuf: V4l2Buffer = unsafe { std::mem::zeroed() };
     vbuf.buf_type = buf_type;
@@ -949,7 +1028,7 @@ fn dqbuf(fd: c_int, buf_type: u32, mplane: bool) -> Option<(u32, u32, i64)> {
     // SAFETY: Plain C struct zero-initialization for plane array.
     let mut planes: [V4l2Plane; 2] = unsafe { std::mem::zeroed() };
     if mplane {
-        vbuf.length = 2;
+        vbuf.length = count as u32;
         vbuf.m.planes = planes.as_mut_ptr();
     }
     // SAFETY: `fd` is open and `vbuf` matches `VIDIOC_DQBUF`.
@@ -959,5 +1038,24 @@ fn dqbuf(fd: c_int, buf_type: u32, mplane: bool) -> Option<(u32, u32, i64)> {
     let pts = (vbuf.timestamp.tv_sec as i64)
         .saturating_mul(1_000_000)
         .saturating_add(vbuf.timestamp.tv_usec as i64);
-    Some((vbuf.index, vbuf.flags, pts))
+    if !mplane {
+        planes[0].bytesused = vbuf.bytesused;
+    }
+    Some(Dequeued {
+        idx: vbuf.index,
+        flags: vbuf.flags,
+        pts,
+        planes,
+    })
+}
+
+#[test]
+fn capture_plane_count_and_valid_payload_are_bounded() {
+    assert_eq!(capture_usage(2).unwrap(), [0, 0]);
+    assert_eq!(capture_usage(1).unwrap(), [0]);
+    assert!(capture_usage(3).is_err());
+    assert_eq!(payload_range(128, 12, 42).unwrap(), 12..42);
+    assert!(payload_range(128, 0, 0).is_err());
+    assert!(payload_range(128, 42, 12).is_err());
+    assert!(payload_range(128, 12, 129).is_err());
 }

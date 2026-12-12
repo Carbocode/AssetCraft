@@ -22,7 +22,17 @@ const ICON_LIMITS: craft::image_codecs::Limits = craft::image_codecs::Limits {
 struct Entry {
     texture: Option<TextureHandle>,
     checked: Option<Instant>,
+    resolved: bool,
     used: Instant,
+}
+
+fn cache_key(name: &Path) -> Option<(String, &str)> {
+    let filename = name.file_name()?.to_str()?;
+    let key = name.extension().and_then(|ext| ext.to_str()).map_or_else(
+        || format!("name:{filename}"),
+        |extension| format!("ext:{}", extension.to_ascii_lowercase()),
+    );
+    Some((key, filename))
 }
 
 pub(super) struct AssociatedIcons {
@@ -51,6 +61,7 @@ impl AssociatedIcons {
             if let Ok(mut entries) = self.entries.lock()
                 && let Some(entry) = entries.get_mut(&job.key)
             {
+                entry.resolved = true;
                 entry.texture = job.result.map(|image| {
                     ctx.load_texture("default-application-icon", image, TextureOptions::LINEAR)
                 });
@@ -60,11 +71,7 @@ impl AssociatedIcons {
 
     pub(super) fn get(&self, path: &Path, name: &Path) -> Option<TextureHandle> {
         // The filename supplied by the library is the original name, even for Managed blobs.
-        let filename = name.file_name()?.to_str()?;
-        let key = name.extension().and_then(|ext| ext.to_str()).map_or_else(
-            || format!("name:{filename}"),
-            |extension| format!("ext:{extension}"),
-        );
+        let (key, filename) = cache_key(name)?;
         let mut entries = self.entries.lock().ok()?;
         let now = Instant::now();
         if entries.len() >= MAX_ENTRIES
@@ -81,14 +88,23 @@ impl AssociatedIcons {
         let entry = entries.entry(key.clone()).or_insert_with(|| Entry {
             texture: None,
             checked: None,
+            resolved: false,
             used: now,
         });
         entry.used = now;
-        if entry
-            .checked
-            .is_none_or(|checked| now.duration_since(checked) >= REFRESH_AFTER)
-        {
+        let should_load = match entry.checked {
+            None => true,
+            Some(checked) => {
+                // Only refresh resolved positive hits; negative results stay cached until clear()
+                // or eviction so missing MIME/icon lookups do not cause 60 s subprocess storms.
+                entry.resolved
+                    && entry.texture.is_some()
+                    && now.duration_since(checked) >= REFRESH_AFTER
+            }
+        };
+        if should_load {
             entry.checked = Some(now);
+            entry.resolved = false;
             let path = path.to_path_buf();
             let filename = filename.to_owned();
             self.jobs.submit(key, Priority::VISIBLE, move |cancel| {
@@ -227,9 +243,89 @@ mod platform {
             .is_some_and(|component| component == name)
     }
 
+    struct GlobMatch {
+        rank: (u32, usize),
+        mime: String,
+    }
+
+    #[derive(Default)]
+    struct GlobIndex {
+        suffix_ci: std::collections::HashMap<String, GlobMatch>,
+        suffix_cs: std::collections::HashMap<String, GlobMatch>,
+        exact_ci: std::collections::HashMap<String, GlobMatch>,
+        exact_cs: std::collections::HashMap<String, GlobMatch>,
+    }
+
+    impl GlobIndex {
+        fn parse<'a>(files: impl IntoIterator<Item = &'a str>) -> Self {
+            let mut index = Self::default();
+            for entry in files.into_iter().flat_map(str::lines) {
+                let mut fields = entry.splitn(4, ':');
+                let (Some(weight), Some(mime), Some(pattern)) = (
+                    fields.next().and_then(|v| v.parse::<u32>().ok()),
+                    fields.next(),
+                    fields.next(),
+                ) else {
+                    continue;
+                };
+                let case_sensitive = fields.next() == Some("cs");
+                let rank = (weight, pattern.len());
+                let (table, key) = if let Some(suffix) = pattern.strip_prefix("*.") {
+                    if case_sensitive {
+                        (&mut index.suffix_cs, suffix.to_owned())
+                    } else {
+                        (&mut index.suffix_ci, suffix.to_ascii_lowercase())
+                    }
+                } else if case_sensitive {
+                    (&mut index.exact_cs, pattern.to_owned())
+                } else {
+                    (&mut index.exact_ci, pattern.to_ascii_lowercase())
+                };
+                match table.entry(key) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(GlobMatch {
+                            rank,
+                            mime: mime.to_owned(),
+                        });
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut slot) => {
+                        if rank > slot.get().rank {
+                            slot.insert(GlobMatch {
+                                rank,
+                                mime: mime.to_owned(),
+                            });
+                        }
+                    }
+                }
+            }
+            index
+        }
+
+        fn mime_from_name(&self, filename: &str) -> Option<String> {
+            fn consider<'a>(best: &mut Option<&'a GlobMatch>, candidate: Option<&'a GlobMatch>) {
+                if let Some(candidate) = candidate
+                    && best.is_none_or(|current| candidate.rank > current.rank)
+                {
+                    *best = Some(candidate);
+                }
+            }
+            let filename_lower = filename.to_ascii_lowercase();
+            let mut best: Option<&GlobMatch> = None;
+            consider(&mut best, self.exact_cs.get(filename));
+            consider(&mut best, self.exact_ci.get(filename_lower.as_str()));
+            for (dot, _) in filename.match_indices('.') {
+                consider(&mut best, self.suffix_cs.get(&filename[dot + 1..]));
+            }
+            for (dot, _) in filename_lower.match_indices('.') {
+                consider(&mut best, self.suffix_ci.get(&filename_lower[dot + 1..]));
+            }
+            best.map(|entry| entry.mime.clone())
+        }
+    }
+
     struct System {
         data: Vec<PathBuf>,
-        globs: Vec<String>,
+        globs: GlobIndex,
         theme: Option<String>,
     }
 
@@ -252,13 +348,14 @@ mod platform {
                     .collect();
                 data.extend(home.map(|dir| dir.join(".local/share/flatpak/exports/share")));
                 data.push(PathBuf::from("/var/lib/flatpak/exports/share"));
-                let globs = data
+                let glob_files: Vec<String> = data
                     .iter()
                     .filter_map(|dir| {
                         read_limited(&dir.join("mime/globs2"), 4 << 20)
                             .and_then(|bytes| String::from_utf8(bytes).ok())
                     })
                     .collect();
+                let globs = GlobIndex::parse(glob_files.iter().map(String::as_str));
                 let theme = Command::new("gsettings")
                     .args(["get", "org.gnome.desktop.interface", "icon-theme"])
                     .output()
@@ -272,37 +369,7 @@ mod platform {
         }
 
         fn mime_from_name(&self, filename: &str) -> Option<String> {
-            let filename_lower = filename.to_ascii_lowercase();
-            let mut best = None;
-            for entry in self.globs.iter().flat_map(|file| file.lines()) {
-                let mut fields = entry.splitn(4, ':');
-                let (Some(weight), Some(mime), Some(pattern)) = (
-                    fields.next().and_then(|v| v.parse::<u32>().ok()),
-                    fields.next(),
-                    fields.next(),
-                ) else {
-                    continue;
-                };
-                let (name, pattern) = if fields.next() == Some("cs") {
-                    (filename, std::borrow::Cow::Borrowed(pattern))
-                } else {
-                    (
-                        filename_lower.as_str(),
-                        std::borrow::Cow::Owned(pattern.to_ascii_lowercase()),
-                    )
-                };
-                let matched = pattern
-                    .strip_prefix("*.")
-                    .map_or(name == pattern, |suffix| {
-                        name.strip_suffix(suffix)
-                            .is_some_and(|stem| stem.ends_with('.'))
-                    });
-                let rank = (weight, pattern.len());
-                if matched && best.is_none_or(|(best, _)| rank > best) {
-                    best = Some((rank, mime));
-                }
-            }
-            best.map(|(_, mime)| mime.to_owned())
+            self.globs.mime_from_name(filename)
         }
 
         fn icon_path(&self, name: &str) -> Option<PathBuf> {
@@ -354,14 +421,23 @@ mod platform {
         std::fs::write(&icon, "<svg/>").unwrap();
         let system = System {
             data: vec![fixtures.path().to_owned()],
-            globs: vec![
-                "50:application/gzip:*.gz\n50:application/x-compressed-tar:*.tar.gz".to_owned(),
-            ],
+            globs: GlobIndex::parse([
+                "50:application/gzip:*.gz\n50:application/x-compressed-tar:*.tar.gz\n50:text/x-csrc:*.c:cs\n50:text/x-makefile:Makefile",
+            ]),
             theme: Some("CurrentTheme".into()),
         };
         assert_eq!(
             system.mime_from_name("backup.TAR.GZ").as_deref(),
             Some("application/x-compressed-tar")
+        );
+        assert_eq!(
+            system.mime_from_name("main.c").as_deref(),
+            Some("text/x-csrc")
+        );
+        assert_eq!(system.mime_from_name("main.C").as_deref(), None);
+        assert_eq!(
+            system.mime_from_name("makefile").as_deref(),
+            Some("text/x-makefile")
         );
         let entry = "[Desktop Entry]\nName=Test\nIcon=test.App\n[Desktop Action Other]\nIcon=other";
         assert_eq!(
@@ -369,6 +445,23 @@ mod platform {
             Some(icon)
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn cache_key_normalizes_extension_case() {
+    assert_eq!(
+        cache_key(Path::new("photo.PNG")),
+        Some(("ext:png".to_owned(), "photo.PNG"))
+    );
+    assert_eq!(
+        cache_key(Path::new("photo.png")),
+        Some(("ext:png".to_owned(), "photo.png"))
+    );
+    assert_eq!(
+        cache_key(Path::new("Makefile")),
+        Some(("name:Makefile".to_owned(), "Makefile"))
+    );
 }
 
 #[cfg(target_os = "macos")]

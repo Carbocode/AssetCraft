@@ -7,7 +7,7 @@ struct CadUniforms {
     // z  = anti-aliasing feather width in pixels,
     // w  = reserved.
     viewport: vec4<f32>,
-    // RGBA multiplier applied to per-segment instance color (adapts to dark/light canvas).
+    // RGBA line color (adapts to dark/light canvas).
     line_tint: vec4<f32>,
 }
 
@@ -16,7 +16,6 @@ struct CadUniforms {
 struct SegmentInput {
     @location(0) p0: vec2<f32>,
     @location(1) p1: vec2<f32>,
-    @location(2) color: vec4<f32>,
 }
 
 struct VsOut {
@@ -69,7 +68,7 @@ fn vs_main(@builtin(vertex_index) vertex_idx: u32, seg: SegmentInput) -> VsOut {
     out.pos = vec4<f32>(ndc, 0.0, 1.0);
     out.local_pos = vec2<f32>(u, v);
     out.seg_info = vec3<f32>(seg_len, half_width, feather);
-    out.color = seg.color * uniforms.line_tint;
+    out.color = uniforms.line_tint;
     return out;
 }
 

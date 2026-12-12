@@ -3,7 +3,7 @@ use assetcraft::{Added, Appearance, LibraryKind};
 use craft::egui::{
     CentralPanel, Event, FullOutput, Modifiers, PointerButton, Pos2, RawInput, vec2,
 };
-use craft::image_codecs::{self, ChannelLayout, EncodeOptions, web::GifFrame};
+use craft::image_codecs::{self, ChannelLayout, EncodeOptions, Image, web::GifFrame};
 use craft::ui::{runtime::InstallSpec, shell::embed};
 use std::path::Path;
 use std::sync::Arc;
@@ -99,7 +99,16 @@ fn import_preview(kind: LibraryKind, source: &Path) -> (PathBuf, (Uuid, PathBuf)
 }
 
 fn render(ctx: &craft::egui::Context, viewer: &mut Viewer, events: Vec<Event>) -> FullOutput {
-    let mut output = ctx.run_ui(
+    let mut output = render_with_textures(ctx, viewer, events);
+    output.textures_delta.clear();
+    output
+}
+fn render_with_textures(
+    ctx: &craft::egui::Context,
+    viewer: &mut Viewer,
+    events: Vec<Event>,
+) -> FullOutput {
+    ctx.run_ui(
         RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(860.0, 600.0))),
             events,
@@ -110,9 +119,7 @@ fn render(ctx: &craft::egui::Context, viewer: &mut Viewer, events: Vec<Event>) -
                 viewer.body(ui, "Animation", false);
             });
         },
-    );
-    output.textures_delta.clear();
-    output
+    )
 }
 
 fn control(output: &FullOutput, label: &str) -> Pos2 {
@@ -172,11 +179,22 @@ fn animated_previews_step_inside_the_player_panel() {
                 viewer.receive();
                 std::thread::sleep(Duration::from_millis(1));
             }
-            let ImageState::Ready(image) = &viewer.open.as_ref().unwrap().state else {
-                panic!("could not decode {name}");
+            let mut output = render_with_textures(&ctx, viewer, vec![]);
+            let texture = loop {
+                if let Some((id, _)) = output
+                    .textures_delta
+                    .set
+                    .iter()
+                    .find(|(_, d)| d.iter().any(|change| change.image.size() == [2, 2]))
+                {
+                    break *id;
+                }
+                assert!(Instant::now() < deadline, "no texture for {name}");
+                std::thread::sleep(Duration::from_millis(1));
+                output.textures_delta.clear();
+                output = render_with_textures(&ctx, viewer, vec![]);
             };
-            let first_pixel = image.current().pixels.pixels[0];
-            let output = render(&ctx, viewer, vec![]);
+            output.textures_delta.clear();
             let step = control(&output, "Next frame");
             let timeline = control(&output, "Playback position");
             let canvas = viewer.open.as_ref().unwrap().camera.rect;
@@ -205,11 +223,29 @@ fn animated_previews_step_inside_the_player_panel() {
                 modifiers: Modifiers::NONE,
             };
             render(&ctx, viewer, vec![Event::PointerMoved(step), event(true)]);
-            render(&ctx, viewer, vec![event(false)]);
-            let ImageState::Ready(image) = &viewer.open.as_ref().unwrap().state else {
-                panic!("could not decode {name}");
-            };
-            assert_ne!(image.current().pixels.pixels[0], first_pixel, "{name}");
+            let mut output = render_with_textures(&ctx, viewer, vec![event(false)]);
+            loop {
+                if let Some((_, delta)) = output
+                    .textures_delta
+                    .set
+                    .iter()
+                    .find(|(id, _)| **id == texture)
+                {
+                    let changes = delta.clone();
+                    output.textures_delta.clear();
+                    let delta = changes;
+                    assert_eq!(delta.len(), 1);
+                    let delta = &delta[0];
+                    assert_eq!(delta.pos, Some([0, 0]));
+                    let craft::egui::ImageData::Color(image) = &delta.image;
+                    assert_eq!(image.pixels[0], Color32::BLUE, "{name}");
+                    break;
+                }
+                assert!(Instant::now() < deadline, "no update for {name}");
+                std::thread::sleep(Duration::from_millis(1));
+                output.textures_delta.clear();
+                output = render_with_textures(&ctx, viewer, vec![]);
+            }
         }
     }
 }
@@ -325,4 +361,46 @@ fn text_preview_copies_original_for_files_and_both_library_kinds() {
             );
         }
     }
+}
+
+#[test]
+fn webp_streams_every_frame_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = std::env::var_os("ASSETCRAFT_TEST_WEBP")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let path = dir.path().join("blob");
+            std::fs::write(&path, animated_webp()).unwrap();
+            path
+        });
+    let DetailPreview::Streaming(animation) =
+        decode_detail(&path, Format::WebP, &craft::host::queue::Cancel::new()).unwrap()
+    else {
+        panic!("expected animated WebP")
+    };
+    let session = AnimationSession::start(animation, 42).unwrap();
+    let (w, h) = session.timeline.stored_size;
+    let count = session.timeline.timestamps_ns.len();
+    for expected in 0..count {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some((index, image)) = session.poll(expected, false).unwrap() {
+                assert_eq!(index, expected);
+                assert_eq!(image.size, [w as usize, h as usize]);
+                if count == 2 {
+                    assert_eq!(
+                        image.pixels[0],
+                        Color32::from_rgb(COLORS[index][0], 0, COLORS[index][2])
+                    );
+                }
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out at {expected}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    eprintln!(
+        "Streamed {count} frames at {w}x{h}, {} MiB aggregate",
+        (w as usize * h as usize * 4 * count) >> 20
+    );
 }
