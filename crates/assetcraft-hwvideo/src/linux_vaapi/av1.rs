@@ -4,13 +4,15 @@
 //! Supports AV1 Main Profile (Profile 0: 8-bit NV12 and 10-bit P010, 4:2:0) on AMD (`radeonsi`)
 //! and Intel (`iHD`) GPUs without any compile-time `libva-devel` headers or `bindgen`.
 
+use crate::PlaybackFrame;
+
 use craft::media::isobmff;
 use craft::video::av1::decode::SequenceHeader;
-use craft::video::frame::{ColorTags, VideoFrame};
+use craft::video::frame::ColorTags;
 
 use crate::bitstream::StreamSpec;
 
-use super::va::{VA_INVALID_SURFACE, VA_PROFILE_AV1_PROFILE0, VaSession};
+use super::va::{Param, VA_INVALID_SURFACE, VA_PROFILE_AV1_PROFILE0, VaSession};
 
 const SURFACE_POOL_SIZE: usize = 10;
 
@@ -125,12 +127,6 @@ struct VaSliceParameterBufferAv1 {
     anchor_frame_idx: u8,
     tile_idx_in_tile_list: u16,
     va_reserved: [u32; 4],
-}
-
-fn struct_as_bytes<T: Copy>(val: &T) -> &[u8] {
-    let ptr = (val as *const T).cast::<u8>();
-    // SAFETY: `val` is a `#[repr(C)]` POD struct initialized in full (including padding via `zeroed`).
-    unsafe { std::slice::from_raw_parts(ptr, std::mem::size_of::<T>()) }
 }
 
 struct Av1BitReader<'a> {
@@ -323,7 +319,7 @@ impl Av1VaapiDecoder {
         Err("no free VA-API surface in AV1 pool".into())
     }
 
-    pub fn decode_packet(&mut self, packet: &[u8], pts: i64) -> Result<Vec<VideoFrame>, String> {
+    pub fn decode_packet(&mut self, packet: &[u8], pts: i64) -> Result<Vec<PlaybackFrame>, String> {
         let mut out = Vec::new();
         for (obu_type, payload) in iter_obus(packet) {
             match obu_type {
@@ -369,7 +365,7 @@ impl Av1VaapiDecoder {
         payload: &[u8],
         has_tile_group: bool,
         pts: i64,
-    ) -> Result<Option<VideoFrame>, String> {
+    ) -> Result<Option<PlaybackFrame>, String> {
         let seq = self
             .seq
             .clone()
@@ -902,7 +898,11 @@ impl Av1VaapiDecoder {
         Ok(None)
     }
 
-    fn parse_tile_group(&mut self, payload: &[u8], pts: i64) -> Result<Option<VideoFrame>, String> {
+    fn parse_tile_group(
+        &mut self,
+        payload: &[u8],
+        pts: i64,
+    ) -> Result<Option<PlaybackFrame>, String> {
         let pending = self
             .pending
             .as_mut()
@@ -965,16 +965,16 @@ impl Av1VaapiDecoder {
         }
 
         let completed = self.pending.take().ok_or("missing completed AV1 frame")?;
-        let slice_pairs: Vec<(&[u8], &[u8])> = completed
+        let slice_pairs: Vec<(Param<'_>, &[u8])> = completed
             .tiles
             .iter()
-            .map(|(sp, data)| (struct_as_bytes(sp), data.as_slice()))
+            .map(|(sp, data)| (Param::new(sp), data.as_slice()))
             .collect();
 
         let session = self.session.as_mut().ok_or("VA-API session missing")?;
         session.submit_picture_with_slices(
             completed.target_surface_idx,
-            struct_as_bytes(&completed.pic_param),
+            Param::new(&completed.pic_param),
             None,
             &slice_pairs,
         )?;

@@ -253,3 +253,29 @@ fn hybrid_av1_decodes_frames_with_auto_backend_and_software_fallback() {
         );
     }
 }
+
+#[test]
+fn queued_vp9_pictures_retain_pixels_and_packet_timestamps_after_decoder_drop() {
+    let params = CodecParams::new(CodecId::Vp9).with_size(128, 128);
+    let mut decoder = HybridVideoDecoder::open(&params, 1).unwrap();
+    let packets = encode_test_vp9_packets(128, 128, 6);
+    let mut pictures = Vec::new();
+    for (index, packet) in packets.iter().enumerate() {
+        pictures.extend(
+            decoder
+                .decode_playback(packet, index as i64 * 17_000_003)
+                .unwrap(),
+        );
+    }
+    pictures.extend(decoder.flush_playback().unwrap());
+    drop(decoder);
+    assert_eq!(pictures.len(), packets.len());
+    for (index, picture) in pictures.into_iter().enumerate() {
+        let pts = Some(index as i64 * 17_000_003);
+        assert_eq!(picture.pts(), pts);
+        let frame = picture.into_planar().unwrap();
+        assert_eq!(frame.pts, pts);
+        let luma = frame.planes()[0].row_u8(64).unwrap()[64];
+        assert!(luma.abs_diff(40 + index as u8 * 30) <= 3);
+    }
+}

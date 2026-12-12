@@ -8,9 +8,12 @@
 
 #![deny(unsafe_code)]
 
-use std::sync::{
-    Arc, OnceLock,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    ops::Range,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use assetcraft::Format;
@@ -19,9 +22,9 @@ use craft::egui;
 use eframe::egui_wgpu::{RenderState, wgpu};
 
 use crate::desktop_gpu_common::{
-    GpuOutputTarget, build_fullscreen_pipeline, create_uniform_buffer, fit_edge,
-    is_hardware_adapter, sampler_bgl_entry, shared_device_lost_flag, tex_bgl_entry,
-    uniform_bgl_entry,
+    GpuOutputTarget, build_fullscreen_pipeline, checked, create_uniform_buffer, fit_edge,
+    is_hardware_adapter, pack_u32x4, sampler_bgl_entry, shared_device_lost_flag,
+    submit_fullscreen_pass, tex_bgl_entry, uniform_bgl_entry,
 };
 const MAX_OUTPUT_EDGE: u32 = 8192;
 const MAX_KTX2_INFLATION_BYTES: u64 = 256 << 20;
@@ -152,6 +155,116 @@ struct ParsedCompressedTexture<'a> {
     mips: Vec<MipPayload<'a>>,
 }
 
+enum OwnedMipData {
+    Range(Range<usize>),
+    Owned(Vec<u8>),
+}
+
+/// CPU-parsed (and for Basis/KTX2-Basis, transcoded) compressed texture ready for VRAM upload.
+pub(crate) struct PreparedCompressedTexture {
+    source_bytes: Vec<u8>,
+    width: u32,
+    height: u32,
+    spec: CompressedFormatSpec,
+    flip_x: bool,
+    flip_y: bool,
+    mips: Vec<OwnedMipData>,
+}
+
+impl PreparedCompressedTexture {
+    fn mip_slice<'a>(&'a self, mip: &'a OwnedMipData) -> Option<&'a [u8]> {
+        match mip {
+            OwnedMipData::Range(range) => self.source_bytes.get(range.clone()),
+            OwnedMipData::Owned(vec) => Some(vec.as_slice()),
+        }
+    }
+}
+
+/// Parses and validates a compressed texture (and transcodes Basis payloads) off the UI thread.
+pub(crate) fn prepare_compressed(
+    bytes: Vec<u8>,
+    format: Format,
+    features: wgpu::Features,
+    max_dim: u32,
+) -> Option<PreparedCompressedTexture> {
+    let base_ptr = bytes.as_ptr() as usize;
+    let (width, height, spec, flip_x, flip_y, uses_source, mips) = {
+        let parsed = parse_for_format(&bytes, format, features, max_dim)?;
+        let wgpu_format = parsed.spec.wgpu_format;
+        if !features.contains(wgpu_format.required_features()) {
+            return None;
+        }
+        let (bw, bh) = wgpu_format.block_dimensions();
+        let _block_bytes = wgpu_format.block_copy_size(None)?;
+        if parsed.width == 0
+            || parsed.height == 0
+            || parsed.width > max_dim
+            || parsed.height > max_dim
+            || !parsed.width.is_multiple_of(bw)
+            || !parsed.height.is_multiple_of(bh)
+            || parsed.mips.is_empty()
+        {
+            return None;
+        }
+        let max_mips = max_mip_count(parsed.width, parsed.height);
+        let mip_count = (parsed.mips.len() as u32).min(max_mips);
+        if mip_count == 0 {
+            return None;
+        }
+
+        let mut uses_source = false;
+        let mut mips = Vec::with_capacity(mip_count as usize);
+        for mip in parsed.mips.into_iter().take(mip_count as usize) {
+            match mip {
+                MipPayload::Borrowed(slice) => {
+                    let start = (slice.as_ptr() as usize).checked_sub(base_ptr)?;
+                    let end = start.checked_add(slice.len())?;
+                    if end > bytes.len() {
+                        return None;
+                    }
+                    uses_source = true;
+                    mips.push(OwnedMipData::Range(start..end));
+                }
+                MipPayload::Owned(vec) => mips.push(OwnedMipData::Owned(vec)),
+            }
+        }
+        (
+            parsed.width,
+            parsed.height,
+            parsed.spec,
+            parsed.flip_x,
+            parsed.flip_y,
+            uses_source,
+            mips,
+        )
+    };
+
+    Some(PreparedCompressedTexture {
+        source_bytes: if uses_source { bytes } else { Vec::new() },
+        width,
+        height,
+        spec,
+        flip_x,
+        flip_y,
+        mips,
+    })
+}
+
+fn parse_for_format<'a>(
+    bytes: &'a [u8],
+    format: Format,
+    features: wgpu::Features,
+    max_dim: u32,
+) -> Option<ParsedCompressedTexture<'a>> {
+    match format {
+        Format::Dds => parse_dds(bytes),
+        Format::Ktx => parse_ktx1(bytes),
+        Format::Ktx2 => parse_ktx2(bytes, features, max_dim),
+        Format::Basis => parse_basis(bytes, features, max_dim, false, false),
+        _ => None,
+    }
+}
+
 struct TexturePipeline {
     pipeline: wgpu::RenderPipeline,
     bgl: wgpu::BindGroupLayout,
@@ -220,9 +333,10 @@ struct LoadedSource {
 pub(crate) struct TextureGpu {
     state: RenderState,
     lost: Arc<AtomicBool>,
-    pipeline: OnceLock<TexturePipeline>,
+    pipeline: OnceLock<Option<TexturePipeline>>,
     source: Option<LoadedSource>,
     output: Option<GpuOutputTarget>,
+    last_render: Option<(TextureViewParams, [u32; 2])>,
 }
 
 impl TextureGpu {
@@ -236,35 +350,82 @@ impl TextureGpu {
             pipeline: OnceLock::new(),
             source: None,
             output: None,
+            last_render: None,
         })
+    }
+
+    pub(crate) fn capabilities(&self) -> Option<(wgpu::Features, u32)> {
+        if self.lost.load(Ordering::Relaxed) {
+            return None;
+        }
+        Some((
+            self.state.device.features(),
+            self.state.device.limits().max_texture_dimension_2d,
+        ))
+    }
+
+    fn pipeline(&self) -> Option<&TexturePipeline> {
+        self.pipeline
+            .get_or_init(|| {
+                checked(&self.state.device, || {
+                    TexturePipeline::new(&self.state.device)
+                })
+            })
+            .as_ref()
     }
 
     pub(crate) fn clear(&mut self) {
         GpuOutputTarget::clear(&mut self.output, &self.state);
         self.source = None;
+        self.last_render = None;
+    }
+
+    /// Uploads a pre-parsed [`PreparedCompressedTexture`] directly to VRAM.
+    pub(crate) fn upload_prepared(
+        &mut self,
+        prepared: PreparedCompressedTexture,
+    ) -> Option<GpuTextureInfo> {
+        if self.lost.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut mips = Vec::with_capacity(prepared.mips.len());
+        for mip in &prepared.mips {
+            mips.push(MipPayload::Borrowed(prepared.mip_slice(mip)?));
+        }
+        let parsed = ParsedCompressedTexture {
+            width: prepared.width,
+            height: prepared.height,
+            spec: prepared.spec,
+            flip_x: prepared.flip_x,
+            flip_y: prepared.flip_y,
+            mips,
+        };
+        self.upload_parsed(&parsed)
     }
 
     /// Parses a DDS, KTX 1.0, KTX2, or Basis Universal asset and uploads all valid compressed
     /// mip levels directly to VRAM. Returns `None` if the format is not block-compressed, the
     /// active GPU lacks the required compression feature, or the dimensions are incompatible with
     /// hardware block-compressed upload so the caller can fall back to CPU decoding.
+    #[allow(dead_code)]
     pub(crate) fn load_compressed(
         &mut self,
         bytes: &[u8],
         format: Format,
     ) -> Option<GpuTextureInfo> {
+        if self.lost.load(Ordering::Relaxed) {
+            return None;
+        }
+        let (features, max_dim) = self.capabilities()?;
+        let parsed = parse_for_format(bytes, format, features, max_dim)?;
+        self.upload_parsed(&parsed)
+    }
+
+    fn upload_parsed(&mut self, parsed: &ParsedCompressedTexture<'_>) -> Option<GpuTextureInfo> {
         let device = &self.state.device;
         let queue = &self.state.queue;
         let features = device.features();
         let max_dim = device.limits().max_texture_dimension_2d;
-
-        let parsed = match format {
-            Format::Dds => parse_dds(bytes)?,
-            Format::Ktx => parse_ktx1(bytes)?,
-            Format::Ktx2 => parse_ktx2(bytes, features, max_dim)?,
-            Format::Basis => parse_basis(bytes, features, max_dim, false, false)?,
-            _ => return None,
-        };
 
         let wgpu_format = parsed.spec.wgpu_format;
         if !features.contains(wgpu_format.required_features()) {
@@ -290,74 +451,77 @@ impl TextureGpu {
             return None;
         }
 
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("texture-compressed-src"),
-            size: wgpu::Extent3d {
-                width: parsed.width,
-                height: parsed.height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: mip_count,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu_format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-
-        for (level_idx, mip) in parsed.mips.iter().take(mip_count as usize).enumerate() {
-            let level = level_idx as u32;
-            let (mip_w, mip_h) = mip_dimensions(parsed.width, parsed.height, level);
-            let blocks_x = mip_w.div_ceil(bw);
-            let blocks_y = mip_h.div_ceil(bh);
-            let bytes_per_row = blocks_x.checked_mul(block_bytes)?;
-            let expected_len = (bytes_per_row as usize).checked_mul(blocks_y as usize)?;
-            let data = mip.as_slice().get(..expected_len)?;
-
-            let phys_w = mip_w.next_multiple_of(bw);
-            let phys_h = mip_h.next_multiple_of(bh);
-
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &texture,
-                    mip_level: level,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                data,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(bytes_per_row),
-                    rows_per_image: Some(blocks_y),
-                },
-                wgpu::Extent3d {
-                    width: phys_w,
-                    height: phys_h,
+        let pipe = self.pipeline()?;
+        let (texture, bind_group) = checked(device, || {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("texture-compressed-src"),
+                size: wgpu::Extent3d {
+                    width: parsed.width,
+                    height: parsed.height,
                     depth_or_array_layers: 1,
                 },
-            );
-        }
+                mip_level_count: mip_count,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu_format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
 
-        let pipe = self.pipeline.get_or_init(|| TexturePipeline::new(device));
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("texture-compressed-bg"),
-            layout: &pipe.bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: pipe.uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&pipe.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-            ],
-        });
+            for (level_idx, mip) in parsed.mips.iter().take(mip_count as usize).enumerate() {
+                let level = level_idx as u32;
+                let (mip_w, mip_h) = mip_dimensions(parsed.width, parsed.height, level);
+                let blocks_x = mip_w.div_ceil(bw);
+                let blocks_y = mip_h.div_ceil(bh);
+                let bytes_per_row = blocks_x.checked_mul(block_bytes)?;
+                let expected_len = (bytes_per_row as usize).checked_mul(blocks_y as usize)?;
+                let data = mip.as_slice().get(..expected_len)?;
+
+                let phys_w = mip_w.next_multiple_of(bw);
+                let phys_h = mip_h.next_multiple_of(bh);
+
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &texture,
+                        mip_level: level,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    data,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(bytes_per_row),
+                        rows_per_image: Some(blocks_y),
+                    },
+                    wgpu::Extent3d {
+                        width: phys_w,
+                        height: phys_h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("texture-compressed-bg"),
+                layout: &pipe.bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: pipe.uniform_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&pipe.sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                ],
+            });
+            Some((texture, bind_group))
+        })??;
 
         let mut base_flags = 0u32;
         if parsed.flip_x {
@@ -393,6 +557,7 @@ impl TextureGpu {
             _texture: texture,
             bind_group,
         });
+        self.last_render = None;
 
         Some(info)
     }
@@ -408,22 +573,13 @@ impl TextureGpu {
             return None;
         }
         let source = self.source.as_ref()?;
-        let device = &self.state.device;
-        let queue = &self.state.queue;
-
-        let max_dim = device
+        let max_dim = self
+            .state
+            .device
             .limits()
             .max_texture_dimension_2d
             .min(MAX_OUTPUT_EDGE);
         let out_size = fit_edge(source.info.width, source.info.height, max_edge, max_dim);
-        let pipe = self.pipeline.get_or_init(|| TexturePipeline::new(device));
-        let output = GpuOutputTarget::ensure(
-            &mut self.output,
-            &self.state,
-            "texture-compressed-out",
-            out_size,
-        );
-        let source = self.source.as_ref()?;
 
         let clamped_mip = params
             .mip_level
@@ -433,41 +589,52 @@ impl TextureGpu {
         } else {
             0.0
         };
-
-        let mut uniform_bytes = [0u8; 16];
-        uniform_bytes[0..4].copy_from_slice(&(clamped_mip as f32).to_ne_bytes());
-        uniform_bytes[4..8].copy_from_slice(&params.channel_mode.as_u32().to_ne_bytes());
-        uniform_bytes[8..12].copy_from_slice(&exposure_ev.to_ne_bytes());
-        uniform_bytes[12..16].copy_from_slice(&source.base_flags.to_ne_bytes());
-        queue.write_buffer(&pipe.uniform_buf, 0, &uniform_bytes);
-
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("texture-compressed-encoder"),
-        });
+        let normalized = TextureViewParams {
+            mip_level: clamped_mip,
+            channel_mode: params.channel_mode,
+            exposure_ev,
+        };
+        if self.last_render == Some((normalized, out_size))
+            && let Some(output) = self.output.as_ref()
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("texture-compressed-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: output.view(),
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&pipe.pipeline);
-            pass.set_bind_group(0, &source.bind_group, &[]);
-            pass.draw(0..3, 0..1);
+            return Some((output.texture_id(), out_size));
         }
-        queue.submit(Some(encoder.finish()));
 
-        Some((output.texture_id(), out_size))
+        let _ = self.pipeline()?;
+        let _ = GpuOutputTarget::ensure(
+            &mut self.output,
+            &self.state,
+            "texture-compressed-out",
+            out_size,
+        )?;
+        let pipe = self.pipeline.get()?.as_ref()?;
+        let source = self.source.as_ref()?;
+        let output = self.output.as_ref()?;
+
+        let uniform_bytes = pack_u32x4([
+            (clamped_mip as f32).to_bits(),
+            params.channel_mode.as_u32(),
+            exposure_ev.to_bits(),
+            source.base_flags,
+        ]);
+        let device = &self.state.device;
+        let queue = &self.state.queue;
+        checked(device, || {
+            queue.write_buffer(&pipe.uniform_buf, 0, &uniform_bytes);
+            submit_fullscreen_pass(
+                device,
+                queue,
+                "texture-compressed-pass",
+                output.view(),
+                wgpu::Color::BLACK,
+                &pipe.pipeline,
+                &source.bind_group,
+            );
+        })?;
+
+        let texture_id = output.texture_id();
+        self.last_render = Some((normalized, out_size));
+        Some((texture_id, out_size))
     }
 }
 
@@ -1030,6 +1197,7 @@ fn parse_ktx2<'a>(
         return None;
     }
 
+    let base_ptr = bytes.as_ptr() as usize;
     let spec = vk_compressed_format_spec(head.format?)?;
     let mip_limit = max_mip_count(width, height) as usize;
     let mut mips = Vec::new();
@@ -1038,7 +1206,10 @@ fn parse_ktx2<'a>(
         let Some(slice) = level.data.get(..expected) else {
             break;
         };
-        mips.push(MipPayload::Owned(slice.to_vec()));
+        let start = (slice.as_ptr() as usize).checked_sub(base_ptr)?;
+        let end = start.checked_add(expected)?;
+        let borrowed = bytes.get(start..end)?;
+        mips.push(MipPayload::Borrowed(borrowed));
     }
     if mips.is_empty() {
         return None;

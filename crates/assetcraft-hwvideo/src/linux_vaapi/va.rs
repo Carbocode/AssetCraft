@@ -5,16 +5,18 @@
 
 #![allow(non_camel_case_types, dead_code)]
 
+use crate::PlaybackFrame;
+
 use std::ffi::{c_int, c_uint, c_void};
 use std::fs::{File, OpenOptions};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr;
 use std::sync::OnceLock;
 
-use craft::video::frame::{ColorTags, VideoFrame};
+use craft::video::frame::ColorTags;
 use libloading::Library;
 
-use crate::biplanar::{BiplanarSurface, CropRect, nv12_to_video_frame, p010_to_video_frame};
+use crate::biplanar::{BiplanarSurface, CropRect, PlaybackSurface};
 use crate::bitstream::HwCodec;
 use crate::gpu_surface::{DmaBufLayer, DmaBufObject, NativeSurfaceFormat, NativeSurfaceHandle};
 
@@ -570,8 +572,8 @@ impl VaSession {
     pub fn submit_picture(
         &mut self,
         surface_index: usize,
-        pic_param: &[u8],
-        slice_param: &[u8],
+        pic_param: Param<'_>,
+        slice_param: Param<'_>,
         slice_data: &[u8],
     ) -> Result<(), String> {
         self.submit_picture_with_slices(
@@ -587,9 +589,9 @@ impl VaSession {
     pub fn submit_picture_with_slices(
         &mut self,
         surface_index: usize,
-        pic_param: &[u8],
-        iq_matrix: Option<&[u8]>,
-        slices: &[(&[u8], &[u8])],
+        pic_param: Param<'_>,
+        iq_matrix: Option<Param<'_>>,
+        slices: &[(Param<'_>, &[u8])],
     ) -> Result<(), String> {
         let surface = self.surface_id(surface_index);
         if surface == VA_INVALID_SURFACE {
@@ -600,17 +602,17 @@ impl VaSession {
         }
 
         let mut bufs = Vec::with_capacity(2 + slices.len() * 2);
-        let create_buf = |buf_type: c_int, data: &[u8]| -> Result<u32, String> {
+        let create_buf = |buf_type: c_int, data: Param<'_>| -> Result<u32, String> {
             let mut id = VA_INVALID_ID;
-            // SAFETY: `self.display` and `self.context` are valid; `data` is valid for `data.len()` bytes.
+            // SAFETY: `self.display` and `self.context` are valid; `data` is borrowed through this synchronous native copy.
             let rc = unsafe {
                 (self.va.create_buffer)(
                     self.display,
                     self.context,
                     buf_type,
-                    data.len() as c_uint,
+                    c_uint::try_from(data.size).map_err(|_| "VA buffer too large")?,
                     1,
-                    data.as_ptr().cast(),
+                    data.ptr.cast(),
                     &mut id,
                 )
             };
@@ -627,7 +629,7 @@ impl VaSession {
             }
             for &(sp, sd) in slices {
                 bufs.push(create_buf(VA_SLICE_PARAMETER_BUFFER_TYPE, sp)?);
-                bufs.push(create_buf(VA_SLICE_DATA_BUFFER_TYPE, sd)?);
+                bufs.push(create_buf(VA_SLICE_DATA_BUFFER_TYPE, Param::new(sd))?);
             }
 
             // SAFETY: `self.display`, `self.context`, and `surface` are valid.
@@ -661,7 +663,7 @@ impl VaSession {
         result
     }
 
-    /// Waits for `surface_index` to finish decoding and reads it back into a planar `VideoFrame`.
+    /// Waits for `surface_index` to finish decoding and stages the visible biplanar rows.
     pub fn readback_surface(
         &mut self,
         surface_index: usize,
@@ -669,7 +671,7 @@ impl VaSession {
         display_height: u32,
         color: ColorTags,
         pts: i64,
-    ) -> Result<VideoFrame, String> {
+    ) -> Result<PlaybackFrame, String> {
         let surface = self.surface_id(surface_index);
         if surface == VA_INVALID_SURFACE {
             return Err("invalid VA-API surface index for readback".into());
@@ -736,11 +738,7 @@ impl VaSession {
                 color,
                 pts,
             };
-            if self.bit_depth > 8 {
-                p010_to_video_frame(&surface_view)
-            } else {
-                nv12_to_video_frame(&surface_view)
-            }
+            PlaybackSurface::stage(&surface_view, self.bit_depth > 8)
         })();
 
         // SAFETY: Balances the successful `vaMapBuffer` above.
@@ -930,4 +928,34 @@ mod tests {
             }
         }
     }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Param<'a> {
+    ptr: *const u8,
+    size: usize,
+    lifetime: std::marker::PhantomData<&'a ()>,
+}
+impl<'a> Param<'a> {
+    pub(super) fn new<T: ?Sized>(value: &'a T) -> Self {
+        Self {
+            ptr: std::ptr::from_ref(value).cast(),
+            size: std::mem::size_of_val(value),
+            lifetime: std::marker::PhantomData,
+        }
+    }
+}
+
+#[test]
+fn typed_parameters_borrow_native_layout_without_reading_padding() {
+    #[repr(C)]
+    struct Padded {
+        a: u8,
+        b: u32,
+    }
+    let value = Padded { a: 1, b: 2 };
+    let p = Param::new(&value);
+    assert_eq!(p.size, std::mem::size_of::<Padded>());
+    assert_eq!(p.ptr, std::ptr::from_ref(&value).cast::<u8>());
+    assert_eq!(Param::new(&[1u8, 2, 3][..]).size, 3);
 }

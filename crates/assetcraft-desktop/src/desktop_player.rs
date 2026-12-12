@@ -30,7 +30,7 @@ use crate::{
     desktop_audio::{self, Waveform},
     desktop_comments::{CommentEdit, PointComments},
     desktop_sound::{self, Sound},
-    desktop_thumbnails::decode_preview,
+    desktop_thumbnails::decode_poster,
     desktop_transport::{PlaybackPanel, Transport},
     desktop_video::stream::{FrameUpdate, PlaybackPicture, Quality, Video},
     desktop_video_gpu::VideoGpu,
@@ -57,9 +57,14 @@ struct BufferedPlayback {
     next: Option<(i64, ReadyFrame)>,
     clock: Arc<AtomicI64>,
     edge: u32,
+    native_picture: bool,
 }
 
 impl BufferedPlayback {
+    fn should_stop(&self, playing: bool, edge: u32) -> bool {
+        self.edge != edge || (!playing && !self.native_picture)
+    }
+
     fn due(&mut self, now: i64) -> Option<ReadyFrame> {
         self.clock.store(now, Ordering::Relaxed);
         let mut latest = None;
@@ -83,7 +88,7 @@ enum Update {
         frame: Option<Box<ColorImage>>,
         error: Option<String>,
     },
-    Frame(Result<FrameUpdate<ColorImage>, ThumbError>),
+    Frame(Result<FrameUpdate<ReadyFrame>, ThumbError>),
 }
 
 pub struct Player {
@@ -166,6 +171,8 @@ impl Player {
         self.close();
         let key = self.next_key();
         self.source = Some((path.clone(), format));
+        #[cfg(target_os = "linux")]
+        let gpu_interop = self.video_gpu.as_ref().and_then(VideoGpu::gpu_interop);
         self.jobs.submit(key, Priority::VISIBLE, move |cancel| {
             let opened = (|| {
                 if format.is_audio() {
@@ -186,7 +193,10 @@ impl Player {
                         None,
                     ));
                 }
-                let video = Video::open(&path, format, cancel)?;
+                #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+                let mut video = Video::open(&path, format, cancel)?;
+                #[cfg(target_os = "linux")]
+                video.set_gpu_interop(gpu_interop);
                 Ok::<_, ThumbError>((
                     Clip {
                         marks: video.timeline(),
@@ -206,11 +216,9 @@ impl Player {
                 },
                 Err(error) => {
                     let frame = (!format.is_audio() && !cancel.is_cancelled())
-                        .then(|| decode_preview(&path, format, cancel).ok())
+                        .then(|| decode_poster(&path, format, cancel).ok())
                         .flatten()
-                        .map(|preview| {
-                            Box::new(crate::desktop_video::image_pixels(&preview.image))
-                        });
+                        .map(|preview| Box::new(crate::desktop_video::image_pixels(&preview)));
                     Update::Opened {
                         clip: None,
                         frame,
@@ -273,12 +281,10 @@ impl Player {
                         Word::plain("Playback unavailable")
                     });
                 }
-                Update::Frame(Ok(FrameUpdate::Ready(Some(frame)))) => {
-                    self.pixels = Some(ReadyFrame::Cpu(*frame))
-                }
+                Update::Frame(Ok(FrameUpdate::Ready(Some(frame)))) => self.pixels = Some(*frame),
                 Update::Frame(Ok(FrameUpdate::Progress(frame))) => {
                     self.last_request = None;
-                    self.pixels = Some(ReadyFrame::Cpu(*frame));
+                    self.pixels = Some(*frame);
                 }
                 Update::Frame(Ok(FrameUpdate::Ready(None))) => {}
                 Update::Frame(Ok(FrameUpdate::Pending)) => self.last_request = None,
@@ -308,6 +314,7 @@ impl Player {
         self.playback = Some(BufferedPlayback {
             frames,
             next: None,
+            native_picture: false,
             clock: Arc::clone(&clock),
             edge,
         });
@@ -481,6 +488,12 @@ impl Player {
         (self.transport.position.max(0) / 1_000_000) as u64
     }
 
+    fn has_native_picture(&self) -> bool {
+        self.playback
+            .as_ref()
+            .is_some_and(|stream| stream.native_picture)
+    }
+
     pub fn pause(&mut self) {
         if self.transport.playing() {
             self.transport.pause();
@@ -488,7 +501,7 @@ impl Player {
                 .source
                 .as_ref()
                 .is_some_and(|(_, format)| format.is_audio());
-            if !audio {
+            if !audio && !self.has_native_picture() {
                 self.stop_decode();
                 self.last_request = None;
             }
@@ -589,8 +602,13 @@ impl Player {
             }
             return (None, None);
         };
-        if real && let Some(stream) = &mut self.playback {
-            let frame = stream.due(self.transport.position);
+        if real
+            && (self.transport.playing() || playing)
+            && let Some(stream) = &mut self.playback
+        {
+            let cutoff =
+                crate::desktop_transport::presentation_cutoff(self.transport.position, &marks);
+            let frame = stream.due(cutoff);
             let ready = frame.is_some() || stream.next.is_some();
             if let Some(frame) = frame {
                 self.pixels = Some(frame);
@@ -605,16 +623,29 @@ impl Player {
             }
         }
         if real && let Some(ready) = self.pixels.take() {
+            if let Some(stream) = &mut self.playback {
+                stream.native_picture = false;
+            }
             let cpu_pixels = match ready {
                 ReadyFrame::Gpu(picture) => {
                     if let Some(uploaded) = self.video_gpu.as_mut().and_then(|gpu| {
                         gpu.upload_frame(&picture.frame, picture.rotation, picture.edge)
                     }) {
+                        #[cfg(target_os = "linux")]
+                        if let Some(stream) = &mut self.playback {
+                            stream.native_picture = matches!(
+                                picture.frame.as_ref(),
+                                assetcraft_hwvideo::PlaybackFrame::GpuBuffer(_)
+                            );
+                        }
                         self.gpu_texture = Some(uploaded);
                         self.texture = None;
                         None
                     } else {
                         self.gpu_texture = None;
+                        if let Some(gpu) = self.video_gpu.as_mut() {
+                            gpu.clear();
+                        }
                         picture.pixels().ok()
                     }
                 }
@@ -790,16 +821,13 @@ impl Player {
             if toggle {
                 if self.transport.playing() {
                     self.transport.pause();
-                    if !audio {
-                        self.stop_decode();
-                        self.last_request = None;
-                    }
                 } else {
-                    if !audio {
-                        self.seek |= self.transport.position >= duration;
+                    if !audio && self.transport.position >= duration {
+                        self.seek = true;
+                        self.stop_decode();
                     }
                     self.transport.play(duration);
-                    if !audio && self.clip.is_some() {
+                    if !audio && self.clip.is_some() && !self.has_native_picture() {
                         self.awaiting_picture = true;
                         self.transport.defer_start();
                     }
@@ -819,11 +847,24 @@ impl Player {
         let edge = ((media.width().max(media.height()) * ui.ctx().pixels_per_point()).ceil()
             as u32)
             .clamp(1, 1440);
+        // Native VRAM frames survive resize and pause. The bounded queue parks
+        // the decoder once full, retaining its reference pictures for resume.
+        #[cfg(target_os = "linux")]
+        let edge = if self
+            .video_gpu
+            .as_ref()
+            .and_then(VideoGpu::gpu_interop)
+            .is_some()
+        {
+            crate::desktop_video_gpu::MAX_VIDEO_EDGE
+        } else {
+            edge
+        };
         if real && !audio {
             if self
                 .playback
                 .as_ref()
-                .is_some_and(|stream| !self.transport.playing() || stream.edge != edge)
+                .is_some_and(|stream| stream.should_stop(self.transport.playing(), edge))
             {
                 self.stop_decode();
                 self.last_request = None;
@@ -842,6 +883,7 @@ impl Player {
                 } else if self.seek || self.last_request != Some((timestamp, Quality::Still)) {
                     let seek = std::mem::take(&mut self.seek);
                     self.last_request = Some((timestamp, Quality::Still));
+                    let use_gpu = self.video_gpu.is_some();
                     let key = self.next_key();
                     self.jobs.submit(key, Priority::VISIBLE, move |cancel| {
                         Update::Frame(
@@ -851,12 +893,23 @@ impl Player {
                                     ThumbError::Failed("Video decoder is unavailable".into())
                                 })
                                 .and_then(|mut video| {
-                                    video.frame(
+                                    video.frame_with(
                                         timestamp,
                                         seek,
                                         Quality::Still,
                                         cancel,
-                                        crate::desktop_video::player_pixels,
+                                        |frame, rotation, edge| {
+                                            let picture = PlaybackPicture {
+                                                frame: Arc::clone(frame),
+                                                rotation,
+                                                edge,
+                                            };
+                                            if use_gpu {
+                                                Ok(ReadyFrame::Gpu(Box::new(picture)))
+                                            } else {
+                                                picture.pixels().map(ReadyFrame::Cpu)
+                                            }
+                                        },
                                     )
                                 }),
                         )
@@ -927,6 +980,7 @@ mod tests {
         let mut stream = BufferedPlayback {
             frames,
             next: None,
+            native_picture: false,
             clock: Arc::new(AtomicI64::new(0)),
             edge: 1,
         };
@@ -950,5 +1004,153 @@ mod tests {
         assert_eq!(frame.pixels[0].r(), 83);
         assert!(stream.due(90).is_none());
         assert_eq!(stream.clock.load(Ordering::Relaxed), 90);
+    }
+
+    #[test]
+    fn rounded_millisecond_timestamps_present_once_per_60hz_refresh() {
+        let marks: Vec<i64> = (0..=60).map(|i| (i * 1000 + 30) / 60 * 1_000_000).collect();
+        let (sender, frames) = mpsc::sync_channel(marks.len());
+        let mut stream = BufferedPlayback {
+            frames,
+            next: None,
+            clock: Arc::new(AtomicI64::new(0)),
+            edge: 1,
+            native_picture: false,
+        };
+        for (i, &pts) in marks.iter().enumerate() {
+            sender
+                .send((
+                    pts,
+                    ReadyFrame::Cpu(ColorImage::filled([1, 1], Color32::from_gray(i as u8))),
+                ))
+                .unwrap();
+        }
+        for i in 0..=60 {
+            let now = i * 1_000_000_000 / 60;
+            let cutoff = crate::desktop_transport::presentation_cutoff(now, &marks);
+            let Some(ReadyFrame::Cpu(frame)) = stream.due(cutoff) else {
+                panic!("missed refresh {i}")
+            };
+            assert_eq!(frame.pixels[0].r(), i as u8);
+            assert!(stream.due(cutoff).is_none());
+        }
+    }
+
+    #[test]
+    fn native_pause_keeps_the_next_frame_for_resume() {
+        let (sender, frames) = mpsc::sync_channel(1);
+        let mut stream = BufferedPlayback {
+            frames,
+            next: None,
+            clock: Arc::new(AtomicI64::new(0)),
+            edge: 4096,
+            native_picture: true,
+        };
+        sender
+            .send((
+                17,
+                ReadyFrame::Cpu(ColorImage::filled([1, 1], Color32::BLACK)),
+            ))
+            .unwrap();
+        assert!(stream.due(12).is_none());
+        assert!(!stream.should_stop(false, 4096));
+        assert!(!stream.should_stop(true, 4096));
+        assert!(stream.due(17).is_some());
+        stream.native_picture = false;
+        assert!(stream.should_stop(false, 4096));
+        assert!(stream.should_stop(true, 1440));
+    }
+
+    /// Headless release benchmark for a constant-rate MKV with one picture per timestamp.
+    /// Wait for actual GPU completion so submission time cannot hide a backlog.
+    #[test]
+    #[ignore = "requires a GPU and ASSETCRAFT_VIDEO_BENCH pointing to a local MKV"]
+    fn benchmark_mkv_playback() {
+        use craft::host::queue::Cancel;
+        use eframe::egui_wgpu::{RenderState, wgpu};
+        let path = PathBuf::from(std::env::var_os("ASSETCRAFT_VIDEO_BENCH").unwrap());
+        let edge = std::env::var("ASSETCRAFT_VIDEO_EDGE").map_or(3840, |s| s.parse().unwrap());
+        let cancel = Cancel::new();
+        let mut video = Video::open(&path, Format::Mkv, &cancel).unwrap();
+        let state = futures_executor::block_on(RenderState::create(
+            &Default::default(),
+            &wgpu::Instance::default(),
+            None,
+            Default::default(),
+        ))
+        .unwrap();
+        let mut gpu = VideoGpu::new(&state, &Context::default()).unwrap();
+        #[cfg(target_os = "linux")]
+        video.set_gpu_interop(gpu.gpu_interop());
+        let (sender, frames) = mpsc::sync_channel(4);
+        let mut stream = BufferedPlayback {
+            frames,
+            next: None,
+            native_picture: false,
+            clock: Arc::new(AtomicI64::new(0)),
+            edge,
+        };
+        let mut samples = Vec::new();
+        let mut totals = [0.0; 3];
+        let mut zero_copy_frames = 0usize;
+        for (i, &target) in video.timeline().iter().take(610).enumerate() {
+            let start = Instant::now();
+            let picture = (0..64)
+                .find_map(|attempt| {
+                    match video
+                        .playback_picture(target, i == 0 && attempt == 0, edge, &cancel)
+                        .unwrap()
+                    {
+                        FrameUpdate::Ready(Some(p)) => Some(p),
+                        FrameUpdate::Ready(None) => panic!("missing frame at {target}"),
+                        _ => None,
+                    }
+                })
+                .expect("decoder failed to advance");
+            assert_eq!(picture.timestamp(-1), target);
+            #[cfg(target_os = "linux")]
+            if matches!(
+                picture.frame.as_ref(),
+                assetcraft_hwvideo::PlaybackFrame::GpuBuffer(_)
+            ) {
+                zero_copy_frames += 1;
+            }
+            let decoded = Instant::now();
+            sender.send((target, ReadyFrame::Gpu(picture))).unwrap();
+            let Some(ReadyFrame::Gpu(picture)) = stream.due(target) else {
+                panic!("missing due frame")
+            };
+            let due = Instant::now();
+            let (_, size) = gpu
+                .upload_frame(&picture.frame, picture.rotation, picture.edge)
+                .unwrap();
+            if i == 0 {
+                eprintln!("Output {size:?}");
+            }
+            state
+                .device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+            let end = Instant::now();
+            if i >= 10 {
+                for (total, elapsed) in
+                    totals
+                        .iter_mut()
+                        .zip([decoded - start, due - decoded, end - due])
+                {
+                    *total += elapsed.as_secs_f64() * 1000.0;
+                }
+                samples.push((end - start).as_secs_f64() * 1000.0);
+            }
+        }
+        samples.sort_by(f64::total_cmp);
+        let n = samples.len();
+        assert!(n > 0);
+        eprintln!(
+            "{n} frames (zero-copy VRAM: {zero_copy_frames}), mean ms [decode, queue, GPU] {:?}, total p95 {:.3} ms, over 16.67 ms {}",
+            totals.map(|t| t / n as f64),
+            samples[n * 95 / 100],
+            samples.iter().filter(|&&ms| ms > 1000.0 / 60.0).count()
+        );
     }
 }

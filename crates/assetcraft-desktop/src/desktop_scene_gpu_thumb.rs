@@ -275,6 +275,7 @@ pub(crate) struct SceneGpuThumbRenderer {
     scene_uniform: wgpu::Buffer,
     scene_bind_group: wgpu::BindGroup,
     target: Option<OffscreenTarget>,
+    translucent_indices: Option<(usize, wgpu::Buffer)>,
 }
 
 struct ThumbPipelines {
@@ -283,6 +284,7 @@ struct ThumbPipelines {
     blend: wgpu::RenderPipeline,
     points: wgpu::RenderPipeline,
     white_view: wgpu::TextureView,
+    samplers: WrapSamplers,
 }
 
 struct OffscreenTarget {
@@ -292,13 +294,6 @@ struct OffscreenTarget {
     color_view: wgpu::TextureView,
     depth_view: wgpu::TextureView,
     staging: wgpu::Buffer,
-}
-
-#[derive(Clone, Copy)]
-struct TranslucentFace {
-    material: usize,
-    first_vertex: u32,
-    center: [f32; 3],
 }
 
 struct UploadedScene {
@@ -372,7 +367,11 @@ impl SceneGpuThumbRenderer {
                 entries: &[wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: uniform_binding(),
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
                     count: None,
                 }],
             });
@@ -381,20 +380,28 @@ impl SceneGpuThumbRenderer {
             mat_entries.push(wgpu::BindGroupLayoutEntry {
                 binding: 0,
                 visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: uniform_binding(),
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
                 count: None,
             });
             for index in 0..MATERIAL_MAPS as u32 {
                 mat_entries.push(wgpu::BindGroupLayoutEntry {
                     binding: index * 2 + 1,
                     visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: texture_binding(),
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
                     count: None,
                 });
                 mat_entries.push(wgpu::BindGroupLayoutEntry {
                     binding: index * 2 + 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: sampler_binding(),
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 });
             }
@@ -497,8 +504,18 @@ impl SceneGpuThumbRenderer {
                 None,
             );
 
-            let white_view = upload_texture(&device, &queue, COLOR_FORMAT, [1, 1], &[255; 4], &[])
-                .create_view(&Default::default());
+            let white_view = upload_texture_2d(
+                &device,
+                &queue,
+                "3D thumb texture",
+                COLOR_FORMAT,
+                [1, 1],
+                &[255; 4],
+                4,
+                &[],
+            )
+            .create_view(&Default::default());
+            let samplers = WrapSamplers::new(&device);
 
             let scene_uniform = create_buffer(
                 &device,
@@ -522,6 +539,7 @@ impl SceneGpuThumbRenderer {
                     blend,
                     points,
                     white_view,
+                    samplers,
                 },
                 scene_uniform,
                 scene_bind_group,
@@ -536,6 +554,7 @@ impl SceneGpuThumbRenderer {
             scene_uniform,
             scene_bind_group,
             target: None,
+            translucent_indices: None,
         })
     }
 
@@ -569,115 +588,150 @@ impl SceneGpuThumbRenderer {
         let camera = Camera::new(view, [edge, edge]);
         let uniform_bytes = pack_scene_uniform(view, &camera, edge, bounds_center, inv_span);
 
-        let target = self.target.as_ref()?;
-        let submitted = checked(&self.device, || {
-            self.queue
-                .write_buffer(&self.scene_uniform, 0, &uniform_bytes);
+        let translucent_batches =
+            if uploaded.triangles.is_some() && !uploaded.translucent.is_empty() {
+                let (indices, batches) = sort_translucent(&uploaded.translucent, camera.forward);
+                let needs_alloc = self
+                    .translucent_indices
+                    .as_ref()
+                    .is_none_or(|(cap, _)| *cap < indices.len());
+                if needs_alloc {
+                    let buf = checked(&self.device, || {
+                        create_buffer(
+                            &self.device,
+                            "3D thumb translucent indices",
+                            &indices,
+                            wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                        )
+                    })?;
+                    self.translucent_indices = Some((indices.len(), buf));
+                } else if let Some((_, buf)) = &self.translucent_indices {
+                    checked(&self.device, || {
+                        self.queue.write_buffer(buf, 0, &indices);
+                    })?;
+                }
+                Some((indices.len() as u64, batches))
+            } else {
+                None
+            };
 
-            let mut encoder = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("3D thumb commands"),
+        let submitted = {
+            let target = self.target.as_ref()?;
+            checked(&self.device, || {
+                self.queue
+                    .write_buffer(&self.scene_uniform, 0, &uniform_bytes);
+
+                let mut encoder =
+                    self.device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("3D thumb commands"),
+                        });
+
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("AssetCraft 3D thumbnail"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &target.color_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &target.depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Discard,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
                 });
 
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("AssetCraft 3D thumbnail"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target.color_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &target.depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Discard,
-                    }),
-                    stencil_ops: None,
-                }),
-                ..Default::default()
-            });
-
-            if let Some(points) = &uploaded.points {
-                pass.set_pipeline(&self.pipelines.points);
-                pass.set_bind_group(0, &self.scene_bind_group, &[]);
-                pass.set_vertex_buffer(0, points.slice(..));
-                pass.draw(0..uploaded.point_count, 0..1);
-            }
-
-            if let Some(triangles) = &uploaded.triangles {
-                pass.set_pipeline(&self.pipelines.opaque);
-                pass.set_bind_group(0, &self.scene_bind_group, &[]);
-                pass.set_vertex_buffer(0, triangles.slice(..));
-                for (material, range) in &uploaded.opaque {
-                    pass.set_bind_group(1, &uploaded.materials[*material], &[]);
-                    pass.draw(range.clone(), 0..1);
+                if let Some(points) = &uploaded.points {
+                    pass.set_pipeline(&self.pipelines.points);
+                    pass.set_bind_group(0, &self.scene_bind_group, &[]);
+                    pass.set_vertex_buffer(0, points.slice(..));
+                    pass.draw(0..uploaded.point_count, 0..1);
                 }
 
-                if !uploaded.translucent.is_empty() {
-                    let (indices, batches) =
-                        sort_translucent(&uploaded.translucent, camera.forward);
-                    let index_buffer = create_buffer(
-                        &self.device,
-                        "3D thumb translucent indices",
-                        &indices,
-                        wgpu::BufferUsages::INDEX,
-                    );
-                    pass.set_pipeline(&self.pipelines.blend);
+                if let Some(triangles) = &uploaded.triangles {
+                    pass.set_pipeline(&self.pipelines.opaque);
                     pass.set_bind_group(0, &self.scene_bind_group, &[]);
-                    pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                    for (material, range) in batches {
-                        pass.set_bind_group(1, &uploaded.materials[material], &[]);
-                        pass.draw_indexed(range, 0, 0..1);
+                    pass.set_vertex_buffer(0, triangles.slice(..));
+                    for (material, range) in &uploaded.opaque {
+                        pass.set_bind_group(1, &uploaded.materials[*material], &[]);
+                        pass.draw(range.clone(), 0..1);
+                    }
+
+                    if let Some((index_bytes, batches)) = translucent_batches
+                        && let Some((_, index_buffer)) = &self.translucent_indices
+                    {
+                        pass.set_pipeline(&self.pipelines.blend);
+                        pass.set_bind_group(0, &self.scene_bind_group, &[]);
+                        pass.set_index_buffer(
+                            index_buffer.slice(..index_bytes),
+                            wgpu::IndexFormat::Uint32,
+                        );
+                        for (material, range) in batches {
+                            pass.set_bind_group(1, &uploaded.materials[material], &[]);
+                            pass.draw_indexed(range, 0, 0..1);
+                        }
                     }
                 }
-            }
-            drop(pass);
+                drop(pass);
 
-            encoder.copy_texture_to_buffer(
-                target.color_texture.as_image_copy(),
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &target.staging,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(target.bytes_per_row),
-                        rows_per_image: Some(edge),
+                encoder.copy_texture_to_buffer(
+                    target.color_texture.as_image_copy(),
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &target.staging,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(target.bytes_per_row),
+                            rows_per_image: Some(edge),
+                        },
                     },
-                },
-                extent([edge, edge]),
-            );
+                    extent([edge, edge]),
+                );
 
-            self.queue.submit([encoder.finish()]);
-        });
+                self.queue.submit([encoder.finish()]);
+            })
+        };
         submitted?;
 
-        let slice = target.staging.slice(..);
-        let (tx, rx) = mpsc::sync_channel(1);
-        slice.map_async(wgpu::MapMode::Read, move |result| {
-            let _ = tx.send(result);
-        });
-        if self
-            .device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .is_err()
-        {
+        let pixels = {
+            let target = self.target.as_ref()?;
+            let slice = target.staging.slice(..);
+            let (tx, rx) = mpsc::sync_channel(1);
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+            if self
+                .device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .is_err()
+            {
+                None
+            } else {
+                match rx.recv() {
+                    Ok(Ok(())) => {
+                        let pixels = slice
+                            .get_mapped_range()
+                            .ok()
+                            .map(|view| strip_row_padding(&view, edge, target.bytes_per_row));
+                        target.staging.unmap();
+                        pixels
+                    }
+                    _ => None,
+                }
+            }
+        };
+        let Some(pixels) = pixels else {
+            // Drop the target so a staging buffer with a pending or failed map is never reused.
+            self.target = None;
             return None;
-        }
-        match rx.recv() {
-            Ok(Ok(())) => {}
-            _ => return None,
-        }
-
-        let pixels = slice
-            .get_mapped_range()
-            .ok()
-            .map(|view| strip_row_padding(&view, edge, target.bytes_per_row));
-        target.staging.unmap();
-        let pixels = pixels?;
+        };
 
         Image::from_u8(edge, edge, ChannelLayout::Rgba, pixels).ok()
     }
@@ -708,12 +762,14 @@ impl SceneGpuThumbRenderer {
                 textures.push(texture.as_ref().map(|tex| {
                     let (size, bytes) = tex.rgba8();
                     let srgb = wgpu::TextureFormat::Rgba8UnormSrgb;
-                    let image = upload_texture(
+                    let image = upload_texture_2d(
                         &self.device,
                         &self.queue,
+                        "3D thumb texture",
                         COLOR_FORMAT,
                         size,
                         bytes,
+                        4,
                         &[srgb],
                     );
                     [
@@ -861,7 +917,7 @@ impl SceneGpuThumbRenderer {
             let [ox, oy] = transform.offset;
             push_floats(&mut uniform, [cos * sx, sin * sy, ox, f32::from(present)]);
             push_floats(&mut uniform, [-sin * sx, cos * sy, oy, 0.0]);
-            bound.push((view, create_sampler(&self.device, slot.wrap)));
+            bound.push((view, self.pipelines.samplers.get(slot.wrap)));
         }
 
         let uniform_buf = create_buffer(
@@ -903,30 +959,25 @@ impl OffscreenTarget {
             return None;
         }
 
-        let color_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("3D thumb color"),
-            size: extent([edge, edge]),
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: COLOR_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
+        let color_texture = create_texture_2d(
+            device,
+            "3D thumb color",
+            [edge, edge],
+            COLOR_FORMAT,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            &[],
+        );
         let color_view = color_texture.create_view(&Default::default());
 
-        let depth_view = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("3D thumb depth"),
-                size: extent([edge, edge]),
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: DEPTH_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            })
-            .create_view(&Default::default());
+        let depth_view = create_texture_2d(
+            device,
+            "3D thumb depth",
+            [edge, edge],
+            DEPTH_FORMAT,
+            wgpu::TextureUsages::RENDER_ATTACHMENT,
+            &[],
+        )
+        .create_view(&Default::default());
 
         let staging = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("3D thumb staging"),
@@ -1051,6 +1102,43 @@ fn pack_scene_uniform(
     uniform
 }
 
+struct WrapSamplers([wgpu::Sampler; 9]);
+
+impl WrapSamplers {
+    fn new(device: &wgpu::Device) -> Self {
+        const MODES: [wgpu::AddressMode; 3] = [
+            wgpu::AddressMode::ClampToEdge,
+            wgpu::AddressMode::Repeat,
+            wgpu::AddressMode::MirrorRepeat,
+        ];
+        Self(std::array::from_fn(|i| {
+            device.create_sampler(&wgpu::SamplerDescriptor {
+                address_mode_u: MODES[i / 3],
+                address_mode_v: MODES[i % 3],
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            })
+        }))
+    }
+
+    fn get(&self, wrap: [mesh::Wrap; 2]) -> &wgpu::Sampler {
+        let idx = |mode| match mode {
+            mesh::Wrap::Clamp => 0,
+            mesh::Wrap::Repeat => 1,
+            mesh::Wrap::Mirror => 2,
+        };
+        &self.0[idx(wrap[0]) * 3 + idx(wrap[1])]
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TranslucentFace {
+    material: usize,
+    first_vertex: u32,
+    center: [f32; 3],
+}
+
 fn sort_translucent(
     faces: &[TranslucentFace],
     forward: [f64; 3],
@@ -1118,70 +1206,56 @@ fn create_buffer(
     })
 }
 
-fn upload_texture(
+fn create_texture_2d(
     device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    format: wgpu::TextureFormat,
+    label: &str,
     size: [u32; 2],
-    bytes: &[u8],
+    format: wgpu::TextureFormat,
+    usage: wgpu::TextureUsages,
     view_formats: &[wgpu::TextureFormat],
 ) -> wgpu::Texture {
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("3D thumb texture"),
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
         size: extent(size),
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        usage,
         view_formats,
-    });
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_texture_2d(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    format: wgpu::TextureFormat,
+    size: [u32; 2],
+    bytes: &[u8],
+    bytes_per_pixel: u32,
+    view_formats: &[wgpu::TextureFormat],
+) -> wgpu::Texture {
+    let texture = create_texture_2d(
+        device,
+        label,
+        size,
+        format,
+        wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats,
+    );
     queue.write_texture(
         texture.as_image_copy(),
         bytes,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
-            bytes_per_row: Some(size[0] * 4),
+            bytes_per_row: Some(size[0] * bytes_per_pixel),
             rows_per_image: Some(size[1]),
         },
         extent(size),
     );
     texture
-}
-
-fn create_sampler(device: &wgpu::Device, wrap: [mesh::Wrap; 2]) -> wgpu::Sampler {
-    let [address_mode_u, address_mode_v] = wrap.map(|mode| match mode {
-        mesh::Wrap::Clamp => wgpu::AddressMode::ClampToEdge,
-        mesh::Wrap::Repeat => wgpu::AddressMode::Repeat,
-        mesh::Wrap::Mirror => wgpu::AddressMode::MirrorRepeat,
-    });
-    device.create_sampler(&wgpu::SamplerDescriptor {
-        address_mode_u,
-        address_mode_v,
-        mag_filter: wgpu::FilterMode::Linear,
-        min_filter: wgpu::FilterMode::Linear,
-        ..Default::default()
-    })
-}
-
-fn uniform_binding() -> wgpu::BindingType {
-    wgpu::BindingType::Buffer {
-        ty: wgpu::BufferBindingType::Uniform,
-        has_dynamic_offset: false,
-        min_binding_size: None,
-    }
-}
-
-fn texture_binding() -> wgpu::BindingType {
-    wgpu::BindingType::Texture {
-        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-        view_dimension: wgpu::TextureViewDimension::D2,
-        multisampled: false,
-    }
-}
-
-fn sampler_binding() -> wgpu::BindingType {
-    wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)
 }
 
 fn push_floats(out: &mut Vec<u8>, values: impl IntoIterator<Item = f32>) {

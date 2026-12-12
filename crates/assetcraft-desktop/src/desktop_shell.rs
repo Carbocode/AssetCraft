@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use craft::egui::{Context, RawInput, Ui};
 use craft::ui::fonts::{I18nScripts, UiFonts};
 use craft::ui::runtime::{InstallSpec, env::SystemReader, frame::request_repaint_after, motion};
@@ -5,7 +7,7 @@ use craft::ui::shell::{
     app::{AppSpec, ShellApp, native_options},
     embed,
 };
-use eframe::egui_wgpu::RenderState;
+use eframe::egui_wgpu::{RenderState, WgpuSetup, wgpu};
 
 struct Driver<A>(A);
 
@@ -38,7 +40,19 @@ pub(super) fn run<A: ShellApp + 'static>(
     spec: AppSpec,
     make: impl FnOnce(&Context, Option<&RenderState>) -> A + 'static,
 ) -> eframe::Result {
-    let options = native_options(&spec);
+    let mut options = native_options(&spec);
+    if let WgpuSetup::CreateNew(ref mut setup) = options.wgpu_options.wgpu_setup {
+        let prev = Arc::clone(&setup.device_descriptor);
+        setup.device_descriptor = Arc::new(move |adapter| {
+            let mut desc = prev(adapter);
+            let compression = wgpu::Features::TEXTURE_COMPRESSION_BC
+                | wgpu::Features::TEXTURE_COMPRESSION_ETC2
+                | wgpu::Features::TEXTURE_COMPRESSION_ASTC
+                | wgpu::Features::TEXTURE_COMPRESSION_ASTC_HDR;
+            desc.required_features |= adapter.features() & compression;
+            desc
+        });
+    }
     let app_id = spec.app_id.clone();
     eframe::run_native(
         &app_id,

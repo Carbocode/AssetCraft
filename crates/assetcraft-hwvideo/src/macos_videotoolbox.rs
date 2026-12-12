@@ -4,12 +4,14 @@
 //! streams that the Mac's hardware media engine cannot decode are declined up front, letting
 //! `HybridVideoDecoder` fall back cleanly to Craft's CPU decoder.
 
+use crate::PlaybackFrame;
+
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{self, NonNull};
 use std::sync::{Mutex, PoisonError};
 
-use craft::video::frame::{ColorTags, VideoFrame};
+use craft::video::frame::ColorTags;
 use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_media::{
     CMBlockBuffer, CMFormatDescription, CMSampleBuffer, CMSampleTimingInfo, CMTime, CMTimeFlags,
@@ -28,7 +30,7 @@ use objc2_video_toolbox::{
     kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder,
 };
 
-use crate::biplanar::{BiplanarSurface, CropRect, nv12_to_video_frame, p010_to_video_frame};
+use crate::biplanar::{BiplanarSurface, CropRect, PlaybackSurface};
 use crate::bitstream::{HwCodec, StreamSpec};
 use crate::gpu_surface::{NativeSurfaceFormat, NativeSurfaceHandle};
 use crate::{HardwareBackend, HwDecoder};
@@ -64,7 +66,7 @@ pub fn supported_codecs() -> Vec<HwCodec> {
 }
 
 enum CallbackItem {
-    Frame(VideoFrame),
+    Frame(PlaybackFrame),
     Error(String),
 }
 
@@ -105,11 +107,11 @@ impl Drop for VideoToolboxDecoder {
 
 unsafe extern "C-unwind" fn output_callback(
     refcon: *mut c_void,
-    _frame_refcon: *mut c_void,
+    frame_refcon: *mut c_void,
     status: i32,
     _info_flags: VTDecodeInfoFlags,
     image_buffer: *mut CVImageBuffer,
-    pts: CMTime,
+    _pts: CMTime,
     _duration: CMTime,
 ) {
     if refcon.is_null() {
@@ -128,7 +130,9 @@ unsafe extern "C-unwind" fn output_callback(
             return;
         };
         // SAFETY: `buf` is a valid `CVImageBuffer` (`CVPixelBuffer`) for the duration of this callback.
-        let result = unsafe { readback_pixel_buffer(buf.as_ref(), pts.value, shared.color) };
+        let result = unsafe {
+            readback_pixel_buffer(buf.as_ref(), frame_refcon.addr() as i64, shared.color)
+        };
         match result {
             Ok(frame) => shared.push(CallbackItem::Frame(frame)),
             Err(err) => shared.push(CallbackItem::Error(err)),
@@ -140,7 +144,7 @@ unsafe fn readback_pixel_buffer(
     buf: &CVImageBuffer,
     pts: i64,
     color: ColorTags,
-) -> Result<VideoFrame, String> {
+) -> Result<PlaybackFrame, String> {
     let lock_flags = CVPixelBufferLockFlags::ReadOnly;
     // SAFETY: Locking pixel buffer base address for read-only CPU access.
     let rc = unsafe { CVPixelBufferLockBaseAddress(buf, lock_flags) };
@@ -192,8 +196,8 @@ unsafe fn readback_pixel_buffer(
             pts,
         };
         match pixel_fmt {
-            NV12_VIDEO | NV12_FULL => nv12_to_video_frame(&surface),
-            P010_VIDEO | P010_FULL => p010_to_video_frame(&surface),
+            NV12_VIDEO | NV12_FULL => PlaybackSurface::stage(&surface, false),
+            P010_VIDEO | P010_FULL => PlaybackSurface::stage(&surface, true),
             other => Err(format!("unsupported CVPixelBuffer format 0x{other:08x}")),
         }
     })();
@@ -363,7 +367,7 @@ impl VideoToolboxDecoder {
         })
     }
 
-    fn drain_outputs(&self) -> Result<Vec<VideoFrame>, String> {
+    fn drain_outputs(&self) -> Result<Vec<PlaybackFrame>, String> {
         let items = {
             let mut guard = self
                 .shared
@@ -427,7 +431,7 @@ impl HwDecoder for VideoToolboxDecoder {
         HardwareBackend::VideoToolbox
     }
 
-    fn decode(&mut self, packet: &[u8], pts: i64) -> Result<Vec<VideoFrame>, String> {
+    fn decode_playback(&mut self, packet: &[u8], pts: i64) -> Result<Vec<PlaybackFrame>, String> {
         if packet.is_empty() {
             return Ok(Vec::new());
         }
@@ -517,7 +521,8 @@ impl HwDecoder for VideoToolboxDecoder {
             self.session.decode_frame(
                 &sample,
                 VTDecodeFrameFlags(0),
-                ptr::null_mut(),
+                // Opaque 64-bit token, never dereferenced. Preserve the original PTS even if CoreMedia rescales it.
+                ptr::without_provenance_mut(pts as usize),
                 &mut info_flags,
             )
         };
@@ -530,14 +535,21 @@ impl HwDecoder for VideoToolboxDecoder {
         self.drain_outputs()
     }
 
-    fn flush(&mut self) -> Result<Vec<VideoFrame>, String> {
+    fn flush_playback(&mut self) -> Result<Vec<PlaybackFrame>, crate::VideoError> {
+        // SAFETY: The session and its callback state remain alive until both drain calls finish.
+        let rc = unsafe { self.session.finish_delayed_frames() };
+        if rc != 0 {
+            return Err(crate::VideoError::Malformed(format!(
+                "VideoToolbox finish delayed frames failed ({rc})"
+            )));
+        }
         // SAFETY: Waits for all pending asynchronous frames to be emitted via callback.
         let rc = unsafe { self.session.wait_for_asynchronous_frames() };
         if rc != 0 {
-            return Err(format!(
+            return Err(crate::VideoError::Malformed(format!(
                 "VTDecompressionSessionWaitForAsynchronousFrames failed ({rc})"
-            ));
+            )));
         }
-        self.drain_outputs()
+        self.drain_outputs().map_err(crate::VideoError::Malformed)
     }
 }
