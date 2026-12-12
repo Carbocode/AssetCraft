@@ -23,7 +23,48 @@ $work = (New-Item -ItemType Directory -Path (Join-Path ([System.IO.Path]::GetTem
 try {
     $outputPath = (New-Item -ItemType Directory -Force -Path $Output).FullName
     Expand-Archive -Path $Archive -DestinationPath "$work/staging"
-    magick "$repo/assets/icon.png" -define 'icon:auto-resize=256,128,64,48,32,16' "$work/assetcraft.ico"
+    $magickCmd = Get-Command magick -ErrorAction SilentlyContinue
+    if ($magickCmd) {
+        $magickDir = Split-Path -Parent $magickCmd.Source
+        $codersDir = Join-Path $magickDir 'modules\coders'
+        if ((Test-Path -LiteralPath $codersDir) -and -not $env:MAGICK_CODER_MODULE_PATH) {
+            $env:MAGICK_CODER_MODULE_PATH = $codersDir
+        }
+        if (-not $env:MAGICK_CONFIGURE_PATH) {
+            $env:MAGICK_CONFIGURE_PATH = $magickDir
+        }
+    }
+    $icoBuilt = $false
+    if ($magickCmd) {
+        try {
+            & $magickCmd.Source "$repo/assets/icon.png" -define 'icon:auto-resize=256,128,64,48,32,16' "$work/assetcraft.ico"
+            $icoBuilt = Test-Path -LiteralPath "$work/assetcraft.ico"
+        } catch {
+            Write-Warning "ImageMagick failed to build ICO ($($_.Exception.Message)); falling back to embedded PNG ICO"
+        }
+    }
+    if (-not $icoBuilt) {
+        # Vista+ ICO container with an embedded 256x256 PNG payload (accepted by WiX 5).
+        $pngBytes = [System.IO.File]::ReadAllBytes("$repo/assets/icon.png")
+        $icoStream = [System.IO.MemoryStream]::new()
+        $writer = [System.IO.BinaryWriter]::new($icoStream)
+        $writer.Write([uint16]0) # Reserved
+        $writer.Write([uint16]1) # Type: ICO
+        $writer.Write([uint16]1) # Image count
+        $writer.Write([byte]0)   # Width (0 = 256)
+        $writer.Write([byte]0)   # Height (0 = 256)
+        $writer.Write([byte]0)   # Color palette
+        $writer.Write([byte]0)   # Reserved
+        $writer.Write([uint16]1) # Color planes
+        $writer.Write([uint16]32) # Bits per pixel
+        $writer.Write([uint32]$pngBytes.Length)
+        $writer.Write([uint32]22) # Offset of PNG data (6 + 16)
+        $writer.Write($pngBytes)
+        $writer.Flush()
+        [System.IO.File]::WriteAllBytes("$work/assetcraft.ico", $icoStream.ToArray())
+        $writer.Dispose()
+        $icoStream.Dispose()
+    }
     dotnet tool install wix --version 5.0.2 --tool-path "$work/tools"
     $wix = "$work/tools/wix.exe"
     $installer = "$outputPath/assetcraft-windows-$archiveArchitecture.msi"
