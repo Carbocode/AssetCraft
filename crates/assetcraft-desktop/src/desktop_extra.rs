@@ -1258,7 +1258,9 @@ mod tests {
             clip.render_at(0, &cancel)
                 .unwrap()
                 .data()
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .all(|p| p[3] == 0)
         );
         let middle = clip.render_at(5, &cancel).unwrap();

@@ -316,7 +316,7 @@ fn downscale_rgba(image: &Image, max_edge: u32) -> (u32, u32, Vec<u8>) {
             data.to_vec()
         } else {
             let mut out = Vec::with_capacity(width as usize * height as usize * 4);
-            for pixel in data.chunks_exact(3) {
+            for pixel in data.as_chunks::<3>().0 {
                 out.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
             }
             out

@@ -629,23 +629,31 @@ impl HevcVaapiDecoder {
             sp.slice_segment_address = sl.slice_segment_address;
             sp.ref_pic_list = [[0xff; 15]; 2];
             if sl.slice_type != 2 && !l0_temp.is_empty() {
-                for idx in 0..sl.num_ref_l0.min(15) {
+                for (idx, dst) in sp.ref_pic_list[0]
+                    .iter_mut()
+                    .enumerate()
+                    .take(sl.num_ref_l0.min(15))
+                {
                     let temp_idx = sl
                         .rpl_mod_l0
                         .as_ref()
                         .and_then(|m| m.get(idx).copied())
                         .map_or(idx, |v| v as usize);
-                    sp.ref_pic_list[0][idx] = l0_temp[temp_idx % l0_temp.len()];
+                    *dst = l0_temp[temp_idx % l0_temp.len()];
                 }
             }
             if sl.slice_type == 0 && !l1_temp.is_empty() {
-                for idx in 0..sl.num_ref_l1.min(15) {
+                for (idx, dst) in sp.ref_pic_list[1]
+                    .iter_mut()
+                    .enumerate()
+                    .take(sl.num_ref_l1.min(15))
+                {
                     let temp_idx = sl
                         .rpl_mod_l1
                         .as_ref()
                         .and_then(|m| m.get(idx).copied())
                         .map_or(idx, |v| v as usize);
-                    sp.ref_pic_list[1][idx] = l1_temp[temp_idx % l1_temp.len()];
+                    *dst = l1_temp[temp_idx % l1_temp.len()];
                 }
             }
             sp.long_slice_flags = u32::from(i == last_idx)
