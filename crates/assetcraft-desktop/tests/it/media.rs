@@ -667,11 +667,8 @@ fn video_playback_keeps_presentation_order_after_seeking_backwards() {
     let display = display.pixels().unwrap();
     assert_eq!(display.size[0], 321);
     assert_eq!(display.size[1], reference.dimensions().1 as usize);
-    for (pixel, expected) in display
-        .pixels
-        .iter()
-        .zip(reference.to_rgba8().chunks_exact(4))
-    {
+    let reference_rgba = reference.to_rgba8();
+    for (pixel, expected) in display.pixels.iter().zip(reference_rgba.as_chunks::<4>().0) {
         assert!(
             pixel
                 .to_array()
@@ -714,7 +711,11 @@ fn eight_bit_player_texture_preserves_chroma_range_and_odd_dimensions() {
             let texture = desktop_video::player_pixels(&frame, 0, 4).unwrap();
             let reference = desktop_video::poster(&frame, 0, 4).unwrap();
             assert_eq!(texture.size, [4, 2]);
-            for (pixel, expected) in texture.pixels.iter().zip(reference.data().chunks_exact(4)) {
+            for (pixel, expected) in texture
+                .pixels
+                .iter()
+                .zip(reference.data().as_chunks::<4>().0)
+            {
                 assert!(
                     pixel
                         .to_array()

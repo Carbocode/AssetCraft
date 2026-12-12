@@ -492,10 +492,10 @@ fn decode_interleaved_jpeg_ls(bytes: &[u8]) -> Result<Option<Image>, OcrError> {
             }
         }
         SampleType::U16 => {
-            for pair in pixels.chunks_exact_mut(2) {
-                let value = u32::from(u16::from_le_bytes([pair[0], pair[1]]));
+            for pair in pixels.as_chunks_mut::<2>().0 {
+                let value = u32::from(u16::from_le_bytes(*pair));
                 let normalized = ((value * 65_535 + source_max / 2) / source_max) as u16;
-                pair.copy_from_slice(&normalized.to_ne_bytes());
+                *pair = normalized.to_ne_bytes();
             }
         }
         _ => {}

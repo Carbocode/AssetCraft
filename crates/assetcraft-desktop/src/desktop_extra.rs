@@ -1259,7 +1259,9 @@ mod tests {
             frames[0]
                 .image
                 .to_rgba8()
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .all(|pixel| pixel[3] == 0)
         );
         assert_eq!(alpha(&frames[5].image, 30, 32), 255);
