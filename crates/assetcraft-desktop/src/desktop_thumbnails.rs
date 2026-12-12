@@ -451,6 +451,19 @@ fn decode_image(
     format: craft::image_codecs::Format,
     cancel: &Cancel,
 ) -> Result<Image, ThumbError> {
+    if matches!(
+        format,
+        craft::image_codecs::Format::Avif | craft::image_codecs::Format::Heif
+    ) && let Ok(decoded) = assetcraft_hwvideo::still_image::decode_avif_or_heif(bytes)
+        && decoded.backend.is_hardware()
+        && decoded.mirror.is_none()
+        && let Ok(image) = desktop_video::poster(&decoded.frame, decoded.rotation, 4096)
+    {
+        if cancel.is_cancelled() {
+            return Err(ThumbError::Cancelled);
+        }
+        return Ok(image);
+    }
     let image = decode_as_with(
         format,
         bytes,
