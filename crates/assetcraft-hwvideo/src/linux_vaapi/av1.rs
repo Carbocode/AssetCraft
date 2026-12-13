@@ -405,7 +405,7 @@ impl Av1VaapiDecoder {
             if !show_frame {
                 showable_frame = br.read_bit().ok_or("truncated showable_frame")?;
             } else {
-                showable_frame = frame_type == AV1_KEY_FRAME;
+                showable_frame = frame_type != AV1_KEY_FRAME;
             }
             error_resilient_mode =
                 if frame_type == AV1_SWITCH_FRAME || (frame_type == AV1_KEY_FRAME && show_frame) {
@@ -919,7 +919,9 @@ impl Av1VaapiDecoder {
                 .read_bit()
                 .ok_or("truncated tile_start_and_end_present_flag")?;
             if has_start_end {
-                let tile_bits = (32 - u32::from(num_tiles - 1).leading_zeros()) as usize;
+                let tile_bits = (tile_log2(1, u32::from(pending.tile_cols.max(1)))
+                    + tile_log2(1, u32::from(pending.tile_rows.max(1))))
+                    as usize;
                 let s = br.read_bits(tile_bits).ok_or("truncated tg_start")? as u16;
                 let e = br.read_bits(tile_bits).ok_or("truncated tg_end")? as u16;
                 (s, e)
@@ -1572,7 +1574,9 @@ fn parse_av1_film_grain(
     } else {
         br.read_bit().ok_or("truncated chroma_scaling_from_luma")?
     };
-    if !(mono_chrome || chroma_scaling_from_luma) {
+    // VA-API AV1 path decodes 4:2:0 (subsampling_x=1, subsampling_y=1): skip chroma
+    // point counts when num_y_points == 0 per AV1 spec §5.9.30.
+    if !(mono_chrome || chroma_scaling_from_luma || fg.num_y_points == 0) {
         fg.num_cb_points = br.read_bits(4).ok_or("truncated num_cb_points")? as u8;
         for i in 0..usize::from(fg.num_cb_points).min(10) {
             fg.point_cb_value[i] = br.read_bits(8).ok_or("truncated point_cb_value")? as u8;

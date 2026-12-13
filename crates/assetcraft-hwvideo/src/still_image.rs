@@ -596,6 +596,9 @@ fn parse_iloc(
             extents.push(ItemExtent { offset, length });
         }
 
+        if !locations.contains_key(&item_id) && locations.len() >= MAX_ITEMS {
+            return Err("iloc cumulative item count exceeds limit".into());
+        }
         locations.insert(
             item_id,
             ItemLocation {
@@ -810,6 +813,9 @@ fn parse_ipma(payload: &[u8], associations: &mut HashMap<u32, Vec<usize>>) -> Re
             r.u8()
                 .map_err(|e| format!("invalid ipma association_count: {e}"))?,
         );
+        if !associations.contains_key(&item_id) && associations.len() >= MAX_ITEMS {
+            return Err("ipma cumulative item count exceeds limit".into());
+        }
         let entry = associations.entry(item_id).or_default();
         for _ in 0..assoc_count {
             let prop_idx = if large_index {
@@ -826,6 +832,9 @@ fn parse_ipma(payload: &[u8], associations: &mut HashMap<u32, Vec<usize>>) -> Re
                 )
             };
             if prop_idx != 0 {
+                if entry.len() >= 256 {
+                    return Err("ipma property association count exceeds limit".into());
+                }
                 entry.push(prop_idx);
             }
         }
