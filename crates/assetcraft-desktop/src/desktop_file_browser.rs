@@ -2254,7 +2254,8 @@ impl FileCollectionRender<'_> {
                 {
                     grid.justified()
                 } else {
-                    grid.aspect(4.0 / 3.0).fill_row()
+                    grid.aspect(4.0 / 3.0)
+                        .column_rule(craft::ui::tile_grid::ColumnRule::FillRow)
                 };
                 let collection = grid
                     .show_items(ui, &source, &mut |&index, _| {

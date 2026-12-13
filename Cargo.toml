@@ -25,7 +25,7 @@ burn = { version = "=0.22.1", default-features = false, features = ["std", "wgpu
 cap-primitives = "=4.0.3"
 chrono = { version = "=0.4.45", default-features = false, features = ["clock", "std"] }
 cpal = { version = "=0.18.2", default-features = false }
-craft = { git = "https://github.com/storytold/craft-libs.git", rev = "90e14375a4a461fb42eba802846250b2473366f7", default-features = false, features = ["atomic", "color-transform", "image-codecs", "image-codecs-sgi", "image-codecs-sunraster", "metadata", "pdf-read", "pdf-raster", "settings", "sniff", "eps", "svg", "raw", "zip", "vectorcraft-format", "mesh-gltf", "mesh-obj", "xml", "mesh-fbx", "usd", "aep", "dxf", "dwg"] }
+craft = { git = "https://github.com/storytold/craft-libs.git", rev = "030444d9563567a342e5379ef152a8d91aa9ed44", default-features = false, features = ["atomic", "color-transform", "image-codecs", "image-codecs-sgi", "image-codecs-sunraster", "metadata", "pdf-read", "pdf-raster", "settings", "sniff", "eps", "svg", "raw", "zip", "vectorcraft-format", "mesh-gltf", "mesh-obj", "xml", "mesh-fbx", "usd", "aep", "dxf", "dwg"] }
 eframe = { version = "=0.37.0", default-features = false, features = ["accesskit"] }
 flate2 = { version = "=1.1.11", default-features = false }
 futures-executor = "=0.3.32"
@@ -60,25 +60,28 @@ windows = { version = "=0.62.2", features = ["Win32_System_Com", "Win32_System_S
 wuff = { version = "=0.2.10", default-features = false, features = ["brotli"] }
 
 [patch.crates-io]
-ecolor = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
-emath = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
-epaint = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
-epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
-egui = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
-egui-winit = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
-egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
-egui_glow = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
-eframe = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
-winit = { git = "https://github.com/storytold/winit.git", rev = "a517b3846ee8457d84ee4975110bfda6797c44dc" }
+ecolor = { git = "https://github.com/storytold/egui.git", rev = "dab3e05b3ee4636814834c5d846e12ebcf133dc6" }
+emath = { git = "https://github.com/storytold/egui.git", rev = "dab3e05b3ee4636814834c5d846e12ebcf133dc6" }
+epaint = { git = "https://github.com/storytold/egui.git", rev = "dab3e05b3ee4636814834c5d846e12ebcf133dc6" }
+epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "dab3e05b3ee4636814834c5d846e12ebcf133dc6" }
+egui = { git = "https://github.com/storytold/egui.git", rev = "dab3e05b3ee4636814834c5d846e12ebcf133dc6" }
+egui-winit = { git = "https://github.com/storytold/egui.git", rev = "dab3e05b3ee4636814834c5d846e12ebcf133dc6" }
+egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "dab3e05b3ee4636814834c5d846e12ebcf133dc6" }
+egui_glow = { git = "https://github.com/storytold/egui.git", rev = "dab3e05b3ee4636814834c5d846e12ebcf133dc6" }
+eframe = { git = "https://github.com/storytold/egui.git", rev = "dab3e05b3ee4636814834c5d846e12ebcf133dc6" }
+winit = { git = "https://github.com/storytold/winit.git", rev = "60d49bec0ab21a0f085dd0f89587771d42fdeda4" }
 
-hayro = { git = "https://github.com/storytold/craft-libs.git", rev = "90e14375a4a461fb42eba802846250b2473366f7" }
-hayro-interpret = { git = "https://github.com/storytold/craft-libs.git", rev = "90e14375a4a461fb42eba802846250b2473366f7" }
-hayro-syntax = { git = "https://github.com/storytold/craft-libs.git", rev = "90e14375a4a461fb42eba802846250b2473366f7" }
-hayro-jbig2 = { git = "https://github.com/storytold/craft-libs.git", rev = "90e14375a4a461fb42eba802846250b2473366f7" }
-hayro-cmap = { git = "https://github.com/storytold/craft-libs.git", rev = "90e14375a4a461fb42eba802846250b2473366f7" }
-hayro-postscript = { git = "https://github.com/storytold/craft-libs.git", rev = "90e14375a4a461fb42eba802846250b2473366f7" }
-vello_cpu = { git = "https://github.com/storytold/craft-libs.git", rev = "90e14375a4a461fb42eba802846250b2473366f7" }
-vello_common = { git = "https://github.com/storytold/craft-libs.git", rev = "90e14375a4a461fb42eba802846250b2473366f7" }
+hayro = { git = "https://github.com/storytold/craft-libs.git", rev = "030444d9563567a342e5379ef152a8d91aa9ed44" }
+hayro-interpret = { git = "https://github.com/storytold/craft-libs.git", rev = "030444d9563567a342e5379ef152a8d91aa9ed44" }
+hayro-syntax = { git = "https://github.com/storytold/craft-libs.git", rev = "030444d9563567a342e5379ef152a8d91aa9ed44" }
+hayro-jbig2 = { git = "https://github.com/storytold/craft-libs.git", rev = "030444d9563567a342e5379ef152a8d91aa9ed44" }
+hayro-cmap = { git = "https://github.com/storytold/craft-libs.git", rev = "030444d9563567a342e5379ef152a8d91aa9ed44" }
+hayro-postscript = { git = "https://github.com/storytold/craft-libs.git", rev = "030444d9563567a342e5379ef152a8d91aa9ed44" }
+linesweeper = { git = "https://github.com/storytold/craft-libs.git", rev = "030444d9563567a342e5379ef152a8d91aa9ed44" }
+vello_cpu = { git = "https://github.com/storytold/craft-libs.git", rev = "030444d9563567a342e5379ef152a8d91aa9ed44" }
+vello_common = { git = "https://github.com/storytold/craft-libs.git", rev = "030444d9563567a342e5379ef152a8d91aa9ed44" }
+skrifa = { git = "https://github.com/storytold/craft-libs.git", rev = "030444d9563567a342e5379ef152a8d91aa9ed44" }
+kurbo = { git = "https://github.com/storytold/craft-libs.git", rev = "030444d9563567a342e5379ef152a8d91aa9ed44" }
 
 [profile.dev]
 debug = "line-tables-only"

@@ -9940,7 +9940,8 @@ impl Desktop {
         } else if fit_sections {
             grid.aspect(4.0 / 3.0)
         } else {
-            grid.aspect(4.0 / 3.0).fill_row()
+            grid.aspect(4.0 / 3.0)
+                .column_rule(craft::ui::tile_grid::ColumnRule::FillRow)
         };
         let (section, opened, dropped, menu, response) = Frame::new()
             .inner_margin(Margin::symmetric(horizontal_pad, pad))
@@ -10699,18 +10700,23 @@ impl ShellApp for Desktop {
             self.zoom.clamp(0.6, next_zoom_limit)
         };
         self.zoom_limit = next_zoom_limit;
-        let shell = AppShell::new(WindowKey::main()).title_bar(|ui, _, app: &mut Self| {
-            let output = TitleBar::new()
-                .show(ui, |ui, _| app.workspace_header(ui))
-                .output;
-            if output.close_requested {
-                ui.ctx().send_viewport_cmd(ViewportCommand::Close);
-            }
-        });
+        let shell = AppShell::new(WindowKey::main()).title_bar(
+            |_| None,
+            |ui, _, app: &mut Self| {
+                let output = TitleBar::new()
+                    .show(ui, |ui, _| app.workspace_header(ui))
+                    .output;
+                if output.close_requested {
+                    ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+                }
+            },
+        );
         shell
-            .status(true, move |ui, _, app| {
-                app.window_status(ui, viewing, opened)
-            })
+            .status(
+                true,
+                |_| None,
+                move |ui, _, app| app.window_status(ui, viewing, opened),
+            )
             .body_label(Word::plain(if viewing {
                 "Asset viewer"
             } else if opened {
