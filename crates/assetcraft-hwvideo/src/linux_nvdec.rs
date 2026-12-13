@@ -721,7 +721,9 @@ impl ParserState {
                 primaries: sig.color_primaries,
                 transfer: sig.transfer_characteristics,
                 matrix: sig.matrix_coefficients,
-                full_range: (sig.flags & 0x10) != 0,
+                // CUVIDEOFORMAT::video_signal_description bitfield:
+                // bits 0..=2 = video_format, bit 3 (0x08) = video_full_range_flag.
+                full_range: (sig.flags & 0x08) != 0,
             };
         }
         num_surfaces as c_int

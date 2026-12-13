@@ -48,7 +48,7 @@ const LIGHT_BG_LINE_TINT: [f32; 4] = [37.0 / 255.0, 66.0 / 255.0, 92.0 / 255.0, 
 /// Camera and styling parameters for rendering the uploaded CAD drawing.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct CadViewParams {
-    pub center: [f32; 2],
+    pub center: [f64; 2],
     pub zoom: f32,
     pub line_width_px: f32,
     pub dark_background: bool,
@@ -58,8 +58,8 @@ pub(crate) struct CadViewParams {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct CadDrawingStats {
     pub segment_count: usize,
-    pub bounds_min: [f32; 2],
-    pub bounds_max: [f32; 2],
+    pub bounds_min: [f64; 2],
+    pub bounds_max: [f64; 2],
 }
 
 /// Flattened and GPU-packed CAD linework ready for VRAM upload.
@@ -292,8 +292,8 @@ impl CadGpu {
         let output = self.output.as_ref()?;
 
         let rel_center = [
-            (f64::from(params.center[0]) - geometry.origin[0]) as f32,
-            (f64::from(params.center[1]) - geometry.origin[1]) as f32,
+            (params.center[0] - geometry.origin[0]) as f32,
+            (params.center[1] - geometry.origin[1]) as f32,
         ];
         let line_tint = if params.dark_background {
             DARK_BG_LINE_TINT
@@ -511,8 +511,8 @@ pub(crate) fn prepare_drawing(
 
     let stats = CadDrawingStats {
         segment_count: acc.count,
-        bounds_min: [acc.min_x as f32, acc.min_y as f32],
-        bounds_max: [acc.max_x as f32, acc.max_y as f32],
+        bounds_min: [acc.min_x, acc.min_y],
+        bounds_max: [acc.max_x, acc.max_y],
     };
 
     Some(PreparedCadDrawing {

@@ -1114,6 +1114,9 @@ impl Previews {
             page.paint(cx, rect);
             return true;
         }
+        if surface == PreviewSurface::Grid && self.paint_hover_if_active(cx, rect, path) {
+            return true;
+        }
         if self.is_unsupported(path) {
             self.paint_fallback_icon(cx, rect, path, self.is_text(path));
             return true;
@@ -1121,9 +1124,6 @@ impl Previews {
         if self.is_text(path) {
             self.state(cx, rect, path, surface);
             self.paint_fallback_icon(cx, rect, path, true);
-            return true;
-        }
-        if surface == PreviewSurface::Grid && self.paint_hover_if_active(cx, rect, path) {
             return true;
         }
         let state = self.state(cx, rect, path, surface);

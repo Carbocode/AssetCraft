@@ -826,14 +826,21 @@ impl HwDecoder for V4l2Decoder {
         }
 
         let mut frames = Vec::new();
-        for _ in 0..32 {
-            let before = frames.len();
-            let saw_last = self
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1000);
+        let mut saw_last = false;
+        while std::time::Instant::now() < deadline {
+            if self
                 .drain_capture(25, &mut frames)
-                .map_err(crate::VideoError::Malformed)?;
-            if saw_last || frames.len() == before {
+                .map_err(crate::VideoError::Malformed)?
+            {
+                saw_last = true;
                 break;
             }
+        }
+        if !saw_last {
+            return Err(crate::VideoError::Malformed(
+                "V4L2 flush timed out waiting for V4L2_BUF_FLAG_LAST".into(),
+            ));
         }
         Ok(frames)
     }

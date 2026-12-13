@@ -25,9 +25,37 @@ fn corners(orientation: u16) -> [usize; 4] {
         _ => [0, 1, 2, 3],
     }
 }
+fn clamp_to_texture_side(image: ColorImage, max_side: usize) -> ColorImage {
+    let [w, h] = image.size;
+    if w == 0 || h == 0 || (w <= max_side && h <= max_side) || max_side == 0 {
+        return image;
+    }
+    let max_dim = w.max(h);
+    let out_w = (w * max_side / max_dim).max(1);
+    let out_h = (h * max_side / max_dim).max(1);
+    let mut pixels = Vec::with_capacity(out_w * out_h);
+    for oy in 0..out_h {
+        let sy = (oy * h / out_h).min(h - 1);
+        let row = sy * w;
+        for ox in 0..out_w {
+            let sx = (ox * w / out_w).min(w - 1);
+            pixels.push(image.pixels[row + sx]);
+        }
+    }
+    ColorImage {
+        size: [out_w, out_h],
+        source_size: craft::egui::vec2(out_w as f32, out_h as f32),
+        pixels,
+    }
+}
+
 impl Presentation {
     pub fn update(&mut self, ctx: &Context, index: usize, image: ColorImage) {
-        if let Some(texture) = &mut self.texture {
+        let max_side = ctx.input(|i| i.max_texture_side);
+        let image = clamp_to_texture_side(image, max_side);
+        if let Some(texture) = &mut self.texture
+            && texture.size() == image.size
+        {
             texture.set_partial([0, 0], image, TextureOptions::LINEAR)
         } else {
             self.texture = Some(ctx.load_texture("animation", image, TextureOptions::LINEAR))

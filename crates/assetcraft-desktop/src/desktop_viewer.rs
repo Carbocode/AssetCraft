@@ -1214,17 +1214,18 @@ impl Viewer {
                         (canvas_rect.width() * ppp).round().clamp(64.0, 4096.0) as u32,
                         (canvas_rect.height() * ppp).round().clamp(64.0, 4096.0) as u32,
                     ];
-                    let span_x = (stats.bounds_max[0] - stats.bounds_min[0]).max(1e-4);
-                    let span_y = (stats.bounds_max[1] - stats.bounds_min[1]).max(1e-4);
+                    let span_x = (stats.bounds_max[0] - stats.bounds_min[0]).max(1e-4) as f32;
+                    let span_y = (stats.bounds_max[1] - stats.bounds_min[1]).max(1e-4) as f32;
+                    let fit_zoom =
+                        ((vp_px[0] as f32 / span_x).min(vp_px[1] as f32 / span_y) * 0.9).max(1e-4);
                     if params.zoom <= 0.0 {
-                        params.zoom = ((vp_px[0] as f32 / span_x).min(vp_px[1] as f32 / span_y)
-                            * 0.9)
-                            .max(1e-4);
+                        params.zoom = fit_zoom;
                     }
                     if resp.dragged() {
                         let delta = resp.drag_delta() * ppp;
-                        params.center[0] -= delta.x / params.zoom.max(1e-6);
-                        params.center[1] += delta.y / params.zoom.max(1e-6);
+                        let inv_zoom = 1.0 / f64::from(params.zoom.max(1e-6));
+                        params.center[0] -= f64::from(delta.x) * inv_zoom;
+                        params.center[1] += f64::from(delta.y) * inv_zoom;
                     }
                     if resp.hovered() {
                         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
@@ -1242,7 +1243,7 @@ impl Viewer {
                                     (stats.bounds_min[0] + stats.bounds_max[0]) * 0.5,
                                     (stats.bounds_min[1] + stats.bounds_max[1]) * 0.5,
                                 ];
-                                params.zoom = 0.0;
+                                params.zoom = fit_zoom;
                             }
                             ui.checkbox(&mut params.dark_background, "Dark");
                             ui.add(
@@ -1533,11 +1534,19 @@ fn prepare_gpu_still_off_ui(
     if cancel.is_cancelled() {
         return None;
     }
-    let meta = std::fs::metadata(path).ok()?;
+    let file = assetcraft::local_file::open_read(path).ok()?;
+    let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_GPU_STILL_BYTES {
         return None;
     }
-    let bytes = std::fs::read(path).ok()?;
+    use std::io::Read as _;
+    let mut bytes = Vec::with_capacity(meta.len().min(MAX_GPU_STILL_BYTES) as usize);
+    file.take(MAX_GPU_STILL_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_GPU_STILL_BYTES {
+        return None;
+    }
     if cancel.is_cancelled() {
         return None;
     }

@@ -19,9 +19,10 @@ use super::va::{
 const SURFACE_POOL_SIZE: usize = 20;
 
 const VA_PICTURE_HEVC_INVALID: u32 = 0x0000_0001;
-const VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE: u32 = 0x0000_0008;
-const VA_PICTURE_HEVC_RPS_ST_CURR_AFTER: u32 = 0x0000_0010;
-const VA_PICTURE_HEVC_RPS_LT_CURR: u32 = 0x0000_0020;
+const VA_PICTURE_HEVC_LONG_TERM_REFERENCE: u32 = 0x0000_0008;
+const VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE: u32 = 0x0000_0010;
+const VA_PICTURE_HEVC_RPS_ST_CURR_AFTER: u32 = 0x0000_0020;
+const VA_PICTURE_HEVC_RPS_LT_CURR: u32 = 0x0000_0040;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -459,7 +460,9 @@ impl HevcVaapiDecoder {
                 } else if st_after_pocs.contains(&entry.poc) {
                     flags |= VA_PICTURE_HEVC_RPS_ST_CURR_AFTER;
                 } else if lt_curr_pocs.contains(&entry.poc) {
-                    flags |= VA_PICTURE_HEVC_RPS_LT_CURR;
+                    flags |= VA_PICTURE_HEVC_LONG_TERM_REFERENCE | VA_PICTURE_HEVC_RPS_LT_CURR;
+                } else if lt_foll_pocs.contains(&entry.poc) {
+                    flags |= VA_PICTURE_HEVC_LONG_TERM_REFERENCE;
                 }
                 reference_frames[slot] = VaPictureHevc {
                     picture_id: session.surface_id(entry.surface_idx),
@@ -866,11 +869,12 @@ impl HevcVaapiDecoder {
             }
             let _ = r.read_bit().map_err(|_| "truncated alignment bit")?;
             r.byte_align();
-            let (raw_pos, emu) = count_emu_prev_bytes(nal, r.byte_pos());
+            let (_, emu) = count_emu_prev_bytes(nal, r.byte_pos());
             let mut inherited = base.clone();
             inherited.dependent = true;
             inherited.slice_segment_address = slice_segment_address;
-            inherited.slice_data_byte_offset = raw_pos as u32;
+            // libva expects slice_data_byte_offset in unescaped RBSP bytes + 2-byte NAL header.
+            inherited.slice_data_byte_offset = (r.byte_pos() + 2) as u32;
             inherited.emu_prev_bytes = emu;
             return Ok(inherited);
         }
@@ -984,10 +988,24 @@ impl HevcVaapiDecoder {
 
         if slice_type != 2 {
             if r.read_bit().map_err(|_| "truncated num_ref_idx_override")? {
-                num_ref_l0 = (r.read_ue().map_err(|_| "truncated num_ref_l0")? + 1) as usize;
-                if slice_type == 0 {
-                    num_ref_l1 = (r.read_ue().map_err(|_| "truncated num_ref_l1")? + 1) as usize;
+                let l0_minus1 = r.read_ue().map_err(|_| "truncated num_ref_l0")?;
+                if l0_minus1 > 14 {
+                    return Err("HEVC num_ref_l0 out of range".into());
                 }
+                num_ref_l0 = (l0_minus1 + 1) as usize;
+                if slice_type == 0 {
+                    let l1_minus1 = r.read_ue().map_err(|_| "truncated num_ref_l1")?;
+                    if l1_minus1 > 14 {
+                        return Err("HEVC num_ref_l1 out of range".into());
+                    }
+                    num_ref_l1 = (l1_minus1 + 1) as usize;
+                }
+            }
+            if num_ref_l0 == 0 || num_ref_l0 > 15 {
+                return Err("HEVC num_ref_l0 out of range".into());
+            }
+            if slice_type == 0 && (num_ref_l1 == 0 || num_ref_l1 > 15) {
+                return Err("HEVC num_ref_l1 out of range".into());
             }
             let num_poc_total_curr = st_rps.as_ref().map_or(0usize, |rps| {
                 rps.s0.iter().filter(|&&(_, u)| u).count()
@@ -1104,7 +1122,7 @@ impl HevcVaapiDecoder {
         // Byte alignment: trailing 1 bit + 0 bits to byte boundary.
         let _ = r.read_bit().map_err(|_| "truncated alignment bit")?;
         r.byte_align();
-        let (raw_pos, emu) = count_emu_prev_bytes(nal, r.byte_pos());
+        let (_, emu) = count_emu_prev_bytes(nal, r.byte_pos());
 
         Ok(ParsedHevcSlice {
             nal_type,
@@ -1137,7 +1155,7 @@ impl HevcVaapiDecoder {
             beta_offset_div2,
             tc_offset_div2,
             loop_filter_across_slices,
-            slice_data_byte_offset: raw_pos as u32,
+            slice_data_byte_offset: (r.byte_pos() + 2) as u32,
             emu_prev_bytes: emu,
         })
     }

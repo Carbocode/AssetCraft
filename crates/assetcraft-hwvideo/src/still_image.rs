@@ -236,6 +236,7 @@ fn parse_meta_box(file_bytes: &[u8], meta_payload: &[u8]) -> Result<ParsedStillI
     let mut associations: HashMap<u32, Vec<usize>> = HashMap::new();
     let mut references: Vec<ItemReference> = Vec::new();
 
+    let mut total_extents = 0usize;
     for (count, box_res) in BoxIter::new(r.rest()).enumerate() {
         if count >= MAX_BOXES {
             return Err("meta box exceeds child box limit".into());
@@ -245,7 +246,7 @@ fn parse_meta_box(file_bytes: &[u8], meta_payload: &[u8]) -> Result<ParsedStillI
             b"hdlr" => parse_hdlr(b.payload)?,
             b"pitm" => primary_id = Some(parse_pitm(b.payload)?),
             b"iinf" => parse_iinf(b.payload, &mut items)?,
-            b"iloc" => parse_iloc(b.payload, &mut locations)?,
+            b"iloc" => parse_iloc(b.payload, &mut locations, &mut total_extents)?,
             b"idat" => idat_payload = Some(b.payload),
             b"iprp" => parse_iprp(b.payload, &mut properties, &mut associations)?,
             b"iref" => parse_iref(b.payload, &mut references)?,
@@ -518,7 +519,11 @@ fn read_sized_u64(r: &mut Reader<'_>, size: u8) -> Result<u64, String> {
     }
 }
 
-fn parse_iloc(payload: &[u8], locations: &mut HashMap<u32, ItemLocation>) -> Result<(), String> {
+fn parse_iloc(
+    payload: &[u8],
+    locations: &mut HashMap<u32, ItemLocation>,
+    total_extents: &mut usize,
+) -> Result<(), String> {
     let mut r = Reader::labeled(payload, "iloc");
     let (version, _flags) = r
         .full_header()
@@ -576,9 +581,10 @@ fn parse_iloc(payload: &[u8], locations: &mut HashMap<u32, ItemLocation>) -> Res
             r.u16()
                 .map_err(|e| format!("invalid iloc extent_count: {e}"))?,
         );
-        if extent_count > MAX_EXTENTS {
-            return Err(format!("iloc extent count {extent_count} exceeds limit"));
-        }
+        *total_extents = total_extents
+            .checked_add(extent_count)
+            .filter(|&count| count <= MAX_EXTENTS)
+            .ok_or_else(|| format!("iloc extent count {extent_count} exceeds metadata limit"))?;
 
         let mut extents = Vec::with_capacity(extent_count);
         for _ in 0..extent_count {

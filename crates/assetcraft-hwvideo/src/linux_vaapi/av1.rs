@@ -397,22 +397,27 @@ impl Av1VaapiDecoder {
                 )?;
                 return Ok(Some(frame));
             }
+            const AV1_KEY_FRAME: u32 = 0;
+            const AV1_INTRA_ONLY_FRAME: u32 = 2;
+            const AV1_SWITCH_FRAME: u32 = 3;
             frame_type = br.read_bits(2).ok_or("truncated frame_type")?;
             show_frame = br.read_bit().ok_or("truncated show_frame")?;
             if !show_frame {
                 showable_frame = br.read_bit().ok_or("truncated showable_frame")?;
             } else {
-                showable_frame = frame_type == 0;
+                showable_frame = frame_type == AV1_KEY_FRAME;
             }
-            error_resilient_mode = if frame_type == 2 || (frame_type == 0 && show_frame) {
-                true
-            } else {
-                br.read_bit().ok_or("truncated error_resilient_mode")?
-            };
+            error_resilient_mode =
+                if frame_type == AV1_SWITCH_FRAME || (frame_type == AV1_KEY_FRAME && show_frame) {
+                    true
+                } else {
+                    br.read_bit().ok_or("truncated error_resilient_mode")?
+                };
+            let _ = AV1_INTRA_ONLY_FRAME;
         }
 
         let _ = show_existing_frame;
-        let frame_is_intra = frame_type == 0 || frame_type == 3;
+        let frame_is_intra = frame_type == 0 || frame_type == 2;
         let disable_cdf_update = br.read_bit().ok_or("truncated disable_cdf_update")?;
         let allow_screen_content_tools = if seq.seq_force_screen_content_tools == 2 {
             br.read_bit()
@@ -430,7 +435,7 @@ impl Av1VaapiDecoder {
             false
         } || frame_is_intra;
 
-        let frame_size_override = if frame_type == 2 {
+        let frame_size_override = if frame_type == 3 {
             true
         } else if seq.reduced_still_picture_header {
             false
@@ -449,7 +454,7 @@ impl Av1VaapiDecoder {
             br.read_bits(3).ok_or("truncated primary_ref_frame")? as u8
         };
 
-        let refresh_frame_flags = if frame_type == 2 || (frame_type == 0 && show_frame) {
+        let refresh_frame_flags = if frame_type == 3 || (frame_type == 0 && show_frame) {
             0xffu8
         } else {
             br.read_bits(8).ok_or("truncated refresh_frame_flags")? as u8
@@ -758,7 +763,7 @@ impl Av1VaapiDecoder {
 
         // Film grain params.
         let film_grain_info = if seq.film_grain_params_present && (show_frame || showable_frame) {
-            parse_av1_film_grain(&mut br, &self.refs, seq.color.mono_chrome)?
+            parse_av1_film_grain(&mut br, frame_type, &self.refs, seq.color.mono_chrome)?
         } else {
             // SAFETY: Plain C struct where zero-initialization is valid.
             unsafe { std::mem::zeroed() }
@@ -924,8 +929,16 @@ impl Av1VaapiDecoder {
         } else {
             (0, 0)
         };
+        let expected_start =
+            u16::try_from(pending.tiles.len()).map_err(|_| "AV1 pending tile count overflow")?;
+        if tg_start != expected_start || tg_start > tg_end || tg_end >= num_tiles {
+            self.pending = None;
+            return Err("non-contiguous or out-of-range AV1 tile group".into());
+        }
         br.byte_align();
         let mut pos = br.byte_pos();
+        const MAX_AV1_FRAME_BYTES: usize = 32 * 1024 * 1024;
+        let mut cumulative_bytes: usize = pending.tiles.iter().map(|(_, data)| data.len()).sum();
 
         for tile_num in tg_start..=tg_end {
             let tile_row = tile_num / pending.tile_cols.max(1);
@@ -942,6 +955,10 @@ impl Av1VaapiDecoder {
                 }
                 sz + 1
             };
+            cumulative_bytes = cumulative_bytes
+                .checked_add(tile_size)
+                .filter(|&total| total <= MAX_AV1_FRAME_BYTES)
+                .ok_or("AV1 tile data exceeds frame budget")?;
             let tile_bytes = payload
                 .get(pos..pos + tile_size)
                 .ok_or("truncated AV1 tile payload")?;
@@ -960,7 +977,7 @@ impl Av1VaapiDecoder {
             pending.tiles.push((sp, tile_bytes.to_vec()));
         }
 
-        if tg_end + 1 < num_tiles {
+        if pending.tiles.len() < usize::from(num_tiles) {
             return Ok(None);
         }
 
@@ -1402,9 +1419,9 @@ fn av1_decode_signed_subexp_with_ref(
         let recenter = if x > 2 * ref_off {
             x
         } else if (x & 1) != 0 {
-            ref_off + ((x + 1) >> 1)
+            ref_off - ((x + 1) >> 1)
         } else {
-            ref_off - (x >> 1)
+            ref_off + (x >> 1)
         };
         recenter + low
     } else {
@@ -1412,9 +1429,9 @@ fn av1_decode_signed_subexp_with_ref(
         let recenter = if x > 2 * rev_ref {
             x
         } else if (x & 1) != 0 {
-            rev_ref + ((x + 1) >> 1)
+            rev_ref - ((x + 1) >> 1)
         } else {
-            rev_ref - (x >> 1)
+            rev_ref + (x >> 1)
         };
         high - 1 - recenter
     };
@@ -1516,6 +1533,7 @@ fn parse_av1_global_motion(
 
 fn parse_av1_film_grain(
     br: &mut Av1BitReader<'_>,
+    frame_type: u32,
     refs: &[Option<RefSlotMeta>; 8],
     mono_chrome: bool,
 ) -> Result<VaFilmGrainStructAv1, String> {
@@ -1526,7 +1544,11 @@ fn parse_av1_film_grain(
         return Ok(fg);
     }
     let grain_seed = br.read_bits(16).ok_or("truncated grain_seed")? as u16;
-    let update_grain = br.read_bit().ok_or("truncated update_grain")?;
+    let update_grain = if frame_type == 1 {
+        br.read_bit().ok_or("truncated update_grain")?
+    } else {
+        true
+    };
     if !update_grain {
         let ref_idx = br
             .read_bits(3)
