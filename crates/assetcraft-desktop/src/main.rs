@@ -1,9 +1,13 @@
 #![deny(unsafe_code)]
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod desktop_animation;
+#[path = "desktop_animation/presentation.rs"]
+mod desktop_animation_presentation;
 mod desktop_apng;
 mod desktop_audio;
 mod desktop_background_jobs;
+mod desktop_cad_gpu;
 mod desktop_clipboard;
 mod desktop_command;
 mod desktop_comments;
@@ -19,6 +23,8 @@ mod desktop_file_transfer_linux;
 #[cfg(target_os = "macos")]
 mod desktop_file_transfer_macos;
 mod desktop_files;
+mod desktop_gpu_common;
+mod desktop_hdr_gpu;
 mod desktop_models;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod desktop_move_recovery;
@@ -27,12 +33,16 @@ mod desktop_ocr;
 mod desktop_operations;
 mod desktop_player;
 mod desktop_recents;
+mod desktop_scene_gpu;
+mod desktop_scene_gpu_thumb;
 mod desktop_scene_render;
 mod desktop_scene_viewer;
 mod desktop_semantic;
+mod desktop_shell;
 mod desktop_sound;
 mod desktop_text_page;
 mod desktop_text_syntax;
+mod desktop_texture_gpu;
 mod desktop_textures;
 mod desktop_thumbnails;
 mod desktop_transport;
@@ -42,6 +52,7 @@ mod desktop_trash;
 mod desktop_trash_windows;
 mod desktop_undo;
 mod desktop_video;
+mod desktop_video_gpu;
 mod desktop_viewer;
 mod desktop_watch_folders;
 
@@ -89,7 +100,7 @@ use craft::ui::runtime::focus::FocusRequest;
 use craft::ui::runtime::frame::FrameInput;
 use craft::ui::runtime::toast::{self, Toast};
 use craft::ui::sections::{DialogRole, FooterButton, Section};
-use craft::ui::shell::app::{AppSpec, ShellApp, run};
+use craft::ui::shell::app::{AppSpec, ShellApp};
 use craft::ui::shell::embed::CloseDecision;
 use craft::ui::shell::{AppShell, ShellRegion, TitleBar};
 use craft::ui::style::{DataColor, GlyphRole, Ink, StyleCx, UiTokens};
@@ -10650,7 +10661,7 @@ impl ShellApp for Desktop {
     }
 
     fn ui(&mut self, ui: &mut Ui) {
-        self.previews.begin_frame();
+        self.previews.begin_frame(ui.ctx());
         let opened = !self.browsing_files && self.library.is_some();
         let file_viewing = self.browsing_files && self.files.open_file.is_some();
         let viewing = file_viewing || (opened && self.viewed_position().is_some());
@@ -10815,8 +10826,9 @@ fn main() -> eframe::Result {
     )
     .frame(frame);
     let catalog = std::env::args_os().nth(1).map(PathBuf::from);
-    run(spec, move |ctx| {
+    desktop_shell::run(spec, move |ctx, render_state| {
         let mut desktop = Desktop::new(ctx);
+        desktop.viewer.set_scene_gpu(render_state, ctx);
         if let Some(catalog) = catalog {
             if catalog.is_dir()
                 && catalog.extension().is_some_and(|ext| ext == "assetcraft")

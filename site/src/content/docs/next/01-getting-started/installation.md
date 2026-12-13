@@ -1,6 +1,6 @@
 ---
 title: Installation & First Launch
-description: Download AssetCraft v0.4.0 for Linux, macOS, or Windows, install test packages, or build from source.
+description: Download AssetCraft for Linux, macOS, or Windows, install test packages, or build from source.
 section: Getting Started
 order: 1
 version: next
@@ -8,25 +8,27 @@ version: next
 
 # Installation & First Launch
 
-AssetCraft is distributed as portable unsigned release archives for **Linux x86_64**, **macOS Apple Silicon (ARM64)**, and **Windows x86_64**. Each archive contains both `assetcraft-desktop` (the native GUI) and `assetcraft-cli` (the shared CLI and MCP server), along with license and attribution notices.
+AssetCraft is distributed as portable unsigned archives for Linux, macOS, and Windows on x86-64 and ARM64. Each archive includes the desktop app, the CLI and MCP server, and the license notices.
 
 ## Downloading a Release Archive
 
-1. Download the archive for your platform from the [AssetCraft v0.4.0 Releases page](https://github.com/Carbocode/AssetCraft/releases/tag/v0.4.0):
-   - **Linux x86_64:** `assetcraft-linux-x86_64.tar.gz`
-   - **macOS Apple Silicon:** `assetcraft-macos-aarch64.tar.gz`
-   - **Windows x86_64:** `assetcraft-windows-x86_64.zip`
-2. Optionally verify the checksum against `SHA256SUMS`:
-   ```sh
-   sha256sum -c SHA256SUMS --ignore-missing
-   ```
-3. Extract the archive and launch `assetcraft-desktop` (`assetcraft-desktop.exe` on Windows).
+Choose the archive for your operating system and processor on the [AssetCraft release page](https://github.com/Carbocode/AssetCraft/releases/latest).
+
+| Operating system | x86-64 | ARM64 |
+| --- | --- | --- |
+| Linux | `assetcraft-linux-x86_64.tar.gz` | `assetcraft-linux-aarch64.tar.gz` |
+| macOS | `assetcraft-macos-x86_64.tar.gz` (Intel) | `assetcraft-macos-aarch64.tar.gz` (Apple Silicon) |
+| Windows | `assetcraft-windows-x86_64.zip` | `assetcraft-windows-aarch64.zip` |
+
+You can verify your download against `SHA256SUMS` using `sha256sum -c SHA256SUMS --ignore-missing`. Then extract the archive and launch `assetcraft-desktop` (`assetcraft-desktop.exe` on Windows).
 
 > Release builds are currently unsigned. On macOS, allow execution via **System Settings → Privacy & Security → Open Anyway** if Gatekeeper prompts on first launch; on Windows, select **More info → Run anyway** in SmartScreen.
 
 ## Linux Test Packages (DEB, RPM, Arch)
 
-Maintainer test workflows also build native installers (`.deb`, `.rpm`, `.pkg.tar.zst`, `.dmg`, `.msi`). On Linux, to replace a same-version package cleanly:
+Maintainer test workflows build Debian and Fedora packages, macOS disk images, and Windows installers for x86-64 and ARM64. The Arch Linux test package uses the official x86-64 Arch Linux container.
+
+The following commands reinstall the same version on x86-64 Linux. For Debian or Fedora on ARM64, use the package with `aarch64` in its filename.
 
 - **Debian / Ubuntu (`.deb`):** `sudo apt install --reinstall ./assetcraft-linux-x86_64.deb`
 - **Fedora / RHEL (`.rpm`):** `sudo dnf reinstall ./assetcraft-linux-x86_64.rpm`

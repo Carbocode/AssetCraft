@@ -116,14 +116,14 @@ impl VisualFrameProvider for DesktopMediaProvider {
             }
             return Ok(frames);
         }
-        match desktop_thumbnails::decode_preview(path, format, &cancel) {
+        match desktop_thumbnails::decode_poster(path, format, &cancel) {
             Ok(preview) => {
-                let w = preview.image.width();
-                let h = preview.image.height();
+                let w = preview.width();
+                let h = preview.height();
                 if w == 0 || h == 0 {
                     return Ok(Vec::new());
                 }
-                let rgba = preview.image.to_rgba8();
+                let rgba = preview.to_rgba8();
                 let (rgb, out_w, out_h) =
                     rgba_to_rgb8_white_bg(&rgba, w, h, DESKTOP_SEMANTIC_PREVIEW_EDGE);
                 Ok(vec![VisualFrame {

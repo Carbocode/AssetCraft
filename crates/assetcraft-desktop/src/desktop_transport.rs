@@ -35,6 +35,20 @@ pub struct Input {
     pub seek: Option<i64>,
 }
 
+// Millisecond container timestamps alternate between 16 and 17 ms at
+// 60 fps. Allow one timestamp tick of rounding without moving the audio clock.
+pub(super) fn presentation_cutoff(position: i64, frames: &[i64]) -> i64 {
+    let next = frames.partition_point(|&frame| frame <= position);
+    if next > 0
+        && next < frames.len()
+        && frames[next].saturating_sub(frames[next - 1]) <= 20_000_000
+    {
+        position.saturating_add(1_000_000)
+    } else {
+        position
+    }
+}
+
 impl Transport {
     pub fn playing(&self) -> bool {
         self.waiting || self.anchor.is_some()
@@ -109,11 +123,18 @@ impl Transport {
             let delay = if frames.is_empty() {
                 Duration::from_millis(20)
             } else {
-                let next = frames.partition_point(|&frame| frame <= self.position);
+                let cutoff = presentation_cutoff(self.position, frames);
+                let next = frames.partition_point(|&frame| frame <= cutoff);
                 let deadline = frames.get(next).copied().unwrap_or(duration).min(duration);
                 Duration::from_nanos(deadline.saturating_sub(self.position).max(1) as u64)
             };
-            ui.ctx().request_repaint_after(delay);
+            // Let vsync pace imminent video frames. A timer for the full
+            // interval can wake after the compositor's submission deadline.
+            if !frames.is_empty() && delay <= Duration::from_millis(20) {
+                ui.ctx().request_repaint();
+            } else {
+                ui.ctx().request_repaint_after(delay);
+            }
             if time >= duration {
                 self.anchor = Some((now, self.position));
                 return true;

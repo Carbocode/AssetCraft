@@ -260,14 +260,40 @@ fn waveform(
 
 fn waveform_image(peaks: &Waveform) -> Result<Image, ThumbError> {
     let width = peaks.len();
-    let height = width / 3;
-    let mut rgba = [242, 246, 250, 255].repeat(width * height);
-    let centre = height / 2;
-    let row = |sample: f32| (centre as f32 - sample * (centre - 2) as f32) as usize;
-    for (x, &[low, high]) in peaks.iter().enumerate() {
-        for y in row(high)..=row(low) {
-            let offset = (y * width + x) * 4;
-            rgba[offset..offset + 4].copy_from_slice(&[40, 93, 144, 255]);
+    let height = ((width * 2) / 3).max(16);
+    let mut rgba = vec![0u8; width * height * 4];
+    let centre = height as f32 * 0.5;
+    let peak = peaks
+        .iter()
+        .flatten()
+        .fold(0.0f32, |max_peak, value| max_peak.max(value.abs()))
+        .max(0.15);
+    let amplitude = (height as f32 * 0.44) / peak;
+    let bars = (width / 5).clamp(16, 80).min(width.max(1));
+    let bar_width = ((width / bars) * 3 / 5).max(1);
+    let min_half = (height as f32 * 0.015).max(1.0);
+    for bar in 0..bars {
+        let start = bar * peaks.len() / bars;
+        let end = ((bar + 1) * peaks.len() / bars)
+            .max(start + 1)
+            .min(peaks.len());
+        let [low, high] = peaks[start..end]
+            .iter()
+            .fold([0.0f32; 2], |[lo, hi], &[a, b]| [lo.min(a), hi.max(b)]);
+        let top = (centre - (high * amplitude).max(min_half))
+            .floor()
+            .clamp(0.0, (height - 1) as f32) as usize;
+        let bottom = (centre + (-low * amplitude).max(min_half))
+            .ceil()
+            .clamp(0.0, (height - 1) as f32) as usize;
+        let x0 = bar * width / bars;
+        let x1 = (x0 + bar_width).min(width);
+        for y in top..=bottom {
+            let row_offset = y * width;
+            for x in x0..x1 {
+                let offset = (row_offset + x) * 4;
+                rgba[offset..offset + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
         }
     }
     Image::from_u8(width as u32, height as u32, ChannelLayout::Rgba, rgba).map_err(failed)
