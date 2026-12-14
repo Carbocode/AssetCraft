@@ -262,9 +262,21 @@ fn build_valid_eaglepack(pack_path: &Path) {
 }
 
 fn build_zip_slip_eaglepack(pack_path: &Path) {
+    // craft::zip::Writer now rejects `..` components itself, so write an equal-length
+    // placeholder path and patch the filename bytes in-place to craft a malicious archive.
     let mut writer = Writer::new();
-    writer.add("../evil.png", PNG, Compression::Stored).unwrap();
-    let bytes = writer.finish().unwrap();
+    writer.add("xx/evil.png", PNG, Compression::Stored).unwrap();
+    let mut bytes = writer.finish().unwrap();
+    let needle = b"xx/evil.png";
+    let replacement = b"../evil.png";
+    let mut patched = 0usize;
+    for i in 0..=bytes.len().saturating_sub(needle.len()) {
+        if &bytes[i..i + needle.len()] == needle {
+            bytes[i..i + needle.len()].copy_from_slice(replacement);
+            patched += 1;
+        }
+    }
+    assert_eq!(patched, 2, "expected local and central directory filenames");
     fs::write(pack_path, bytes).unwrap();
 }
 

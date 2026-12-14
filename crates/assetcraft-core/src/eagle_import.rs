@@ -573,6 +573,11 @@ impl Catalog {
                 "Rejected .eaglepack archive containing overlapping ZIP entries".to_owned(),
             ));
         }
+        if archive.has_traversal_component() {
+            return Err(Error::EagleImport(
+                "Rejected .eaglepack archive containing path traversal ZIP entry".to_owned(),
+            ));
+        }
 
         // Validate every entry path and declared size upfront (zip-slip & bomb protection).
         let entry_count = archive.len();
@@ -584,7 +589,9 @@ impl Catalog {
                 .entry_name(idx)
                 .map_err(|err| Error::EagleImport(format!("Invalid ZIP entry: {err}")))?
             else {
-                continue;
+                return Err(Error::EagleImport(
+                    "Rejected .eaglepack archive containing unsafe path ZIP entry".to_owned(),
+                ));
             };
             let is_dir = archive
                 .entry_is_dir(idx)
