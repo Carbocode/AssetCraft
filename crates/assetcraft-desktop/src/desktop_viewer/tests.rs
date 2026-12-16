@@ -116,6 +116,9 @@ fn render_with_textures(
         },
         |ui| {
             CentralPanel::default().show(ui, |ui| {
+                ui.allocate_ui(vec2(ui.available_width(), 36.0), |ui| {
+                    viewer.header(ui, "Preview", 0, 1, false);
+                });
                 viewer.body(ui, "Animation", false);
             });
         },

@@ -528,11 +528,14 @@ impl SceneViewer {
                                 egui::vec2(toolbar_width, 0.0),
                                 egui::Layout::top_down(egui::Align::Center),
                                 |ui| {
+                                    let panel_radius = crate::UiTokens::corner(
+                                        Env::of(ui).tokens.shape.radius.panel,
+                                    );
                                     egui::Frame::new()
                                         .fill(color(colors.surface.panel))
                                         .stroke(egui::Stroke::new(1.0, color(colors.line.border)))
                                         .inner_margin(egui::Margin::same(toolbar_pad))
-                                        .corner_radius((toolbar_width * 0.5).round() as u8)
+                                        .corner_radius(panel_radius)
                                         .shadow(shadow)
                                         .show(ui, |ui| {
                                             ui.spacing_mut().item_spacing.y = gap * 0.5;

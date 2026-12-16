@@ -34,16 +34,16 @@
 
 ### Library and browsing
 
-- **Linked, Managed, and File Browser workflows.** Browse files directly on disk without importing them, create a **Linked** library to keep originals in place, or create a **Managed** library to store deduplicated, SHA-256 verified copies inside a portable `.assetcraft` package. Both library kinds are strictly equal first-class citizens.
-- **Organize references.** Assign an asset to multiple nested categories, manage hierarchical, colored, and aliased tags, create dynamic **Smart Folders** from saved rules, and record ratings, favorites, source URLs, point comments, and notes. Move catalog entries to Trash and restore them when needed.
-- **Browse category trees in one view.** Open a parent category to see its files and its descendants in ordered sections. Click a section to collapse or expand its branch, or hide all subcategories from the toolbar. Select a category in the sidebar to leave the asset viewer and open that category.
-- **Find, compare, and deduplicate assets.** Search with SQLite FTS5, filter by file type, availability, orientation, rating, visual OkLab color swatch or custom color picker, and properties (Transparent, Animated, HDR, Has text). Switch between Justified, Grid, and List layouts, detect exact (SHA-256) and visual (64-bit dHash) duplicates with metadata merge, and export extracted palettes as GIMP (`.gpl`), CSS variables, Tailwind v4 `@theme`, or Craft Swatches JSON.
+- **Linked, Managed, and File Browser workflows.** Browse files directly on disk without importing them (with click-to-edit breadcrumbs, inline folder search, and density-scaled controls), create a **Linked** library to keep originals in place, or create a **Managed** library to store deduplicated, SHA-256 verified copies inside a portable `.assetcraft` package. Both library kinds are strictly equal first-class citizens.
+- **Organize, track provenance, and import.** Assign assets to multiple nested categories, manage hierarchical colored/aliased tags, create dynamic **Smart Folders**, and record ratings, favorites, source URLs, per-asset licenses, extracted **C2PA / AI provenance**, pinned point & timed video/audio comments, and notes. Auto-import from **Watched Folders**, drag assets directly out to external apps, import **Eagle 1.x–4.x** `.library` / `.eaglepack` collections non-destructively, and use unified system clipboard & Undo/Redo.
+- **First-launch onboarding & Craft Suite Preferences.** Choose your Craft Suite shared theme (synced live via `ArtCraft/themes/selection.json`), density (*Compact / Comfortable*), UI font size, contrast, motion, startup behavior, and opt-in local AI models in **Preferences (`Ctrl+,` / `Cmd+,`)**.
+- **Find, compare, and deduplicate assets.** Search with SQLite FTS5, filter by file type, availability, orientation, rating, visual OkLab color swatch or custom color picker, provenance/license, and properties (Transparent, Animated, HDR, Has text). Switch between Justified, Grid, and List layouts, detect exact (SHA-256) and visual (64-bit dHash) duplicates with metadata merge, and export extracted palettes as GIMP (`.gpl`), CSS variables, Tailwind v4 `@theme`, or Craft Swatches JSON.
 
 ### Local OCR, Semantic Search & Craft Suite integration
 
 - **100% local OCR.** Extract searchable, copyable text from raster images, screenshots, and scanned PDFs on CPU with pure-Rust `ocrs` + `rten`. Per-stage file-change reconciliation automatically refreshes stale entries when source files change.
 - **Multimodal semantic search (CPU + Vulkan/Metal GPU).** Index images, video keyframes, long document text chunks, and optional audio with Apache-2.0 **SigLIP 2 Base INT8** (Standard) or **EmbeddingGemma 2 FP16** (Max), accelerated in pure Rust via `burn` + `wgpu` (Vulkan on Linux/Windows, Metal on macOS) with automatic CPU fallback. Supports 4-signal RRF hybrid search, **Find visually similar**, **Search by image…**, and non-invasive zero-shot tag suggestions. All AI models are optional, consent-gated, SHA-256 verified, and can reuse read-only shared ArtCraft/Craft Launcher model folders.
-- **Craft Link IPC & MCP Server.** Exposes active Linked and Managed libraries to other Craft apps over authenticated local sockets (`craft://assetcraft/<library-uuid>/<kind>/<asset-uuid>`) via `craft::ipc`, and ships a Craft-native MCP server (`assetcraft-cli mcp`) with **26 tools** (10 read-only by default + 16 opt-in non-destructive `--allow-write` tools with strict path/symlink containment).
+- **Craft Link IPC, Extension System v1.0 & 38-Tool MCP Server.** Exposes active Linked and Managed libraries to other Craft apps over authenticated local sockets (`craft://assetcraft/<library-uuid>/<kind>/<asset-uuid>`) via `craft::ipc`, supports sandboxed third-party extensions (**Extension API v1.0**), and ships a Craft-native MCP server (`assetcraft-cli mcp`) with **38 tools** (14 read-only by default + 24 opt-in non-destructive `--allow-write` tools with strict path/symlink containment).
 
 ### Asset previews
 
@@ -51,43 +51,43 @@
 | --- | --- |
 | Raster and RAW | PNG, JPEG, WebP, GIF, TIFF, BMP, ICO, TGA, QOI, AVIF, HEIF, JPEG XL, and specialist rasters including supported Cineon and JPEG-LS variants. Camera RAW preview depends on what the file or decoder provides. |
 | Images and animations | Zoom and pan images and add point comments. GIF and animated WebP have playback, seeking, looping, and frame stepping. |
-| Vector, print, and layered files | SVG and the first PDF page. EPS supports embedded previews and supported ImageMagick RGB payloads. XCF can show an approximate composite of visible layers. PSD, PSB, ORA, KRA, and native Craft formats use composite or saved previews where available. |
-| Audio | WAV, AIFF, FLAC, MP3, M4A, and Ogg/Opus with a themed waveform and a fixed playback bar. Play, pause, scrub, loop, mute, and adjust volume through CPAL on Linux, macOS and Windows. Large PCM WAV files use range reads. |
-| Video | Supported MP4, QuickTime, WebM, Matroska, AVI, MXF, and MPEG transport streams with playback, seeking, looping, and frame stepping. Craft decodes supported H.264, HEVC, AV1, VP8, VP9, ProRes, DNx, Motion JPEG, and MPEG-2 variants. Supported audio tracks use native audio output through CPAL. MP4 and QuickTime audio use packet range reads. Matroska and WebM audio playback is available for files up to 128 MiB. |
+| Vector, print, text, and layered files | SVG and a full **multi-page PDF reader** (with search, rotation, and zoom). Read-only text/code preview with syntax highlighting, minimap, rendered Markdown/CSV/JSON toggle, and A4 thumbnails, plus saved **Blender** previews. EPS supports embedded previews and supported ImageMagick RGB payloads. XCF can show an approximate composite of visible layers. PSD, PSB, ORA, KRA, and native Craft formats use composite or saved previews where available. |
+| Audio | WAV, AIFF, FLAC, MP3, M4A, and Ogg/Opus with a themed waveform, timed comments, and a fixed playback bar. Play, pause, scrub, loop, mute, and adjust volume through CPAL on Linux, macOS and Windows. Large PCM WAV files use range reads. |
+| Video | Hardware-accelerated native decoding (`assetcraft-hwvideo`: NVDEC zero-copy 4K60 CUDA↔Vulkan, VA-API, V4L2 M2M, VideoToolbox, Windows Media Foundation) with wgpu 8/10-bit YUV rendering and pure-Rust fallback across MP4, QuickTime, WebM, Matroska, AVI, MXF, and MPEG-TS (H.264, HEVC, AV1, VP8/9, ProRes, DNx, MJPEG, MPEG-2), plus hover preview and timed comments. |
 | Fonts | Live antialiased outlines from TTF, OTF, TTC, WOFF, and WOFF2. Switch between the editable specimen and a character sample, adjust size, and choose collection faces, named styles, and variable axes where available. |
-| 3D and CAD | Orbit, pan, and zoom supported GLB, glTF, OBJ, STL, PLY, 3MF, FBX, COLLADA, Alembic, and USD meshes. Switch between perspective and orthographic projection, toggle the grid or wireframe, and adjust the key light. Studio colors follow the theme. A 2:1 HDR or EXR panorama from the library can light the model and serve as its backdrop. Model previews use base colors and have transparent thumbnails. USD support covers complete local static meshes and basic transforms. CAD previews show visible model-space linework from DXF and supported DWG files. |
-| Textures and materials | DDS, KTX, KTX2, and Basis Universal previews for supported encodings. Inspect texture dimensions and mip levels, view GIMP palette swatches, and inspect MaterialX graphs with a base-color swatch when a constant color is available. |
+| 3D and CAD | GPU-accelerated PBR 3D viewport & thumbnails (`wgpu`) for GLB, glTF, OBJ, STL, PLY, 3MF, FBX, COLLADA, Alembic, and USD meshes, with orbit/pan/zoom, wireframe, perspective/orthographic camera, and 2:1 HDR/EXR environment lighting. GPU-accelerated 2D CAD previews for DXF and supported DWG files. |
+| Textures and materials | GPU-accelerated DDS, KTX, KTX2, Basis Universal, and HDR/EXR viewers with mip-level and channel inspection, GIMP palette swatches, and MaterialX graph inspection. |
 | Animation and design projects | First-frame previews of supported Lottie and dotLottie vector shapes, embedded Sketch previews, and metadata for After Effects projects. |
 
 Preview support depends on the encoding, linked resources, and content inside each file. The current preview covers a subset of Lottie shapes, EPS payloads, and USD geometry. After Effects composition playback and full MaterialX shader rendering are outside the current preview coverage.
 
 ## Documentation
 
-Full versioned user documentation (Desktop GUI, CLI, and MCP Server) is maintained in Markdown under [`site/src/content/docs/`](site/src/content/docs/README.md) so it is readable both directly on GitHub and rendered with search and version switching on the **[AssetCraft Documentation Website](https://carbocode.github.io/AssetCraft/docs/v0.4.0/)** (unreleased `main` docs live under [`next`](site/src/content/docs/next/README.md)).
+Full versioned user documentation (Desktop GUI, CLI, and MCP Server) is maintained in Markdown under [`site/src/content/docs/`](site/src/content/docs/README.md) so it is readable both directly on GitHub and rendered with search and version switching on the **[AssetCraft Documentation Website](https://carbocode.github.io/AssetCraft/docs/v0.5.0/)** (unreleased `main` docs live under [`next`](site/src/content/docs/next/README.md)).
 
-### Current Documentation (`v0.4.0`)
+### Current Documentation (`v0.5.0`)
 
 - **Getting Started:**
-  - [Installation & First Launch](site/src/content/docs/v0.4.0/01-getting-started/installation.md)
-  - [Libraries: Linked, Managed & File Browser](site/src/content/docs/v0.4.0/01-getting-started/libraries.md)
+  - [Installation & First Launch](site/src/content/docs/v0.5.0/01-getting-started/installation.md)
+  - [Libraries: Linked, Managed & File Browser](site/src/content/docs/v0.5.0/01-getting-started/libraries.md)
 - **Desktop GUI:**
-  - [File Browser Workspace](site/src/content/docs/v0.4.0/02-desktop-gui/file-browser.md)
-  - [Organization & Browsing](site/src/content/docs/v0.4.0/02-desktop-gui/organization.md)
-  - [Search, Filters, Smart Folders & Duplicates](site/src/content/docs/v0.4.0/02-desktop-gui/search-and-filters.md)
-  - [Viewers & Supported Formats](site/src/content/docs/v0.4.0/02-desktop-gui/viewers-and-formats.md)
-  - [Local OCR & Multimodal Semantic AI](site/src/content/docs/v0.4.0/02-desktop-gui/ocr-and-semantic-ai.md)
-  - [Color Palettes & Craft Link IPC](site/src/content/docs/v0.4.0/02-desktop-gui/palettes-and-ipc.md)
+  - [File Browser Workspace](site/src/content/docs/v0.5.0/02-desktop-gui/file-browser.md)
+  - [Organization & Browsing](site/src/content/docs/v0.5.0/02-desktop-gui/organization.md)
+  - [Search, Filters, Smart Folders & Duplicates](site/src/content/docs/v0.5.0/02-desktop-gui/search-and-filters.md)
+  - [Viewers & Supported Formats](site/src/content/docs/v0.5.0/02-desktop-gui/viewers-and-formats.md)
+  - [Local OCR & Multimodal Semantic AI](site/src/content/docs/v0.5.0/02-desktop-gui/ocr-and-semantic-ai.md)
+  - [Color Palettes & Craft Link IPC](site/src/content/docs/v0.5.0/02-desktop-gui/palettes-and-ipc.md)
 - **CLI (`assetcraft-cli`):**
-  - [CLI Overview & Catalog Management](site/src/content/docs/v0.4.0/03-cli/overview-and-catalog.md)
-  - [CLI Search, OCR & Semantic AI](site/src/content/docs/v0.4.0/03-cli/search-and-ai.md)
-  - [CLI Palettes, Point Comments & Maintenance](site/src/content/docs/v0.4.0/03-cli/palettes-comments-maintenance.md)
+  - [CLI Overview & Catalog Management](site/src/content/docs/v0.5.0/03-cli/overview-and-catalog.md)
+  - [CLI Search, OCR & Semantic AI](site/src/content/docs/v0.5.0/03-cli/search-and-ai.md)
+  - [CLI Palettes, Point Comments & Maintenance](site/src/content/docs/v0.5.0/03-cli/palettes-comments-maintenance.md)
 - **MCP Server (`assetcraft-cli mcp`):**
-  - [MCP Setup, Transports & Security Boundaries](site/src/content/docs/v0.4.0/04-mcp/setup-and-security.md)
-  - [MCP Tools Reference (28 Tools)](site/src/content/docs/v0.4.0/04-mcp/tools-reference.md)
+  - [MCP Setup, Transports & Security Boundaries](site/src/content/docs/v0.5.0/04-mcp/setup-and-security.md)
+  - [MCP Tools Reference (38 Tools)](site/src/content/docs/v0.5.0/04-mcp/tools-reference.md)
 
 ## Screenshots
 
-These captures show AssetCraft v0.4.0 on Linux with the public demo library. Open an image for a larger view.
+These captures show AssetCraft v0.5.0 on Linux with the public demo library. Open an image for a larger view.
 
 | Creative library | Interactive 3D | Media and fonts |
 | --- | --- | --- |
@@ -140,7 +140,7 @@ Create a catalog at an unused destination. The CLI uses the same format identifi
 
 ## Under the hood
 
-The Rust CLI and desktop share the SQLx catalog in `crates/assetcraft-core`. Both `assetcraft-core` and `assetcraft-cli` enforce `#![forbid(unsafe_code)]`; across the entire workspace, `unsafe` is restricted to Windows Shell COM calls in `crates/assetcraft-desktop/src/desktop_trash_windows.rs`. The current SQLite schema is **version 26**, with automatic migrations from versions 6 through 25. Indexed metadata, OkLab palettes, FTS5 text, OCR text, and quantized semantic embeddings all live inside the portable SQLite catalog. The CLI commands `find` and `comments` open the catalog read-only and migrate a temporary in-memory snapshot for older schemas. Before upgrading an old schema or Managed layout, the desktop offers **Upgrade a copy**, **Upgrade original**, and **Cancel**. The copy is a separate package next to the original and keeps Linked references to external files. Opening the original with an older release remains possible when you upgrade a copy. Conversion from Linked to Managed reads a snapshot and upgrades the destination. Catalogs from before version 14 open as Linked. The Library Format version describes the layout on disk independently of the SQLite schema.
+The Rust CLI and desktop share the SQLx catalog in `crates/assetcraft-core`. Both `assetcraft-core` and `assetcraft-cli` enforce `#![forbid(unsafe_code)]`; desktop `unsafe` is restricted to Windows Shell COM calls in `crates/assetcraft-desktop/src/desktop_trash_windows.rs`, while platform hardware video decoding FFI lives isolated in `crates/assetcraft-hwvideo`. The current SQLite schema is **version 29**, with automatic migrations from versions 6 through 28. Indexed metadata, OkLab palettes, FTS5 text, OCR text, C2PA provenance/licensing, watched folders, timed comments, and quantized semantic embeddings all live inside the portable SQLite catalog. The CLI commands `find` and `comments` open the catalog read-only and migrate a temporary in-memory snapshot for older schemas. Before upgrading an old schema or Managed layout, the desktop offers **Upgrade a copy**, **Upgrade original**, and **Cancel**. The copy is a separate package next to the original and keeps Linked references to external files. Opening the original with an older release remains possible when you upgrade a copy. Conversion from Linked to Managed reads a snapshot and upgrades the destination. Catalogs from before version 14 open as Linked. The Library Format version describes the layout on disk independently of the SQLite schema.
 
 Linked libraries use Library Format 1 and reference files in place. New Managed libraries use Format 2 and store each verified file once in `content/sha256`. AssetCraft reconstructs dependency folders in temporary storage for previews, exports and external opening. After you choose an upgrade, the desktop migrates the verified files in the selected library. The CLI equivalent is `assetcraft-cli compact-managed <catalog>`. Modified or unverified copies are kept and reported.
 
@@ -165,7 +165,7 @@ cargo test --locked --workspace
 Before tagging a new release (`vX.Y.Z`), bump `Cargo.toml` and run the local release-asset script to regenerate the gallery captures, branding preview, and Astro GitHub Pages website (`site/`):
 
 ```sh
-bash scripts/generate-release-assets.sh v0.4.0
+bash scripts/generate-release-assets.sh v0.5.0
 ```
 
 Commit the updated `docs/screenshots/`, `site/public/assets/`, and `site/src/data/release.json` to `main` (pushing `site/` automatically deploys GitHub Pages via `.github/workflows/pages.yml`). To display the social preview on repository links, upload `target/branding/assetcraft-social-preview.png` under **Settings → Social preview** on GitHub.

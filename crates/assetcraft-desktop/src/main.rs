@@ -30,8 +30,10 @@ mod desktop_models;
 mod desktop_move_recovery;
 mod desktop_movie_audio;
 mod desktop_ocr;
+mod desktop_onboarding;
 mod desktop_operations;
 mod desktop_player;
+mod desktop_preferences;
 mod desktop_recents;
 mod desktop_scene_gpu;
 mod desktop_scene_gpu_thumb;
@@ -119,10 +121,15 @@ use desktop_comments::{CommentChange, CommentEdit};
 use desktop_file_browser::FileBrowser;
 use desktop_files::{Directory, Edit as FileEdit};
 use desktop_ocr::{AssetTextLoadJob, OcrModelDownloadDialog, OnDemandOcrJob, PendingOcrAction};
+use desktop_onboarding::{OnboardingDialog, OnboardingFinishAction};
 #[cfg(test)]
 use desktop_operations::{convert_library, publish_converted_library};
 use desktop_operations::{default_library_location, library_package_folder};
-use desktop_recents::RecentLibrary;
+use desktop_preferences::{
+    GlobalPreferences, PreferencesAction, PreferencesContextInfo, PreferencesDialog,
+    SuiteThemeState,
+};
+use desktop_recents::{RecentLibrary, StartupBehavior};
 use desktop_semantic::{
     OnDemandTagSuggestJob, PendingSemanticAction, SemanticModelDialog, SemanticPerfProfile,
     SharedSemanticEngine,
@@ -2248,7 +2255,12 @@ impl LicenseDraft {
 struct Desktop {
     app_icon: Option<craft::egui::TextureHandle>,
     host: Arc<Host>,
+    suite_theme: SuiteThemeState,
     environment: RootEnv,
+    startup_behavior: StartupBehavior,
+    startup_auto_open_pending: Option<PathBuf>,
+    preferences_dialog: Option<PreferencesDialog>,
+    onboarding_dialog: Option<OnboardingDialog>,
     panels: FilePanels,
     dialogs: DialogHost,
     queue: JobQueue<Option<&'static str>, Result<Update, Error>>,
@@ -2440,14 +2452,31 @@ impl Desktop {
         let semantic_perf = desktop_recents::semantic_perf();
         let semantic_compute = desktop_recents::semantic_compute();
         let semantic_search_mode = desktop_recents::semantic_search_mode();
+        let auto_ocr = desktop_recents::auto_ocr_enabled();
+        let startup_behavior = desktop_recents::startup_behavior();
+        let startup_auto_open_pending = (startup_behavior == StartupBehavior::LastLibrary)
+            .then(|| recents.first().map(|entry| entry.path().to_path_buf()))
+            .flatten();
+        let theme_wake = ctx.clone();
+        let mut suite_theme = SuiteThemeState::new(move || theme_wake.request_repaint());
+        let mut environment = RootEnv::default()
+            .mode(ModeChoice::System)
+            .theme(ThemeId::parse("craft.graphite").unwrap_or_else(|_| ThemeId::suite_default()));
+        suite_theme.sync_into_env(ctx, &mut environment);
         let mut background_jobs = BackgroundJobManager::default();
         background_jobs.set_semantic_config(semantic_profile, semantic_perf, semantic_compute);
+        let onboarding_dialog = (!desktop_recents::onboarding_seen()).then(|| {
+            OnboardingDialog::new(auto_ocr, semantic_profile, semantic_perf, semantic_compute)
+        });
         Self {
             app_icon,
             host,
-            environment: RootEnv::default().mode(ModeChoice::System).theme(
-                ThemeId::parse("craft.graphite").unwrap_or_else(|_| ThemeId::suite_default()),
-            ),
+            suite_theme,
+            environment,
+            startup_behavior,
+            startup_auto_open_pending,
+            preferences_dialog: None,
+            onboarding_dialog,
             panels,
             dialogs: DialogHost::new(),
             queue,
@@ -2461,11 +2490,9 @@ impl Desktop {
             ipc: assetcraft::AssetCraftIpcServer::start(None).ok(),
             #[cfg(test)]
             ipc: None,
-            auto_ocr: desktop_recents::auto_ocr_enabled(),
+            auto_ocr,
             hover_preview,
-            ocr_download_dialog: (!assetcraft::ocrs_model_status().installed
-                && !desktop_recents::ocr_prompt_seen())
-            .then(|| OcrModelDownloadDialog::new(None)),
+            ocr_download_dialog: None,
             on_demand_ocr: None,
             asset_text_cache: None,
             asset_text_job: None,
@@ -2665,12 +2692,12 @@ impl Desktop {
                         } else {
                             "OCR text extracted".to_owned()
                         };
-                        self.set_status(Tone::Good, summary, Vec::new());
+                        notify_model_result(ctx, Tone::Good, summary, Vec::new());
                     }
                 }
                 Err(err) => {
                     if matches_open {
-                        self.set_status(Tone::Bad, "OCR failed".to_owned(), vec![err]);
+                        notify_model_result(ctx, Tone::Bad, "OCR failed", vec![err]);
                     }
                 }
             }
@@ -2922,6 +2949,264 @@ impl Desktop {
         );
     }
 
+    fn current_global_preferences(&self) -> GlobalPreferences {
+        GlobalPreferences {
+            startup_behavior: self.startup_behavior,
+            hover_preview: self.hover_preview,
+            auto_ocr: self.auto_ocr,
+            semantic_profile: self.semantic_profile,
+            semantic_perf: self.semantic_perf,
+            semantic_compute: self.semantic_compute,
+            semantic_search_mode: self.semantic_search_mode,
+        }
+    }
+
+    fn open_preferences(&mut self, initial_page: Option<&str>) {
+        if self.preferences_dialog.is_none() {
+            let saved = self.current_global_preferences();
+            self.preferences_dialog = Some(PreferencesDialog::open(saved, initial_page));
+        }
+    }
+
+    fn apply_global_preferences(&mut self, prefs: GlobalPreferences) {
+        if prefs.startup_behavior != self.startup_behavior {
+            self.startup_behavior = prefs.startup_behavior;
+            desktop_recents::set_startup_behavior(prefs.startup_behavior);
+        }
+        if prefs.hover_preview != self.hover_preview {
+            self.hover_preview = prefs.hover_preview;
+            desktop_recents::set_hover_preview_enabled(prefs.hover_preview);
+            self.previews.set_hover_preview_enabled(prefs.hover_preview);
+        }
+        if prefs.auto_ocr != self.auto_ocr {
+            self.auto_ocr = prefs.auto_ocr;
+            desktop_recents::set_auto_ocr_enabled(prefs.auto_ocr);
+            if self.auto_ocr
+                && assetcraft::ocrs_model_status().installed
+                && let Some(library) = &self.library
+            {
+                self.background_jobs.enqueue(
+                    library.path.clone(),
+                    library.library.name.clone(),
+                    IncrementalTask::Ocr,
+                    false,
+                );
+            }
+        }
+        if prefs.semantic_profile != self.semantic_profile {
+            self.set_semantic_profile(prefs.semantic_profile);
+        }
+        if prefs.semantic_perf != self.semantic_perf {
+            self.set_semantic_perf(prefs.semantic_perf);
+        }
+        if prefs.semantic_compute != self.semantic_compute {
+            self.set_semantic_compute(prefs.semantic_compute);
+        }
+        if prefs.semantic_search_mode != self.semantic_search_mode {
+            self.semantic_search_mode = prefs.semantic_search_mode;
+            self.displayed_search_mode = prefs.semantic_search_mode;
+            desktop_recents::set_semantic_search_mode(prefs.semantic_search_mode);
+        }
+    }
+
+    fn preferences_dialog(&mut self, ui: &mut Ui) {
+        let Some(mut dialog) = self.preferences_dialog.take() else {
+            return;
+        };
+        let system_dark = self.environment.resolved(ui.ctx()).mode == craft::theme::Mode::Dark;
+        let memory_state = self.background_jobs.shared_semantic_engine().memory_state();
+        let semantic_loaded = memory_state == Some(true);
+        let semantic_memory_label = match memory_state {
+            Some(true) => "Loaded in RAM".to_owned(),
+            Some(false) => "Unloaded (lazy)".to_owned(),
+            None => "Active".to_owned(),
+        };
+        let semantic_compute_label = self
+            .background_jobs
+            .shared_semantic_engine()
+            .active_device_info(self.semantic_compute)
+            .label;
+        let shared_model_folders_count = assetcraft::discover_shared_model_folders().len();
+        let (
+            semantic_downloading,
+            semantic_offline_importing,
+            semantic_download_file,
+            semantic_download_bytes,
+            semantic_download_total,
+        ) = if let Some(worker) = self.semantic_download_dialog.as_ref()
+            && worker.is_downloading()
+        {
+            let snap = worker.snapshot();
+            (
+                true,
+                worker.is_offline_import(),
+                snap.file_name,
+                snap.downloaded_bytes,
+                snap.total_bytes,
+            )
+        } else {
+            (false, false, String::new(), 0, 0)
+        };
+        let info = PreferencesContextInfo {
+            system_dark,
+            semantic_loaded,
+            semantic_memory_label,
+            semantic_compute_label,
+            shared_model_folders_count,
+            semantic_downloading,
+            semantic_offline_importing,
+            semantic_download_file,
+            semantic_download_bytes,
+            semantic_download_total,
+        };
+        let outcome = dialog.show(ui, &mut self.suite_theme, &info);
+        if let Some(globals) = outcome.applied_globals {
+            self.apply_global_preferences(globals);
+        }
+        let mut keep_open = outcome.closed.is_none();
+        for action in outcome.actions {
+            match action {
+                PreferencesAction::OpenOnboarding => {
+                    keep_open = false;
+                    self.onboarding_dialog = Some(OnboardingDialog::new(
+                        self.auto_ocr,
+                        self.semantic_profile,
+                        self.semantic_perf,
+                        self.semantic_compute,
+                    ));
+                }
+                PreferencesAction::OpenOcrModels => {
+                    keep_open = false;
+                    self.ocr_download_dialog = Some(OcrModelDownloadDialog::new(None));
+                }
+                PreferencesAction::DownloadSemanticModel(profile) => {
+                    let pending = self
+                        .semantic_download_dialog
+                        .take()
+                        .and_then(|d| d.pending_action);
+                    let mut worker =
+                        SemanticModelDialog::new(profile, pending, self.open_library_info());
+                    worker.start_download();
+                    self.semantic_download_dialog = Some(worker);
+                }
+                PreferencesAction::CancelSemanticDownload => {
+                    if let Some(worker) = self.semantic_download_dialog.as_ref() {
+                        worker.cancel();
+                    }
+                }
+                PreferencesAction::ImportSemanticModels(profile) => {
+                    let pending = self
+                        .semantic_download_dialog
+                        .take()
+                        .and_then(|d| d.pending_action);
+                    self.semantic_download_dialog = Some(SemanticModelDialog::new(
+                        profile,
+                        pending,
+                        self.open_library_info(),
+                    ));
+                    self.pick(
+                        Pick::ImportSemanticModels,
+                        PickRequest::folder("import-semantic-models")
+                            .title("Select folder containing local semantic model files"),
+                    );
+                }
+                PreferencesAction::DeleteSemanticModel(profile) => {
+                    self.background_jobs.shared_semantic_engine().unload();
+                    match assetcraft::delete_semantic_models(profile) {
+                        Ok(()) => notify_model_result(
+                            ui.ctx(),
+                            Tone::Good,
+                            format!("Removed cached {} models", profile.display_name()),
+                            Vec::new(),
+                        ),
+                        Err(err) => notify_model_result(
+                            ui.ctx(),
+                            Tone::Bad,
+                            "Could not remove cached semantic models",
+                            vec![err.to_string()],
+                        ),
+                    }
+                }
+                PreferencesAction::DownloadSemanticAudioAddon => {
+                    let mut worker = SemanticModelDialog::new(
+                        assetcraft::SemanticModelProfile::MaxEmbeddingGemma2,
+                        None,
+                        self.open_library_info(),
+                    );
+                    worker.start_audio_addon_download();
+                    self.semantic_download_dialog = Some(worker);
+                }
+                PreferencesAction::DeleteSemanticAudioAddon => {
+                    let shared = self.background_jobs.shared_semantic_engine();
+                    let mut worker = SemanticModelDialog::new(
+                        assetcraft::SemanticModelProfile::MaxEmbeddingGemma2,
+                        None,
+                        self.open_library_info(),
+                    );
+                    match worker.delete_audio_addon(&shared) {
+                        Ok(()) => notify_model_result(
+                            ui.ctx(),
+                            Tone::Good,
+                            "Removed EmbeddingGemma 2 audio encoder add-on",
+                            Vec::new(),
+                        ),
+                        Err(err) => notify_model_result(
+                            ui.ctx(),
+                            Tone::Bad,
+                            "Could not remove audio encoder add-on",
+                            vec![err],
+                        ),
+                    }
+                }
+                PreferencesAction::UnloadSemanticModels => {
+                    self.background_jobs.shared_semantic_engine().unload();
+                    notify_model_result(
+                        ui.ctx(),
+                        Tone::Good,
+                        "Semantic AI models unloaded from RAM",
+                        Vec::new(),
+                    );
+                }
+            }
+        }
+        if keep_open {
+            self.preferences_dialog = Some(dialog);
+        }
+    }
+
+    fn onboarding_dialog(&mut self, ui: &mut Ui) {
+        let Some(mut dialog) = self.onboarding_dialog.take() else {
+            return;
+        };
+        let system_dark = self.environment.resolved(ui.ctx()).mode == craft::theme::Mode::Dark;
+        let outcome = dialog.show(ui, &mut self.suite_theme, system_dark);
+        if let Some((tone, message)) = outcome.toast {
+            notify_model_result(ui.ctx(), tone, message, Vec::new());
+        }
+        if let Some(ai) = outcome.apply_ai_prefs {
+            let mut prefs = self.current_global_preferences();
+            prefs.auto_ocr = ai.auto_ocr;
+            prefs.semantic_profile = ai.semantic_profile;
+            prefs.semantic_perf = ai.semantic_perf;
+            prefs.semantic_compute = ai.semantic_compute;
+            self.apply_global_preferences(prefs);
+        }
+        if outcome.close {
+            desktop_recents::mark_onboarding_seen();
+            match outcome.finish_action {
+                Some(OnboardingFinishAction::CreateLibrary) => {
+                    self.open_create_library(ui.ctx());
+                }
+                Some(OnboardingFinishAction::OpenLibrary) => {
+                    self.open_picker();
+                }
+                Some(OnboardingFinishAction::StartBrowsing) | None => {}
+            }
+        } else {
+            self.onboarding_dialog = Some(dialog);
+        }
+    }
+
     fn run_pending_semantic_action(&mut self, action: Option<PendingSemanticAction>) {
         if let Some(action) = action {
             match action {
@@ -3027,6 +3312,7 @@ impl Desktop {
                 }),
                 Some((path, library_name)),
             ));
+            self.open_preferences(Some("semantic"));
         }
     }
 
@@ -3052,6 +3338,7 @@ impl Desktop {
                 }),
                 lib_info,
             ));
+            self.open_preferences(Some("semantic"));
         }
     }
 
@@ -3072,6 +3359,7 @@ impl Desktop {
                 Some(PendingSemanticAction::SearchByImage { path, image_path }),
                 lib_info,
             ));
+            self.open_preferences(Some("semantic"));
         }
     }
 
@@ -3095,6 +3383,7 @@ impl Desktop {
                 Some(PendingSemanticAction::SuggestTags { path, asset_ids }),
                 lib_info,
             ));
+            self.open_preferences(Some("semantic"));
         }
     }
 
@@ -3205,7 +3494,8 @@ impl Desktop {
             || self.extension_action_dialog.is_some()
             || self.extension_sources_dialog.is_some()
             || self.ocr_download_dialog.is_some()
-            || self.semantic_download_dialog.is_some()
+            || self.preferences_dialog.is_some()
+            || self.onboarding_dialog.is_some()
             || self.delete_library.is_some()
             || self.convert_library.is_some()
             || self.job_history_open
@@ -6595,9 +6885,10 @@ impl Desktop {
                         ui.visuals().widgets.noninteractive.bg_stroke.color,
                     )
                 };
+                let swatch_radius = UiTokens::corner(Env::of(ui).tokens.shape.radius.control);
                 ui.painter().rect(
                     rect,
-                    craft::egui::CornerRadius::same(5),
+                    swatch_radius,
                     fill,
                     stroke,
                     craft::egui::StrokeKind::Inside,
@@ -7413,7 +7704,8 @@ impl Desktop {
             },
         );
 
-        let inspector_left = (available.right() - control).max(nav_right);
+        let right_controls_width = control * 2.0 + spacing;
+        let inspector_left = (available.right() - right_controls_width).max(nav_right);
         let toolbar_left = (nav_right + spacing).min(inspector_left);
         let toolbar_right = (inspector_left - spacing).max(toolbar_left);
         let rect = Rect::from_min_max(
@@ -7472,7 +7764,23 @@ impl Desktop {
                 .id_salt("inspector-header")
                 .max_rect(inspector_rect)
                 .layout(Layout::right_to_left(Align::Center)),
-            |ui| self.sidebar_button(ui, Sidebar::Inspector),
+            |ui| {
+                self.sidebar_button(ui, Sidebar::Inspector);
+                let shortcut_hint = if cfg!(target_os = "macos") {
+                    "Preferences (Cmd+,)"
+                } else {
+                    "Preferences (Ctrl+,)"
+                };
+                if IconButton::new(IconSpec::svg(IconId::new("settings")))
+                    .id_salt("header-preferences-button")
+                    .label(Word::plain("Preferences"))
+                    .tooltip(Word::plain(shortcut_hint))
+                    .show(ui)
+                    .clicked()
+                {
+                    self.open_preferences(None);
+                }
+            },
         );
     }
 
@@ -7836,11 +8144,7 @@ impl Desktop {
                 }
             }
             LibraryMenuAction::ManageSemanticModels => {
-                self.semantic_download_dialog = Some(SemanticModelDialog::new(
-                    self.semantic_profile,
-                    None,
-                    self.open_library_info(),
-                ));
+                self.open_preferences(Some("semantic"));
             }
             LibraryMenuAction::SetSemanticPerf(perf) => {
                 self.set_semantic_perf(perf);
@@ -8175,35 +8479,60 @@ impl Desktop {
     }
 
     fn display_control(&mut self, ui: &mut Ui) {
-        let entries = [
-            Entry::new(DisplayMode::Justified, Word::plain("Justified"))
-                .icon(IconSpec::svg(IconId::new("layout_grid"))),
-            Entry::new(DisplayMode::Grid, Word::plain("Grid"))
-                .icon(IconSpec::svg(IconId::new("grid"))),
-            Entry::new(DisplayMode::List, Word::plain("List"))
-                .icon(IconSpec::svg(IconId::new("list"))),
-        ];
-        let _ = Segmented::new(
-            Word::plain("View"),
-            Bind::bound(&mut self.display),
-            &entries,
-        )
-        .sizing(Sizing::Content)
-        .size(ControlSize::Md)
-        .show(ui);
+        let (icon, label) = match self.display {
+            DisplayMode::Justified => ("layout_grid", "View: Justified"),
+            DisplayMode::Grid => ("grid", "View: Grid"),
+            DisplayMode::List => ("list", "View: List"),
+        };
+        let opener = chrome_icon(icon, label)
+            .popup(PopupKind::Menu)
+            .popup_mark(PopupMark::Menu)
+            .show(ui);
+        let _ = Menu::new(Word::plain("View"))
+            .opened_by(&opener, Trigger::Click)
+            .show(ui, |ui, _| {
+                for (mode, item_icon, title) in [
+                    (DisplayMode::Justified, "layout_grid", "Justified"),
+                    (DisplayMode::Grid, "grid", "Grid"),
+                    (DisplayMode::List, "list", "List"),
+                ] {
+                    if MenuItem::new(Word::plain(title))
+                        .icon(IconSpec::svg(IconId::new(item_icon)))
+                        .check(self.display == mode)
+                        .show(ui)
+                        .ran
+                    {
+                        self.display = mode;
+                    }
+                }
+            });
     }
 
     fn workspace_toolbar(&mut self, ui: &mut Ui, room: Rect) {
         let env = Env::of(ui);
-        let gap = env.tokens.space.gap.item;
+        let tight = env.tokens.space.gap.tight;
+        let group_gap = env.tokens.space.gap.row;
+        let control = env.tokens.size.control.md;
         let rail = env.tokens.size.rail.width;
-        let side_width = (room.width() - rail * 3.5).max(0.0) / 2.0;
-        let modes = Rect::from_min_max(
-            craft::egui::pos2(room.left() + side_width, room.top()),
-            craft::egui::pos2(room.right() - side_width, room.bottom()),
+
+        // Mirror the File Manager header:
+        // Left: view title + Add files; Center: search bar + Search by image + Filters; Right: View + Sort.
+        let left_width = (rail * 2.4).min((room.width() * 0.28).max(0.0));
+        let right_width = (control * 3.5 + tight * 2.0).min((room.width() * 0.25).max(0.0));
+        let left = Rect::from_min_max(
+            room.min,
+            craft::egui::pos2((room.left() + left_width).min(room.right()), room.bottom()),
         );
-        let left = Rect::from_min_max(room.min, craft::egui::pos2(modes.left(), room.bottom()));
-        let right = Rect::from_min_max(craft::egui::pos2(modes.right(), room.top()), room.max);
+        let right = Rect::from_min_max(
+            craft::egui::pos2((room.right() - right_width).max(left.right()), room.top()),
+            room.max,
+        );
+        let center_left = (left.right() + group_gap).min(right.left());
+        let center_right = (right.left() - group_gap).max(center_left);
+        let center = Rect::from_min_max(
+            craft::egui::pos2(center_left, room.top()),
+            craft::egui::pos2(center_right, room.bottom()),
+        );
 
         ui.scope_builder(
             UiBuilder::new()
@@ -8211,7 +8540,8 @@ impl Desktop {
                 .max_rect(left)
                 .layout(Layout::left_to_right(Align::Center)),
             |ui| {
-                ui.add_space(f32::from(panel_padding(ui)));
+                ui.set_clip_rect(ui.clip_rect().intersect(left));
+                ui.spacing_mut().item_spacing.x = tight;
                 Text::new(self.view_title())
                     .role(TypeRole::BodyStrong)
                     .elide(Elide::Middle)
@@ -8220,128 +8550,126 @@ impl Desktop {
             },
         );
 
+        let idle = self.idle();
+        let mut next = self.browse.clone();
+        let mut submitted = false;
+        let mut search_by_image = false;
+        let mut open_custom_color = false;
+        let mut save_smart_folder = false;
+        let prev_search_mode = self.semantic_search_mode;
+        let inline_search = center.width() >= 96.0 + control * 2.5 + tight * 2.0;
+
         ui.scope_builder(
             UiBuilder::new()
-                .id_salt("view-mode")
-                .max_rect(modes)
+                .id_salt("library-search")
+                .max_rect(center)
                 .layout(Layout::left_to_right(Align::Center)),
             |ui| {
-                ui.set_width(modes.width());
+                ui.set_clip_rect(ui.clip_rect().intersect(center));
+                ui.spacing_mut().item_spacing.x = tight;
+                if inline_search {
+                    let search_w = (center.width() - control * 2.5 - tight * 2.0).max(0.0);
+                    submitted = self.search_field(ui, search_w, idle);
+                    if chrome_icon("image", "Search by image…")
+                        .selected(self.similar_label.is_some())
+                        .enabled(idle)
+                        .show(ui)
+                        .clicked()
+                    {
+                        search_by_image = true;
+                    }
+                }
+                let filters = chrome_icon("funnel", "Filters")
+                    .selected(next.filters != Filters::default() || self.color_filter_open)
+                    .popup(PopupKind::Menu)
+                    .popup_mark(PopupMark::Menu)
+                    .enabled(idle)
+                    .show(ui);
+                let can_save_smart_folder = next.filters != Filters::default()
+                    || !self.query.trim().is_empty()
+                    || self.browse.view == AssetView::Favorites
+                    || self.browse.view == AssetView::Untagged;
+                let _ = Menu::new(Word::plain("Filters"))
+                    .opened_by(&filters, Trigger::Click)
+                    .show(ui, |ui, _| {
+                        if !inline_search {
+                            submitted |= self.search_field(ui, rail * 4.0, idle);
+                            Divider::horizontal().show(ui);
+                        }
+                        filter_menu(
+                            ui,
+                            &mut next.filters,
+                            &self.organization.tags,
+                            &self.organization.licenses,
+                            &mut open_custom_color,
+                            can_save_smart_folder,
+                            &mut save_smart_folder,
+                            &mut self.semantic_search_mode,
+                            &mut search_by_image,
+                        );
+                    });
+                let mut close_color_popover = false;
+                let _ = Popover::new(
+                    Word::plain("Custom color filter"),
+                    Bind::bound(&mut self.color_filter_open),
+                )
+                .opened_by(&filters)
+                .show(ui, |ui, _| {
+                    let _ = ColorPicker::new(
+                        Word::plain("Custom color"),
+                        Bind::bound(&mut self.custom_color_draft).policy(EditPolicy::WriteThrough),
+                    )
+                    .show(ui);
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if Button::new(Word::plain("Apply color"))
+                            .size(ControlSize::Sm)
+                            .show(ui)
+                            .clicked()
+                        {
+                            let c = self.custom_color_draft.color;
+                            let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                            next.filters.color = Some([to_u8(c.r), to_u8(c.g), to_u8(c.b)]);
+                            close_color_popover = true;
+                        }
+                        if next.filters.color.is_some()
+                            && Button::new(Word::plain("Clear"))
+                                .size(ControlSize::Sm)
+                                .show(ui)
+                                .clicked()
+                        {
+                            next.filters.color = None;
+                            close_color_popover = true;
+                        }
+                    });
+                });
+                if close_color_popover {
+                    self.color_filter_open = false;
+                }
+            },
+        );
+
+        ui.scope_builder(
+            UiBuilder::new()
+                .id_salt("search")
+                .max_rect(right)
+                .layout(Layout::right_to_left(Align::Center)),
+            |ui| {
+                ui.set_clip_rect(ui.clip_rect().intersect(right));
+                ui.spacing_mut().item_spacing.x = tight;
+                let sort = chrome_icon("sort_ascending", "Sort")
+                    .selected(next.order != AssetOrder::ViewDefault)
+                    .popup(PopupKind::Menu)
+                    .popup_mark(PopupMark::Menu)
+                    .enabled(idle)
+                    .show(ui);
+                let _ = Menu::new(Word::plain("Sort"))
+                    .opened_by(&sort, Trigger::Click)
+                    .show(ui, |ui, _| order_menu(ui, &mut next.order));
                 self.display_control(ui);
             },
         );
 
-        let search_pad = if right.width() >= rail * 2.0 {
-            gap
-        } else {
-            0.0
-        };
-        let search_room = right.shrink2(craft::egui::vec2(search_pad, 0.0));
-        ui.scope_builder(
-            UiBuilder::new()
-                .id_salt("search")
-                .max_rect(search_room)
-                .layout(Layout::right_to_left(Align::Center)),
-            |ui| {
-                ui.set_clip_rect(ui.clip_rect().intersect(search_room));
-                self.browse_controls(ui);
-            },
-        );
-    }
-
-    fn browse_controls(&mut self, ui: &mut Ui) {
-        let idle = self.idle();
-        let rail = Env::of(ui).tokens.size.rail.width;
-        let has_children = self.browse.category().is_some_and(|parent| {
-            self.categories
-                .iter()
-                .any(|category| category.parent == Some(parent))
-        });
-        let toolbar_toggle = has_children && ui.available_width() >= rail * 2.0;
-        let width = ui.available_width() - if toolbar_toggle { rail } else { 0.0 };
-        let combined = width < rail * 4.5;
-        let search_width = width - if combined { rail } else { rail * 3.0 };
-        let inline = search_width >= rail;
-        let mut next = self.browse.clone();
-        let subcategories_label = if next.hide_subcategories {
-            "Show subcategories"
-        } else {
-            "Hide subcategories"
-        };
-        let mut submitted = inline && self.search_field(ui, search_width, idle);
-        let mut search_by_image = false;
-        if !combined
-            && chrome_icon("image", "Search by image…")
-                .selected(self.similar_label.is_some())
-                .enabled(idle)
-                .show(ui)
-                .clicked()
-        {
-            search_by_image = true;
-        }
-        if toolbar_toggle
-            && chrome_icon("folder_open", subcategories_label)
-                .selected(!next.hide_subcategories)
-                .enabled(idle)
-                .show(ui)
-                .clicked()
-        {
-            next.hide_subcategories = !next.hide_subcategories;
-        }
-        if !combined {
-            let sort = chrome_icon("sort_ascending", "Sort")
-                .selected(next.order != AssetOrder::ViewDefault)
-                .enabled(idle)
-                .show(ui);
-            let _ = Menu::new(Word::plain("Sort"))
-                .opened_by(&sort, Trigger::Click)
-                .show(ui, |ui, _| order_menu(ui, &mut next.order));
-        }
-        let filters = chrome_icon("funnel", "Filters")
-            .selected(
-                next.filters != Filters::default()
-                    || self.color_filter_open
-                    || (combined && next.order != AssetOrder::ViewDefault),
-            )
-            .enabled(idle)
-            .show(ui);
-        let mut open_custom_color = false;
-        let mut save_smart_folder = false;
-        let prev_search_mode = self.semantic_search_mode;
-        let can_save_smart_folder = next.filters != Filters::default()
-            || !self.query.trim().is_empty()
-            || self.browse.view == AssetView::Favorites
-            || self.browse.view == AssetView::Untagged;
-        let _ = Menu::new(Word::plain("Filters"))
-            .opened_by(&filters, Trigger::Click)
-            .show(ui, |ui, _| {
-                if !inline {
-                    submitted |= self.search_field(ui, rail * 4.0, idle);
-                    Divider::horizontal().show(ui);
-                }
-                if has_children && !toolbar_toggle {
-                    if MenuItem::new(Word::plain(subcategories_label)).show(ui).ran {
-                        next.hide_subcategories = !next.hide_subcategories;
-                    }
-                    Divider::horizontal().show(ui);
-                }
-                filter_menu(
-                    ui,
-                    &mut next.filters,
-                    &self.organization.tags,
-                    &self.organization.licenses,
-                    &mut open_custom_color,
-                    can_save_smart_folder,
-                    &mut save_smart_folder,
-                    &mut self.semantic_search_mode,
-                    &mut search_by_image,
-                );
-                if combined {
-                    Menu::submenu_row(ui, Word::plain("Sort"), |ui, _| {
-                        order_menu(ui, &mut next.order)
-                    });
-                }
-            });
         let search_mode_changed = self.semantic_search_mode != prev_search_mode;
         if search_mode_changed {
             desktop_recents::set_semantic_search_mode(self.semantic_search_mode);
@@ -8366,44 +8694,6 @@ impl Desktop {
                 ));
             }
             self.color_filter_open = true;
-        }
-        let mut close_color_popover = false;
-        let _ = Popover::new(
-            Word::plain("Custom color filter"),
-            Bind::bound(&mut self.color_filter_open),
-        )
-        .opened_by(&filters)
-        .show(ui, |ui, _| {
-            let _ = ColorPicker::new(
-                Word::plain("Custom color"),
-                Bind::bound(&mut self.custom_color_draft).policy(EditPolicy::WriteThrough),
-            )
-            .show(ui);
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if Button::new(Word::plain("Apply color"))
-                    .size(ControlSize::Sm)
-                    .show(ui)
-                    .clicked()
-                {
-                    let c = self.custom_color_draft.color;
-                    let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-                    next.filters.color = Some([to_u8(c.r), to_u8(c.g), to_u8(c.b)]);
-                    close_color_popover = true;
-                }
-                if next.filters.color.is_some()
-                    && Button::new(Word::plain("Clear"))
-                        .size(ControlSize::Sm)
-                        .show(ui)
-                        .clicked()
-                {
-                    next.filters.color = None;
-                    close_color_popover = true;
-                }
-            });
-        });
-        if close_color_popover {
-            self.color_filter_open = false;
         }
         if submitted {
             next.query.clone_from(&self.query);
@@ -8476,7 +8766,7 @@ impl Desktop {
         Frame::new()
             .inner_margin(Margin::symmetric(pad, 0))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_centered(|ui| {
                     Text::new(format!(
                         "{} assets · {} selected",
                         self.rows.len(),
@@ -8494,11 +8784,42 @@ impl Desktop {
                                 "Show thumbnail details"
                             };
                             if chrome_icon("info", label)
+                                .size(ControlSize::Sm)
                                 .selected(self.show_details)
                                 .show(ui)
                                 .clicked()
                             {
                                 self.show_details = !self.show_details;
+                            }
+                        }
+                        let has_children = self.browse.category().is_some_and(|parent| {
+                            self.categories
+                                .iter()
+                                .any(|category| category.parent == Some(parent))
+                        });
+                        if has_children {
+                            let sub_label = if self.browse.hide_subcategories {
+                                "Show subcategories"
+                            } else {
+                                "Hide subcategories"
+                            };
+                            let idle = self.idle();
+                            if chrome_icon("folder_open", sub_label)
+                                .size(ControlSize::Sm)
+                                .selected(!self.browse.hide_subcategories)
+                                .enabled(idle)
+                                .show(ui)
+                                .clicked()
+                                && idle
+                                && let Some(library) = &self.library
+                            {
+                                let mut next = self.browse.clone();
+                                next.hide_subcategories = !next.hide_subcategories;
+                                let ctx = self.semantic_search_ctx();
+                                self.submit(
+                                    Operation::Find(library.path.clone(), next, ctx, false),
+                                    Word::plain("Refreshing library…"),
+                                );
                             }
                         }
                     });
@@ -8517,7 +8838,7 @@ impl Desktop {
         Frame::new()
             .inner_margin(Margin::symmetric(pad, 0))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_centered(|ui| {
                     Text::new(format!("{items} items · {selected} selected"))
                         .role(TypeRole::Caption)
                         .shade(Shade::Muted)
@@ -8678,13 +8999,16 @@ impl Desktop {
                     let pad = panel_padding(ui);
                     let mut clear_similar = false;
                     let match_count = self.rows.len();
+                    let env_radius = Env::of(ui).tokens.shape.radius;
+                    let panel_radius = UiTokens::corner(env_radius.panel);
+                    let control_radius = UiTokens::corner(env_radius.control);
                     Frame::new()
                         .inner_margin(Margin::symmetric(pad, 6))
                         .show(ui, |ui| {
                             Frame::new()
                                 .fill(ui.visuals().faint_bg_color)
                                 .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                                .corner_radius(craft::egui::CornerRadius::same(6))
+                                .corner_radius(panel_radius)
                                 .inner_margin(Margin::symmetric(10, 6))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
@@ -8694,9 +9018,7 @@ impl Desktop {
                                             let draw_size = sz * scale;
                                             ui.add(
                                                 craft::egui::Image::new((tex.id(), draw_size))
-                                                    .corner_radius(
-                                                        craft::egui::CornerRadius::same(4),
-                                                    ),
+                                                    .corner_radius(control_radius),
                                             );
                                         }
                                         ui.vertical(|ui| {
@@ -8815,13 +9137,14 @@ impl Desktop {
         let mut clear_all = false;
         let mut new_mode = self.semantic_search_mode;
 
+        let panel_radius = UiTokens::corner(Env::of(ui).tokens.shape.radius.panel);
         Frame::new()
             .inner_margin(Margin::symmetric(pad, 6))
             .show(ui, |ui| {
                 Frame::new()
                     .fill(ui.visuals().faint_bg_color)
                     .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                    .corner_radius(craft::egui::CornerRadius::same(6))
+                    .corner_radius(panel_radius)
                     .inner_margin(Margin::symmetric(10, 6))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -9179,17 +9502,14 @@ impl Desktop {
             self.request_library_semantic(path, name, false);
         }
         if open_models {
-            self.semantic_download_dialog = Some(SemanticModelDialog::new(
-                self.semantic_profile,
-                None,
-                self.open_library_info(),
-            ));
+            self.open_preferences(Some("semantic"));
         }
         if unload_now {
             self.background_jobs.shared_semantic_engine().unload();
-            self.set_status(
+            notify_model_result(
+                ui.ctx(),
                 Tone::Good,
-                "Semantic AI models unloaded from RAM".to_owned(),
+                "Semantic AI models unloaded from RAM",
                 Vec::new(),
             );
         }
@@ -10312,6 +10632,7 @@ fn tile_zoom_controls(ui: &mut Ui, value: &mut f64, zoom: TileZoom) {
     let range = zoom.range();
     let _ = ControlRow::new().show(ui, |ui, _| {
         if chrome_icon("grid", "Smaller items")
+            .size(ControlSize::Sm)
             .enabled(*value > *range.start())
             .show(ui)
             .clicked()
@@ -10323,9 +10644,10 @@ fn tile_zoom_controls(ui: &mut Ui, value: &mut f64, zoom: TileZoom) {
             range.clone(),
         )
         .label(Word::plain("Item size"))
-        .size(ControlSize::Md)
+        .size(ControlSize::Sm)
         .show(ui);
         if chrome_icon("grid_small", "Larger items")
+            .size(ControlSize::Sm)
             .enabled(*value < *range.end())
             .show(ui)
             .clicked()
@@ -10494,8 +10816,18 @@ impl ShellApp for Desktop {
     }
 
     fn logic(&mut self, ctx: &Context) {
+        self.suite_theme.sync_into_env(ctx, &mut self.environment);
         self.receive_work();
         self.receive_catalog_work();
+        if self.onboarding_dialog.is_none()
+            && self.library.is_none()
+            && self.catalog_idle()
+            && !self.any_modal_open()
+            && let Some(path) = self.startup_auto_open_pending.take()
+            && path.is_file()
+        {
+            self.submit(Operation::Open(path), Word::plain("Opening library…"));
+        }
         if self.catalog_idle()
             && !self.any_modal_open()
             && let Some(check) = self.startup_recents_check.try_recv()
@@ -10742,6 +11074,14 @@ impl ShellApp for Desktop {
             .show(ui, self);
         let modal_open = self.any_modal_open();
         self.previews.end_frame(ui.ctx(), modal_open || viewing);
+        if !self.any_modal_open()
+            && !ui.ctx().egui_wants_keyboard_input()
+            && ui.input_mut(|input| {
+                input.consume_key(craft::egui::Modifiers::COMMAND, craft::egui::Key::Comma)
+            })
+        {
+            self.open_preferences(None);
+        }
         self.file_name_dialog(ui);
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         self.empty_system_trash_dialog(ui);
@@ -10764,7 +11104,8 @@ impl ShellApp for Desktop {
         self.extension_action_dialog(ui);
         self.extension_sources_dialog(ui);
         self.ocr_download_dialog(ui);
-        self.semantic_model_dialog(ui);
+        self.preferences_dialog(ui);
+        self.onboarding_dialog(ui);
         self.library_delete_dialog(ui);
         self.library_conversion_dialog(ui);
         self.jobs_dialog(ui);
@@ -10892,7 +11233,14 @@ mod file_workspace_render_tests {
                 .unwrap_or_else(|| panic!("missing {label}"))
         };
         let bar = bounds("Status");
-        for label in ["Jobs", "AI ·"] {
+        for label in [
+            "Jobs",
+            "AI ·",
+            "Hide file labels",
+            "Smaller items",
+            "Item size",
+            "Larger items",
+        ] {
             let button = bounds(label);
             assert!(
                 button.y0 >= bar.y0 && button.y1 <= bar.y1,
@@ -11066,7 +11414,7 @@ mod file_workspace_render_tests {
     }
 
     #[test]
-    fn semantic_model_dialog_widgets_have_distinct_ids() {
+    fn preferences_window_all_pages_have_distinct_widget_ids() {
         use craft::egui::{Pos2, RawInput, Rect, vec2};
         use craft::ui::{runtime::InstallSpec, shell::embed};
 
@@ -11078,9 +11426,13 @@ mod file_workspace_render_tests {
         let fonts = craft::ui::fonts::UiFonts::new(&craft::ui::fonts::I18nScripts);
         embed::install(&ctx, spec, &fonts).expect("install Craft UI");
         let mut desktop = Desktop::new(&ctx);
+        desktop.onboarding_dialog = None;
 
-        for profile in assetcraft::SemanticModelProfile::ALL {
-            desktop.semantic_download_dialog = Some(SemanticModelDialog::new(profile, None, None));
+        for page in ["appearance", "general", "ocr", "semantic"] {
+            desktop.preferences_dialog = Some(PreferencesDialog::open(
+                desktop.current_global_preferences(),
+                Some(page),
+            ));
             for size in [vec2(1050.0, 800.0), vec2(760.0, 580.0)] {
                 embed::before_input(&ctx, |_| desktop.frame_input());
                 let mut output = ctx.run_ui(
@@ -11095,7 +11447,60 @@ mod file_workspace_render_tests {
                 for shape in &output.shapes {
                     collect_widget_id_errors(&shape.shape, &mut errors);
                 }
-                assert!(errors.is_empty(), "{profile:?} at {size:?}: {errors:?}");
+                assert!(
+                    errors.is_empty(),
+                    "prefs page {page} at {size:?}: {errors:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn onboarding_wizard_all_steps_have_distinct_widget_ids() {
+        use craft::egui::{Pos2, RawInput, Rect, vec2};
+        use craft::ui::{runtime::InstallSpec, shell::embed};
+        use desktop_onboarding::OnboardingStep;
+
+        let ctx = Context::default();
+        let spec = InstallSpec::new(
+            Default::default(),
+            Arc::new(craft::window::system::NoWindows),
+        );
+        let fonts = craft::ui::fonts::UiFonts::new(&craft::ui::fonts::I18nScripts);
+        embed::install(&ctx, spec, &fonts).expect("install Craft UI");
+        let mut desktop = Desktop::new(&ctx);
+
+        for step in [
+            OnboardingStep::Appearance,
+            OnboardingStep::LocalAi,
+            OnboardingStep::Ready,
+        ] {
+            let mut dialog = OnboardingDialog::new(
+                desktop.auto_ocr,
+                desktop.semantic_profile,
+                desktop.semantic_perf,
+                desktop.semantic_compute,
+            );
+            dialog.step = step;
+            desktop.onboarding_dialog = Some(dialog);
+            for size in [vec2(1050.0, 800.0), vec2(760.0, 580.0)] {
+                embed::before_input(&ctx, |_| desktop.frame_input());
+                let mut output = ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                        ..Default::default()
+                    },
+                    |ui| ShellApp::ui(&mut desktop, ui),
+                );
+                output.textures_delta.clear();
+                let mut errors = Vec::new();
+                for shape in &output.shapes {
+                    collect_widget_id_errors(&shape.shape, &mut errors);
+                }
+                assert!(
+                    errors.is_empty(),
+                    "onboarding {step:?} at {size:?}: {errors:?}"
+                );
             }
         }
     }
@@ -11453,6 +11858,9 @@ mod clipboard_shortcuts_undo_tests {
         // clean CI runners without a pre-existing user config or OCR models.
         desktop.ocr_download_dialog = None;
         desktop.semantic_download_dialog = None;
+        desktop.onboarding_dialog = None;
+        desktop.preferences_dialog = None;
+        desktop.startup_auto_open_pending = None;
         desktop.alert = None;
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {

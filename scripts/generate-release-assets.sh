@@ -147,7 +147,7 @@ if versions_file.is_file():
         for md in target_dir.rglob("*.md"):
             content = md.read_text(encoding="utf-8")
             content = re.sub(
-                r"^version:\s*(?:next|v[0-9]+\.[0-9]+\.[0-9]+)$",
+                r'^version:\s*["\']?(?:next|v[0-9]+\.[0-9]+\.[0-9]+)["\']?$',
                 f"version: {tag}",
                 content,
                 flags=re.M,

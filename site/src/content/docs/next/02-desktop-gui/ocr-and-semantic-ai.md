@@ -8,7 +8,7 @@ version: next
 
 # Local OCR & Multimodal Semantic AI
 
-All AI capabilities in AssetCraft are **100% local, offline after opt-in model installation, and stored directly inside the portable SQLite catalog**. No images, text, or queries ever leave your machine.
+All AI capabilities in AssetCraft are **100% local, offline after opt-in model installation, and stored directly inside the portable SQLite catalog**. No images, text, or queries ever leave your machine. You can opt in during the **First-Launch Onboarding** assistant or configure models, compute devices, and background profiles anytime in **Preferences (`Ctrl+,` / `Cmd+,`) → Local OCR** and **Semantic AI**.
 
 ## Local Pure-Rust OCR (`ocrs` + `rten`)
 

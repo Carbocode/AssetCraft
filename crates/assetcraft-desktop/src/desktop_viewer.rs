@@ -931,6 +931,9 @@ impl Viewer {
                 .enabled(browsing && position > 0)
                 .show(ui)
                 .clicked();
+            if matches!(format, Some(Format::Text)) {
+                self.text.header_mode_switcher(ui);
+            }
             let back = ui
                 .with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let mut back =

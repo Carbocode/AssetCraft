@@ -3,7 +3,7 @@ title: "Third-Party Extensions"
 description: "Install, enable, configure, and run third-party Actions and Asset Sources in AssetCraft on both Linked and Managed libraries."
 section: "Desktop GUI"
 order: 9
-version: "next"
+version: next
 ---
 
 # Third-Party Extensions
