@@ -12,7 +12,7 @@ use crate::desktop_viewer::ViewerAction;
 use craft::behavior::{ColumnKey, ColumnWidth, IconId, keyed, selection::Selection};
 use craft::egui::{Align, Key, Layout, Modifiers, Rect, Sense, Ui, UiBuilder, Vec2};
 use craft::i18n::Word;
-use craft::theme::variant::{Tone, Variant};
+use craft::theme::variant::Tone;
 use craft::theme::{ControlSize, TypeRole};
 use craft::ui::buttons::{Button, PopupMark};
 use craft::ui::contract::{
@@ -84,6 +84,9 @@ pub(super) struct FileBrowser {
     pub(super) directory: Option<Directory>,
     pub(super) directory_address: String,
     pub(super) editing_directory_address: bool,
+    pub(super) focus_directory_address: bool,
+    pub(super) file_filter_open: bool,
+    pub(super) focus_file_filter: bool,
     pub(super) directory_history: Vec<PathBuf>,
     pub(super) directory_position: usize,
     pub(super) file_selection: Selection<usize>,
@@ -115,6 +118,9 @@ impl FileBrowser {
             directory: None,
             directory_address: String::new(),
             editing_directory_address: false,
+            focus_directory_address: false,
+            file_filter_open: false,
+            focus_file_filter: false,
             directory_history: Vec::new(),
             directory_position: 0,
             file_selection: Selection::default(),
@@ -1269,7 +1275,11 @@ impl Desktop {
         let custom = sort
             .as_ref()
             .is_some_and(|sort| sort.key != NAME || sort.descending);
-        let opener = chrome_icon(icon, label).selected(custom).show(ui);
+        let opener = chrome_icon(icon, label)
+            .selected(custom)
+            .popup(PopupKind::Menu)
+            .popup_mark(PopupMark::Menu)
+            .show(ui);
         let mut chosen = None;
         let _ = Menu::new(Word::plain("Sort"))
             .opened_by(&opener, Trigger::Click)
@@ -1725,22 +1735,39 @@ impl Desktop {
             return;
         }
 
-        // Give the path/breadcrumbs widget the majority of the header bar,
-        // grouping view mode, filter, sort, and file actions cleanly on the right.
-        let right_width = (rail * 6.5).min((room.width() * 0.44).max(0.0));
+        // Keep all toolbar gaps derived from Craft's density tokens so Compact
+        // and Comfortable modes scale every group and control uniformly.
+        let tight = env.tokens.space.gap.tight;
+        let group_gap = env.tokens.space.gap.row;
+        let control = env.tokens.size.control.md;
+        // Right side holds only View dropdown, Sort, and File actions.
+        let right_controls_width = control * 4.5 + tight * 3.0;
+        let right_width = right_controls_width.min((room.width() * 0.35).max(0.0));
         let right = Rect::from_min_max(
             craft::egui::pos2((room.right() - right_width).max(room.left()), room.top()),
             room.max,
         );
         let left = Rect::from_min_max(
             room.min,
-            craft::egui::pos2((right.left() - gap).max(room.left()), room.bottom()),
+            craft::egui::pos2((right.left() - group_gap).max(room.left()), room.bottom()),
         );
 
-        let actions_left = (left.right() - rail * 2.0 - gap).max(left.left());
-        let address = Rect::from_min_max(left.min, craft::egui::pos2(actions_left, left.bottom()));
+        let actions_width = control * 2.0 + tight;
+        let actions_left = (left.right() - actions_width).max(left.left());
+        let address_right = (actions_left - tight).max(left.left());
+        let address = Rect::from_min_max(left.min, craft::egui::pos2(address_right, left.bottom()));
         let folder_actions =
             Rect::from_min_max(craft::egui::pos2(actions_left, left.top()), left.max);
+
+        if self.file_manager_idle()
+            && !self.any_modal_open()
+            && ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::F))
+        {
+            self.files.file_filter_open = true;
+            self.files.focus_file_filter = true;
+            self.files.editing_directory_address = false;
+        }
+        let searching = self.files.file_filter_open || !self.files.file_filter.is_empty();
 
         ui.scope_builder(
             UiBuilder::new()
@@ -1749,10 +1776,14 @@ impl Desktop {
                 .layout(Layout::left_to_right(Align::Center)),
             |ui| {
                 ui.set_clip_rect(ui.clip_rect().intersect(address));
-                ui.add_space(f32::from(panel_padding(ui)));
+                ui.spacing_mut().item_spacing.x = tight;
                 self.file_location(ui);
-                ui.add_space(gap);
-                self.file_address_bar(ui);
+                ui.add_space(tight);
+                if searching {
+                    self.file_filter_bar(ui);
+                } else {
+                    self.file_address_bar(ui);
+                }
             },
         );
 
@@ -1760,9 +1791,10 @@ impl Desktop {
             UiBuilder::new()
                 .id_salt("folder-navigation-actions")
                 .max_rect(folder_actions)
-                .layout(Layout::right_to_left(Align::Center)),
+                .layout(Layout::left_to_right(Align::Center)),
             |ui| {
                 ui.set_clip_rect(ui.clip_rect().intersect(folder_actions));
+                ui.spacing_mut().item_spacing.x = tight;
                 self.file_address_actions(ui);
             },
         );
@@ -1774,10 +1806,10 @@ impl Desktop {
                 .layout(Layout::right_to_left(Align::Center)),
             |ui| {
                 ui.set_clip_rect(ui.clip_rect().intersect(right));
+                ui.spacing_mut().item_spacing.x = tight;
                 self.file_actions(ui);
                 self.file_sort_controls(ui);
                 self.display_control(ui);
-                self.file_filter(ui);
             },
         );
     }
@@ -1820,15 +1852,6 @@ impl Desktop {
             .directory
             .as_ref()
             .map(|directory| directory.path.clone());
-        if chrome_icon("refresh", "Refresh folder")
-            .enabled(idle && current.is_some())
-            .show(ui)
-            .clicked()
-            && let Some(path) = &current
-        {
-            self.read_directory(path.clone(), Some(self.files.directory_position));
-            return;
-        }
         let parent = current.as_deref().and_then(Path::parent);
         if chrome_icon("arrow_up", "Parent folder")
             .enabled(idle && parent.is_some())
@@ -1837,6 +1860,15 @@ impl Desktop {
             && let Some(parent) = parent
         {
             self.read_directory(parent.to_path_buf(), None);
+            return;
+        }
+        if chrome_icon("refresh", "Refresh folder")
+            .enabled(idle && current.is_some())
+            .show(ui)
+            .clicked()
+            && let Some(path) = &current
+        {
+            self.read_directory(path.clone(), Some(self.files.directory_position));
         }
     }
 
@@ -1852,26 +1884,31 @@ impl Desktop {
             craft::egui::Color32::from(craft::theme::Srgba::from(env.tokens.color.surface.control));
         let corner = crate::UiTokens::corner(env.tokens.shape.radius.control);
         let control_height = env.tokens.size.control.md;
+        let tight = env.tokens.space.gap.tight;
         let mut navigate = None;
         let mut submitted_path = None;
-        craft::egui::Frame::new()
+        let inner_width = (ui.available_width() - 12.0).max(0.0);
+        let focus_shortcut =
+            idle && ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::L));
+        let mut start_edit = focus_shortcut;
+        let mut open_search = false;
+        let search_btn_width = env.tokens.size.control.sm;
+        let _ = craft::egui::Frame::new()
             .fill(fill)
             .corner_radius(corner)
             .inner_margin(craft::egui::Margin::symmetric(6, 0))
             .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
+                ui.set_min_width(inner_width);
+                ui.set_max_width(inner_width);
                 ui.set_height(control_height);
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    let edit = chrome_icon("pencil", "Edit folder path").show(ui);
-                    let focus_address = idle
-                        && (ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::L))
-                            || edit.clicked());
-                    if focus_address && !self.files.editing_directory_address {
+                    ui.spacing_mut().item_spacing.x = tight;
+                    if start_edit && !self.files.editing_directory_address {
                         self.files.directory_address = current
                             .as_deref()
                             .map_or_else(String::new, |path| path.display().to_string());
                         self.files.editing_directory_address = true;
+                        self.files.focus_directory_address = true;
                     }
                     if self.files.editing_directory_address || current.is_none() {
                         let mut field = TextField::new(
@@ -1882,53 +1919,173 @@ impl Desktop {
                         .sizing(Sizing::FillWidth)
                         .enabled(idle)
                         .submits();
-                        if focus_address {
+                        if !craft::ui::runtime::measure::active(ui.ctx())
+                            && std::mem::take(&mut self.files.focus_directory_address)
+                        {
                             field = field.request_focus(FocusRequest::Take);
                         }
                         let output = field.show(ui);
                         if output.escaped {
                             self.files.editing_directory_address = false;
-                            edit.response.request_focus();
-                        } else if output.submitted && !self.files.directory_address.is_empty() {
-                            let path = PathBuf::from(&self.files.directory_address);
-                            let path = if path.is_absolute() {
-                                path
-                            } else {
-                                current.unwrap_or_else(desktop_files::home).join(path)
-                            };
-                            submitted_path = Some(path);
-                        }
-                    } else if let Some(path) = current {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        let segments = path_breadcrumbs(&path);
-                        let total = segments.len();
-                        let last = total.saturating_sub(1);
-                        let collapsed = total > 8;
-                        for (index, (label, target)) in segments.into_iter().enumerate() {
-                            if collapsed && index > 0 && index < total - 7 {
-                                if index == 1 {
-                                    Text::new("›").shade(Shade::Muted).show(ui);
-                                    Text::new("…").shade(Shade::Muted).show(ui);
+                        } else if output.submitted || output.response.lost_focus() {
+                            self.files.editing_directory_address = false;
+                            let trimmed = self.files.directory_address.trim();
+                            if !trimmed.is_empty() {
+                                let path = PathBuf::from(trimmed);
+                                let path = if path.is_absolute() {
+                                    path
+                                } else {
+                                    current
+                                        .clone()
+                                        .unwrap_or_else(desktop_files::home)
+                                        .join(path)
+                                };
+                                if current.as_ref() != Some(&path) {
+                                    submitted_path = Some(path);
                                 }
-                                continue;
                             }
-                            if index > 0 {
-                                Text::new("›").shade(Shade::Muted).show(ui);
-                            }
-                            if Button::new(label)
-                                .variant(Variant::GHOST)
-                                .size(ControlSize::Sm)
-                                .show(ui)
-                                .clicked()
-                                && idle
-                                && index != last
-                            {
-                                navigate = Some(target);
-                            }
+                        }
+                    } else if let Some(path) = current.as_ref() {
+                        let crumbs_width =
+                            (ui.available_width() - search_btn_width - tight).max(0.0);
+                        let text_primary = craft::egui::Color32::from(craft::theme::Srgba::from(
+                            env.tokens.color.text.normal,
+                        ));
+                        let text_muted = craft::egui::Color32::from(craft::theme::Srgba::from(
+                            env.tokens.color.text.muted,
+                        ));
+                        let text_faint = craft::egui::Color32::from(craft::theme::Srgba::from(
+                            env.tokens.color.text.faint,
+                        ));
+                        let hover_bg = ui.visuals().widgets.hovered.weak_bg_fill;
+                        let crumb_pad = craft::egui::vec2(5.0, 3.0);
+                        let font = ui
+                            .style()
+                            .text_styles
+                            .get(&craft::egui::TextStyle::Body)
+                            .cloned()
+                            .unwrap_or_else(|| craft::egui::FontId::proportional(13.0));
+                        if craft::ui::runtime::measure::active(ui.ctx()) {
+                            let _ = ui.allocate_exact_size(
+                                craft::egui::vec2(crumbs_width, control_height),
+                                craft::egui::Sense::hover(),
+                            );
+                        } else {
+                            craft::egui::ScrollArea::horizontal()
+                                .id_salt("file-address-breadcrumbs")
+                                .scroll_bar_visibility(
+                                    craft::egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                                )
+                                .stick_to_right(true)
+                                .auto_shrink([false, true])
+                                .max_width(crumbs_width)
+                                .show(ui, |ui| {
+                                    ui.set_height(control_height);
+                                    ui.set_min_width(crumbs_width);
+                                    ui.horizontal_centered(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 1.0;
+                                        let segments = path_breadcrumbs(path);
+                                        let root_is_slash =
+                                            segments.first().is_some_and(|(label, _)| label == "/");
+                                        let last = segments.len().saturating_sub(1);
+                                        for (index, (label, target)) in
+                                            segments.into_iter().enumerate()
+                                        {
+                                            if index > 0 && !(index == 1 && root_is_slash) {
+                                                let sep_galley = ui.painter().layout_no_wrap(
+                                                    "/".to_owned(),
+                                                    font.clone(),
+                                                    text_faint,
+                                                );
+                                                let (sep_rect, _) = ui.allocate_exact_size(
+                                                    craft::egui::vec2(
+                                                        sep_galley.size().x + 4.0,
+                                                        control_height,
+                                                    ),
+                                                    craft::egui::Sense::hover(),
+                                                );
+                                                let sep_pos = craft::egui::pos2(
+                                                    sep_rect.center().x - sep_galley.size().x * 0.5,
+                                                    sep_rect.center().y - sep_galley.size().y * 0.5,
+                                                );
+                                                ui.painter()
+                                                    .galley(sep_pos, sep_galley, text_faint);
+                                            }
+                                            let is_last = index == last;
+                                            let fg =
+                                                if is_last { text_primary } else { text_muted };
+                                            let galley = ui.painter().layout_no_wrap(
+                                                label,
+                                                font.clone(),
+                                                fg,
+                                            );
+                                            let desired = craft::egui::vec2(
+                                                galley.size().x + crumb_pad.x * 2.0,
+                                                (galley.size().y + crumb_pad.y * 2.0)
+                                                    .min(control_height - 4.0),
+                                            );
+                                            let (rect, response) = ui.allocate_exact_size(
+                                                desired,
+                                                craft::egui::Sense::click(),
+                                            );
+                                            if response.hovered() && idle {
+                                                ui.painter().rect_filled(rect, corner, hover_bg);
+                                            }
+                                            let text_pos = craft::egui::pos2(
+                                                rect.left() + crumb_pad.x,
+                                                rect.center().y - galley.size().y * 0.5,
+                                            );
+                                            ui.painter().galley(text_pos, galley, fg);
+                                            if response.clicked() && idle {
+                                                if is_last {
+                                                    start_edit = true;
+                                                } else {
+                                                    navigate = Some(target);
+                                                }
+                                            }
+                                        }
+                                        let trailing = ui.available_width();
+                                        if trailing > 0.0
+                                            && ui
+                                                .allocate_response(
+                                                    craft::egui::vec2(trailing, control_height),
+                                                    craft::egui::Sense::click(),
+                                                )
+                                                .clicked()
+                                            && idle
+                                        {
+                                            start_edit = true;
+                                        }
+                                    });
+                                });
+                        }
+                        if chrome_icon("search", "Filter this folder")
+                            .size(ControlSize::Sm)
+                            .enabled(idle)
+                            .show(ui)
+                            .clicked()
+                        {
+                            open_search = true;
                         }
                     }
                 });
             });
+        if open_search {
+            self.files.file_filter_open = true;
+            self.files.focus_file_filter = true;
+            self.files.editing_directory_address = false;
+        } else if !self.files.editing_directory_address
+            && navigate.is_none()
+            && submitted_path.is_none()
+            && start_edit
+        {
+            self.files.directory_address = current
+                .as_deref()
+                .map_or_else(String::new, |path| path.display().to_string());
+            self.files.editing_directory_address = true;
+            self.files.focus_directory_address = true;
+            ui.ctx().request_repaint();
+        }
         if let Some(target) = submitted_path.or(navigate) {
             self.read_directory(target, None);
         }
@@ -1944,6 +2101,7 @@ impl Desktop {
             "Show file labels"
         };
         if chrome_icon("info", label)
+            .size(ControlSize::Sm)
             .selected(self.files.show_file_labels)
             .show(ui)
             .clicked()
@@ -1952,27 +2110,58 @@ impl Desktop {
         }
     }
 
-    fn file_filter(&mut self, ui: &mut Ui) {
-        let sizes = Env::of(ui).tokens.size;
-        let rail = sizes.rail.width;
-        let room = ui.available_width();
-        if room < rail {
-            return;
-        }
-        let width = room.min(rail * 2.2);
+    fn file_filter_bar(&mut self, ui: &mut Ui) {
+        let env = Env::of(ui);
+        let sizes = env.tokens.size;
+        let width = ui.available_width().max(0.0);
+        let close_width = sizes.control.sm;
+        let gap = env.tokens.space.gap.tight;
+        let field_width = (width - close_width - gap).max(0.0);
         let mut filter = self.files.file_filter.clone();
+        let mut escaped = false;
+        let mut close_clicked = false;
         ui.allocate_ui_with_layout(
             Vec2::new(width, sizes.control.md),
             Layout::left_to_right(Align::Center),
             |ui| {
-                TextField::search(Word::plain("Filter this folder"), Bind::bound(&mut filter))
-                    .placeholder(Word::plain("Filter"))
-                    .sizing(Sizing::FillWidth)
-                    .clear_button(true)
-                    .show(ui);
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(field_width, sizes.control.md),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        let mut field = TextField::search(
+                            Word::plain("Filter this folder"),
+                            Bind::bound(&mut filter),
+                        )
+                        .placeholder(Word::plain("Filter this folder"))
+                        .sizing(Sizing::FillWidth)
+                        .clear_button(true);
+                        if !craft::ui::runtime::measure::active(ui.ctx())
+                            && std::mem::take(&mut self.files.focus_file_filter)
+                        {
+                            field = field.request_focus(FocusRequest::Take);
+                        }
+                        let output = field.show(ui);
+                        escaped = output.escaped;
+                    },
+                );
+                if chrome_icon("close", "Cancel search")
+                    .size(ControlSize::Sm)
+                    .show(ui)
+                    .clicked()
+                {
+                    close_clicked = true;
+                }
             },
         );
-        if filter != self.files.file_filter {
+        if escaped || close_clicked {
+            self.files.file_filter_open = false;
+            if !self.files.file_filter.is_empty() {
+                self.files.file_filter.clear();
+                self.files.file_selection = Selection::default();
+                self.files.context_menu = None;
+            }
+        } else if filter != self.files.file_filter {
             self.files.file_filter = filter;
             self.files.file_selection = Selection::default();
             self.files.context_menu = None;

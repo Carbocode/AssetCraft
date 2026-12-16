@@ -1,12 +1,12 @@
 ---
-title: MCP Tools Reference (37 Tools)
+title: MCP Tools Reference (38 Tools)
 description: Complete parameter and behavior reference for all 14 read-only and 24 opt-in non-destructive write tools in assetcraft-cli mcp.
 section: MCP Server
 order: 13
 version: next
 ---
 
-# MCP Tools Reference (37 Tools)
+# MCP Tools Reference (38 Tools)
 
 All tools accept an optional `catalog` parameter (absolute path to a Linked `.sqlite` catalog or Managed `.assetcraft` folder). When the server is launched with `--catalog <path>`, `catalog` can be omitted on every call.
 

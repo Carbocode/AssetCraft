@@ -584,6 +584,32 @@ impl TextViewer {
         response.response.id
     }
 
+    pub(super) fn header_mode_switcher(&mut self, ui: &mut Ui) {
+        let Some(Ok(document)) = self.preview.as_ref() else {
+            return;
+        };
+        if document.rendered.is_none() {
+            return;
+        }
+        ui.push_id(("text-preview-mode", self.key), |ui| {
+            Row::new().show(ui, |ui, _| {
+                let choices = [(false, "Rendered"), (true, "Source")];
+                for ((source, label), focus_id) in choices.into_iter().zip(&mut self.mode_controls)
+                {
+                    let mut selected = self.source == source;
+                    let response =
+                        ToggleButton::new(Word::plain(label), Bind::bound(&mut selected))
+                            .size(ControlSize::Sm)
+                            .show(ui);
+                    *focus_id = Some(response.response.id);
+                    if selected {
+                        self.source = source;
+                    }
+                }
+            });
+        });
+    }
+
     pub(super) fn show(&mut self, ui: &mut Ui) {
         match &self.preview {
             None => super::show_asset_loading(
@@ -599,38 +625,14 @@ impl TextViewer {
             Some(Ok(document))
                 if !craft::ui::runtime::measure::active(ui.ctx()) && !ui.is_sizing_pass() =>
             {
-                if let Some(rendered) = &document.rendered {
-                    ui.push_id(("text-preview-mode", self.key), |ui| {
-                        Frame::new()
-                            .inner_margin(Margin::symmetric(crate::panel_padding(ui), 0))
-                            .show(ui, |ui| {
-                                Row::new().show(ui, |ui, _| {
-                                    let choices = [(false, "Rendered"), (true, "Source")];
-                                    for ((source, label), focus_id) in
-                                        choices.into_iter().zip(&mut self.mode_controls)
-                                    {
-                                        let mut selected = self.source == source;
-                                        let response = ToggleButton::new(
-                                            Word::plain(label),
-                                            Bind::bound(&mut selected),
-                                        )
-                                        .size(ControlSize::Sm)
-                                        .show(ui);
-                                        *focus_id = Some(response.response.id);
-                                        if selected {
-                                            self.source = source;
-                                        }
-                                    }
-                                });
-                            });
+                if let Some(rendered) = &document.rendered
+                    && !self.source
+                {
+                    self.editor.field = None;
+                    ui.push_id(("text-rendered", self.key), |ui| {
+                        rendered.show(ui, self.zoom as f32, document.preview.truncated);
                     });
-                    if !self.source {
-                        self.editor.field = None;
-                        ui.push_id(("text-rendered", self.key), |ui| {
-                            rendered.show(ui, self.zoom as f32, document.preview.truncated);
-                        });
-                        return;
-                    }
+                    return;
                 }
                 self.editor.show(ui, document, self.key, self.zoom);
             }

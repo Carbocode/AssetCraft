@@ -8,8 +8,8 @@ use assetcraft::{
     CoreVisualFrameProvider, DEFAULT_EG2_SOFT_TOKENS, Format, GEMMA4_AUDIO_MAX_SAMPLES,
     LocalSemanticEngine, MAX_EG2_SOFT_TOKENS, PrecomputedTagVector, SemanticDownloadProgress,
     SemanticEngine, SemanticError, SemanticModelProfile, SemanticStats, TagSuggestion, VisualFrame,
-    VisualFrameProvider, delete_semantic_audio_addon, delete_semantic_models,
-    download_semantic_audio_addon, download_semantic_models, import_semantic_audio_addon_from_dir,
+    VisualFrameProvider, delete_semantic_audio_addon, download_semantic_audio_addon,
+    download_semantic_models, import_semantic_audio_addon_from_dir,
     import_semantic_models_from_dir, is_rich_visual_format, is_visual_embedding_eligible,
     local_file, rgba_to_rgb8_white_bg, select_compute_device, semantic_audio_addon_status,
     semantic_model_status,
@@ -539,21 +539,6 @@ impl SemanticModelDialog {
         }
     }
 
-    pub(super) fn library_stats_for_selected(
-        &self,
-        ctx: &Context,
-    ) -> Option<Result<SemanticStats, String>> {
-        if self.stats_loading.load(Ordering::Acquire) {
-            ctx.request_repaint_after(Duration::from_millis(80));
-        }
-        self.stats
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
-            .filter(|(p, _)| *p == self.selected_profile)
-            .map(|(_, res)| res)
-    }
-
     pub(super) fn is_downloading(&self) -> bool {
         self.started && !self.snapshot().done
     }
@@ -809,14 +794,6 @@ impl SemanticModelDialog {
             guard.error = Some(format!("Could not start offline import worker: {err}"));
             guard.done = true;
         }
-    }
-
-    pub(super) fn delete_selected_cache(
-        &mut self,
-        shared_engine: &SharedSemanticEngine,
-    ) -> Result<(), String> {
-        shared_engine.unload();
-        delete_semantic_models(self.selected_profile).map_err(|err| err.to_string())
     }
 
     pub(super) fn delete_audio_addon(

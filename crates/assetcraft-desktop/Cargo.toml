@@ -32,6 +32,7 @@ craft = { workspace = true, features = [
     "image-codecs-jxl",
     "markdown",
     "settings",
+    "theme-store",
     "window",
     "svg-tree-render-system-fonts",
     "pdf-raster",

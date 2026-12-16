@@ -66,4 +66,19 @@ assetcraft-desktop ~/Libraries/studio.sqlite
 assetcraft-desktop ~/Libraries/Studio.assetcraft
 ```
 
-When launched without arguments, AssetCraft opens directly in the **File Browser** workspace at your home directory.
+When launched without arguments, AssetCraft opens in the **File Browser** workspace at your home directory (or reopens your most recent library if configured in **Preferences → General**).
+
+## First-Launch Onboarding & Global Preferences
+
+On your first launch, AssetCraft presents an optional 3-step welcome assistant (skippable at any time):
+
+1. **Appearance** — Pick your appearance mode (*Sync with system*, *Dark*, *Light*), light/dark themes, and interface density. Theme selections are shared live with other Craft Suite apps via `ArtCraft/themes/selection.json`.
+2. **Local AI & OCR** — Opt in to download 100% offline, SHA-256 verified **Local OCR** (`ocrs`) and/or **Multimodal Semantic AI** (**SigLIP 2** or **EmbeddingGemma 2**) models, or skip them and install later on demand.
+3. **Ready** — Start browsing files immediately, create a new library, or open an existing catalog.
+
+You can adjust all global settings at any time from **Preferences** (click the gear icon in the top bar or press **`Ctrl+,`** on Linux/Windows, **`Cmd+,`** on macOS):
+
+- **Appearance** — Craft Suite shared themes (with favorites), mode, size (*Compact / Comfortable*), UI font size, contrast, and motion.
+- **General** — Startup behavior (*Open File Browser* vs. *Reopen last library*), thumbnail hover previews, and a shortcut to re-run the welcome setup.
+- **Local OCR** — Automatic background OCR toggle, model status, download trigger, and discovered shared ArtCraft model folders.
+- **Semantic AI** — Model profile (*Standard* / *Max*), background indexing profile (*Off / Eco / Balanced / Performance*), compute device (*Auto GPU / Force GPU / CPU only*), default search mode, and model management / RAM unload.

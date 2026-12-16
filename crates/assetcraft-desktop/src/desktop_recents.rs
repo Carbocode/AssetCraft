@@ -43,6 +43,14 @@ fn default_semantic_profile() -> SemanticModelProfile {
     SemanticModelProfile::CompactSiglip2
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartupBehavior {
+    #[default]
+    FileBrowser,
+    LastLibrary,
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct DesktopSettings {
@@ -52,6 +60,11 @@ struct DesktopSettings {
     #[cfg(target_os = "macos")]
     trash_access_intro_seen: bool,
     ocr_prompt_seen: bool,
+    onboarding_seen: bool,
+    #[serde(default)]
+    startup_behavior: StartupBehavior,
+    #[serde(default)]
+    favorite_themes: Vec<String>,
     #[serde(default = "default_true")]
     auto_ocr: bool,
     #[serde(default = "default_true")]
@@ -75,6 +88,9 @@ impl Default for DesktopSettings {
             #[cfg(target_os = "macos")]
             trash_access_intro_seen: false,
             ocr_prompt_seen: false,
+            onboarding_seen: false,
+            startup_behavior: StartupBehavior::FileBrowser,
+            favorite_themes: Vec::new(),
             auto_ocr: true,
             hover_preview: true,
             semantic_profile: SemanticModelProfile::CompactSiglip2,
@@ -177,6 +193,15 @@ pub fn load() -> Vec<RecentLibrary> {
     store.get().resolved_recents()
 }
 
+pub(super) fn last_opened_library() -> Option<PathBuf> {
+    let store = open_settings();
+    store
+        .get()
+        .recent_libraries
+        .first()
+        .map(|entry| entry.path().to_path_buf())
+}
+
 pub(super) fn missing_catalogs(paths: &[PathBuf]) -> Vec<PathBuf> {
     paths
         .iter()
@@ -240,15 +265,69 @@ pub fn dismiss_trash_access_intro() -> Result<(), SettingsError> {
     store.flush()
 }
 
-pub fn ocr_prompt_seen() -> bool {
-    let store = open_settings();
-    store.get().ocr_prompt_seen
-}
-
 pub fn mark_ocr_prompt_seen() {
     let mut store = open_settings();
     store.update(|settings| settings.ocr_prompt_seen = true);
     let _ = store.flush();
+}
+
+pub fn onboarding_seen() -> bool {
+    let store = open_settings();
+    let settings = store.get();
+    settings.onboarding_seen || settings.ocr_prompt_seen
+}
+
+pub fn mark_onboarding_seen() {
+    let mut store = open_settings();
+    store.update(|settings| {
+        settings.onboarding_seen = true;
+        settings.ocr_prompt_seen = true;
+    });
+    let _ = store.flush();
+}
+
+pub fn startup_behavior() -> StartupBehavior {
+    let store = open_settings();
+    store.get().startup_behavior
+}
+
+pub fn set_startup_behavior(behavior: StartupBehavior) {
+    let mut store = open_settings();
+    store.update(|settings| settings.startup_behavior = behavior);
+    let _ = store.flush();
+}
+
+pub fn favorite_themes() -> Vec<craft::theme::ThemeId> {
+    let store = open_settings();
+    store
+        .get()
+        .favorite_themes
+        .iter()
+        .filter_map(|id| craft::theme::ThemeId::parse(id).ok())
+        .collect()
+}
+
+pub fn toggle_favorite_theme(id: &craft::theme::ThemeId) -> Vec<craft::theme::ThemeId> {
+    let key = id.as_str().to_owned();
+    let mut store = open_settings();
+    store.update(|settings| {
+        if let Some(pos) = settings
+            .favorite_themes
+            .iter()
+            .position(|item| item == &key)
+        {
+            settings.favorite_themes.remove(pos);
+        } else {
+            settings.favorite_themes.push(key);
+        }
+    });
+    let _ = store.flush();
+    store
+        .get()
+        .favorite_themes
+        .iter()
+        .filter_map(|item| craft::theme::ThemeId::parse(item).ok())
+        .collect()
 }
 
 pub fn auto_ocr_enabled() -> bool {

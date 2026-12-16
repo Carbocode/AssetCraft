@@ -77,18 +77,40 @@ class Capture:
         return found.stdout.splitlines()[0] if found.returncode == 0 else None
 
     def find(self, name, role):
+        roles = role if isinstance(role, (tuple, list, set)) else (role,)
         return next((node for node in nodes(self.application)
-                     if node.name == name and node.getRole() == role), None)
+                     if node.name == name and node.getRole() in roles), None)
 
-    def click(self, name, role, count=1):
-        node = wait_for(name, lambda: self.find(name, role), self.process)
+    def find_inspector_toggle(self):
+        return (
+            self.find("Inspector", (pyatspi.ROLE_TOGGLE_BUTTON, pyatspi.ROLE_PUSH_BUTTON))
+            or self.find("Hide inspector", (pyatspi.ROLE_PUSH_BUTTON, pyatspi.ROLE_TOGGLE_BUTTON))
+        )
+
+    def click_node(self, node, name, count=1):
         x, y, width, height = node.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
         if width <= 0 or height <= 0:
             raise RuntimeError(f"Control {name} has no visible bounds")
         run("xdotool", "mousemove", str(x + width // 2), str(y + height // 2),
             "click", "--repeat", str(count), "1", "mousemove", "1390", "920")
 
+    def click(self, name, role, count=1):
+        node = wait_for(name, lambda: self.find(name, role), self.process)
+        self.click_node(node, name, count=count)
+
     def dismiss_ocr_prompt(self):
+        if any(node.name.startswith("Welcome to AssetCraft") for node in nodes(self.application)):
+            if self.find("Skip", pyatspi.ROLE_PUSH_BUTTON) is not None:
+                self.click("Skip", pyatspi.ROLE_PUSH_BUTTON)
+                wait_for(
+                    "Onboarding prompt dismissal",
+                    lambda: not any(
+                        node.name.startswith("Welcome to AssetCraft")
+                        for node in nodes(self.application)
+                    ),
+                    self.process,
+                )
+                return True
         if any(node.name == "Download local OCR models" for node in nodes(self.application)):
             if self.find("Cancel", pyatspi.ROLE_PUSH_BUTTON) is not None:
                 self.click("Cancel", pyatspi.ROLE_PUSH_BUTTON)
@@ -155,7 +177,14 @@ def library(capture):
     grid = capture.find("Grid", pyatspi.ROLE_RADIO_BUTTON)
     if grid is not None:
         capture.click("Grid", pyatspi.ROLE_RADIO_BUTTON)
-    capture.click("Hide inspector", pyatspi.ROLE_PUSH_BUTTON)
+    elif capture.find("View: Justified", pyatspi.ROLE_PUSH_BUTTON) is not None:
+        capture.click("View: Justified", pyatspi.ROLE_PUSH_BUTTON)
+        capture.click(
+            "Grid",
+            (pyatspi.ROLE_MENU_ITEM, pyatspi.ROLE_CHECK_MENU_ITEM, pyatspi.ROLE_RADIO_MENU_ITEM, pyatspi.ROLE_PUSH_BUTTON),
+        )
+    inspector = wait_for("Inspector toggle", capture.find_inspector_toggle, capture.process)
+    capture.click_node(inspector, "Inspector toggle")
     capture.screenshot("library")
 
 
@@ -163,10 +192,10 @@ def viewers(capture):
     def hide_inspector_button():
         if capture.dismiss_ocr_prompt():
             return None
-        return capture.find("Hide inspector", pyatspi.ROLE_PUSH_BUTTON)
+        return capture.find_inspector_toggle()
 
-    wait_for("Hide inspector", hide_inspector_button, capture.process)
-    capture.click("Hide inspector", pyatspi.ROLE_PUSH_BUTTON)
+    inspector = wait_for("Inspector toggle", hide_inspector_button, capture.process)
+    capture.click_node(inspector, "Inspector toggle")
     for key, name in SAMPLES.items():
         capture.click(name, pyatspi.ROLE_LIST_ITEM, count=2)
         wait_for("the asset viewer", lambda: capture.find("Asset viewer", pyatspi.ROLE_PANEL), capture.process)
@@ -175,7 +204,14 @@ def viewers(capture):
             capture.click("Glyphs", pyatspi.ROLE_RADIO_BUTTON)
             capture.screenshot("glyphs")
         elif key == "model":
-            capture.click("Wireframe", pyatspi.ROLE_CHECK_BOX)
+            if capture.find("Wireframe", pyatspi.ROLE_CHECK_BOX) is not None:
+                capture.click("Wireframe", pyatspi.ROLE_CHECK_BOX)
+            else:
+                capture.click("Shading", pyatspi.ROLE_PUSH_BUTTON)
+                capture.click(
+                    "Wireframe",
+                    (pyatspi.ROLE_MENU_ITEM, pyatspi.ROLE_CHECK_MENU_ITEM, pyatspi.ROLE_RADIO_MENU_ITEM, pyatspi.ROLE_PUSH_BUTTON),
+                )
             capture.screenshot("wireframe")
         capture.click("Files", pyatspi.ROLE_PUSH_BUTTON)
         wait_for("the file browser", lambda: capture.find("Files and folders", pyatspi.ROLE_LIST_BOX), capture.process)

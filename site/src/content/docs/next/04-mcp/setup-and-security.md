@@ -26,14 +26,14 @@ assetcraft-cli mcp \
 
 AssetCraft's MCP server is **safe by default**:
 
-1. **Read-only by default:** Without `--allow-write`, only the 11 `Effect::ReadOnly` inspection/search tools are registered.
-2. **Non-destructive opt-in writes:** With `--allow-write`, 23 `Effect::Edits` tools are enabled. **No permanent delete or purge tool is ever exposed via MCP** (trashing is strictly reversible via `set_asset_trashed`).
-3. **Zero unconsented network downloads:** `run_ocr` and `embed_library` only run if models are already installed locally; MCP tools never initiate network downloads.
+1. **Read-only by default:** Without `--allow-write`, only the 14 `Effect::ReadOnly` inspection/search tools are registered.
+2. **Non-destructive opt-in writes:** With `--allow-write`, 24 `Effect::Edits` tools are enabled. **No permanent delete or purge tool is ever exposed via MCP** (trashing is strictly reversible via `set_asset_trashed`).
+3. **Zero unconsented built-in network downloads:** `run_ocr` and `embed_library` only run if models are already installed locally; built-in MCP tools never initiate network downloads. `run_extension_action` rejects extensions that declare the `network` permission in their manifest, though OS-level network sandboxing is not enforced on enabled third-party extension subprocesses.
 4. **Pinned catalog & root/symlink containment:**
    - `--catalog <path>` pins the default library (accepting either a `.sqlite` file or a Managed `.assetcraft` folder).
    - `--automation-read-root <dir>` (repeatable) constrains every catalog path, external `image_path` (for `find_similar`), and `paths` argument (for `import_assets`) using canonicalized, no-follow root pinning so `..` traversal and symlink escapes are rejected before SQLite or file reads.
    - `--automation-write-root <dir>` (repeatable) constrains writable catalog destinations when multiple catalogs are accessed with `--allow-write`.
-5. **Safe schema preflight:** Write tools validate target asset existence via a read-only pinned open before opening a writable connection, so a rejected edit cannot trigger an unintended schema migration.
+5. **Safe schema preflight:** Write tools validate target asset existence via a read-only pinned open before opening a writable connection, so missing-asset lookups cannot trigger an unintended schema migration (other input validation checks may still run after opening).
 
 ## Example Client Configurations
 
