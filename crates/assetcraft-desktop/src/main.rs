@@ -2455,7 +2455,7 @@ impl Desktop {
         let auto_ocr = desktop_recents::auto_ocr_enabled();
         let startup_behavior = desktop_recents::startup_behavior();
         let startup_auto_open_pending = (startup_behavior == StartupBehavior::LastLibrary)
-            .then(|| recents.first().map(|entry| entry.path().to_path_buf()))
+            .then(desktop_recents::last_opened_library)
             .flatten();
         let theme_wake = ctx.clone();
         let mut suite_theme = SuiteThemeState::new(move || theme_wake.request_repaint());
@@ -2968,17 +2968,26 @@ impl Desktop {
         }
     }
 
-    fn apply_global_preferences(&mut self, prefs: GlobalPreferences) {
-        if prefs.startup_behavior != self.startup_behavior {
+    fn apply_global_preferences(
+        &mut self,
+        baseline: Option<&GlobalPreferences>,
+        prefs: GlobalPreferences,
+    ) {
+        if baseline.is_none_or(|b| prefs.startup_behavior != b.startup_behavior)
+            && prefs.startup_behavior != self.startup_behavior
+        {
             self.startup_behavior = prefs.startup_behavior;
             desktop_recents::set_startup_behavior(prefs.startup_behavior);
         }
-        if prefs.hover_preview != self.hover_preview {
+        if baseline.is_none_or(|b| prefs.hover_preview != b.hover_preview)
+            && prefs.hover_preview != self.hover_preview
+        {
             self.hover_preview = prefs.hover_preview;
             desktop_recents::set_hover_preview_enabled(prefs.hover_preview);
             self.previews.set_hover_preview_enabled(prefs.hover_preview);
         }
-        if prefs.auto_ocr != self.auto_ocr {
+        if baseline.is_none_or(|b| prefs.auto_ocr != b.auto_ocr) && prefs.auto_ocr != self.auto_ocr
+        {
             self.auto_ocr = prefs.auto_ocr;
             desktop_recents::set_auto_ocr_enabled(prefs.auto_ocr);
             if self.auto_ocr
@@ -2993,26 +3002,77 @@ impl Desktop {
                 );
             }
         }
-        if prefs.semantic_profile != self.semantic_profile {
+        let mut profile_changed = false;
+        if baseline.is_none_or(|b| prefs.semantic_profile != b.semantic_profile)
+            && prefs.semantic_profile != self.semantic_profile
+        {
             self.set_semantic_profile(prefs.semantic_profile);
+            profile_changed = true;
         }
-        if prefs.semantic_perf != self.semantic_perf {
+        if baseline.is_none_or(|b| prefs.semantic_perf != b.semantic_perf)
+            && prefs.semantic_perf != self.semantic_perf
+        {
             self.set_semantic_perf(prefs.semantic_perf);
         }
-        if prefs.semantic_compute != self.semantic_compute {
+        if baseline.is_none_or(|b| prefs.semantic_compute != b.semantic_compute)
+            && prefs.semantic_compute != self.semantic_compute
+        {
             self.set_semantic_compute(prefs.semantic_compute);
         }
-        if prefs.semantic_search_mode != self.semantic_search_mode {
+        if baseline.is_none_or(|b| prefs.semantic_search_mode != b.semantic_search_mode)
+            && prefs.semantic_search_mode != self.semantic_search_mode
+        {
             self.semantic_search_mode = prefs.semantic_search_mode;
             self.displayed_search_mode = prefs.semantic_search_mode;
             desktop_recents::set_semantic_search_mode(prefs.semantic_search_mode);
         }
+        if profile_changed
+            && assetcraft::semantic_model_status(self.semantic_profile).installed
+            && self
+                .semantic_download_dialog
+                .as_ref()
+                .is_some_and(|worker| !worker.is_downloading() && worker.pending_action.is_some())
+        {
+            let pending = self
+                .semantic_download_dialog
+                .take()
+                .and_then(|worker| worker.pending_action);
+            self.run_pending_semantic_action(pending);
+        }
+    }
+
+    fn semantic_worker_busy(&self) -> bool {
+        self.semantic_download_dialog
+            .as_ref()
+            .is_some_and(SemanticModelDialog::is_downloading)
+    }
+
+    fn queue_semantic_setup(
+        &mut self,
+        pending: Option<PendingSemanticAction>,
+        lib_info: Option<(PathBuf, String)>,
+    ) {
+        if let Some(worker) = self.semantic_download_dialog.as_mut()
+            && worker.is_downloading()
+        {
+            if pending.is_some() {
+                worker.pending_action = pending;
+            }
+        } else {
+            self.semantic_download_dialog = Some(SemanticModelDialog::new(
+                self.semantic_profile,
+                pending,
+                lib_info,
+            ));
+        }
+        self.open_preferences(Some("semantic"));
     }
 
     fn preferences_dialog(&mut self, ui: &mut Ui) {
         let Some(mut dialog) = self.preferences_dialog.take() else {
             return;
         };
+        dialog.sync_live_globals(&self.current_global_preferences());
         let system_dark = self.environment.resolved(ui.ctx()).mode == craft::theme::Mode::Dark;
         let memory_state = self.background_jobs.shared_semantic_engine().memory_state();
         let semantic_loaded = memory_state == Some(true);
@@ -3060,13 +3120,22 @@ impl Desktop {
             semantic_download_total,
         };
         let outcome = dialog.show(ui, &mut self.suite_theme, &info);
-        if let Some(globals) = outcome.applied_globals {
-            self.apply_global_preferences(globals);
+        if let Some((baseline, globals)) = outcome.applied_globals {
+            self.apply_global_preferences(Some(&baseline), globals);
         }
         let mut keep_open = outcome.closed.is_none();
         for action in outcome.actions {
             match action {
                 PreferencesAction::OpenOnboarding => {
+                    if self.semantic_worker_busy() {
+                        notify_model_result(
+                            ui.ctx(),
+                            Tone::Warn,
+                            "A semantic model installation is already in progress",
+                            Vec::new(),
+                        );
+                        continue;
+                    }
                     keep_open = false;
                     self.onboarding_dialog = Some(OnboardingDialog::new(
                         self.auto_ocr,
@@ -3080,6 +3149,15 @@ impl Desktop {
                     self.ocr_download_dialog = Some(OcrModelDownloadDialog::new(None));
                 }
                 PreferencesAction::DownloadSemanticModel(profile) => {
+                    if self.semantic_worker_busy() {
+                        notify_model_result(
+                            ui.ctx(),
+                            Tone::Warn,
+                            "A semantic model installation is already in progress",
+                            Vec::new(),
+                        );
+                        continue;
+                    }
                     let pending = self
                         .semantic_download_dialog
                         .take()
@@ -3095,6 +3173,15 @@ impl Desktop {
                     }
                 }
                 PreferencesAction::ImportSemanticModels(profile) => {
+                    if self.semantic_worker_busy() {
+                        notify_model_result(
+                            ui.ctx(),
+                            Tone::Warn,
+                            "A semantic model installation is already in progress",
+                            Vec::new(),
+                        );
+                        continue;
+                    }
                     let pending = self
                         .semantic_download_dialog
                         .take()
@@ -3128,6 +3215,15 @@ impl Desktop {
                     }
                 }
                 PreferencesAction::DownloadSemanticAudioAddon => {
+                    if self.semantic_worker_busy() {
+                        notify_model_result(
+                            ui.ctx(),
+                            Tone::Warn,
+                            "A semantic model installation is already in progress",
+                            Vec::new(),
+                        );
+                        continue;
+                    }
                     let mut worker = SemanticModelDialog::new(
                         assetcraft::SemanticModelProfile::MaxEmbeddingGemma2,
                         None,
@@ -3189,7 +3285,7 @@ impl Desktop {
             prefs.semantic_profile = ai.semantic_profile;
             prefs.semantic_perf = ai.semantic_perf;
             prefs.semantic_compute = ai.semantic_compute;
-            self.apply_global_preferences(prefs);
+            self.apply_global_preferences(None, prefs);
         }
         if outcome.close {
             desktop_recents::mark_onboarding_seen();
@@ -3303,16 +3399,14 @@ impl Desktop {
                 force_reset,
             );
         } else {
-            self.semantic_download_dialog = Some(SemanticModelDialog::new(
-                self.semantic_profile,
+            self.queue_semantic_setup(
                 Some(PendingSemanticAction::RunLibrary {
                     path: path.clone(),
                     library_name: library_name.clone(),
                     force_reset,
                 }),
                 Some((path, library_name)),
-            ));
-            self.open_preferences(Some("semantic"));
+            );
         }
     }
 
@@ -3329,16 +3423,14 @@ impl Desktop {
                 label,
             }));
         } else {
-            self.semantic_download_dialog = Some(SemanticModelDialog::new(
-                self.semantic_profile,
+            self.queue_semantic_setup(
                 Some(PendingSemanticAction::FindSimilarAsset {
                     path,
                     asset_id,
                     label,
                 }),
                 lib_info,
-            ));
-            self.open_preferences(Some("semantic"));
+            );
         }
     }
 
@@ -3354,12 +3446,10 @@ impl Desktop {
                 image_path,
             }));
         } else {
-            self.semantic_download_dialog = Some(SemanticModelDialog::new(
-                self.semantic_profile,
+            self.queue_semantic_setup(
                 Some(PendingSemanticAction::SearchByImage { path, image_path }),
                 lib_info,
-            ));
-            self.open_preferences(Some("semantic"));
+            );
         }
     }
 
@@ -3378,12 +3468,10 @@ impl Desktop {
                 asset_ids,
             }));
         } else {
-            self.semantic_download_dialog = Some(SemanticModelDialog::new(
-                self.semantic_profile,
+            self.queue_semantic_setup(
                 Some(PendingSemanticAction::SuggestTags { path, asset_ids }),
                 lib_info,
-            ));
-            self.open_preferences(Some("semantic"));
+            );
         }
     }
 
@@ -11177,6 +11265,7 @@ fn main() -> eframe::Result {
         let mut desktop = Desktop::new(ctx);
         desktop.viewer.set_scene_gpu(render_state, ctx);
         if let Some(catalog) = catalog {
+            desktop.startup_auto_open_pending = None;
             if catalog.is_dir()
                 && catalog.extension().is_some_and(|ext| ext == "assetcraft")
                 && catalog.join(LIBRARY_CATALOG).is_file()

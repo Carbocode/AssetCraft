@@ -14,8 +14,8 @@ Run `assetcraft-cli --help` at any time to print the complete usage summary.
 
 ## Read-Only vs Write Behavior
 
-- Read-only commands (`find`, `comments`, `colors`, `provenance`, `duplicates`, `smart-folders`, `similar`, `suggest-tags`, `watch-list`) never mutate your catalog on disk; for older schema versions, they migrate a temporary in-memory snapshot.
-- Write commands open the catalog with serialized SQLite locking and close connections cleanly before exiting.
+- Read-only commands (`find`, `comments`, `colors`, `provenance`, `duplicates`, `smart-folders`, `watch-list`) never mutate your catalog on disk; for older schema versions, they migrate a temporary in-memory snapshot.
+- Semantic query commands (`similar`, `suggest-tags`) and write commands open the catalog with serialized SQLite locking (committing any pending schema migration if opening an older catalog) and close connections cleanly before exiting.
 
 ## Creating a Library (`create`)
 

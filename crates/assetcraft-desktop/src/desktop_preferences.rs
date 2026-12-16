@@ -186,6 +186,26 @@ impl PreferencesDialog {
         }
     }
 
+    pub(super) fn sync_live_globals(&mut self, live: &GlobalPreferences) {
+        macro_rules! sync_field {
+            ($field:ident) => {
+                if self.draft.$field == self.saved.$field {
+                    self.draft.$field = live.$field.clone();
+                    self.saved.$field = live.$field.clone();
+                } else {
+                    self.saved.$field = live.$field.clone();
+                }
+            };
+        }
+        sync_field!(startup_behavior);
+        sync_field!(hover_preview);
+        sync_field!(auto_ocr);
+        sync_field!(semantic_profile);
+        sync_field!(semantic_perf);
+        sync_field!(semantic_compute);
+        sync_field!(semantic_search_mode);
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
@@ -235,7 +255,7 @@ impl PreferencesDialog {
 
 pub(super) struct PreferencesDialogOutcome {
     pub(super) closed: Option<Closed>,
-    pub(super) applied_globals: Option<GlobalPreferences>,
+    pub(super) applied_globals: Option<(GlobalPreferences, GlobalPreferences)>,
     pub(super) actions: Vec<PreferencesAction>,
 }
 
@@ -248,7 +268,7 @@ struct PreferencesSessionModel<'a> {
     info: &'a PreferencesContextInfo,
     toggled_favorite: Option<ThemeId>,
     actions: Vec<PreferencesAction>,
-    committed_globals: Option<GlobalPreferences>,
+    committed_globals: Option<(GlobalPreferences, GlobalPreferences)>,
     committed_appearance: Option<SelectionChange>,
 }
 
@@ -988,8 +1008,9 @@ impl PreferencesDraft for PreferencesSessionModel<'_> {
 
     fn apply(&mut self) -> Result<(), String> {
         if *self.draft != *self.saved {
+            let prev = self.saved.clone();
             *self.saved = self.draft.clone();
-            self.committed_globals = Some(self.draft.clone());
+            self.committed_globals = Some((prev, self.draft.clone()));
         }
         if !self.appearance_draft.is_empty() {
             self.committed_appearance = Some(std::mem::take(self.appearance_draft));

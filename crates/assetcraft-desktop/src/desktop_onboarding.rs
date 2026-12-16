@@ -104,11 +104,7 @@ impl OnboardingDialog {
             install_ocr: ocr_installed,
             auto_ocr,
             semantic_choice,
-            semantic_perf: if semantic_perf == SemanticPerfProfile::Off {
-                SemanticPerfProfile::Balanced
-            } else {
-                semantic_perf
-            },
+            semantic_perf,
             semantic_compute,
             cancel: Arc::new(AtomicBool::new(false)),
             download_state: Arc::new(Mutex::new(OnboardingDownloadSnapshot::default())),

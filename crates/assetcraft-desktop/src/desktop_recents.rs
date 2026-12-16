@@ -193,6 +193,15 @@ pub fn load() -> Vec<RecentLibrary> {
     store.get().resolved_recents()
 }
 
+pub(super) fn last_opened_library() -> Option<PathBuf> {
+    let store = open_settings();
+    store
+        .get()
+        .recent_libraries
+        .first()
+        .map(|entry| entry.path().to_path_buf())
+}
+
 pub(super) fn missing_catalogs(paths: &[PathBuf]) -> Vec<PathBuf> {
     paths
         .iter()
