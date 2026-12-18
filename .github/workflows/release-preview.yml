@@ -109,7 +109,6 @@ jobs:
 
   build-installers:
     needs: [preview-build, preview-build-macos-x86_64]
-    if: github.event_name != 'push'
     strategy:
       fail-fast: false
       matrix:
@@ -212,14 +211,16 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: >-
-            ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
-                && 'assetcraft-test-installers' || 'assetcraft-ci-installers' }}-${{ matrix.platform }}
+            ${{ github.event_name == 'push' && github.ref_type == 'tag'
+                && 'assetcraft-release-installers'
+                || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+                    && 'assetcraft-test-installers' || 'assetcraft-ci-installers') }}-${{ matrix.platform }}
           path: installers/
           if-no-files-found: error
 
   publish-release:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [preview-build, preview-build-macos-x86_64]
+    needs: [preview-build, preview-build-macos-x86_64, build-installers]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -228,6 +229,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Verify tag matches Cargo.toml version
+        id: version
         env:
           TAG: ${{ github.ref_name }}
         run: |
@@ -238,27 +240,69 @@ jobs:
             echo "Tag $TAG must match the AssetCraft version $expected" >&2
             exit 1
           fi
+          echo "value=$version" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: assetcraft-preview-*
-          path: release-assets
+          path: release-portable
           merge-multiple: true
-      - name: Publish the verified tag and archives
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: assetcraft-release-installers-*
+          path: release-installers
+          merge-multiple: false
+      - name: Publish the verified tag, installers, and archives
         shell: bash
-        working-directory: release-assets
         env:
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          VERSION: ${{ steps.version.outputs.value }}
         run: |
           set -euo pipefail
-          assets=(
-            assetcraft-linux-{x86_64,aarch64}.tar.gz
-            assetcraft-macos-{x86_64,aarch64}.tar.gz
-            assetcraft-windows-{x86_64,aarch64}.zip
-          )
-          sha256sum "${assets[@]}" > SHA256SUMS
+          mkdir -p release-assets
+
+          # Legacy unversioned portable archive names (used by site/src/data/release.json)
+          cp release-portable/assetcraft-linux-x86_64.tar.gz release-assets/
+          cp release-portable/assetcraft-linux-aarch64.tar.gz release-assets/
+          cp release-portable/assetcraft-macos-x86_64.tar.gz release-assets/
+          cp release-portable/assetcraft-macos-aarch64.tar.gz release-assets/
+          cp release-portable/assetcraft-windows-x86_64.zip release-assets/
+          cp release-portable/assetcraft-windows-aarch64.zip release-assets/
+
+          # Versioned portable archives & native installers (ArtCraft Launcher naming convention)
+          cp release-portable/assetcraft-linux-x86_64.tar.gz "release-assets/assetcraft-$VERSION-linux-x86_64.tar.gz"
+          cp release-portable/assetcraft-linux-aarch64.tar.gz "release-assets/assetcraft-$VERSION-linux-aarch64.tar.gz"
+          cp release-portable/assetcraft-windows-x86_64.zip "release-assets/assetcraft-$VERSION-windows-x64-portable.zip"
+          cp release-portable/assetcraft-windows-aarch64.zip "release-assets/assetcraft-$VERSION-windows-arm64-portable.zip"
+
+          cp release-installers/assetcraft-release-installers-linux-x86_64/assetcraft-linux-x86_64.deb \
+            "release-assets/assetcraft-$VERSION-linux-x86_64.deb"
+          cp release-installers/assetcraft-release-installers-linux-x86_64/assetcraft-linux-x86_64.rpm \
+            "release-assets/assetcraft-$VERSION-linux-x86_64.rpm"
+          arch_pkg=$(find release-installers/assetcraft-release-installers-linux-x86_64 -maxdepth 1 -name '*.pkg.tar.zst' | head -n 1)
+          test -n "$arch_pkg"
+          cp "$arch_pkg" "release-assets/assetcraft-$VERSION-linux-x86_64.pkg.tar.zst"
+
+          cp release-installers/assetcraft-release-installers-linux-aarch64/assetcraft-linux-aarch64.deb \
+            "release-assets/assetcraft-$VERSION-linux-aarch64.deb"
+          cp release-installers/assetcraft-release-installers-linux-aarch64/assetcraft-linux-aarch64.rpm \
+            "release-assets/assetcraft-$VERSION-linux-aarch64.rpm"
+
+          cp release-installers/assetcraft-release-installers-macos-aarch64/assetcraft-macos-aarch64.dmg \
+            "release-assets/assetcraft-$VERSION-macos-aarch64.dmg"
+          cp release-installers/assetcraft-release-installers-macos-x86_64/assetcraft-macos-x86_64.dmg \
+            "release-assets/assetcraft-$VERSION-macos-x86_64.dmg"
+
+          cp release-installers/assetcraft-release-installers-windows-x86_64/assetcraft-windows-x86_64.msi \
+            "release-assets/assetcraft-$VERSION-windows-x64.msi"
+          cp release-installers/assetcraft-release-installers-windows-aarch64/assetcraft-windows-aarch64.msi \
+            "release-assets/assetcraft-$VERSION-windows-arm64.msi"
+
+          cd release-assets
+          LC_ALL=C sha256sum assetcraft-* | sort -k2 > SHA256SUMS.txt
+          cp SHA256SUMS.txt SHA256SUMS
           gh release create "$TAG" --verify-tag --title "AssetCraft $TAG" \
             --generate-notes \
-            --notes 'Unsigned x86-64 and ARM64 builds for Linux, macOS, and Windows. Each archive contains the desktop app, CLI, and license notices. Extract the archive before running a binary. SHA256SUMS covers the application archives.' \
-            "${assets[@]}" SHA256SUMS
+            --notes 'Unsigned x86-64 and ARM64 builds and installers for Linux, macOS, and Windows. Portable archives contain the desktop app, CLI, and license notices. SHA256SUMS.txt and SHA256SUMS cover every release file.' \
+            assetcraft-* SHA256SUMS.txt SHA256SUMS
