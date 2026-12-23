@@ -99,7 +99,6 @@ use craft::ui::list::{
     List, ListRow, ListWords, OpenSet, ThumbAspect, ThumbSize, TreeLeaves, label_color_label,
 };
 use craft::ui::menu::{Menu, MenuItem};
-use craft::ui::notices::Notice;
 use craft::ui::popover::{DropVeil, Popover};
 use craft::ui::primitives::{ContentPainterCx, IconSpec, TextRun};
 use craft::ui::runtime::access::{Politeness, PopupKind, announce};

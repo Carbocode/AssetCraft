@@ -619,9 +619,6 @@ impl Desktop {
             .show(ui, |ui, _| {
                 ui.set_min_width(520.0);
                 ui.set_max_width(560.0);
-                if let Some(status) = &self.status {
-                    Notice::new(status.tone, status.summary.clone()).show(ui);
-                }
                 ui.horizontal_wrapped(|ui| {
                     for (kind, label) in [
                         (assetcraft::DuplicateKind::ExactSha256, "Exact (SHA-256)"),
@@ -1583,11 +1580,6 @@ impl Desktop {
                     (ui.ctx().content_rect().width() - 4.0 * tokens.space.gap.section).max(0.0),
                 );
                 ui.set_width(dialog_width);
-                if let Some(status) = &self.status {
-                    Notice::new(status.tone, status.summary.clone())
-                        .lines(status.details.iter().cloned())
-                        .show(ui);
-                }
                 Text::new(Word::plain("Library name"))
                     .role(TypeRole::BodyStrong)
                     .show(ui);

@@ -17,14 +17,15 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use wayland_backend::sys::client::{Backend, ObjectId};
-use wayland_client::protocol::wl_data_device::WlDataDevice;
+use wayland_client::protocol::wl_data_device::{self, WlDataDevice};
 use wayland_client::protocol::wl_data_device_manager::{DndAction, WlDataDeviceManager};
+use wayland_client::protocol::wl_data_offer::{self, WlDataOffer};
 use wayland_client::protocol::wl_data_source::{self, WlDataSource};
 use wayland_client::protocol::wl_pointer::{self, ButtonState, WlPointer};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::{self, Capability, WlSeat};
 use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, event_created_child};
 
 /// Offered MIME types in preference order for Wayland file drag-and-drop.
 const OFFERED_MIME_TYPES: &[&str] = &[
@@ -268,7 +269,28 @@ impl Dispatch<WlDataDevice, ()> for WaylandDragState {
     fn event(
         _: &mut Self,
         _: &WlDataDevice,
-        _: wayland_client::protocol::wl_data_device::Event,
+        event: wl_data_device::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        // Destroy any inbound selection/DnD offers sent to this auxiliary data device
+        // once on creation so we never leak Wayland object IDs; `winit` handles inbound drops/clipboard.
+        if let wl_data_device::Event::DataOffer { id } = event {
+            id.destroy();
+        }
+    }
+
+    event_created_child!(WaylandDragState, WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (WlDataOffer, ()),
+    ]);
+}
+
+impl Dispatch<WlDataOffer, ()> for WaylandDragState {
+    fn event(
+        _: &mut Self,
+        _: &WlDataOffer,
+        _: wl_data_offer::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
