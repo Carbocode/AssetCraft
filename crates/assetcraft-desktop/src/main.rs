@@ -575,8 +575,6 @@ struct ManagedResources {
 
 struct DraggedAssets(Vec<Uuid>);
 
-struct DraggedCategory(Uuid);
-
 struct DraggedFiles {
     paths: Vec<PathBuf>,
     preview_folders: [bool; 3],
@@ -908,100 +906,66 @@ fn category_sibling_position(categories: &[Category], id: Uuid) -> Option<(Optio
     Some((parent, index))
 }
 
-enum CategoryDropTarget {
-    Onto(Uuid),
-    Gap(usize),
-}
-
-fn resolve_category_drop_target(
+fn resolve_category_reorder(
     categories: &[Category],
     tree_rows: &[(Uuid, Option<Uuid>)],
+    open: &OpenSet<Uuid>,
     dragged: Uuid,
-    target: CategoryDropTarget,
+    new_parent: Option<Uuid>,
+    to_display_index: usize,
 ) -> Option<(Option<Uuid>, usize)> {
     if dragged == DRAFT_CATEGORY {
         return None;
     }
+    if new_parent == Some(DRAFT_CATEGORY)
+        || new_parent == Some(dragged)
+        || new_parent.is_some_and(|p| category_is_descendant(categories, p, dragged))
+    {
+        return None;
+    }
     let (old_parent, old_index) = category_sibling_position(categories, dragged)?;
-    let (new_parent, new_index) = match target {
-        CategoryDropTarget::Onto(target) => {
-            if target == DRAFT_CATEGORY
-                || target == dragged
-                || category_is_descendant(categories, target, dragged)
-            {
-                return None;
-            }
-            let child_count = categories
-                .iter()
-                .filter(|c| c.parent == Some(target) && c.id != dragged)
-                .count();
-            (Some(target), child_count)
-        }
-        CategoryDropTarget::Gap(insert) => {
-            if let Some(&(before_id, target_parent)) = tree_rows.get(insert) {
-                if before_id == DRAFT_CATEGORY {
-                    return None;
-                }
-                if target_parent == Some(dragged)
-                    || target_parent.is_some_and(|p| category_is_descendant(categories, p, dragged))
-                {
-                    return None;
-                }
-                let pos = categories
-                    .iter()
-                    .filter(|c| c.parent == target_parent && c.id != dragged)
-                    .position(|c| c.id == before_id)
-                    .unwrap_or_else(|| {
-                        categories
-                            .iter()
-                            .filter(|c| c.parent == target_parent && c.id != dragged)
-                            .count()
-                    });
-                (target_parent, pos)
-            } else {
-                let root_count = categories
-                    .iter()
-                    .filter(|c| c.parent.is_none() && c.id != dragged)
-                    .count();
-                (None, root_count)
-            }
-        }
+
+    // Build the display order with `dragged` (and its subtree) removed, matching `ReorderMove::to`.
+    let remaining: Vec<(Uuid, Option<Uuid>)> = tree_rows
+        .iter()
+        .copied()
+        .filter(|&(id, _)| {
+            id != DRAFT_CATEGORY
+                && id != dragged
+                && !category_is_descendant(categories, id, dragged)
+        })
+        .collect();
+    let clamped = to_display_index.min(remaining.len());
+
+    // If dropping into a collapsed parent category, append at the end of its existing children;
+    // otherwise place at the exact sibling position corresponding to the display drop index.
+    let new_index = if let Some(parent) = new_parent
+        && !open.is_open(&parent)
+    {
+        categories
+            .iter()
+            .filter(|c| c.parent == Some(parent) && c.id != dragged)
+            .count()
+    } else {
+        remaining[..clamped]
+            .iter()
+            .filter(|&&(_, parent)| parent == new_parent)
+            .count()
     };
+
     if new_parent == old_parent && new_index == old_index {
         return None;
     }
     Some((new_parent, new_index))
 }
 
-fn category_onto_band(list_rect: Rect, row_count: usize, row_index: usize, pointer_y: f32) -> bool {
-    if row_count == 0 || list_rect.height() <= 0.0 || row_index >= row_count {
-        return false;
-    }
-    let row_h = list_rect.height() / row_count as f32;
-    let row_top = list_rect.top() + row_index as f32 * row_h;
-    let row_bottom = row_top + row_h;
-    let margin = row_h * 0.25;
-    pointer_y >= row_top + margin && pointer_y <= row_bottom - margin
-}
-
-fn resolve_category_drop(
-    categories: &[Category],
-    tree_rows: &[(Uuid, Option<Uuid>)],
-    dragged: Uuid,
-    at: &DropAt<Uuid>,
-) -> Option<(Option<Uuid>, usize)> {
-    let target = match at {
-        DropAt::Onto(id) => CategoryDropTarget::Onto(*id),
-        DropAt::Gap { insert, .. } => CategoryDropTarget::Gap(*insert),
-        _ => return None,
-    };
-    resolve_category_drop_target(categories, tree_rows, dragged, target)
-}
-
 struct CategoryTree<'a> {
     rows: Vec<(&'a Category, usize)>,
     children: HashMap<Option<Uuid>, Vec<&'a Category>>,
     open: &'a OpenSet<Uuid>,
+    /// While dragging a category, report every non-draft category as a valid group container
+    /// so `craft`'s native `ReorderRule::into_groups()` allows dropping onto leaf subcategories too.
+    allow_drop_into_leaves: bool,
 }
 
 impl<'a> CategoryTree<'a> {
@@ -1009,6 +973,7 @@ impl<'a> CategoryTree<'a> {
         categories: &'a [Category],
         draft: Option<&'a Category>,
         open: &'a OpenSet<Uuid>,
+        allow_drop_into_leaves: bool,
     ) -> Self {
         let mut children: HashMap<_, Vec<_>> = HashMap::new();
         for category in categories.iter().chain(draft) {
@@ -1031,7 +996,12 @@ impl<'a> CategoryTree<'a> {
             rows,
             children,
             open,
+            allow_drop_into_leaves,
         }
+    }
+
+    fn has_real_children(&self, at: usize) -> bool {
+        self.children.contains_key(&Some(self.key(at)))
     }
 }
 
@@ -1054,7 +1024,11 @@ impl DisplayOrder<Uuid> for CategoryTree<'_> {
         self.rows[at].1
     }
     fn has_children(&self, at: usize) -> bool {
-        self.children.contains_key(&Some(self.key(at)))
+        if self.allow_drop_into_leaves {
+            self.key(at) != DRAFT_CATEGORY
+        } else {
+            self.has_real_children(at)
+        }
     }
     fn open(&self, at: usize) -> bool {
         self.open.is_open(&self.key(at))
@@ -2576,7 +2550,6 @@ struct Desktop {
     open_categories: OpenSet<Uuid>,
     collapsed_sections: HashSet<Uuid>,
     category_draft: Option<CategoryDraft>,
-    category_list_rect: Option<Rect>,
     rows: Vec<Row>,
     positions: HashMap<Uuid, usize>,
     asset_grid: AssetGrid,
@@ -2823,7 +2796,6 @@ impl Desktop {
             open_categories: OpenSet::new(),
             collapsed_sections: HashSet::new(),
             category_draft: None,
-            category_list_rect: None,
             rows: Vec::new(),
             positions: HashMap::new(),
             asset_grid: AssetGrid::default(),
@@ -6089,10 +6061,13 @@ impl Desktop {
                 _ => Selection::default(),
             }
         };
+        let dragging_category = drag::active::<craft::ui::contract::ListDrag<Uuid>>(ui.ctx())
+            .is_some_and(|active| active.grabbed != DRAFT_CATEGORY);
         let tree = CategoryTree::new(
             &self.categories,
             draft.map(|draft| &draft.category),
             &self.open_categories,
+            dragging_category,
         );
         let edited = RefCell::new(None);
         let create = Cell::new(false);
@@ -6100,85 +6075,19 @@ impl Desktop {
         let draft_icon = Cell::new(None);
         let can_drop = idle && self.browse.view != AssetView::Trash;
         let can_reorder = idle && draft.is_none();
-        let categories_for_between = self.categories.clone();
         let rows_snapshot: Vec<(Uuid, Option<Uuid>)> = tree
             .rows
             .iter()
             .map(|(cat, _)| (cat.id, cat.parent))
             .collect();
-        let rows_for_between = rows_snapshot.clone();
-        let rows_for_onto = rows_snapshot.clone();
-        let categories_for_onto = self.categories.clone();
-        let list_rect_for_onto = self.category_list_rect;
-        let pointer_y_for_onto = ui
-            .ctx()
-            .input(|input| input.pointer.latest_pos().map(|p| p.y));
         let mut list = List::new(Word::plain("Categories"))
             .select(SelectMode::Single)
             .tree(true)
             .tree_leaves(TreeLeaves::Aligned)
             .natural_height(true)
-            .drag_payload(move |drag| {
-                can_reorder
-                    .then(|| drag.keys.first().copied())
-                    .flatten()
-                    .filter(|&id| id != DRAFT_CATEGORY)
-                    .map(DraggedCategory)
-            })
             .takes_drop(DropKind::new::<DraggedAssets>(
                 DropPlace::Onto,
                 move |_, at| can_drop && matches!(at, DropAt::Onto(id) if *id != DRAFT_CATEGORY),
-            ))
-            // Register `Onto` before `Between`, scoped to the middle 50% of each row, so hovering
-            // the center of any category (including subcategories) nests inside it while hovering
-            // the top/bottom 25% falls through to `Between` for reordering or promoting to root.
-            .takes_drop(DropKind::new::<DraggedCategory>(
-                DropPlace::Onto,
-                move |dragged, at| {
-                    if !can_reorder || dragged.0 == DRAFT_CATEGORY {
-                        return false;
-                    }
-                    let DropAt::Onto(target) = at else {
-                        return false;
-                    };
-                    if *target == DRAFT_CATEGORY
-                        || *target == dragged.0
-                        || category_is_descendant(&categories_for_onto, *target, dragged.0)
-                    {
-                        return false;
-                    }
-                    if let (Some(list_rect), Some(py)) = (list_rect_for_onto, pointer_y_for_onto)
-                        && let Some(row_index) =
-                            rows_for_onto.iter().position(|(id, _)| id == target)
-                    {
-                        return category_onto_band(list_rect, rows_for_onto.len(), row_index, py);
-                    }
-                    true
-                },
-            ))
-            .takes_drop(DropKind::new::<DraggedCategory>(
-                DropPlace::Between,
-                move |dragged, at| {
-                    if !can_reorder || dragged.0 == DRAFT_CATEGORY {
-                        return false;
-                    }
-                    let DropAt::Gap { insert, .. } = at else {
-                        return false;
-                    };
-                    if let Some(&(before_id, before_parent)) = rows_for_between.get(*insert) {
-                        if before_id == DRAFT_CATEGORY {
-                            return false;
-                        }
-                        if before_parent == Some(dragged.0)
-                            || before_parent.is_some_and(|p| {
-                                category_is_descendant(&categories_for_between, p, dragged.0)
-                            })
-                        {
-                            return false;
-                        }
-                    }
-                    true
-                },
             ))
             .activate(ActivateOn::Click)
             .selection(Bind::given(selection))
@@ -6189,6 +6098,9 @@ impl Desktop {
                 "",
                 ColumnWidth::fill(1.0),
             )]);
+        if can_reorder {
+            list = list.reorder(craft::ui::contract::ReorderRule::new().into_groups());
+        }
         if focus {
             list = list.reveal(DRAFT_CATEGORY);
         }
@@ -6240,14 +6152,13 @@ impl Desktop {
                 let row = row
                     .icon(appearance_icon(&category.appearance))
                     .trailing(self.count(&AssetView::Category(*id)).to_string());
-                if tree.has_children(cx.at) {
+                if tree.has_real_children(cx.at) {
                     row.group(tree.open(cx.at))
                 } else {
                     row
                 }
             }
         });
-        self.category_list_rect = Some(out.response.rect);
         let mut change = None;
         if let (Some(rect), Some(draft)) = (draft_icon.get(), draft) {
             let opener = chrome_icon_with(
@@ -6359,12 +6270,21 @@ impl Desktop {
                                 linked: true,
                             },
                         );
-                    } else if let Some(dragged) = payload.get::<DraggedCategory>()
-                        && can_reorder
-                        && let Some((new_parent, new_index)) =
-                            resolve_category_drop(&self.categories, &rows_snapshot, dragged.0, &at)
+                    }
+                }
+                CollectionEvent::Reorder(edit) => {
+                    if can_reorder
+                        && let Some(mv) = edit.value()
+                        && let Some((new_parent, new_index)) = resolve_category_reorder(
+                            &self.categories,
+                            &rows_snapshot,
+                            &self.open_categories,
+                            mv.key,
+                            mv.parent,
+                            mv.to,
+                        )
                     {
-                        pending_category_move = Some((dragged.0, new_parent, new_index));
+                        pending_category_move = Some((mv.key, new_parent, new_index));
                     }
                 }
                 CollectionEvent::Activate(id) if id != DRAFT_CATEGORY => {
@@ -6393,12 +6313,13 @@ impl Desktop {
         // While dragging a subcategory, show a dedicated drop strip right below the tree so
         // promoting it to a top-level (root) category is always one easy drop away.
         if can_reorder
-            && let Some(dragged) = drag::active::<DraggedCategory>(ui.ctx())
+            && let Some(dragged) = drag::active::<craft::ui::contract::ListDrag<Uuid>>(ui.ctx())
             && self
                 .categories
                 .iter()
-                .any(|c| c.id == dragged.0 && c.parent.is_some())
+                .any(|c| c.id == dragged.grabbed && c.parent.is_some())
         {
+            let dragged_id = dragged.grabbed;
             let env = Env::of(ui);
             let width = ui.available_width().max(60.0);
             let (rect, resp) =
@@ -6444,9 +6365,9 @@ impl Desktop {
                 let root_count = self
                     .categories
                     .iter()
-                    .filter(|c| c.parent.is_none() && c.id != dragged.0)
+                    .filter(|c| c.parent.is_none() && c.id != dragged_id)
                     .count();
-                self.move_category(dragged.0, None, root_count);
+                self.move_category(dragged_id, None, root_count);
             }
             let _ = resp;
         }
@@ -13648,32 +13569,33 @@ mod clipboard_shortcuts_undo_tests {
             },
         ];
         let tree_rows = vec![(a, None), (b, Some(a)), (c, None)];
+        let mut open = OpenSet::default();
+        open.set(&a, true);
 
         // Dropping A onto its child B is rejected (cycle).
         assert_eq!(
-            resolve_category_drop_target(&categories, &tree_rows, a, CategoryDropTarget::Onto(b)),
+            resolve_category_reorder(&categories, &tree_rows, &open, a, Some(b), 1),
             None
         );
-        // Dropping C onto A reparents C as child of A at index 1.
+        // Dropping C into open A places C under A at index 1 (after B).
         assert_eq!(
-            resolve_category_drop_target(&categories, &tree_rows, c, CategoryDropTarget::Onto(a)),
+            resolve_category_reorder(&categories, &tree_rows, &open, c, Some(a), 2),
             Some((Some(a), 1))
+        );
+        // Dropping C into leaf subcategory B nests C as a subcategory of subcategory!
+        assert_eq!(
+            resolve_category_reorder(&categories, &tree_rows, &open, c, Some(b), 2),
+            Some((Some(b), 0))
         );
         // Dropping C before A reorders C to root index 0.
         assert_eq!(
-            resolve_category_drop_target(&categories, &tree_rows, c, CategoryDropTarget::Gap(0)),
+            resolve_category_reorder(&categories, &tree_rows, &open, c, None, 0),
             Some((None, 0))
         );
-        // Dropping nested B past the end moves B to root.
+        // Dropping nested B to top-level after C promotes B to root index 2.
         assert_eq!(
-            resolve_category_drop_target(&categories, &tree_rows, b, CategoryDropTarget::Gap(3)),
+            resolve_category_reorder(&categories, &tree_rows, &open, b, None, 2),
             Some((None, 2))
         );
-
-        // Middle 50% of a row triggers Onto (nesting), top/bottom 25% triggers Between (reordering/un-nesting).
-        let list_rect = Rect::from_min_size(craft::egui::pos2(0.0, 100.0), vec2(200.0, 90.0));
-        assert!(!category_onto_band(list_rect, 3, 1, 134.0)); // top 25% of row 1 (130..160)
-        assert!(category_onto_band(list_rect, 3, 1, 145.0)); // middle 50% of row 1
-        assert!(!category_onto_band(list_rect, 3, 1, 156.0)); // bottom 25% of row 1
     }
 }
