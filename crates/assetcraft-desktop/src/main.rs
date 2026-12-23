@@ -15,6 +15,8 @@ mod desktop_dialogs;
 mod desktop_directory_watch;
 mod desktop_documents;
 mod desktop_drag_out;
+#[cfg(any(target_os = "linux", test))]
+mod desktop_drag_out_linux;
 mod desktop_extensions;
 mod desktop_extra;
 mod desktop_file_browser;
@@ -2308,6 +2310,8 @@ struct Desktop {
     extension_action_dialog: Option<desktop_extensions::ExtensionActionDialog>,
     extension_sources_dialog: Option<desktop_extensions::ExtensionSourcesDialog>,
     drag_out_staging: desktop_drag_out::OutboundDragStaging,
+    outbound_drag_triggered: bool,
+    wayland_drag_notice_shown: bool,
     refreshing_directory: bool,
     library_lifecycle: Option<PathBuf>,
     library: Option<OpenLibrary>,
@@ -2530,6 +2534,8 @@ impl Desktop {
             extension_action_dialog: None,
             extension_sources_dialog: None,
             drag_out_staging: desktop_drag_out::OutboundDragStaging::default(),
+            outbound_drag_triggered: false,
+            wayland_drag_notice_shown: false,
             refreshing_directory: false,
             library_lifecycle: None,
             library: None,
@@ -3615,6 +3621,12 @@ impl Desktop {
         }
     }
 
+    fn cancel_pending_pick(&mut self) {
+        if let Some((id, _)) = self.pending_pick.take() {
+            self.host.files().forget(id);
+        }
+    }
+
     fn submit(&mut self, operation: Operation, text: Word) {
         if let Some(catalog) = operation.background_catalog() {
             if !self.has_catalog_job(catalog) {
@@ -3926,9 +3938,15 @@ impl Desktop {
     }
 
     fn receive_work(&mut self) {
-        let Some(finished) = self.queue.try_recv() else {
-            return;
-        };
+        while let Some(finished) = self.queue.try_recv() {
+            self.receive_single_work(finished);
+        }
+    }
+
+    fn receive_single_work(
+        &mut self,
+        finished: craft::host::queue::Finished<Option<&'static str>, Result<Update, Error>>,
+    ) {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let transfer_completed = !matches!(&finished.result, Ok(Update::DirectoryRefreshed(_)));
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -4012,23 +4030,22 @@ impl Desktop {
     }
 
     fn receive_catalog_work(&mut self) {
-        let Some(finished) = self.catalog_queue.try_recv() else {
-            return;
-        };
-        let Some(job) = self.catalog_job.take() else {
-            return;
-        };
-        let previous = self.status.take();
-        match finished.result {
-            Ok(update) => self.apply_work(Ok(update), None, Some(&job.catalog)),
-            Err(error) => {
-                self.set_status(Tone::Bad, "Job failed".to_owned(), vec![error.to_string()])
+        while let Some(finished) = self.catalog_queue.try_recv() {
+            let Some(job) = self.catalog_job.take() else {
+                return;
+            };
+            let previous = self.status.take();
+            match finished.result {
+                Ok(update) => self.apply_work(Ok(update), None, Some(&job.catalog)),
+                Err(error) => {
+                    self.set_status(Tone::Bad, "Job failed".to_owned(), vec![error.to_string()])
+                }
             }
+            let status = self.status.take().unwrap_or_else(Self::completed_job);
+            self.status = previous;
+            self.record_job(job.label(), status);
+            self.start_next_catalog_job();
         }
-        let status = self.status.take().unwrap_or_else(Self::completed_job);
-        self.status = previous;
-        self.record_job(job.label(), status);
-        self.start_next_catalog_job();
     }
 
     fn apply_work(
@@ -6085,6 +6102,88 @@ impl Desktop {
                 .paint_selection(cx, rect, paths, count, PreviewSurface::Inspector);
         })
         .show_at(ui, rect);
+    }
+
+    fn drive_outbound_drag(&mut self, ui: &Ui, frame: Option<&eframe::Frame>) {
+        let ctx = ui.ctx();
+        let active_files = drag::active::<DraggedFiles>(ctx);
+        let active_assets = drag::active::<DraggedAssets>(ctx);
+        if active_files.is_none() && active_assets.is_none() {
+            self.outbound_drag_triggered = false;
+            return;
+        }
+        if self.outbound_drag_triggered {
+            return;
+        }
+        // Only hand off to the OS when the pointer leaves the inner window bounds while
+        // primary button is held and no in-app drop target is currently highlighted.
+        if drag::mark(ctx).is_some() {
+            return;
+        }
+        let window = ctx.content_rect();
+        let inner = window.shrink(6.0);
+        let crossed_edge = ctx.input(|input| {
+            if !input.pointer.primary_down() {
+                return false;
+            }
+            match input.pointer.hover_pos() {
+                None => true,
+                Some(pos) => !inner.contains(pos),
+            }
+        });
+        if !crossed_edge {
+            return;
+        }
+
+        let paths = if let Some(files) = active_files {
+            files.paths.clone()
+        } else if let Some(assets) = active_assets {
+            let Some(library) = &self.library else {
+                return;
+            };
+            match self.drag_out_staging.prepare_library_paths(
+                &library.path,
+                library.library.kind,
+                &assets.0,
+            ) {
+                Ok(paths) => paths,
+                Err(err) => {
+                    self.outbound_drag_triggered = true;
+                    self.set_status(
+                        Tone::Warn,
+                        "Could not prepare assets for external drag-and-drop".to_owned(),
+                        vec![err],
+                    );
+                    return;
+                }
+            }
+        } else {
+            return;
+        };
+
+        if paths.is_empty() {
+            return;
+        }
+
+        self.outbound_drag_triggered = true;
+        match desktop_drag_out::begin_outbound_os_drag(frame, &paths) {
+            desktop_drag_out::OutboundDragOutcome::Started { .. } => {
+                drag::cancel(ctx, craft::behavior::CancelReason::HostChanged);
+            }
+            desktop_drag_out::OutboundDragOutcome::WaylandNativeUnavailable { .. } => {
+                if !self.wayland_drag_notice_shown {
+                    self.wayland_drag_notice_shown = true;
+                    self.set_status(
+                        Tone::Info,
+                        "External drag-out is unavailable on native Wayland".to_owned(),
+                        vec![
+                            "Use Ctrl+C / Ctrl+V to copy files into other apps, or launch with WINIT_UNIX_BACKEND=x11 to enable drag-out via XWayland.".to_owned(),
+                        ],
+                    );
+                }
+            }
+            desktop_drag_out::OutboundDragOutcome::Unavailable(_) => {}
+        }
     }
 
     fn paint_drag_preview(&self, ui: &Ui) {
@@ -9610,6 +9709,21 @@ impl Desktop {
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     self.jobs_status(ui);
+                    if self.pending_pick.is_some() {
+                        ui.separator();
+                        Text::new(Word::plain("Waiting for system dialog…"))
+                            .role(TypeRole::Caption)
+                            .shade(Shade::Muted)
+                            .show(ui);
+                        if Button::new(Word::plain("Cancel"))
+                            .size(ControlSize::Sm)
+                            .show(ui)
+                            .clicked()
+                            && !craft::ui::runtime::measure::active(ui.ctx())
+                        {
+                            self.cancel_pending_pick();
+                        }
+                    }
                     ui.separator();
                     self.ai_status_pill(ui);
                     if viewing || opened || browsing {
@@ -11062,6 +11176,7 @@ impl ShellApp for Desktop {
     }
 
     fn close_requested(&mut self) -> CloseDecision {
+        self.cancel_pending_pick();
         self.background_jobs.stop_all();
         self.watch_runtime.stop_watchers();
         if self.viewer.saving_comment()
@@ -11082,6 +11197,18 @@ impl ShellApp for Desktop {
     }
 
     fn ui(&mut self, ui: &mut Ui) {
+        self.ui_with_frame_impl(ui, None);
+    }
+}
+
+impl desktop_shell::FrameShellApp for Desktop {
+    fn ui_with_frame(&mut self, ui: &mut Ui, frame: Option<&eframe::Frame>) {
+        self.ui_with_frame_impl(ui, frame);
+    }
+}
+
+impl Desktop {
+    fn ui_with_frame_impl(&mut self, ui: &mut Ui, frame: Option<&eframe::Frame>) {
         self.previews.begin_frame(ui.ctx());
         let opened = !self.browsing_files && self.library.is_some();
         let file_viewing = self.browsing_files && self.files.open_file.is_some();
@@ -11215,8 +11342,8 @@ impl ShellApp for Desktop {
         } else if self.closing && self.catalog_idle() {
             ui.ctx().request_repaint();
         }
-        self.panels
-            .pump_with(&mut self.dialogs, None::<&eframe::Frame>);
+        self.panels.pump_with(&mut self.dialogs, frame);
+        self.drive_outbound_drag(ui, frame);
         self.paint_drag_preview(ui);
         self.receive_pick(ui.ctx());
         self.dialogs.run(ui);
@@ -12479,5 +12606,43 @@ mod clipboard_shortcuts_undo_tests {
         desktop.apply_work(redo_rename, None, None);
         assert!(beta.is_file());
         assert!(!file.exists());
+    }
+
+    #[test]
+    fn new_folder_operation_creates_directory_and_pushes_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut desktop = new_test_desktop(&ctx);
+
+        let created = block_on(
+            Operation::EditDisk(
+                dir.path().to_path_buf(),
+                FileEdit::NewFolder("New Folder".to_owned()),
+            )
+            .run(None),
+        );
+        desktop.apply_work(created, None, None);
+        let folder = dir.path().join("New Folder");
+        assert!(folder.is_dir());
+        assert!(desktop.file_undo.can_undo());
+        assert!(desktop.file_manager_idle());
+    }
+
+    #[test]
+    fn cancel_pending_pick_restores_idle_state() {
+        let ctx = Context::default();
+        let mut desktop = new_test_desktop(&ctx);
+
+        assert!(desktop.file_manager_idle());
+        desktop.pick(
+            Pick::CreateLocation,
+            PickRequest::folder("test-folder").title("Choose folder"),
+        );
+        assert!(desktop.pending_pick.is_some());
+        assert!(!desktop.file_manager_idle());
+
+        desktop.cancel_pending_pick();
+        assert!(desktop.pending_pick.is_none());
+        assert!(desktop.file_manager_idle());
     }
 }

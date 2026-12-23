@@ -9,9 +9,16 @@ use craft::ui::shell::{
 };
 use eframe::egui_wgpu::{RenderState, WgpuSetup, wgpu};
 
+pub(super) trait FrameShellApp: ShellApp {
+    fn ui_with_frame(&mut self, ui: &mut Ui, frame: Option<&eframe::Frame>) {
+        let _ = frame;
+        self.ui(ui);
+    }
+}
+
 struct Driver<A>(A);
 
-impl<A: ShellApp> eframe::App for Driver<A> {
+impl<A: FrameShellApp> eframe::App for Driver<A> {
     fn raw_input_hook(&mut self, ctx: &Context, _: &mut RawInput) {
         embed::before_input(ctx, |output| {
             self.0.output(output);
@@ -30,13 +37,13 @@ impl<A: ShellApp> eframe::App for Driver<A> {
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         embed::before_ui(ui.ctx(), frame);
-        self.0.ui(ui);
+        self.0.ui_with_frame(ui, Some(frame));
     }
 }
 
 // Host the Craft shell using eframe's creation context so the 3D viewport can render
 // on the same graphics device as the UI and share its output texture with egui.
-pub(super) fn run<A: ShellApp + 'static>(
+pub(super) fn run<A: FrameShellApp + 'static>(
     spec: AppSpec,
     make: impl FnOnce(&Context, Option<&RenderState>) -> A + 'static,
 ) -> eframe::Result {

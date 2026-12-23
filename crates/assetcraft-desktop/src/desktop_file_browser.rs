@@ -2169,6 +2169,7 @@ impl Desktop {
     }
 
     pub(super) fn file_name_dialog(&mut self, ui: &mut Ui) {
+        let idle = self.file_manager_idle();
         let Some((source, name)) = &mut self.files.file_name_draft else {
             return;
         };
@@ -2178,26 +2179,32 @@ impl Desktop {
         } else {
             "New folder"
         });
+        let can_save = idle && !name.trim().is_empty();
         let shown = Dialog::prompt(title)
+            .id_salt("file-name-dialog")
             .opened(Bind::bound(&mut open))
             .buttons([
-                FooterButton::new(Word::plain("Save"), DialogRole::Accept)
-                    .enabled(!name.trim().is_empty()),
+                FooterButton::new(Word::plain("Save"), DialogRole::Accept).enabled(can_save),
                 FooterButton::new(Word::plain("Cancel"), DialogRole::Cancel),
             ])
             .show(ui, |ui, _| {
+                let tokens = &Env::of(ui).tokens;
+                let dialog_width = tokens.size.dialog.wrap.min(
+                    (ui.ctx().content_rect().width() - 4.0 * tokens.space.gap.section).max(180.0),
+                );
+                ui.set_width(dialog_width);
                 TextField::new(Word::plain("Name"), Bind::bound(name))
                     .sizing(Sizing::FillWidth)
+                    .enabled(idle)
                     .submits()
                     .show(ui)
                     .submitted
             });
-        if (shown.output.picked == Some(0) || shown.inner.unwrap_or(false))
-            && !name.trim().is_empty()
-        {
+        if (shown.output.picked == Some(0) || shown.inner.unwrap_or(false)) && can_save {
+            let trimmed = name.trim().to_owned();
             let edit = match source.take() {
-                Some(path) => FileEdit::Rename(path, std::mem::take(name)),
-                None => FileEdit::NewFolder(std::mem::take(name)),
+                Some(path) => FileEdit::Rename(path, trimmed),
+                None => FileEdit::NewFolder(trimmed),
             };
             self.files.file_name_draft = None;
             self.edit_disk(edit);

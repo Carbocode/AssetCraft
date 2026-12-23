@@ -1157,16 +1157,18 @@ impl Desktop {
                 .inner
             });
         let (change, reset) = shown.inner.unwrap_or_default();
-        if shown.output.closed.is_some()
-            && let Some(path) = self.convert_library.take()
-            && shown.output.picked == Some(0)
-            && idle
-            && let Some(location) = location
-        {
-            self.submit(
-                Operation::ConvertLibrary(path, location, self.trash_conversion_originals),
-                Word::plain("Copying and verifying library assets…"),
-            );
+        if shown.output.closed.is_some() {
+            self.cancel_pending_pick();
+            if let Some(path) = self.convert_library.take()
+                && shown.output.picked == Some(0)
+                && idle
+                && let Some(location) = location
+            {
+                self.submit(
+                    Operation::ConvertLibrary(path, location, self.trash_conversion_originals),
+                    Word::plain("Copying and verifying library assets…"),
+                );
+            }
         } else if change {
             self.pick(
                 Pick::ConversionLocation,
@@ -1545,6 +1547,7 @@ impl Desktop {
         }
         let (entered, change) = shown.inner.unwrap_or_default();
         if shown.output.closed.is_some() {
+            self.cancel_pending_pick();
             self.library_draft = None;
             self.status = None;
         } else if (shown.output.picked == Some(0) || entered) && !draft.name.trim().is_empty() {
@@ -2243,6 +2246,8 @@ impl Desktop {
                     );
                 }
             }
+        } else {
+            self.cancel_pending_pick();
         }
     }
 }
