@@ -69,6 +69,8 @@ struct DesktopSettings {
     auto_ocr: bool,
     #[serde(default = "default_true")]
     hover_preview: bool,
+    #[serde(default)]
+    disable_all_ai: bool,
     #[serde(default = "default_semantic_profile")]
     semantic_profile: SemanticModelProfile,
     #[serde(default)]
@@ -93,6 +95,7 @@ impl Default for DesktopSettings {
             favorite_themes: Vec::new(),
             auto_ocr: true,
             hover_preview: true,
+            disable_all_ai: false,
             semantic_profile: SemanticModelProfile::CompactSiglip2,
             semantic_perf: SemanticPerfProfile::Balanced,
             semantic_compute: ComputeDevicePreference::Auto,
@@ -352,6 +355,17 @@ pub fn set_hover_preview_enabled(enabled: bool) {
     let _ = store.flush();
 }
 
+pub fn disable_all_ai() -> bool {
+    let store = open_settings();
+    store.get().disable_all_ai
+}
+
+pub fn set_disable_all_ai(disabled: bool) {
+    let mut store = open_settings();
+    store.update(|settings| settings.disable_all_ai = disabled);
+    let _ = store.flush();
+}
+
 pub fn semantic_profile() -> SemanticModelProfile {
     let store = open_settings();
     store.get().semantic_profile
@@ -605,6 +619,33 @@ mod tests {
 
         let (reopened, _) = SettingsStore::<DesktopSettings>::open_at(dir.path());
         assert!(!reopened.get().hover_preview);
+    }
+
+    #[test]
+    fn disable_all_ai_setting_defaults_false_and_persists_without_losing_ai_prefs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, _) = SettingsStore::<DesktopSettings>::open_at(dir.path());
+        assert!(!store.get().disable_all_ai);
+        store.update(|settings| {
+            settings.auto_ocr = false;
+            settings.semantic_profile = SemanticModelProfile::MaxEmbeddingGemma2;
+            settings.semantic_perf = SemanticPerfProfile::Performance;
+            settings.semantic_search_mode = SearchMode::Semantic;
+            settings.disable_all_ai = true;
+        });
+        store.flush().unwrap();
+        drop(store);
+
+        let (reopened, _) = SettingsStore::<DesktopSettings>::open_at(dir.path());
+        let saved = reopened.get();
+        assert!(saved.disable_all_ai);
+        assert!(!saved.auto_ocr);
+        assert_eq!(
+            saved.semantic_profile,
+            SemanticModelProfile::MaxEmbeddingGemma2
+        );
+        assert_eq!(saved.semantic_perf, SemanticPerfProfile::Performance);
+        assert_eq!(saved.semantic_search_mode, SearchMode::Semantic);
     }
 }
 

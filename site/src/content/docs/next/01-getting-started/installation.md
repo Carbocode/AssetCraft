@@ -79,6 +79,6 @@ On your first launch, AssetCraft presents an optional 3-step welcome assistant (
 You can adjust all global settings at any time from **Preferences** (click the gear icon in the top bar or press **`Ctrl+,`** on Linux/Windows, **`Cmd+,`** on macOS):
 
 - **Appearance** — Craft Suite shared themes (with favorites), mode, size (*Compact / Comfortable*), UI font size, contrast, and motion.
-- **General** — Startup behavior (*Open File Browser* vs. *Reopen last library*), thumbnail hover previews, and a shortcut to re-run the welcome setup.
-- **Local OCR** — Automatic background OCR toggle, model status, download trigger, and discovered shared ArtCraft model folders.
-- **Semantic AI** — Model profile (*Standard* / *Max*), background indexing profile (*Off / Eco / Balanced / Performance*), compute device (*Auto GPU / Force GPU / CPU only*), default search mode, and model management / RAM unload.
+- **General** — Startup behavior (*Open File Browser* vs. *Reopen last library*), thumbnail hover previews, a master **Disable all AI features** toggle, and a shortcut to re-run the welcome setup.
+- **Local OCR** — Automatic background OCR toggle, model status, download trigger, and discovered shared ArtCraft model folders *(hidden when **Disable all AI features** is enabled)*.
+- **Semantic AI** — Model profile (*Standard* / *Max*), background indexing profile (*Off / Eco / Balanced / Performance*), compute device (*Auto GPU / Force GPU / CPU only*), default search mode, and model management / RAM unload *(hidden when **Disable all AI features** is enabled)*.

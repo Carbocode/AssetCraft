@@ -665,6 +665,7 @@ fn library_dropdown(
     idle: bool,
     catalog_idle: bool,
     reveal_folder: Option<&std::path::Path>,
+    ai_enabled: bool,
     auto_ocr: bool,
     hover_preview: bool,
     semantic_perf: SemanticPerfProfile,
@@ -770,61 +771,63 @@ fn library_dropdown(
                 {
                     action = Some(LibraryMenuAction::Reindex);
                 }
-                if MenuItem::new(Word::plain("Run OCR on library"))
-                    .icon(IconSpec::svg(IconId::new("search")))
-                    .show(ui)
-                    .ran
-                {
-                    action = Some(LibraryMenuAction::RunOcr);
-                }
-                if MenuItem::new(Word::plain("Auto-OCR in background"))
-                    .check(auto_ocr)
-                    .show(ui)
-                    .ran
-                {
-                    action = Some(LibraryMenuAction::ToggleAutoOcr);
-                }
-                Menu::submenu_row(ui, Word::plain("Semantic AI"), |ui, _| {
-                    if MenuItem::new(Word::plain("Run semantic indexing"))
+                if ai_enabled {
+                    if MenuItem::new(Word::plain("Run OCR on library"))
                         .icon(IconSpec::svg(IconId::new("search")))
                         .show(ui)
                         .ran
                     {
-                        action = Some(LibraryMenuAction::RunSemantic);
+                        action = Some(LibraryMenuAction::RunOcr);
                     }
-                    if MenuItem::new(Word::plain("Re-index semantic embeddings"))
-                        .icon(IconSpec::svg(IconId::new("refresh")))
+                    if MenuItem::new(Word::plain("Auto-OCR in background"))
+                        .check(auto_ocr)
                         .show(ui)
                         .ran
                     {
-                        action = Some(LibraryMenuAction::ReindexSemantic);
+                        action = Some(LibraryMenuAction::ToggleAutoOcr);
                     }
-                    if MenuItem::new(Word::plain("Manage semantic models…"))
-                        .show(ui)
-                        .ran
-                    {
-                        action = Some(LibraryMenuAction::ManageSemanticModels);
-                    }
-                    Divider::horizontal().show(ui);
-                    Menu::submenu_row(ui, Word::plain("Background profile"), |ui, _| {
-                        for perf in SemanticPerfProfile::ALL {
-                            if MenuItem::new(Word::plain(perf.label()))
-                                .check(semantic_perf == perf)
-                                .show(ui)
-                                .ran
-                            {
-                                action = Some(LibraryMenuAction::SetSemanticPerf(perf));
-                            }
-                        }
-                    });
-                    if semantic_loaded
-                        && MenuItem::new(Word::plain("Unload AI models from RAM"))
+                    Menu::submenu_row(ui, Word::plain("Semantic AI"), |ui, _| {
+                        if MenuItem::new(Word::plain("Run semantic indexing"))
+                            .icon(IconSpec::svg(IconId::new("search")))
                             .show(ui)
                             .ran
-                    {
-                        action = Some(LibraryMenuAction::UnloadSemanticModels);
-                    }
-                });
+                        {
+                            action = Some(LibraryMenuAction::RunSemantic);
+                        }
+                        if MenuItem::new(Word::plain("Re-index semantic embeddings"))
+                            .icon(IconSpec::svg(IconId::new("refresh")))
+                            .show(ui)
+                            .ran
+                        {
+                            action = Some(LibraryMenuAction::ReindexSemantic);
+                        }
+                        if MenuItem::new(Word::plain("Manage semantic models…"))
+                            .show(ui)
+                            .ran
+                        {
+                            action = Some(LibraryMenuAction::ManageSemanticModels);
+                        }
+                        Divider::horizontal().show(ui);
+                        Menu::submenu_row(ui, Word::plain("Background profile"), |ui, _| {
+                            for perf in SemanticPerfProfile::ALL {
+                                if MenuItem::new(Word::plain(perf.label()))
+                                    .check(semantic_perf == perf)
+                                    .show(ui)
+                                    .ran
+                                {
+                                    action = Some(LibraryMenuAction::SetSemanticPerf(perf));
+                                }
+                            }
+                        });
+                        if semantic_loaded
+                            && MenuItem::new(Word::plain("Unload AI models from RAM"))
+                                .show(ui)
+                                .ran
+                        {
+                            action = Some(LibraryMenuAction::UnloadSemanticModels);
+                        }
+                    });
+                }
                 if MenuItem::new(Word::plain("Find duplicates…"))
                     .icon(IconSpec::svg(IconId::new("search")))
                     .show(ui)
@@ -1611,6 +1614,7 @@ fn filter_menu(
     open_custom_color: &mut bool,
     can_save_smart_folder: bool,
     save_smart_folder: &mut bool,
+    ai_enabled: bool,
     search_mode: &mut assetcraft::SearchMode,
     search_by_image: &mut bool,
 ) {
@@ -1838,28 +1842,30 @@ fn filter_menu(
             }
         }
     });
-    Divider::horizontal().show(ui);
-    Menu::submenu_row(ui, Word::plain("Search mode"), |ui, _| {
-        for (mode, label) in [
-            (assetcraft::SearchMode::Hybrid, "Hybrid (Keyword + AI)"),
-            (assetcraft::SearchMode::Keyword, "Keyword only"),
-            (assetcraft::SearchMode::Semantic, "Semantic AI only"),
-        ] {
-            if MenuItem::new(Word::plain(label))
-                .check(*search_mode == mode)
-                .show(ui)
-                .ran
-            {
-                *search_mode = mode;
+    if ai_enabled {
+        Divider::horizontal().show(ui);
+        Menu::submenu_row(ui, Word::plain("Search mode"), |ui, _| {
+            for (mode, label) in [
+                (assetcraft::SearchMode::Hybrid, "Hybrid (Keyword + AI)"),
+                (assetcraft::SearchMode::Keyword, "Keyword only"),
+                (assetcraft::SearchMode::Semantic, "Semantic AI only"),
+            ] {
+                if MenuItem::new(Word::plain(label))
+                    .check(*search_mode == mode)
+                    .show(ui)
+                    .ran
+                {
+                    *search_mode = mode;
+                }
             }
+        });
+        if MenuItem::new(Word::plain("Search by image…"))
+            .icon(IconSpec::svg(IconId::new("search")))
+            .show(ui)
+            .ran
+        {
+            *search_by_image = true;
         }
-    });
-    if MenuItem::new(Word::plain("Search by image…"))
-        .icon(IconSpec::svg(IconId::new("search")))
-        .show(ui)
-        .ran
-    {
-        *search_by_image = true;
     }
     if *filters != Filters::default() || can_save_smart_folder {
         Divider::horizontal().show(ui);
@@ -2273,6 +2279,7 @@ struct Desktop {
     ipc: Option<assetcraft::AssetCraftIpcServer>,
     auto_ocr: bool,
     hover_preview: bool,
+    disable_all_ai: bool,
     ocr_download_dialog: Option<OcrModelDownloadDialog>,
     on_demand_ocr: Option<OnDemandOcrJob>,
     asset_text_cache: Option<(PathBuf, Uuid, assetcraft::AssetText)>,
@@ -2453,6 +2460,7 @@ impl Desktop {
         let semantic_compute = desktop_recents::semantic_compute();
         let semantic_search_mode = desktop_recents::semantic_search_mode();
         let auto_ocr = desktop_recents::auto_ocr_enabled();
+        let disable_all_ai = desktop_recents::disable_all_ai();
         let startup_behavior = desktop_recents::startup_behavior();
         let startup_auto_open_pending = (startup_behavior == StartupBehavior::LastLibrary)
             .then(desktop_recents::last_opened_library)
@@ -2465,8 +2473,15 @@ impl Desktop {
         suite_theme.sync_into_env(ctx, &mut environment);
         let mut background_jobs = BackgroundJobManager::default();
         background_jobs.set_semantic_config(semantic_profile, semantic_perf, semantic_compute);
+        background_jobs.set_ai_disabled(disable_all_ai);
         let onboarding_dialog = (!desktop_recents::onboarding_seen()).then(|| {
-            OnboardingDialog::new(auto_ocr, semantic_profile, semantic_perf, semantic_compute)
+            OnboardingDialog::new(
+                disable_all_ai,
+                auto_ocr,
+                semantic_profile,
+                semantic_perf,
+                semantic_compute,
+            )
         });
         Self {
             app_icon,
@@ -2492,6 +2507,7 @@ impl Desktop {
             ipc: None,
             auto_ocr,
             hover_preview,
+            disable_all_ai,
             ocr_download_dialog: None,
             on_demand_ocr: None,
             asset_text_cache: None,
@@ -2500,7 +2516,11 @@ impl Desktop {
             semantic_perf,
             semantic_compute,
             semantic_search_mode,
-            displayed_search_mode: semantic_search_mode,
+            displayed_search_mode: if disable_all_ai {
+                assetcraft::SearchMode::Keyword
+            } else {
+                semantic_search_mode
+            },
             semantic_download_dialog: None,
             similar_label: None,
             similar_scores: HashMap::new(),
@@ -2895,7 +2915,7 @@ impl Desktop {
     }
 
     fn semantic_search_ctx(&self) -> Option<SemanticSearchCtx> {
-        if self.semantic_perf == SemanticPerfProfile::Off {
+        if self.disable_all_ai || self.semantic_perf == SemanticPerfProfile::Off {
             return None;
         }
         Some(SemanticSearchCtx {
@@ -2953,6 +2973,7 @@ impl Desktop {
         GlobalPreferences {
             startup_behavior: self.startup_behavior,
             hover_preview: self.hover_preview,
+            disable_all_ai: self.disable_all_ai,
             auto_ocr: self.auto_ocr,
             semantic_profile: self.semantic_profile,
             semantic_perf: self.semantic_perf,
@@ -2986,11 +3007,73 @@ impl Desktop {
             desktop_recents::set_hover_preview_enabled(prefs.hover_preview);
             self.previews.set_hover_preview_enabled(prefs.hover_preview);
         }
+        if baseline.is_none_or(|b| prefs.disable_all_ai != b.disable_all_ai)
+            && prefs.disable_all_ai != self.disable_all_ai
+        {
+            self.disable_all_ai = prefs.disable_all_ai;
+            desktop_recents::set_disable_all_ai(prefs.disable_all_ai);
+            self.background_jobs.set_ai_disabled(prefs.disable_all_ai);
+            if prefs.disable_all_ai {
+                if let Some(dialog) = self.ocr_download_dialog.take() {
+                    dialog.cancel();
+                }
+                if let Some(dialog) = self.semantic_download_dialog.take() {
+                    dialog.cancel();
+                }
+                self.on_demand_ocr = None;
+                self.tag_suggest_job = None;
+                self.suggested_tags = None;
+                self.displayed_search_mode = assetcraft::SearchMode::Keyword;
+                let cleared_similar = self.similar_label.take().is_some();
+                self.similar_scores.clear();
+                self.similar_thumb_raw = None;
+                self.similar_thumb = None;
+                if (cleared_similar || !self.browse.query.trim().is_empty())
+                    && self.idle()
+                    && let Some(library) = &self.library
+                {
+                    self.submit(
+                        Operation::Find(library.path.clone(), self.browse.clone(), None, false),
+                        Word::plain("Refreshing library…"),
+                    );
+                }
+            } else {
+                self.displayed_search_mode = self.semantic_search_mode;
+                if let Some(library) = &self.library {
+                    if self.auto_ocr && assetcraft::ocrs_model_status().installed {
+                        self.background_jobs.enqueue(
+                            library.path.clone(),
+                            library.library.name.clone(),
+                            IncrementalTask::Ocr,
+                            false,
+                        );
+                    }
+                    if self.semantic_perf != SemanticPerfProfile::Off
+                        && assetcraft::semantic_model_status(self.semantic_profile).installed
+                    {
+                        self.background_jobs.enqueue(
+                            library.path.clone(),
+                            library.library.name.clone(),
+                            IncrementalTask::SemanticEmbeddings,
+                            false,
+                        );
+                    }
+                    if !self.browse.query.trim().is_empty() && self.idle() {
+                        let ctx = self.semantic_search_ctx();
+                        self.submit(
+                            Operation::Find(library.path.clone(), self.browse.clone(), ctx, false),
+                            Word::plain("Searching…"),
+                        );
+                    }
+                }
+            }
+        }
         if baseline.is_none_or(|b| prefs.auto_ocr != b.auto_ocr) && prefs.auto_ocr != self.auto_ocr
         {
             self.auto_ocr = prefs.auto_ocr;
             desktop_recents::set_auto_ocr_enabled(prefs.auto_ocr);
-            if self.auto_ocr
+            if !self.disable_all_ai
+                && self.auto_ocr
                 && assetcraft::ocrs_model_status().installed
                 && let Some(library) = &self.library
             {
@@ -3023,10 +3106,13 @@ impl Desktop {
             && prefs.semantic_search_mode != self.semantic_search_mode
         {
             self.semantic_search_mode = prefs.semantic_search_mode;
-            self.displayed_search_mode = prefs.semantic_search_mode;
+            if !self.disable_all_ai {
+                self.displayed_search_mode = prefs.semantic_search_mode;
+            }
             desktop_recents::set_semantic_search_mode(prefs.semantic_search_mode);
         }
-        if profile_changed
+        if !self.disable_all_ai
+            && profile_changed
             && assetcraft::semantic_model_status(self.semantic_profile).installed
             && self
                 .semantic_download_dialog
@@ -3052,6 +3138,9 @@ impl Desktop {
         pending: Option<PendingSemanticAction>,
         lib_info: Option<(PathBuf, String)>,
     ) {
+        if self.disable_all_ai {
+            return;
+        }
         if let Some(worker) = self.semantic_download_dialog.as_mut()
             && worker.is_downloading()
         {
@@ -3138,6 +3227,7 @@ impl Desktop {
                     }
                     keep_open = false;
                     self.onboarding_dialog = Some(OnboardingDialog::new(
+                        self.disable_all_ai,
                         self.auto_ocr,
                         self.semantic_profile,
                         self.semantic_perf,
@@ -3304,6 +3394,9 @@ impl Desktop {
     }
 
     fn run_pending_semantic_action(&mut self, action: Option<PendingSemanticAction>) {
+        if self.disable_all_ai {
+            return;
+        }
         if let Some(action) = action {
             match action {
                 PendingSemanticAction::RunLibrary {
@@ -3388,6 +3481,9 @@ impl Desktop {
     }
 
     fn request_library_semantic(&mut self, path: PathBuf, library_name: String, force_reset: bool) {
+        if self.disable_all_ai {
+            return;
+        }
         if assetcraft::semantic_model_status(self.semantic_profile).installed {
             if self.semantic_perf == SemanticPerfProfile::Off {
                 self.set_semantic_perf(SemanticPerfProfile::Balanced);
@@ -3411,6 +3507,9 @@ impl Desktop {
     }
 
     fn request_find_similar_asset(&mut self, asset_id: Uuid, label: String) {
+        if self.disable_all_ai {
+            return;
+        }
         let Some(library) = &self.library else {
             return;
         };
@@ -3435,6 +3534,9 @@ impl Desktop {
     }
 
     fn request_search_by_image(&mut self, image_path: PathBuf) {
+        if self.disable_all_ai {
+            return;
+        }
         let Some(library) = &self.library else {
             return;
         };
@@ -3454,7 +3556,7 @@ impl Desktop {
     }
 
     fn request_suggest_tags(&mut self, asset_ids: Vec<Uuid>) {
-        if asset_ids.is_empty() {
+        if self.disable_all_ai || asset_ids.is_empty() {
             return;
         }
         let Some(library) = &self.library else {
@@ -3476,6 +3578,9 @@ impl Desktop {
     }
 
     fn request_library_ocr(&mut self, path: PathBuf, library_name: String, force_reset: bool) {
+        if self.disable_all_ai {
+            return;
+        }
         if assetcraft::ocrs_model_status().installed {
             self.background_jobs
                 .enqueue(path, library_name, IncrementalTask::Ocr, force_reset);
@@ -3491,6 +3596,9 @@ impl Desktop {
     }
 
     fn request_asset_ocr(&mut self, asset_id: Uuid, force_pdf: bool) {
+        if self.disable_all_ai {
+            return;
+        }
         let Some(library) = &self.library else {
             return;
         };
@@ -3555,7 +3663,11 @@ impl Desktop {
         self.tag_suggest_job = None;
         self.suggested_tags = None;
         self.pending_background_refresh = false;
-        self.displayed_search_mode = self.semantic_search_mode;
+        self.displayed_search_mode = if self.disable_all_ai {
+            assetcraft::SearchMode::Keyword
+        } else {
+            self.semantic_search_mode
+        };
         self.library_undo.clear();
     }
 
@@ -6293,7 +6405,8 @@ impl Desktop {
             self.reveal_library_asset(at);
             return;
         }
-        if !row.state.trashed
+        if !self.disable_all_ai
+            && !row.state.trashed
             && Button::new(Word::plain("Find visually similar"))
                 .size(ControlSize::Sm)
                 .icon(IconSpec::svg(IconId::new("search")))
@@ -6595,7 +6708,8 @@ impl Desktop {
             (false, false) => format!("{}\n\n{}", text.ocr_text.trim(), text.native_text.trim()),
             (true, true) => String::new(),
         };
-        if !ocr_eligible && combined.is_empty() {
+        let show_ocr_action = !self.disable_all_ai && ocr_eligible;
+        if !show_ocr_action && combined.is_empty() {
             return;
         }
         let gap = Env::of(ui).tokens.space.gap.section;
@@ -6618,7 +6732,7 @@ impl Desktop {
                     Vec::new(),
                 );
             }
-            if ocr_eligible {
+            if show_ocr_action {
                 let running = self
                     .on_demand_ocr
                     .as_ref()
@@ -6726,7 +6840,7 @@ impl Desktop {
         }
 
         // Non-invasive zero-shot tag suggestions for single or multi-selected non-trashed assets.
-        if !ids.is_empty() && self.browse.view != AssetView::Trash {
+        if !self.disable_all_ai && !ids.is_empty() && self.browse.view != AssetView::Trash {
             let suggesting = self
                 .tag_suggest_job
                 .as_ref()
@@ -8050,6 +8164,7 @@ impl Desktop {
         let file_manager_idle = self.file_manager_idle();
         let mut action = None;
         let mut show_list = false;
+        let ai_enabled = !self.disable_all_ai;
         let auto_ocr = self.auto_ocr;
         let hover_preview = self.hover_preview;
         let semantic_perf = self.semantic_perf;
@@ -8066,6 +8181,7 @@ impl Desktop {
                             file_manager_idle,
                             idle,
                             reveal_folder.as_deref(),
+                            ai_enabled,
                             auto_ocr,
                             hover_preview,
                             semantic_perf,
@@ -8377,10 +8493,11 @@ impl Desktop {
                         .map_or_else(|| "Library".to_owned(), |entry| entry.name.clone());
                     reindex = Some((path.clone(), name));
                 }
-                if MenuItem::new(Word::plain("Run OCR on library"))
-                    .icon(IconSpec::svg(IconId::new("search")))
-                    .show(ui)
-                    .ran
+                if !self.disable_all_ai
+                    && MenuItem::new(Word::plain("Run OCR on library"))
+                        .icon(IconSpec::svg(IconId::new("search")))
+                        .show(ui)
+                        .ran
                 {
                     let name = self
                         .recents
@@ -8645,7 +8762,13 @@ impl Desktop {
         let mut open_custom_color = false;
         let mut save_smart_folder = false;
         let prev_search_mode = self.semantic_search_mode;
-        let inline_search = center.width() >= 96.0 + control * 2.5 + tight * 2.0;
+        let ai_enabled = !self.disable_all_ai;
+        let search_buttons_w = if ai_enabled {
+            control * 2.5 + tight * 2.0
+        } else {
+            control * 1.5 + tight
+        };
+        let inline_search = center.width() >= 96.0 + search_buttons_w;
 
         ui.scope_builder(
             UiBuilder::new()
@@ -8656,13 +8779,14 @@ impl Desktop {
                 ui.set_clip_rect(ui.clip_rect().intersect(center));
                 ui.spacing_mut().item_spacing.x = tight;
                 if inline_search {
-                    let search_w = (center.width() - control * 2.5 - tight * 2.0).max(0.0);
+                    let search_w = (center.width() - search_buttons_w).max(0.0);
                     submitted = self.search_field(ui, search_w, idle);
-                    if chrome_icon("image", "Search by image…")
-                        .selected(self.similar_label.is_some())
-                        .enabled(idle)
-                        .show(ui)
-                        .clicked()
+                    if ai_enabled
+                        && chrome_icon("image", "Search by image…")
+                            .selected(self.similar_label.is_some())
+                            .enabled(idle)
+                            .show(ui)
+                            .clicked()
                     {
                         search_by_image = true;
                     }
@@ -8692,6 +8816,7 @@ impl Desktop {
                             &mut open_custom_color,
                             can_save_smart_folder,
                             &mut save_smart_folder,
+                            ai_enabled,
                             &mut self.semantic_search_mode,
                             &mut search_by_image,
                         );
@@ -8805,7 +8930,8 @@ impl Desktop {
         let rail = sizes.rail.width;
         let width = width.min(rail * 8.0);
         let compact = width < rail * 2.0;
-        let ai_ready = self.semantic_perf != SemanticPerfProfile::Off
+        let ai_ready = !self.disable_all_ai
+            && self.semantic_perf != SemanticPerfProfile::Off
             && assetcraft::semantic_model_status(self.semantic_profile).installed;
         let placeholder = if compact {
             ""
@@ -9070,7 +9196,9 @@ impl Desktop {
                     return;
                 }
                 self.operation_status(ui);
-                if let Some(similar) = self.similar_label.clone() {
+                if !self.disable_all_ai
+                    && let Some(similar) = self.similar_label.clone()
+                {
                     if self.similar_thumb.is_none()
                         && let Some((ref rgb, w, h)) = self.similar_thumb_raw
                         && w > 0
@@ -9217,7 +9345,8 @@ impl Desktop {
             return;
         }
         let idle = self.idle();
-        let ai_ready = self.semantic_perf != SemanticPerfProfile::Off
+        let ai_ready = !self.disable_all_ai
+            && self.semantic_perf != SemanticPerfProfile::Off
             && assetcraft::semantic_model_status(self.semantic_profile).installed;
         let result_count = self.rows.len();
         let pad = panel_padding(ui);
@@ -9237,10 +9366,14 @@ impl Desktop {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             if has_query {
-                                let mode_title = match self.displayed_search_mode {
-                                    assetcraft::SearchMode::Hybrid => "Hybrid search",
-                                    assetcraft::SearchMode::Keyword => "Keyword search",
-                                    assetcraft::SearchMode::Semantic => "Semantic search",
+                                let mode_title = if self.disable_all_ai {
+                                    "Search"
+                                } else {
+                                    match self.displayed_search_mode {
+                                        assetcraft::SearchMode::Hybrid => "Hybrid search",
+                                        assetcraft::SearchMode::Keyword => "Keyword search",
+                                        assetcraft::SearchMode::Semantic => "Semantic search",
+                                    }
                                 };
                                 Text::new(format!("{mode_title} for \"{query}\""))
                                     .role(TypeRole::BodyStrong)
@@ -9610,8 +9743,10 @@ impl Desktop {
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     self.jobs_status(ui);
-                    ui.separator();
-                    self.ai_status_pill(ui);
+                    if !self.disable_all_ai {
+                        ui.separator();
+                        self.ai_status_pill(ui);
+                    }
                     if viewing || opened || browsing {
                         ui.separator();
                     }
@@ -10532,11 +10667,13 @@ impl Desktop {
                 .show(ui)
                 .ran;
             if !trashed {
-                find_similar = MenuItem::new(Word::plain("Find visually similar"))
-                    .icon(IconSpec::svg(IconId::new("search")))
-                    .enabled(idle)
-                    .show(ui)
-                    .ran;
+                if !self.disable_all_ai {
+                    find_similar = MenuItem::new(Word::plain("Find visually similar"))
+                        .icon(IconSpec::svg(IconId::new("search")))
+                        .enabled(idle)
+                        .show(ui)
+                        .ran;
+                }
                 if !matching_ext_actions.is_empty() {
                     Menu::submenu_row(ui, Word::plain("Extensions"), |ui, _| {
                         for (ext, act) in &matching_ext_actions {
@@ -11191,7 +11328,9 @@ impl ShellApp for Desktop {
         self.extensions_manager_dialog(ui);
         self.extension_action_dialog(ui);
         self.extension_sources_dialog(ui);
-        self.ocr_download_dialog(ui);
+        if !self.disable_all_ai {
+            self.ocr_download_dialog(ui);
+        }
         self.preferences_dialog(ui);
         self.onboarding_dialog(ui);
         self.library_delete_dialog(ui);
@@ -11565,6 +11704,7 @@ mod file_workspace_render_tests {
             OnboardingStep::Ready,
         ] {
             let mut dialog = OnboardingDialog::new(
+                desktop.disable_all_ai,
                 desktop.auto_ocr,
                 desktop.semantic_profile,
                 desktop.semantic_perf,
@@ -11592,6 +11732,144 @@ mod file_workspace_render_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn disable_all_ai_hides_ai_chrome_and_restores_opt_in_settings_cleanly() {
+        use craft::egui::{Pos2, RawInput, Rect, vec2};
+        use craft::ui::{runtime::InstallSpec, shell::embed};
+        use desktop_onboarding::OnboardingStep;
+
+        let ctx = Context::default();
+        let spec = InstallSpec::new(
+            Default::default(),
+            Arc::new(craft::window::system::NoWindows),
+        );
+        let fonts = craft::ui::fonts::UiFonts::new(&craft::ui::fonts::I18nScripts);
+        embed::install(&ctx, spec, &fonts).expect("install Craft UI");
+        ctx.enable_accesskit();
+
+        let mut desktop = Desktop::new(&ctx);
+        desktop.onboarding_dialog = None;
+
+        // Configure non-default opt-in AI preferences before disabling AI.
+        let mut custom = desktop.current_global_preferences();
+        custom.auto_ocr = false;
+        custom.semantic_profile = assetcraft::SemanticModelProfile::MaxEmbeddingGemma2;
+        custom.semantic_perf = SemanticPerfProfile::Eco;
+        custom.semantic_compute = assetcraft::ComputeDevicePreference::CpuOnly;
+        custom.semantic_search_mode = assetcraft::SearchMode::Semantic;
+        desktop.apply_global_preferences(None, custom.clone());
+        assert!(desktop.semantic_search_ctx().is_some());
+
+        let render_tree = |desktop: &mut Desktop| {
+            embed::before_input(&ctx, |_| desktop.frame_input());
+            let mut output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1050.0, 800.0))),
+                    ..Default::default()
+                },
+                |ui| ShellApp::ui(desktop, ui),
+            );
+            output.textures_delta.clear();
+            let mut errors = Vec::new();
+            for shape in &output.shapes {
+                collect_widget_id_errors(&shape.shape, &mut errors);
+            }
+            assert!(errors.is_empty(), "widget id errors: {errors:?}");
+            output.platform_output.accesskit_update.unwrap()
+        };
+        let has_label_prefix = |tree: &craft::egui::accesskit::TreeUpdate, prefix: &str| {
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.label().is_some_and(|name| name.starts_with(prefix)))
+        };
+
+        // Baseline: AI pill is visible.
+        let before = render_tree(&mut desktop);
+        assert!(has_label_prefix(&before, "Jobs"));
+        assert!(has_label_prefix(&before, "AI ·"));
+
+        // Enable the master "Disable all AI features" toggle.
+        let baseline = desktop.current_global_preferences();
+        let mut disabled = baseline.clone();
+        disabled.disable_all_ai = true;
+        desktop.apply_global_preferences(Some(&baseline), disabled);
+
+        assert!(desktop.disable_all_ai);
+        assert!(desktop.semantic_search_ctx().is_none());
+        assert_eq!(
+            desktop.displayed_search_mode,
+            assetcraft::SearchMode::Keyword
+        );
+
+        let after_disable = render_tree(&mut desktop);
+        assert!(has_label_prefix(&after_disable, "Jobs"));
+        assert!(
+            !has_label_prefix(&after_disable, "AI ·"),
+            "AI status pill should be hidden when disable_all_ai is true"
+        );
+
+        // Opening Preferences (even targeting "semantic") falls back to General and hides AI pages.
+        desktop.preferences_dialog = Some(PreferencesDialog::open(
+            desktop.current_global_preferences(),
+            Some("semantic"),
+        ));
+        let prefs_tree = render_tree(&mut desktop);
+        assert!(!has_label_prefix(&prefs_tree, "Local OCR"));
+        assert!(!has_label_prefix(&prefs_tree, "Semantic AI"));
+        assert!(has_label_prefix(&prefs_tree, "Disable all AI features"));
+        desktop.preferences_dialog = None;
+
+        // Onboarding skips LocalAi step cleanly when AI is disabled.
+        for step in [
+            OnboardingStep::Appearance,
+            OnboardingStep::LocalAi,
+            OnboardingStep::Ready,
+        ] {
+            let mut dialog = OnboardingDialog::new(
+                desktop.disable_all_ai,
+                desktop.auto_ocr,
+                desktop.semantic_profile,
+                desktop.semantic_perf,
+                desktop.semantic_compute,
+            );
+            dialog.step = step;
+            desktop.onboarding_dialog = Some(dialog);
+            let tree = render_tree(&mut desktop);
+            assert!(!has_label_prefix(&tree, "Local AI & OCR"));
+        }
+        desktop.onboarding_dialog = None;
+
+        // Toggle AI back on and verify previous opt-in settings and UI controls are restored.
+        let prev = desktop.current_global_preferences();
+        let mut reenabled = prev.clone();
+        reenabled.disable_all_ai = false;
+        desktop.apply_global_preferences(Some(&prev), reenabled);
+
+        assert!(!desktop.disable_all_ai);
+        assert!(!desktop.auto_ocr);
+        assert_eq!(
+            desktop.semantic_profile,
+            assetcraft::SemanticModelProfile::MaxEmbeddingGemma2
+        );
+        assert_eq!(desktop.semantic_perf, SemanticPerfProfile::Eco);
+        assert_eq!(
+            desktop.semantic_compute,
+            assetcraft::ComputeDevicePreference::CpuOnly
+        );
+        assert_eq!(
+            desktop.semantic_search_mode,
+            assetcraft::SearchMode::Semantic
+        );
+        assert_eq!(
+            desktop.displayed_search_mode,
+            assetcraft::SearchMode::Semantic
+        );
+        assert!(desktop.semantic_search_ctx().is_some());
+
+        let restored = render_tree(&mut desktop);
+        assert!(has_label_prefix(&restored, "AI ·"));
     }
 
     #[test]
