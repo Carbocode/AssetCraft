@@ -111,6 +111,8 @@ pub enum ViewerAction {
     EditComment(CommentEdit),
     OpenExternal,
     PickSubtitle,
+    OpenSubtitleSettings,
+    UpdateSubtitlePreferences(crate::desktop_subtitles::SubtitlePreferences),
 }
 
 struct ViewerPan {
@@ -1053,6 +1055,12 @@ impl Viewer {
                 open.transport_slider = output.slider;
                 if output.pick_subtitle {
                     return Some(ViewerAction::PickSubtitle);
+                }
+                if output.open_subtitle_settings {
+                    return Some(ViewerAction::OpenSubtitleSettings);
+                }
+                if let Some(prefs) = output.updated_subtitle_prefs {
+                    return Some(ViewerAction::UpdateSubtitlePreferences(prefs));
                 }
                 return output.comment_edit.map(ViewerAction::EditComment);
             }

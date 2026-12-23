@@ -33,7 +33,8 @@ use crate::{
     desktop_movie_audio::AudioTrackInfo,
     desktop_sound::{self, Sound},
     desktop_subtitles::{
-        self, SubtitleBackground, SubtitlePosition, SubtitlePreferences, SubtitleTrack,
+        self, SubtitleBackground, SubtitleColor, SubtitleFontSize, SubtitlePosition,
+        SubtitlePreferences, SubtitleTrack,
     },
     desktop_thumbnails::decode_poster,
     desktop_transport::{PlaybackPanel, Transport},
@@ -48,6 +49,8 @@ pub struct PlayerOutput {
     pub slider: Option<Id>,
     pub comment_edit: Option<CommentEdit>,
     pub pick_subtitle: bool,
+    pub open_subtitle_settings: bool,
+    pub updated_subtitle_prefs: Option<SubtitlePreferences>,
 }
 
 struct Clip {
@@ -697,6 +700,8 @@ impl Player {
                 slider: None,
                 comment_edit: None,
                 pick_subtitle: false,
+                open_subtitle_settings: false,
+                updated_subtitle_prefs: None,
             };
         };
         if real
@@ -878,6 +883,8 @@ impl Player {
         let show_subtitles = !audio;
         let mut switched_audio_track = None;
         let mut pick_subtitle = false;
+        let mut open_subtitle_settings = false;
+        let mut updated_subtitle_prefs = None;
         let mut slider_id = None;
         let icon_count =
             usize::from(has_audio) + usize::from(show_subtitles) + usize::from(show_audio_tracks);
@@ -951,6 +958,75 @@ impl Player {
                                 }
                                 if MenuItem::new(Word::plain("Load subtitle…")).show(ui).ran {
                                     pick_subtitle = true;
+                                }
+                                let size_label = match self.subtitle_prefs.font_size {
+                                    SubtitleFontSize::Small => "Size: Small",
+                                    SubtitleFontSize::Medium => "Size: Medium",
+                                    SubtitleFontSize::Large => "Size: Large",
+                                    SubtitleFontSize::ExtraLarge => "Size: Extra Large",
+                                };
+                                if MenuItem::new(Word::plain(size_label)).show(ui).ran {
+                                    self.subtitle_prefs.font_size =
+                                        match self.subtitle_prefs.font_size {
+                                            SubtitleFontSize::Small => SubtitleFontSize::Medium,
+                                            SubtitleFontSize::Medium => SubtitleFontSize::Large,
+                                            SubtitleFontSize::Large => SubtitleFontSize::ExtraLarge,
+                                            SubtitleFontSize::ExtraLarge => SubtitleFontSize::Small,
+                                        };
+                                    updated_subtitle_prefs = Some(self.subtitle_prefs);
+                                }
+                                let pos_label = match self.subtitle_prefs.position {
+                                    SubtitlePosition::Bottom => "Position: Bottom",
+                                    SubtitlePosition::Top => "Position: Top",
+                                };
+                                if MenuItem::new(Word::plain(pos_label)).show(ui).ran {
+                                    self.subtitle_prefs.position =
+                                        match self.subtitle_prefs.position {
+                                            SubtitlePosition::Bottom => SubtitlePosition::Top,
+                                            SubtitlePosition::Top => SubtitlePosition::Bottom,
+                                        };
+                                    updated_subtitle_prefs = Some(self.subtitle_prefs);
+                                }
+                                let bg_label = match self.subtitle_prefs.background {
+                                    SubtitleBackground::SemiTransparent => {
+                                        "Background: Semi-transparent"
+                                    }
+                                    SubtitleBackground::Solid => "Background: Solid",
+                                    SubtitleBackground::OutlineOnly => "Background: Outline only",
+                                };
+                                if MenuItem::new(Word::plain(bg_label)).show(ui).ran {
+                                    self.subtitle_prefs.background =
+                                        match self.subtitle_prefs.background {
+                                            SubtitleBackground::SemiTransparent => {
+                                                SubtitleBackground::Solid
+                                            }
+                                            SubtitleBackground::Solid => {
+                                                SubtitleBackground::OutlineOnly
+                                            }
+                                            SubtitleBackground::OutlineOnly => {
+                                                SubtitleBackground::SemiTransparent
+                                            }
+                                        };
+                                    updated_subtitle_prefs = Some(self.subtitle_prefs);
+                                }
+                                let color_label = match self.subtitle_prefs.color {
+                                    SubtitleColor::White => "Color: White",
+                                    SubtitleColor::Yellow => "Color: Yellow",
+                                    SubtitleColor::Cyan => "Color: Cyan",
+                                };
+                                if MenuItem::new(Word::plain(color_label)).show(ui).ran {
+                                    self.subtitle_prefs.color = match self.subtitle_prefs.color {
+                                        SubtitleColor::White => SubtitleColor::Yellow,
+                                        SubtitleColor::Yellow => SubtitleColor::Cyan,
+                                        SubtitleColor::Cyan => SubtitleColor::White,
+                                    };
+                                    updated_subtitle_prefs = Some(self.subtitle_prefs);
+                                }
+                                if MenuItem::new(Word::plain("Subtitle settings…"))
+                                    .show(ui)
+                                    .ran
+                                {
+                                    open_subtitle_settings = true;
                                 }
                             });
                     }
@@ -1114,6 +1190,8 @@ impl Player {
             slider: Some(scrub.id),
             comment_edit,
             pick_subtitle,
+            open_subtitle_settings,
+            updated_subtitle_prefs,
         }
     }
 }

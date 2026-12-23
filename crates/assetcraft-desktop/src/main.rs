@@ -8684,6 +8684,16 @@ impl Desktop {
                 self.open_subtitle_picker();
                 return;
             }
+            ViewerAction::OpenSubtitleSettings => {
+                self.open_preferences(Some("general"));
+                return;
+            }
+            ViewerAction::UpdateSubtitlePreferences(prefs) => {
+                self.subtitles = prefs;
+                desktop_recents::set_subtitle_preferences(prefs);
+                self.viewer.set_subtitle_preferences(prefs);
+                return;
+            }
             ViewerAction::Previous => position.checked_sub(1),
             ViewerAction::Next => Some(position + 1),
         };
