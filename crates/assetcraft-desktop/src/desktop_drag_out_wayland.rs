@@ -37,8 +37,11 @@ use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, event_crea
 /// is not a directly decodable PNG/GIF thumbnail.
 const FALLBACK_DRAG_ICON: &[u8] = include_bytes!("../../../assets/icon.png");
 
-/// Logical/buffer pixel size for the Wayland drag icon surface.
-const DRAG_ICON_SIZE: i32 = 48;
+/// Maximum pixel edge for the Wayland drag preview surface (aspect ratio preserved).
+const DRAG_ICON_MAX_EDGE: u32 = 96;
+
+/// Pixel edge for the embedded AssetCraft fallback icon when the dragged item has no preview.
+const FALLBACK_ICON_EDGE: u32 = 48;
 
 /// Offered MIME types in preference order for Wayland file drag-and-drop.
 const OFFERED_MIME_TYPES: &[&str] = &[
@@ -71,11 +74,17 @@ impl SendPtr {
     }
 }
 
+struct DragIconBuffer {
+    width: i32,
+    height: i32,
+    argb: Vec<u8>,
+}
+
 enum DragCommand {
     StartDrag {
         surface: SendPtr,
         payloads: XdndPayloads,
-        icon_argb: Vec<u8>,
+        icon: DragIconBuffer,
         reply: Sender<Result<(), String>>,
     },
     Shutdown,
@@ -136,13 +145,13 @@ impl WaylandDragController {
         if surface_ptr.is_null() {
             return Err("Wayland surface pointer is null".to_owned());
         }
-        let icon_argb = build_drag_icon_argb8888(preview_path);
+        let icon = build_drag_icon_argb8888(preview_path);
         let (reply_tx, reply_rx) = mpsc::channel();
         self.tx
             .send(DragCommand::StartDrag {
                 surface: SendPtr::new(surface_ptr),
                 payloads,
-                icon_argb,
+                icon,
                 reply: reply_tx,
             })
             .map_err(|_| "Wayland drag controller thread is no longer running".to_owned())?;
@@ -165,6 +174,8 @@ struct DragIconResources {
     surface: WlSurface,
     buffer: WlBuffer,
     pool: WlShmPool,
+    width: i32,
+    height: i32,
     _file: File,
 }
 
@@ -172,10 +183,9 @@ impl DragIconResources {
     fn commit(&self) {
         self.surface.attach(Some(&self.buffer), 0, 0);
         if self.surface.version() >= 4 {
-            self.surface
-                .damage_buffer(0, 0, DRAG_ICON_SIZE, DRAG_ICON_SIZE);
+            self.surface.damage_buffer(0, 0, self.width, self.height);
         } else {
-            self.surface.damage(0, 0, DRAG_ICON_SIZE, DRAG_ICON_SIZE);
+            self.surface.damage(0, 0, self.width, self.height);
         }
         self.surface.commit();
     }
@@ -525,13 +535,12 @@ fn run_wayland_drag_loop(
                 DragCommand::StartDrag {
                     surface,
                     payloads,
-                    icon_argb,
+                    icon,
                     reply,
                 } => {
                     // Drain any freshly queued pointer button events before reading serial.
                     let _ = queue.dispatch_pending(&mut state);
-                    let result =
-                        initiate_drag(&conn, &qh, &mut state, surface, payloads, &icon_argb);
+                    let result = initiate_drag(&conn, &qh, &mut state, surface, payloads, &icon);
                     let _ = reply.send(result);
                 }
                 DragCommand::Shutdown => {
@@ -579,23 +588,28 @@ fn run_wayland_drag_loop(
 fn create_drag_icon_surface(
     qh: &QueueHandle<WaylandDragState>,
     state: &WaylandDragState,
-    argb_pixels: &[u8],
+    icon: &DragIconBuffer,
 ) -> Option<DragIconResources> {
     let compositor = state.compositor.as_ref()?;
     let shm = state.shm.as_ref()?;
-    let expected_len = (DRAG_ICON_SIZE * DRAG_ICON_SIZE * 4) as usize;
-    if argb_pixels.len() != expected_len {
+    if icon.width <= 0 || icon.height <= 0 {
+        return None;
+    }
+    let expected_len = (icon.width as usize)
+        .checked_mul(icon.height as usize)?
+        .checked_mul(4)?;
+    if icon.argb.len() != expected_len {
         return None;
     }
     let mut file = tempfile::tempfile().ok()?;
-    file.write_all(argb_pixels).ok()?;
+    file.write_all(&icon.argb).ok()?;
     file.flush().ok()?;
     let pool = shm.create_pool(file.as_fd(), expected_len as i32, qh, ());
     let buffer = pool.create_buffer(
         0,
-        DRAG_ICON_SIZE,
-        DRAG_ICON_SIZE,
-        DRAG_ICON_SIZE * 4,
+        icon.width,
+        icon.height,
+        icon.width * 4,
         wl_shm::Format::Argb8888,
         qh,
         (),
@@ -605,45 +619,66 @@ fn create_drag_icon_surface(
         surface,
         buffer,
         pool,
+        width: icon.width,
+        height: icon.height,
         _file: file,
     })
 }
 
-/// Build a premultiplied little-endian ARGB8888 48×48 drag icon from the first
-/// dragged raster image (when small & decodable) or the embedded AssetCraft icon.
-fn build_drag_icon_argb8888(preview_path: Option<&Path>) -> Vec<u8> {
-    let loaded = preview_path
-        .filter(|path| {
-            std::fs::metadata(path)
-                .is_ok_and(|meta| meta.is_file() && meta.len() <= 8 * 1024 * 1024)
-        })
-        .and_then(|path| image::open(path).ok())
-        .or_else(|| image::load_from_memory(FALLBACK_DRAG_ICON).ok());
-
-    let size = DRAG_ICON_SIZE as u32;
-    let mut argb = vec![0u8; (size * size * 4) as usize];
-    if let Some(img) = loaded {
-        let thumb = img.thumbnail_exact(size, size).to_rgba8();
-        for (i, px) in thumb.pixels().enumerate() {
-            let [r, g, b, a] = px.0;
-            // Premultiply alpha for Wayland `wl_shm::Format::Argb8888` (little-endian BGRA).
-            let af = u16::from(a);
-            let pr = ((u16::from(r) * af + 127) / 255) as u8;
-            let pg = ((u16::from(g) * af + 127) / 255) as u8;
-            let pb = ((u16::from(b) * af + 127) / 255) as u8;
-            let off = i * 4;
-            argb[off] = pb;
-            argb[off + 1] = pg;
-            argb[off + 2] = pr;
-            argb[off + 3] = a;
-        }
-    } else {
-        // Solid neutral fallback badge if image decoding ever fails.
-        for chunk in argb.chunks_exact_mut(4) {
-            chunk.copy_from_slice(&[0xC8, 0xA0, 0x80, 0xE6]);
-        }
+fn rgba_to_premultiplied_argb8888(rgba: &[u8]) -> Vec<u8> {
+    let mut argb = vec![0u8; rgba.len()];
+    for (src, dst) in rgba.chunks_exact(4).zip(argb.chunks_exact_mut(4)) {
+        let [r, g, b, a] = [src[0], src[1], src[2], src[3]];
+        // Premultiply alpha for Wayland `wl_shm::Format::Argb8888` (little-endian BGRA).
+        let af = u16::from(a);
+        let pr = ((u16::from(r) * af + 127) / 255) as u8;
+        let pg = ((u16::from(g) * af + 127) / 255) as u8;
+        let pb = ((u16::from(b) * af + 127) / 255) as u8;
+        dst[0] = pb;
+        dst[1] = pg;
+        dst[2] = pr;
+        dst[3] = a;
     }
     argb
+}
+
+/// Build a premultiplied little-endian ARGB8888 drag preview from the first dragged
+/// item using AssetCraft's full thumbnail decoder (JPEG, PNG, WebP, AVIF, HEIC, JXL,
+/// SVG, PDF, PSD, video, Blender, etc.), falling back to the embedded AssetCraft icon.
+fn build_drag_icon_argb8888(preview_path: Option<&Path>) -> DragIconBuffer {
+    if let Some((width, height, rgba)) = preview_path
+        .and_then(|path| crate::desktop_thumbnails::decode_drag_icon_rgba(path, DRAG_ICON_MAX_EDGE))
+        && width > 0
+        && height > 0
+        && rgba.len() == (width as usize) * (height as usize) * 4
+    {
+        return DragIconBuffer {
+            width: width as i32,
+            height: height as i32,
+            argb: rgba_to_premultiplied_argb8888(&rgba),
+        };
+    }
+
+    let size = FALLBACK_ICON_EDGE;
+    if let Ok(img) = image::load_from_memory(FALLBACK_DRAG_ICON) {
+        let thumb = img.thumbnail_exact(size, size).to_rgba8();
+        return DragIconBuffer {
+            width: size as i32,
+            height: size as i32,
+            argb: rgba_to_premultiplied_argb8888(thumb.as_raw()),
+        };
+    }
+
+    // Solid neutral fallback badge if image decoding ever fails.
+    let mut argb = vec![0u8; (size * size * 4) as usize];
+    for chunk in argb.chunks_exact_mut(4) {
+        chunk.copy_from_slice(&[0xC8, 0xA0, 0x80, 0xE6]);
+    }
+    DragIconBuffer {
+        width: size as i32,
+        height: size as i32,
+        argb,
+    }
 }
 
 fn initiate_drag(
@@ -652,7 +687,7 @@ fn initiate_drag(
     state: &mut WaylandDragState,
     surface: SendPtr,
     payloads: XdndPayloads,
-    icon_argb: &[u8],
+    icon_buffer: &DragIconBuffer,
 ) -> Result<(), String> {
     let Some(manager) = &state.data_device_manager else {
         return Err("Wayland wl_data_device_manager is unavailable".to_owned());
@@ -681,7 +716,7 @@ fn initiate_drag(
         source.set_actions(DndAction::Copy);
     }
 
-    let icon = create_drag_icon_surface(qh, state, icon_argb);
+    let icon = create_drag_icon_surface(qh, state, icon_buffer);
     let icon_surface_ref = icon.as_ref().map(|res| &res.surface);
 
     data_device.start_drag(Some(&source), &origin_surface, icon_surface_ref, serial);
@@ -737,10 +772,12 @@ mod tests {
     #[test]
     fn build_drag_icon_produces_exact_argb8888_buffer() {
         let fallback = build_drag_icon_argb8888(None);
+        assert_eq!(fallback.width, FALLBACK_ICON_EDGE as i32);
+        assert_eq!(fallback.height, FALLBACK_ICON_EDGE as i32);
         assert_eq!(
-            fallback.len(),
-            (DRAG_ICON_SIZE * DRAG_ICON_SIZE * 4) as usize
+            fallback.argb.len(),
+            (FALLBACK_ICON_EDGE * FALLBACK_ICON_EDGE * 4) as usize
         );
-        assert!(fallback.chunks_exact(4).any(|px| px[3] > 0));
+        assert!(fallback.argb.chunks_exact(4).any(|px| px[3] > 0));
     }
 }

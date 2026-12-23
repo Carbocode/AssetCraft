@@ -455,6 +455,27 @@ pub fn decode_poster(path: &Path, format: Format, cancel: &Cancel) -> Result<Ima
     )
 }
 
+/// Decode a small aspect-preserving RGBA preview (up to `max_edge` px on the longest side)
+/// for native OS outbound drag-and-drop icons using AssetCraft's full codec pipeline.
+#[cfg(target_os = "linux")]
+pub(crate) fn decode_drag_icon_rgba(path: &Path, max_edge: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let edge = max_edge.clamp(16, 256);
+    let cancel = Cancel::new();
+    let (source, _) = read_asset_source(path, None, &cancel).ok()?;
+    let preview = match source {
+        AssetSource::Media(file, format) => decode_media(file, format, edge, &cancel),
+        AssetSource::Blender(file) => decode_blender(file),
+        AssetSource::Image(bytes, format) => decode_still(path, bytes, format, edge, &cancel),
+        AssetSource::Text => return None,
+    };
+    let image = preview.image.ok()?;
+    let (width, height) = image.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(downscale_rgba(&image, edge.min(width.max(height))))
+}
+
 pub(crate) fn decode_detail(
     path: &Path,
     format: Format,
