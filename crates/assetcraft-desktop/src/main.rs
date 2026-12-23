@@ -973,6 +973,17 @@ fn resolve_category_drop_target(
     Some((new_parent, new_index))
 }
 
+fn category_onto_band(list_rect: Rect, row_count: usize, row_index: usize, pointer_y: f32) -> bool {
+    if row_count == 0 || list_rect.height() <= 0.0 || row_index >= row_count {
+        return false;
+    }
+    let row_h = list_rect.height() / row_count as f32;
+    let row_top = list_rect.top() + row_index as f32 * row_h;
+    let row_bottom = row_top + row_h;
+    let margin = row_h * 0.25;
+    pointer_y >= row_top + margin && pointer_y <= row_bottom - margin
+}
+
 fn resolve_category_drop(
     categories: &[Category],
     tree_rows: &[(Uuid, Option<Uuid>)],
@@ -2565,6 +2576,7 @@ struct Desktop {
     open_categories: OpenSet<Uuid>,
     collapsed_sections: HashSet<Uuid>,
     category_draft: Option<CategoryDraft>,
+    category_list_rect: Option<Rect>,
     rows: Vec<Row>,
     positions: HashMap<Uuid, usize>,
     asset_grid: AssetGrid,
@@ -2811,6 +2823,7 @@ impl Desktop {
             open_categories: OpenSet::new(),
             collapsed_sections: HashSet::new(),
             category_draft: None,
+            category_list_rect: None,
             rows: Vec::new(),
             positions: HashMap::new(),
             asset_grid: AssetGrid::default(),
@@ -3906,7 +3919,20 @@ impl Desktop {
     }
 
     fn workspace_shortcuts_enabled(&self, ctx: &Context) -> bool {
-        !self.any_modal_open() && !ctx.egui_wants_keyboard_input()
+        if self.any_modal_open() {
+            return false;
+        }
+        if craft::ui::runtime::overlay::any_open(ctx, craft::ui::runtime::overlay::OpenFilter::Keys)
+        {
+            return false;
+        }
+        if craft::ui::runtime::focus::focused_rec(ctx).is_some_and(|focused| focused.stop.text) {
+            return false;
+        }
+        let focused = ctx.memory(|memory| memory.focused());
+        let raw_text_focused =
+            focused.is_some_and(|id| craft::egui::TextEdit::load_state(ctx, id).is_some());
+        !raw_text_focused
     }
 
     fn any_modal_open(&self) -> bool {
@@ -6081,7 +6107,12 @@ impl Desktop {
             .map(|(cat, _)| (cat.id, cat.parent))
             .collect();
         let rows_for_between = rows_snapshot.clone();
+        let rows_for_onto = rows_snapshot.clone();
         let categories_for_onto = self.categories.clone();
+        let list_rect_for_onto = self.category_list_rect;
+        let pointer_y_for_onto = ui
+            .ctx()
+            .input(|input| input.pointer.latest_pos().map(|p| p.y));
         let mut list = List::new(Word::plain("Categories"))
             .select(SelectMode::Single)
             .tree(true)
@@ -6097,6 +6128,33 @@ impl Desktop {
             .takes_drop(DropKind::new::<DraggedAssets>(
                 DropPlace::Onto,
                 move |_, at| can_drop && matches!(at, DropAt::Onto(id) if *id != DRAFT_CATEGORY),
+            ))
+            // Register `Onto` before `Between`, scoped to the middle 50% of each row, so hovering
+            // the center of any category (including subcategories) nests inside it while hovering
+            // the top/bottom 25% falls through to `Between` for reordering or promoting to root.
+            .takes_drop(DropKind::new::<DraggedCategory>(
+                DropPlace::Onto,
+                move |dragged, at| {
+                    if !can_reorder || dragged.0 == DRAFT_CATEGORY {
+                        return false;
+                    }
+                    let DropAt::Onto(target) = at else {
+                        return false;
+                    };
+                    if *target == DRAFT_CATEGORY
+                        || *target == dragged.0
+                        || category_is_descendant(&categories_for_onto, *target, dragged.0)
+                    {
+                        return false;
+                    }
+                    if let (Some(list_rect), Some(py)) = (list_rect_for_onto, pointer_y_for_onto)
+                        && let Some(row_index) =
+                            rows_for_onto.iter().position(|(id, _)| id == target)
+                    {
+                        return category_onto_band(list_rect, rows_for_onto.len(), row_index, py);
+                    }
+                    true
+                },
             ))
             .takes_drop(DropKind::new::<DraggedCategory>(
                 DropPlace::Between,
@@ -6120,21 +6178,6 @@ impl Desktop {
                         }
                     }
                     true
-                },
-            ))
-            .takes_drop(DropKind::new::<DraggedCategory>(
-                DropPlace::Onto,
-                move |dragged, at| {
-                    if !can_reorder || dragged.0 == DRAFT_CATEGORY {
-                        return false;
-                    }
-                    matches!(
-                        at,
-                        DropAt::Onto(target)
-                            if *target != DRAFT_CATEGORY
-                                && *target != dragged.0
-                                && !category_is_descendant(&categories_for_onto, *target, dragged.0)
-                    )
                 },
             ))
             .activate(ActivateOn::Click)
@@ -6204,6 +6247,7 @@ impl Desktop {
                 }
             }
         });
+        self.category_list_rect = Some(out.response.rect);
         let mut change = None;
         if let (Some(rect), Some(draft)) = (draft_icon.get(), draft) {
             let opener = chrome_icon_with(
@@ -6346,9 +6390,73 @@ impl Desktop {
         if let Some((id, new_parent, new_index)) = pending_category_move {
             self.move_category(id, new_parent, new_index);
         }
+        // While dragging a subcategory, show a dedicated drop strip right below the tree so
+        // promoting it to a top-level (root) category is always one easy drop away.
+        if can_reorder
+            && let Some(dragged) = drag::active::<DraggedCategory>(ui.ctx())
+            && self
+                .categories
+                .iter()
+                .any(|c| c.id == dragged.0 && c.parent.is_some())
+        {
+            let env = Env::of(ui);
+            let width = ui.available_width().max(60.0);
+            let (rect, resp) =
+                ui.allocate_exact_size(craft::egui::vec2(width, 26.0), craft::egui::Sense::hover());
+            let hovered = ui.ctx().input(|input| {
+                input
+                    .pointer
+                    .latest_pos()
+                    .is_some_and(|pos| rect.contains(pos))
+            });
+            let bg = if hovered {
+                craft::egui::Color32::from(craft::theme::Srgba::from(env.tokens.color.accent.soft))
+            } else {
+                craft::egui::Color32::from(craft::theme::Srgba::from(
+                    env.tokens.color.surface.raised,
+                ))
+            };
+            let border = if hovered {
+                craft::egui::Color32::from(craft::theme::Srgba::from(
+                    env.tokens.color.accent.strong,
+                ))
+            } else {
+                craft::egui::Color32::from(craft::theme::Srgba::from(env.tokens.color.line.border))
+            };
+            let text_color =
+                craft::egui::Color32::from(craft::theme::Srgba::from(env.tokens.color.text.muted));
+            ui.painter().rect(
+                rect,
+                craft::egui::CornerRadius::same(4),
+                bg,
+                craft::egui::Stroke::new(1.0, border),
+                craft::egui::StrokeKind::Inside,
+            );
+            ui.painter().text(
+                rect.center(),
+                craft::egui::Align2::CENTER_CENTER,
+                "Drop here for top-level",
+                craft::egui::FontId::proportional(11.5),
+                text_color,
+            );
+            let released = ui.ctx().input(|input| input.pointer.any_released());
+            if hovered && released {
+                let root_count = self
+                    .categories
+                    .iter()
+                    .filter(|c| c.parent.is_none() && c.id != dragged.0)
+                    .count();
+                self.move_category(dragged.0, None, root_count);
+            }
+            let _ = resp;
+        }
     }
 
     fn move_category(&mut self, id: Uuid, new_parent: Option<Uuid>, new_index: usize) {
+        if let Some(parent) = new_parent {
+            self.open_categories.set(&parent, true);
+            self.open_category_ancestors(parent);
+        }
         if !self.idle() {
             return;
         }
@@ -13561,5 +13669,11 @@ mod clipboard_shortcuts_undo_tests {
             resolve_category_drop_target(&categories, &tree_rows, b, CategoryDropTarget::Gap(3)),
             Some((None, 2))
         );
+
+        // Middle 50% of a row triggers Onto (nesting), top/bottom 25% triggers Between (reordering/un-nesting).
+        let list_rect = Rect::from_min_size(craft::egui::pos2(0.0, 100.0), vec2(200.0, 90.0));
+        assert!(!category_onto_band(list_rect, 3, 1, 134.0)); // top 25% of row 1 (130..160)
+        assert!(category_onto_band(list_rect, 3, 1, 145.0)); // middle 50% of row 1
+        assert!(!category_onto_band(list_rect, 3, 1, 156.0)); // bottom 25% of row 1
     }
 }
