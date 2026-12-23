@@ -25,6 +25,7 @@ burn = { version = "=0.22.1", default-features = false, features = ["std", "wgpu
 cap-primitives = "=4.0.3"
 chrono = { version = "=0.4.45", default-features = false, features = ["clock", "std"] }
 cpal = { version = "=0.18.2", default-features = false }
+drag = { version = "=2.2.0", default-features = false }
 craft = { git = "https://github.com/storytold/craft-libs.git", rev = "030444d9563567a342e5379ef152a8d91aa9ed44", default-features = false, features = ["atomic", "color-transform", "image-codecs", "image-codecs-sgi", "image-codecs-sunraster", "metadata", "pdf-read", "pdf-raster", "settings", "sniff", "eps", "svg", "raw", "zip", "vectorcraft-format", "mesh-gltf", "mesh-obj", "xml", "mesh-fbx", "usd", "aep", "dxf", "dwg"] }
 eframe = { version = "=0.37.0", default-features = false, features = ["accesskit"] }
 flate2 = { version = "=1.1.11", default-features = false }
@@ -57,6 +58,8 @@ uuid = { version = "=1.27.0", default-features = false, features = ["v4"] }
 wgpu = { version = "=30.0.2", default-features = false }
 wgpu-hal = { version = "=30.0.2", default-features = false, features = ["vulkan"] }
 windows = { version = "=0.62.2", features = ["Win32_System_Com", "Win32_System_SystemServices", "Win32_UI_Shell_PropertiesSystem"] }
+raw-window-handle = "=0.6.2"
+x11rb = { version = "=0.13.2", default-features = false }
 wuff = { version = "=0.2.10", default-features = false, features = ["brotli"] }
 
 [patch.crates-io]

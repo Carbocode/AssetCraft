@@ -1,63 +1,72 @@
-//! Outbound drag-out path resolution and staging for both Linked and Managed libraries.
+//! Outbound OS drag-and-drop path resolution, staging, and platform initiation for both
+//! Linked and Managed libraries as well as the File Browser.
 //!
-//! `craft::ui::runtime::drag` (in `craft-libs` rev `90e1437`) supports in-process and
-//! cross-viewport drag-and-drop plus inbound OS file drops (`OsFiles`), but does not yet
-//! expose a safe outbound OS drag-and-drop initiator (`NSDraggingSession`, `DoDragDrop`, or
-//! `wl_data_source`/XDND). AssetCraft forbids new `unsafe` code outside Windows Shell COM
-//! trash handling, so outbound drags currently operate across AssetCraft's own views and
-//! File Browser drop targets while staging Managed assets cleanly into a desktop-owned
-//! temporary directory with automatic cleanup.
+//! - **macOS**: native AppKit `NSDraggingSession` via `drag`.
+//! - **Windows**: native Win32 OLE `DoDragDrop` (`CF_HDROP`) via `drag`.
+//! - **Linux (X11 / XWayland)**: pure safe-Rust XDND v5 (`text/uri-list`,
+//!   `x-special/gnome-copied-files`, `UTF8_STRING`, `text/plain`) via `x11rb`.
+//! - **Linux (native Wayland)**: detects native Wayland cleanly (since `winit` does not
+//!   yet expose `wl_data_device.start_drag` + pointer serial) so the UI can guide the user
+//!   to `Ctrl+C`/`Ctrl+V` or `WINIT_UNIX_BACKEND=x11`.
 
 use assetcraft::{Catalog, LibraryKind};
-#[cfg(test)]
 use futures_executor::block_on;
+#[cfg(target_os = "linux")]
+use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 use uuid::Uuid;
 
-/// Whether `craft::ui::runtime::drag` currently exposes an OS-level outbound file drag initiator.
-#[cfg(test)]
-pub(super) const OUTBOUND_OS_DRAG_SUPPORTED: bool = false;
+/// Maximum number of recent Managed staging directories retained while external apps
+/// asynchronously read dropped files. All are cleaned up on library switch or app exit.
+const MAX_STAGING_BATCHES: usize = 4;
 
-#[cfg(test)]
+/// Embedded app icon fallback used as the drag preview image on macOS/Windows when the
+/// dragged selection has no direct raster thumbnail.
+#[cfg(any(target_os = "macos", windows))]
+const FALLBACK_DRAG_ICON: &[u8] = include_bytes!("../../../assets/icon.png");
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum OutboundDragOutcome {
-    /// OS outbound drag session is not yet exposed by `craft::ui::runtime::drag`.
-    /// The resolved/materialized file paths are ready for in-app drag targets or future OS handoff.
-    UnsupportedByRuntime { staged_paths: Vec<PathBuf> },
+    /// Native OS drag session was initiated with these concrete filesystem paths.
+    Started { staged_paths: Vec<PathBuf> },
+    /// Running on native Wayland where the window runtime does not yet expose
+    /// `wl_data_device.start_drag` + the pointer press serial.
+    WaylandNativeUnavailable { staged_paths: Vec<PathBuf> },
+    /// Native outbound drag could not be started (e.g. headless test or missing handle).
+    Unavailable(String),
 }
 
-/// Desktop-owned staging directory for materializing Managed library assets during drag-out.
+/// Desktop-owned staging directories for materializing Managed library assets during drag-out.
 /// Dropped automatically when switching libraries or exiting the app (zero temp leaks).
 #[derive(Default)]
 pub(super) struct OutboundDragStaging {
-    dir: Option<TempDir>,
+    batches: VecDeque<TempDir>,
 }
 
 impl OutboundDragStaging {
     pub(super) fn clear(&mut self) {
-        self.dir = None;
+        self.batches.clear();
     }
 
-    fn ensure_dir(&mut self) -> Result<&Path, String> {
-        if self.dir.is_none() {
-            let temp = tempfile::Builder::new()
-                .prefix("assetcraft-drag-out-")
-                .tempdir()
-                .map_err(|err| format!("Could not create drag-out staging folder: {err}"))?;
-            self.dir = Some(temp);
+    fn create_batch_dir(&mut self) -> Result<PathBuf, String> {
+        let temp = tempfile::Builder::new()
+            .prefix("assetcraft-drag-out-")
+            .tempdir()
+            .map_err(|err| format!("Could not create drag-out staging folder: {err}"))?;
+        let path = temp.path().to_path_buf();
+        while self.batches.len() >= MAX_STAGING_BATCHES {
+            self.batches.pop_front();
         }
-        self.dir
-            .as_ref()
-            .map(TempDir::path)
-            .ok_or_else(|| "Drag-out staging folder unavailable".to_owned())
+        self.batches.push_back(temp);
+        Ok(path)
     }
 
     /// Resolve selected Library assets to concrete filesystem paths for outbound drag-out.
     /// - `LibraryKind::Linked`: returns existing live file paths.
     /// - `LibraryKind::Managed`: materializes each asset into a desktop-owned temporary folder.
-    #[cfg(test)]
     pub(super) fn prepare_library_paths(
         &mut self,
         catalog_path: &Path,
@@ -68,7 +77,7 @@ impl OutboundDragStaging {
             return Ok(Vec::new());
         }
         let staging_root = if kind == LibraryKind::Managed {
-            Some(self.ensure_dir()?.to_path_buf())
+            Some(self.create_batch_dir()?)
         } else {
             None
         };
@@ -107,13 +116,83 @@ impl OutboundDragStaging {
     }
 }
 
-/// Hook for initiating a native OS outbound file drag once `craft::ui::runtime::drag` supports it.
-#[cfg(test)]
-pub(super) fn begin_outbound_os_drag(paths: &[PathBuf]) -> OutboundDragOutcome {
-    let _ = OUTBOUND_OS_DRAG_SUPPORTED;
-    OutboundDragOutcome::UnsupportedByRuntime {
-        staged_paths: paths.to_vec(),
+/// Initiate a native OS outbound file drag for `paths` using the active `eframe::Frame`.
+pub(super) fn begin_outbound_os_drag(
+    frame: Option<&eframe::Frame>,
+    paths: &[PathBuf],
+) -> OutboundDragOutcome {
+    let existing: Vec<PathBuf> = paths.iter().filter(|p| p.exists()).cloned().collect();
+    if existing.is_empty() {
+        return OutboundDragOutcome::Unavailable("No local files available to drag".to_owned());
     }
+
+    #[cfg(target_os = "linux")]
+    {
+        let display = frame
+            .and_then(|f| f.display_handle().ok())
+            .map(|h| h.as_raw());
+        match display {
+            Some(RawDisplayHandle::Wayland(_)) => OutboundDragOutcome::WaylandNativeUnavailable {
+                staged_paths: existing,
+            },
+            Some(RawDisplayHandle::Xlib(_)) | Some(RawDisplayHandle::Xcb(_)) => {
+                match crate::desktop_drag_out_linux::start_xdnd_file_drag(existing.clone()) {
+                    Ok(()) => OutboundDragOutcome::Started {
+                        staged_paths: existing,
+                    },
+                    Err(err) => OutboundDragOutcome::Unavailable(err),
+                }
+            }
+            _ => OutboundDragOutcome::Unavailable(
+                "No native Linux display handle available for outbound drag".to_owned(),
+            ),
+        }
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let Some(frame) = frame else {
+            return OutboundDragOutcome::Unavailable(
+                "No native window handle available for outbound drag".to_owned(),
+            );
+        };
+        let preview_icon = choose_drag_icon(&existing);
+        let item = drag::DragItem::Files(existing.clone());
+        let options = drag::Options {
+            mode: drag::DragMode::Copy,
+            ..drag::Options::default()
+        };
+        match drag::start_drag(frame, item, preview_icon, |_, _| {}, options) {
+            Ok(()) => OutboundDragOutcome::Started {
+                staged_paths: existing,
+            },
+            Err(err) => OutboundDragOutcome::Unavailable(err.to_string()),
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = frame;
+        OutboundDragOutcome::Unavailable(
+            "Outbound OS drag-and-drop is unavailable on this platform".to_owned(),
+        )
+    }
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn choose_drag_icon(paths: &[PathBuf]) -> drag::Image {
+    const MAX_ICON_BYTES: u64 = 4 * 1024 * 1024;
+    if let Some(path) = paths.first()
+        && let Some(ext) = path.extension().and_then(|e| e.to_str())
+        && matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico"
+        )
+        && fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_ICON_BYTES)
+    {
+        return drag::Image::File(path.clone());
+    }
+    drag::Image::Raw(FALLBACK_DRAG_ICON.to_vec())
 }
 
 fn unique_destination_path(dest_dir: &Path, file_name: &str) -> PathBuf {
@@ -160,12 +239,17 @@ pub(super) async fn export_library_assets_to_folder(
         let mut catalog = Catalog::open_read_only(catalog_path)
             .await
             .map_err(|err| err.to_string())?;
+        let stage_batch = if kind == LibraryKind::Managed {
+            Some(staging.create_batch_dir()?)
+        } else {
+            None
+        };
         let mut copied = 0usize;
         for &id in asset_ids {
             let asset = catalog.asset(id).await.map_err(|err| err.to_string())?;
             let Some((asset, _)) = asset else { continue };
-            let source_path = if kind == LibraryKind::Managed {
-                let stage_root = staging.ensure_dir()?.join(id.to_string());
+            let source_path = if let Some(batch) = &stage_batch {
+                let stage_root = batch.join(id.to_string());
                 match catalog
                     .materialize_managed_asset(id, &stage_root)
                     .await
@@ -256,12 +340,10 @@ mod tests {
             assert!(paths[0].is_file());
             assert_eq!(fs::read(&paths[0]).unwrap(), PNG);
 
-            let outcome = begin_outbound_os_drag(&paths);
-            assert_eq!(
-                outcome,
-                OutboundDragOutcome::UnsupportedByRuntime {
-                    staged_paths: paths.clone()
-                }
+            let outcome = begin_outbound_os_drag(None, &paths);
+            assert!(
+                matches!(outcome, OutboundDragOutcome::Unavailable(_)),
+                "without a live frame, begin_outbound_os_drag reports Unavailable: {outcome:?}"
             );
             staging.clear();
             if kind == LibraryKind::Managed {
