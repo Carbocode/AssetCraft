@@ -17,6 +17,9 @@ mod desktop_documents;
 mod desktop_drag_out;
 #[cfg(any(target_os = "linux", test))]
 mod desktop_drag_out_linux;
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+mod desktop_drag_out_wayland;
 mod desktop_extensions;
 mod desktop_extra;
 mod desktop_file_browser;
@@ -2105,6 +2108,7 @@ fn order_menu(ui: &mut Ui, order: &mut AssetOrder, reshuffle: &mut bool) {
     }
 }
 
+#[derive(Clone)]
 struct Status {
     tone: Tone,
     summary: String,
@@ -2522,7 +2526,7 @@ struct Desktop {
     extension_sources_dialog: Option<desktop_extensions::ExtensionSourcesDialog>,
     drag_out_staging: desktop_drag_out::OutboundDragStaging,
     outbound_drag_triggered: bool,
-    wayland_drag_notice_shown: bool,
+    pending_toasts: Vec<Status>,
     refreshing_directory: bool,
     library_lifecycle: Option<PathBuf>,
     library: Option<OpenLibrary>,
@@ -2761,7 +2765,7 @@ impl Desktop {
             extension_sources_dialog: None,
             drag_out_staging: desktop_drag_out::OutboundDragStaging::default(),
             outbound_drag_triggered: false,
-            wayland_drag_notice_shown: false,
+            pending_toasts: Vec::new(),
             refreshing_directory: false,
             library_lifecycle: None,
             library: None,
@@ -5560,11 +5564,13 @@ impl Desktop {
 
     fn set_status(&mut self, tone: Tone, summary: String, details: Vec<String>) {
         self.announcement = Some(summary.clone());
-        self.status = Some(Status {
+        let status = Status {
             tone,
             summary,
             details,
-        });
+        };
+        self.pending_toasts.push(status.clone());
+        self.status = Some(status);
     }
 
     fn failure(&mut self, message: String) {
@@ -6640,23 +6646,19 @@ impl Desktop {
         }
 
         self.outbound_drag_triggered = true;
-        match desktop_drag_out::begin_outbound_os_drag(frame, &paths) {
+        match self.drag_out_staging.begin_outbound_os_drag(frame, &paths) {
             desktop_drag_out::OutboundDragOutcome::Started { .. } => {
                 drag::cancel(ctx, craft::behavior::CancelReason::HostChanged);
             }
-            desktop_drag_out::OutboundDragOutcome::WaylandNativeUnavailable { .. } => {
-                if !self.wayland_drag_notice_shown {
-                    self.wayland_drag_notice_shown = true;
+            desktop_drag_out::OutboundDragOutcome::Unavailable(err) => {
+                if frame.is_some() {
                     self.set_status(
-                        Tone::Info,
-                        "External drag-out is unavailable on native Wayland".to_owned(),
-                        vec![
-                            "Use Ctrl+C / Ctrl+V to copy files into other apps, or launch with WINIT_UNIX_BACKEND=x11 to enable drag-out via XWayland.".to_owned(),
-                        ],
+                        Tone::Warn,
+                        "Could not start external drag-and-drop".to_owned(),
+                        vec![err],
                     );
                 }
             }
-            desktop_drag_out::OutboundDragOutcome::Unavailable(_) => {}
         }
     }
 
@@ -9655,7 +9657,6 @@ impl Desktop {
             |ui| {
                 ui.set_clip_rect(ui.clip_rect().intersect(at(left, right)));
                 if files {
-                    self.operation_status(ui);
                     if self.sidebar_selection == SidebarSelection::Trash {
                         Frame::new()
                             .inner_margin(Margin::same(panel_padding(ui)))
@@ -9671,7 +9672,6 @@ impl Desktop {
                     }
                     return;
                 }
-                self.operation_status(ui);
                 if !self.disable_all_ai
                     && let Some(similar) = self.similar_label.clone()
                 {
@@ -10250,16 +10250,6 @@ impl Desktop {
                     }
                 });
             });
-    }
-
-    fn operation_status(&self, ui: &mut Ui) {
-        if self.library_draft.is_none()
-            && let Some(status) = &self.status
-        {
-            Notice::new(status.tone, status.summary.clone())
-                .lines(status.details.iter().cloned())
-                .show(ui);
-        }
     }
 
     fn empty_message(&self) -> &'static str {
@@ -11891,6 +11881,7 @@ impl Desktop {
             ui.ctx().request_repaint();
         }
         self.panels.pump_with(&mut self.dialogs, frame);
+        self.drag_out_staging.ensure_platform_ready(frame);
         self.drive_outbound_drag(ui, frame);
         self.paint_drag_preview(ui);
         self.receive_pick(ui.ctx());
@@ -11914,6 +11905,15 @@ impl Desktop {
                     self.viewer_action(action, ui.ctx());
                 }
             }
+        }
+        for status in self.pending_toasts.drain(..) {
+            toast::post(
+                ui.ctx(),
+                &WindowKey::main(),
+                Toast::new(status.summary)
+                    .tone(status.tone)
+                    .lines(status.details),
+            );
         }
         if let Some(message) = self.announcement.take() {
             announce(ui.ctx(), message, Politeness::Polite);

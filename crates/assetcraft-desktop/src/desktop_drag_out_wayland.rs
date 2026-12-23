@@ -1,0 +1,509 @@
+//! Native Wayland outbound file drag-and-drop (`wl_data_device.start_drag`).
+//!
+//! Attaches a dedicated `wayland-client` `EventQueue` to the live `wl_display`
+//! owned by `winit`/`eframe`, binds `wl_seat` + `wl_data_device_manager` +
+//! `wl_pointer` to observe the compositor's implicit-grab button press serial,
+//! and initiates native `wl_data_device.start_drag` sessions offering
+//! `text/uri-list`, `x-special/gnome-copied-files`, `UTF8_STRING`,
+//! `text/plain;charset=utf-8`, and `text/plain`.
+
+use crate::desktop_drag_out_linux::XdndPayloads;
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::fs::File;
+use std::io::Write;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::JoinHandle;
+use std::time::Duration;
+use wayland_backend::sys::client::{Backend, ObjectId};
+use wayland_client::protocol::wl_data_device::WlDataDevice;
+use wayland_client::protocol::wl_data_device_manager::{DndAction, WlDataDeviceManager};
+use wayland_client::protocol::wl_data_source::{self, WlDataSource};
+use wayland_client::protocol::wl_pointer::{self, ButtonState, WlPointer};
+use wayland_client::protocol::wl_registry::{self, WlRegistry};
+use wayland_client::protocol::wl_seat::{self, Capability, WlSeat};
+use wayland_client::protocol::wl_surface::WlSurface;
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
+
+/// Offered MIME types in preference order for Wayland file drag-and-drop.
+const OFFERED_MIME_TYPES: &[&str] = &[
+    "text/uri-list",
+    "x-special/gnome-copied-files",
+    "UTF8_STRING",
+    "text/plain;charset=utf-8",
+    "text/plain",
+];
+
+/// Maximum payload size written inline on the Wayland dispatch thread before
+/// offloading to a short-lived writer thread so the event loop never stalls.
+const INLINE_PIPE_WRITE_LIMIT: usize = 4096;
+
+/// Opaque wrapper for raw Wayland pointers passed across thread boundaries.
+///
+/// The pointers (`wl_display*` and `wl_surface*`) are owned by `winit` for the
+/// lifetime of the application window and are only accessed through libwayland's
+/// thread-safe client APIs.
+#[derive(Clone, Copy)]
+struct SendPtr(usize);
+
+impl SendPtr {
+    fn new(ptr: *mut c_void) -> Self {
+        Self(ptr as usize)
+    }
+
+    fn as_ptr(self) -> *mut c_void {
+        self.0 as *mut c_void
+    }
+}
+
+enum DragCommand {
+    StartDrag {
+        surface: SendPtr,
+        payloads: XdndPayloads,
+        reply: Sender<Result<(), String>>,
+    },
+    Shutdown,
+}
+
+/// Persistent native Wayland drag-out controller bound to the active `wl_display`.
+pub(super) struct WaylandDragController {
+    display_addr: usize,
+    tx: Sender<DragCommand>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl WaylandDragController {
+    /// Connect to the live `wl_display*` owned by `winit`/`eframe` and start
+    /// listening for pointer button serials on a dedicated Wayland event queue.
+    pub(super) fn connect(display_ptr: *mut c_void) -> Result<Self, String> {
+        if display_ptr.is_null() {
+            return Err("Wayland display pointer is null".to_owned());
+        }
+        let display = SendPtr::new(display_ptr);
+        let (tx, rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::channel();
+
+        let worker = std::thread::Builder::new()
+            .name("assetcraft-wayland-drag".to_owned())
+            .spawn(move || run_wayland_drag_loop(display, rx, ready_tx))
+            .map_err(|err| format!("Could not spawn Wayland drag thread: {err}"))?;
+
+        match ready_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(Ok(())) => Ok(Self {
+                display_addr: display.0,
+                tx,
+                worker: Some(worker),
+            }),
+            Ok(Err(err)) => {
+                let _ = worker.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = tx.send(DragCommand::Shutdown);
+                let _ = worker.join();
+                Err("Timed out initializing Wayland drag-and-drop controller".to_owned())
+            }
+        }
+    }
+
+    pub(super) fn matches_display(&self, display_ptr: *mut c_void) -> bool {
+        self.display_addr == display_ptr as usize
+    }
+
+    /// Initiate a native `wl_data_device.start_drag` session on `surface_ptr`.
+    pub(super) fn start_drag(
+        &self,
+        surface_ptr: *mut c_void,
+        payloads: XdndPayloads,
+    ) -> Result<(), String> {
+        if surface_ptr.is_null() {
+            return Err("Wayland surface pointer is null".to_owned());
+        }
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send(DragCommand::StartDrag {
+                surface: SendPtr::new(surface_ptr),
+                payloads,
+                reply: reply_tx,
+            })
+            .map_err(|_| "Wayland drag controller thread is no longer running".to_owned())?;
+        reply_rx
+            .recv_timeout(Duration::from_secs(2))
+            .map_err(|_| "Timed out waiting for Wayland drag initiation".to_owned())?
+    }
+}
+
+impl Drop for WaylandDragController {
+    fn drop(&mut self) {
+        let _ = self.tx.send(DragCommand::Shutdown);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+struct WaylandDragState {
+    seat: Option<WlSeat>,
+    pointer: Option<WlPointer>,
+    data_device_manager: Option<WlDataDeviceManager>,
+    data_device: Option<WlDataDevice>,
+    last_button_serial: Option<u32>,
+    active_sources: HashMap<ObjectId, (WlDataSource, XdndPayloads)>,
+}
+
+impl WaylandDragState {
+    fn new() -> Self {
+        Self {
+            seat: None,
+            pointer: None,
+            data_device_manager: None,
+            data_device: None,
+            last_button_serial: None,
+            active_sources: HashMap::new(),
+        }
+    }
+
+    fn ensure_data_device(&mut self, qh: &QueueHandle<Self>) {
+        if self.data_device.is_none()
+            && let (Some(manager), Some(seat)) = (&self.data_device_manager, &self.seat)
+        {
+            self.data_device = Some(manager.get_data_device(seat, qh, ()));
+        }
+    }
+}
+
+impl Dispatch<WlRegistry, ()> for WaylandDragState {
+    fn event(
+        state: &mut Self,
+        registry: &WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "wl_seat" if state.seat.is_none() => {
+                    let seat = registry.bind::<WlSeat, _, _>(name, version.min(9), qh, ());
+                    state.seat = Some(seat);
+                    state.ensure_data_device(qh);
+                }
+                "wl_data_device_manager" if state.data_device_manager.is_none() => {
+                    let manager =
+                        registry.bind::<WlDataDeviceManager, _, _>(name, version.min(3), qh, ());
+                    state.data_device_manager = Some(manager);
+                    state.ensure_data_device(qh);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<WlSeat, ()> for WaylandDragState {
+    fn event(
+        state: &mut Self,
+        seat: &WlSeat,
+        event: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = event
+        {
+            if caps.contains(Capability::Pointer) {
+                if state.pointer.is_none() {
+                    state.pointer = Some(seat.get_pointer(qh, ()));
+                }
+            } else if let Some(pointer) = state.pointer.take()
+                && pointer.version() >= 3
+            {
+                pointer.release();
+            }
+        }
+    }
+}
+
+impl Dispatch<WlPointer, ()> for WaylandDragState {
+    fn event(
+        state: &mut Self,
+        _: &WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_pointer::Event::Button {
+            serial,
+            state: WEnum::Value(ButtonState::Pressed),
+            ..
+        } = event
+        {
+            state.last_button_serial = Some(serial);
+        }
+    }
+}
+
+impl Dispatch<WlDataDeviceManager, ()> for WaylandDragState {
+    fn event(
+        _: &mut Self,
+        _: &WlDataDeviceManager,
+        _: wayland_client::protocol::wl_data_device_manager::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WlDataDevice, ()> for WaylandDragState {
+    fn event(
+        _: &mut Self,
+        _: &WlDataDevice,
+        _: wayland_client::protocol::wl_data_device::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WlDataSource, ()> for WaylandDragState {
+    fn event(
+        state: &mut Self,
+        source: &WlDataSource,
+        event: wl_data_source::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_source::Event::Send { mime_type, fd } => {
+                if let Some((_, payloads)) = state.active_sources.get(&source.id())
+                    && let Some(bytes) = payload_for_mime(payloads, &mime_type)
+                {
+                    let owned = bytes.to_vec();
+                    let mut file = File::from(fd);
+                    if owned.len() <= INLINE_PIPE_WRITE_LIMIT {
+                        let _ = file.write_all(&owned);
+                    } else {
+                        let _ = std::thread::Builder::new()
+                            .name("assetcraft-wl-dnd-send".to_owned())
+                            .spawn(move || {
+                                let _ = file.write_all(&owned);
+                            });
+                    }
+                }
+            }
+            wl_data_source::Event::DndFinished | wl_data_source::Event::Cancelled => {
+                if let Some((src, _)) = state.active_sources.remove(&source.id()) {
+                    src.destroy();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlSurface, ()> for WaylandDragState {
+    fn event(
+        _: &mut Self,
+        _: &WlSurface,
+        _: wayland_client::protocol::wl_surface::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+pub(super) fn payload_for_mime<'a>(
+    payloads: &'a XdndPayloads,
+    mime_type: &str,
+) -> Option<&'a [u8]> {
+    match mime_type {
+        "text/uri-list" => Some(&payloads.uri_list),
+        "x-special/gnome-copied-files" => Some(&payloads.gnome_copied_files),
+        "UTF8_STRING" | "text/plain;charset=utf-8" | "text/plain" => Some(&payloads.plain_text),
+        _ => None,
+    }
+}
+
+fn run_wayland_drag_loop(
+    display_ptr: SendPtr,
+    rx: Receiver<DragCommand>,
+    ready_tx: Sender<Result<(), String>>,
+) {
+    // SAFETY: `display_ptr` comes from `eframe::Frame::display_handle()` as
+    // `RawDisplayHandle::Wayland`, which is the live `wl_display*` owned by `winit`
+    // for the entire lifetime of the application window. `Backend::from_foreign_display`
+    // borrows the display without taking ownership or disconnecting it on drop.
+    let backend = unsafe { Backend::from_foreign_display(display_ptr.as_ptr().cast()) };
+    let conn = Connection::from_backend(backend);
+    let mut queue = conn.new_event_queue::<WaylandDragState>();
+    let qh = queue.handle();
+    let mut state = WaylandDragState::new();
+
+    let display = conn.display();
+    let _registry = display.get_registry(&qh, ());
+
+    // Two roundtrips: first discovers `wl_seat` + `wl_data_device_manager`, second
+    // receives `wl_seat::Event::Capabilities` so `wl_pointer` is bound immediately.
+    if let Err(err) = queue.roundtrip(&mut state) {
+        let _ = ready_tx.send(Err(format!("Wayland registry roundtrip failed: {err}")));
+        return;
+    }
+    let _ = queue.roundtrip(&mut state);
+
+    if state.data_device_manager.is_none() || state.data_device.is_none() {
+        let _ = ready_tx.send(Err(
+            "Wayland compositor does not advertise wl_data_device_manager/wl_seat".to_owned(),
+        ));
+        return;
+    }
+    let _ = ready_tx.send(Ok(()));
+
+    let poll_timeout = Timespec {
+        tv_sec: 0,
+        tv_nsec: 15_000_000, // 15 ms
+    };
+
+    loop {
+        // Process any incoming drag commands first.
+        let mut shutdown = false;
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                DragCommand::StartDrag {
+                    surface,
+                    payloads,
+                    reply,
+                } => {
+                    // Drain any freshly queued pointer button events before reading serial.
+                    let _ = queue.dispatch_pending(&mut state);
+                    let result = initiate_drag(&conn, &qh, &mut state, surface, payloads);
+                    let _ = reply.send(result);
+                }
+                DragCommand::Shutdown => {
+                    shutdown = true;
+                    break;
+                }
+            }
+        }
+        if shutdown {
+            break;
+        }
+
+        if queue.dispatch_pending(&mut state).is_err() {
+            break;
+        }
+        let _ = conn.flush();
+
+        if let Some(guard) = queue.prepare_read() {
+            let fd = guard.connection_fd();
+            let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+            if poll(&mut fds, Some(&poll_timeout)).is_ok_and(|ready| ready > 0) {
+                let _ = guard.read();
+                let _ = queue.dispatch_pending(&mut state);
+            }
+            // Otherwise `guard` drops and cancels the read safely without blocking `winit`.
+        }
+    }
+
+    for (_, (source, _)) in state.active_sources.drain() {
+        source.destroy();
+    }
+    if let Some(pointer) = state.pointer.take()
+        && pointer.version() >= 3
+    {
+        pointer.release();
+    }
+    if let Some(device) = state.data_device.take()
+        && device.version() >= 2
+    {
+        device.release();
+    }
+    let _ = conn.flush();
+}
+
+fn initiate_drag(
+    conn: &Connection,
+    qh: &QueueHandle<WaylandDragState>,
+    state: &mut WaylandDragState,
+    surface: SendPtr,
+    payloads: XdndPayloads,
+) -> Result<(), String> {
+    let Some(manager) = &state.data_device_manager else {
+        return Err("Wayland wl_data_device_manager is unavailable".to_owned());
+    };
+    let Some(data_device) = &state.data_device else {
+        return Err("Wayland wl_data_device is unavailable".to_owned());
+    };
+    let Some(serial) = state.last_button_serial else {
+        return Err("No active Wayland pointer button serial for drag-and-drop".to_owned());
+    };
+
+    // SAFETY: `surface` comes from `eframe::Frame::window_handle()` as
+    // `RawWindowHandle::Wayland`, which is the live `wl_surface*` owned by `winit`
+    // on the same `wl_display`. `WlSurface::from_id` creates a non-owning proxy
+    // handle whose `Drop` implementation does not send `wl_surface.destroy`.
+    let surface_id = unsafe { ObjectId::from_ptr(WlSurface::interface(), surface.as_ptr().cast()) }
+        .map_err(|err| format!("Invalid Wayland surface handle: {err}"))?;
+    let origin_surface = WlSurface::from_id(conn, surface_id)
+        .map_err(|err| format!("Could not resolve Wayland origin surface: {err}"))?;
+
+    let source = manager.create_data_source(qh, ());
+    for mime in OFFERED_MIME_TYPES {
+        source.offer((*mime).to_owned());
+    }
+    if manager.version() >= 3 {
+        source.set_actions(DndAction::Copy);
+    }
+
+    state
+        .active_sources
+        .insert(source.id(), (source.clone(), payloads));
+    data_device.start_drag(Some(&source), &origin_surface, None, serial);
+    conn.flush()
+        .map_err(|err| format!("Could not flush Wayland start_drag request: {err}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn payload_for_mime_maps_all_offered_types_and_rejects_unknown() {
+        let payloads = XdndPayloads::from_paths(&[PathBuf::from("/tmp/example photo.png")]);
+        assert_eq!(
+            payload_for_mime(&payloads, "text/uri-list"),
+            Some(payloads.uri_list.as_slice())
+        );
+        assert_eq!(
+            payload_for_mime(&payloads, "x-special/gnome-copied-files"),
+            Some(payloads.gnome_copied_files.as_slice())
+        );
+        assert_eq!(
+            payload_for_mime(&payloads, "UTF8_STRING"),
+            Some(payloads.plain_text.as_slice())
+        );
+        assert_eq!(
+            payload_for_mime(&payloads, "text/plain;charset=utf-8"),
+            Some(payloads.plain_text.as_slice())
+        );
+        assert_eq!(
+            payload_for_mime(&payloads, "text/plain"),
+            Some(payloads.plain_text.as_slice())
+        );
+        assert_eq!(payload_for_mime(&payloads, "image/png"), None);
+    }
+}

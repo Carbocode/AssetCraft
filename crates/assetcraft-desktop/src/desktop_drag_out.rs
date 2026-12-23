@@ -3,16 +3,16 @@
 //!
 //! - **macOS**: native AppKit `NSDraggingSession` via `drag`.
 //! - **Windows**: native Win32 OLE `DoDragDrop` (`CF_HDROP`) via `drag`.
+//! - **Linux (native Wayland)**: native `wl_data_device.start_drag` + `wl_data_source`
+//!   (`text/uri-list`, `x-special/gnome-copied-files`, `UTF8_STRING`, `text/plain`) via
+//!   `wayland-client` attached to `winit`'s `wl_display`.
 //! - **Linux (X11 / XWayland)**: pure safe-Rust XDND v5 (`text/uri-list`,
 //!   `x-special/gnome-copied-files`, `UTF8_STRING`, `text/plain`) via `x11rb`.
-//! - **Linux (native Wayland)**: detects native Wayland cleanly (since `winit` does not
-//!   yet expose `wl_data_device.start_drag` + pointer serial) so the UI can guide the user
-//!   to `Ctrl+C`/`Ctrl+V` or `WINIT_UNIX_BACKEND=x11`.
 
 use assetcraft::{Catalog, LibraryKind};
 use futures_executor::block_on;
 #[cfg(target_os = "linux")]
-use raw_window_handle::{HasDisplayHandle, RawDisplayHandle};
+use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -32,9 +32,6 @@ const FALLBACK_DRAG_ICON: &[u8] = include_bytes!("../../../assets/icon.png");
 pub(super) enum OutboundDragOutcome {
     /// Native OS drag session was initiated with these concrete filesystem paths.
     Started { staged_paths: Vec<PathBuf> },
-    /// Running on native Wayland where the window runtime does not yet expose
-    /// `wl_data_device.start_drag` + the pointer press serial.
-    WaylandNativeUnavailable { staged_paths: Vec<PathBuf> },
     /// Native outbound drag could not be started (e.g. headless test or missing handle).
     Unavailable(String),
 }
@@ -44,11 +41,154 @@ pub(super) enum OutboundDragOutcome {
 #[derive(Default)]
 pub(super) struct OutboundDragStaging {
     batches: VecDeque<TempDir>,
+    #[cfg(target_os = "linux")]
+    wayland: Option<crate::desktop_drag_out_wayland::WaylandDragController>,
+    #[cfg(target_os = "linux")]
+    wayland_init_failed: bool,
 }
 
 impl OutboundDragStaging {
     pub(super) fn clear(&mut self) {
         self.batches.clear();
+    }
+
+    /// Ensure any persistent platform drag listener (such as the native Wayland
+    /// `wl_pointer` button-serial tracker) is attached to the live window display.
+    pub(super) fn ensure_platform_ready(&mut self, frame: Option<&eframe::Frame>) {
+        #[cfg(target_os = "linux")]
+        {
+            if self.wayland_init_failed {
+                return;
+            }
+            let Some(RawDisplayHandle::Wayland(display)) = frame
+                .and_then(|f| f.display_handle().ok())
+                .map(|h| h.as_raw())
+            else {
+                return;
+            };
+            let display_ptr = display.display.as_ptr();
+            if self
+                .wayland
+                .as_ref()
+                .is_some_and(|controller| controller.matches_display(display_ptr))
+            {
+                return;
+            }
+            match crate::desktop_drag_out_wayland::WaylandDragController::connect(display_ptr) {
+                Ok(controller) => self.wayland = Some(controller),
+                Err(_) => self.wayland_init_failed = true,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = frame;
+        }
+    }
+
+    /// Initiate a native OS outbound file drag for `paths` using the active `eframe::Frame`.
+    pub(super) fn begin_outbound_os_drag(
+        &mut self,
+        frame: Option<&eframe::Frame>,
+        paths: &[PathBuf],
+    ) -> OutboundDragOutcome {
+        let existing: Vec<PathBuf> = paths.iter().filter(|p| p.exists()).cloned().collect();
+        if existing.is_empty() {
+            return OutboundDragOutcome::Unavailable("No local files available to drag".to_owned());
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let display = frame
+                .and_then(|f| f.display_handle().ok())
+                .map(|h| h.as_raw());
+            match display {
+                Some(RawDisplayHandle::Wayland(wl_display)) => {
+                    let window = frame
+                        .and_then(|f| f.window_handle().ok())
+                        .map(|h| h.as_raw());
+                    let Some(RawWindowHandle::Wayland(wl_window)) = window else {
+                        return OutboundDragOutcome::Unavailable(
+                            "No native Wayland surface handle available for outbound drag"
+                                .to_owned(),
+                        );
+                    };
+                    let display_ptr = wl_display.display.as_ptr();
+                    if !self
+                        .wayland
+                        .as_ref()
+                        .is_some_and(|controller| controller.matches_display(display_ptr))
+                    {
+                        match crate::desktop_drag_out_wayland::WaylandDragController::connect(
+                            display_ptr,
+                        ) {
+                            Ok(controller) => {
+                                self.wayland = Some(controller);
+                                self.wayland_init_failed = false;
+                            }
+                            Err(err) => return OutboundDragOutcome::Unavailable(err),
+                        }
+                    }
+                    let payloads =
+                        crate::desktop_drag_out_linux::XdndPayloads::from_paths(&existing);
+                    if payloads.uri_list.is_empty() {
+                        return OutboundDragOutcome::Unavailable(
+                            "Could not encode file URIs for drag-and-drop".to_owned(),
+                        );
+                    }
+                    match self
+                        .wayland
+                        .as_ref()
+                        .expect("wayland controller initialized")
+                        .start_drag(wl_window.surface.as_ptr(), payloads)
+                    {
+                        Ok(()) => OutboundDragOutcome::Started {
+                            staged_paths: existing,
+                        },
+                        Err(err) => OutboundDragOutcome::Unavailable(err),
+                    }
+                }
+                Some(RawDisplayHandle::Xlib(_)) | Some(RawDisplayHandle::Xcb(_)) => {
+                    match crate::desktop_drag_out_linux::start_xdnd_file_drag(existing.clone()) {
+                        Ok(()) => OutboundDragOutcome::Started {
+                            staged_paths: existing,
+                        },
+                        Err(err) => OutboundDragOutcome::Unavailable(err),
+                    }
+                }
+                _ => OutboundDragOutcome::Unavailable(
+                    "No native Linux display handle available for outbound drag".to_owned(),
+                ),
+            }
+        }
+
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            let Some(frame) = frame else {
+                return OutboundDragOutcome::Unavailable(
+                    "No native window handle available for outbound drag".to_owned(),
+                );
+            };
+            let preview_icon = choose_drag_icon(&existing);
+            let item = drag::DragItem::Files(existing.clone());
+            let options = drag::Options {
+                mode: drag::DragMode::Copy,
+                ..drag::Options::default()
+            };
+            match drag::start_drag(frame, item, preview_icon, |_, _| {}, options) {
+                Ok(()) => OutboundDragOutcome::Started {
+                    staged_paths: existing,
+                },
+                Err(err) => OutboundDragOutcome::Unavailable(err.to_string()),
+            }
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        {
+            let _ = frame;
+            OutboundDragOutcome::Unavailable(
+                "Outbound OS drag-and-drop is unavailable on this platform".to_owned(),
+            )
+        }
     }
 
     fn create_batch_dir(&mut self) -> Result<PathBuf, String> {
@@ -113,69 +253,6 @@ impl OutboundDragStaging {
             catalog.close().await.map_err(|err| err.to_string())?;
             Ok(paths)
         })
-    }
-}
-
-/// Initiate a native OS outbound file drag for `paths` using the active `eframe::Frame`.
-pub(super) fn begin_outbound_os_drag(
-    frame: Option<&eframe::Frame>,
-    paths: &[PathBuf],
-) -> OutboundDragOutcome {
-    let existing: Vec<PathBuf> = paths.iter().filter(|p| p.exists()).cloned().collect();
-    if existing.is_empty() {
-        return OutboundDragOutcome::Unavailable("No local files available to drag".to_owned());
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        let display = frame
-            .and_then(|f| f.display_handle().ok())
-            .map(|h| h.as_raw());
-        match display {
-            Some(RawDisplayHandle::Wayland(_)) => OutboundDragOutcome::WaylandNativeUnavailable {
-                staged_paths: existing,
-            },
-            Some(RawDisplayHandle::Xlib(_)) | Some(RawDisplayHandle::Xcb(_)) => {
-                match crate::desktop_drag_out_linux::start_xdnd_file_drag(existing.clone()) {
-                    Ok(()) => OutboundDragOutcome::Started {
-                        staged_paths: existing,
-                    },
-                    Err(err) => OutboundDragOutcome::Unavailable(err),
-                }
-            }
-            _ => OutboundDragOutcome::Unavailable(
-                "No native Linux display handle available for outbound drag".to_owned(),
-            ),
-        }
-    }
-
-    #[cfg(any(target_os = "macos", windows))]
-    {
-        let Some(frame) = frame else {
-            return OutboundDragOutcome::Unavailable(
-                "No native window handle available for outbound drag".to_owned(),
-            );
-        };
-        let preview_icon = choose_drag_icon(&existing);
-        let item = drag::DragItem::Files(existing.clone());
-        let options = drag::Options {
-            mode: drag::DragMode::Copy,
-            ..drag::Options::default()
-        };
-        match drag::start_drag(frame, item, preview_icon, |_, _| {}, options) {
-            Ok(()) => OutboundDragOutcome::Started {
-                staged_paths: existing,
-            },
-            Err(err) => OutboundDragOutcome::Unavailable(err.to_string()),
-        }
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    {
-        let _ = frame;
-        OutboundDragOutcome::Unavailable(
-            "Outbound OS drag-and-drop is unavailable on this platform".to_owned(),
-        )
     }
 }
 
@@ -340,7 +417,7 @@ mod tests {
             assert!(paths[0].is_file());
             assert_eq!(fs::read(&paths[0]).unwrap(), PNG);
 
-            let outcome = begin_outbound_os_drag(None, &paths);
+            let outcome = staging.begin_outbound_os_drag(None, &paths);
             assert!(
                 matches!(outcome, OutboundDragOutcome::Unavailable(_)),
                 "without a live frame, begin_outbound_os_drag reports Unavailable: {outcome:?}"

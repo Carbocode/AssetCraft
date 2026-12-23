@@ -59,6 +59,8 @@ wgpu = { version = "=30.0.2", default-features = false }
 wgpu-hal = { version = "=30.0.2", default-features = false, features = ["vulkan"] }
 windows = { version = "=0.62.2", features = ["Win32_System_Com", "Win32_System_SystemServices", "Win32_UI_Shell_PropertiesSystem"] }
 raw-window-handle = "=0.6.2"
+wayland-backend = { version = "=0.3.17", default-features = false, features = ["client_system"] }
+wayland-client = { version = "=0.31.15", default-features = false, features = ["system"] }
 x11rb = { version = "=0.13.2", default-features = false }
 wuff = { version = "=0.2.10", default-features = false, features = ["brotli"] }
 

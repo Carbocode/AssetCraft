@@ -572,6 +572,8 @@ dependencies = [
  "tempfile",
  "unicode-width 0.2.3",
  "uuid",
+ "wayland-backend",
+ "wayland-client",
  "windows 0.62.2",
  "wuff",
  "x11rb",

@@ -100,6 +100,8 @@ rustix.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 assetcraft-hwvideo = { workspace = true, features = ["wgpu-interop"] }
 cpal = { workspace = true, features = ["pipewire"] }
+wayland-backend.workspace = true
+wayland-client.workspace = true
 x11rb.workspace = true
 
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
