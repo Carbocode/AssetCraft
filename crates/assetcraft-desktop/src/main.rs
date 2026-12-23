@@ -45,6 +45,7 @@ mod desktop_semantic;
 mod desktop_shell;
 mod desktop_shortcuts;
 mod desktop_sound;
+mod desktop_subtitles;
 mod desktop_text_page;
 mod desktop_text_syntax;
 mod desktop_texture_gpu;
@@ -172,6 +173,7 @@ enum Pick {
     ImportSemanticModels,
     WatchFolder,
     ExtensionSourceDest,
+    SubtitleFile,
     ExportPalette {
         content: String,
         format_label: &'static str,
@@ -3939,7 +3941,10 @@ impl Desktop {
     }
 
     fn pick(&mut self, kind: Pick, request: PickRequest) {
-        if self.idle() || (matches!(kind, Pick::ConversionLocation) && self.file_manager_idle()) {
+        if self.idle()
+            || (matches!(kind, Pick::ConversionLocation | Pick::SubtitleFile)
+                && self.file_manager_idle())
+        {
             self.pending_pick = Some((self.host.files().pick(request), kind));
         }
     }
@@ -3948,6 +3953,16 @@ impl Desktop {
         if let Some((id, _)) = self.pending_pick.take() {
             self.host.files().forget(id);
         }
+    }
+
+    fn open_subtitle_picker(&mut self) {
+        let mut request = PickRequest::open("load-subtitle")
+            .title("Choose a subtitle file")
+            .filter("Subtitles", &["srt", "vtt"]);
+        if let Some(dir) = self.viewer.path().and_then(|path| path.parent()) {
+            request.directory = Some(dir.to_path_buf());
+        }
+        self.pick(Pick::SubtitleFile, request);
     }
 
     fn submit(&mut self, operation: Operation, text: Word) {
@@ -4254,6 +4269,18 @@ impl Desktop {
                         && let Some(dialog) = self.extension_sources_dialog.as_mut()
                     {
                         dialog.linked_dest_dir = Some(dir);
+                    }
+                }
+                Pick::SubtitleFile => {
+                    if let Some(path) = picked.first_path() {
+                        match self.viewer.load_subtitle(path) {
+                            Ok(label) => {
+                                self.announcement = Some(format!("Loaded subtitles: {label}"));
+                            }
+                            Err(error) => {
+                                self.failure(format!("Could not load subtitles: {error}"));
+                            }
+                        }
                     }
                 }
             },
@@ -8556,6 +8583,10 @@ impl Desktop {
                     };
                     self.submit(operation, Word::plain("Opening file…"));
                 }
+                return;
+            }
+            ViewerAction::PickSubtitle => {
+                self.open_subtitle_picker();
                 return;
             }
             ViewerAction::Previous => position.checked_sub(1),

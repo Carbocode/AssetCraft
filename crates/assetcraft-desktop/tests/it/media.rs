@@ -8,6 +8,7 @@ use super::desktop_models;
 use super::desktop_movie_audio;
 use super::desktop_scene_render;
 use super::desktop_sound;
+use super::desktop_subtitles;
 use super::desktop_textures;
 use super::desktop_video;
 use assetcraft::Catalog;
@@ -26,7 +27,7 @@ fn preview_pcm_for_test(
     offset: i64,
 ) -> Result<Vec<f32>, String> {
     let cancel = craft::host::queue::Cancel::new();
-    let source = desktop_sound::PcmSource::open(path, format, position, offset, &cancel)?;
+    let source = desktop_sound::PcmSource::open(path, format, position, offset, None, &cancel)?;
     let mut pcm = desktop_sound::ResampledPcm::new(source, 48_000, 2);
     let mut samples = Vec::new();
     while let Some(block) = pcm.next_block(&cancel)? {
@@ -591,7 +592,7 @@ fn video_playback_keeps_presentation_order_after_seeking_backwards() {
     let marks = stream.timeline();
     assert_eq!(&*marks, &[0, 40_000_000, 120_000_000]);
     assert!(stream.duration() > marks[2]);
-    assert_eq!(stream.audio_offset(), None);
+    assert!(stream.audio_tracks().is_empty());
     let ready = |update| match update {
         FrameUpdate::Ready(Some(image)) => image,
         _ => panic!("expected a newly decoded frame"),
@@ -1108,6 +1109,7 @@ fn high_rate_audio_resamples_across_blocks_on_an_eight_channel_output() {
         Format::Wav,
         0,
         0,
+        None,
         &cancel,
     )
     .unwrap();
@@ -1217,7 +1219,10 @@ fn large_movie_keeps_its_audio_edit_and_can_seek_to_pcm() {
 
     let cancel = Cancel::new();
     let video = desktop_video::stream::Video::open(&path, Format::Mov, &cancel).unwrap();
-    assert_eq!(video.audio_offset(), Some(2_000_000_000));
+    assert_eq!(
+        video.audio_tracks().first().map(|track| track.offset_ns),
+        Some(2_000_000_000)
+    );
     assert_eq!(
         desktop_sound::duration(&path, Format::Mov, &cancel).unwrap(),
         2_000_000_000
@@ -1244,7 +1249,8 @@ fn large_movie_keeps_its_audio_edit_and_can_seek_to_pcm() {
     assert!(seeked.len().abs_diff(96_000) <= 16);
     assert!((seeked[2048] - 0.5).abs() < 0.001);
     let file = assetcraft::local_file::open_read(&path).unwrap();
-    let mut audio = desktop_movie_audio::MovieAudio::open(file, Format::Mov, &cancel).unwrap();
+    let mut audio =
+        desktop_movie_audio::MovieAudio::open_track(file, Format::Mov, None, &cancel).unwrap();
     assert_eq!(audio.info(), (8000, 1, Some(16000)));
     audio.seek(8000);
     let mut values = Vec::new();
@@ -2305,4 +2311,231 @@ fn pbr_obj_mtl_loads_local_maps_rejects_traversal_and_handles_corrupt_and_manage
         rendered
     });
     assert_eq!(managed_img, local_img);
+}
+
+#[test]
+fn video_audio_track_selection_and_subtitles_work_across_linked_and_managed_libraries() {
+    use craft::host::queue::Cancel;
+    use craft::media::isobmff::{
+        Brand, FourCc, Mp4Writer, PcmConfig, SampleEntry, TrackConfig, WriteSample, WriterOptions,
+    };
+    use craft::video::prores::{ChromaFormat, Encoder, Frame, Profile};
+
+    let fixture = Fixture::new();
+    let media_dir = fixture.0.join("media");
+    fs::create_dir(&media_dir).unwrap();
+    let video_path = media_dir.join("dialogue.mov");
+
+    let mut movie = Mp4Writer::new(
+        std::io::Cursor::new(Vec::new()),
+        WriterOptions::new(Brand::Mov),
+    )
+    .unwrap();
+    let video_track = movie
+        .add_track(TrackConfig::new(
+            SampleEntry::prores(FourCc(*b"apcn"), 32, 32),
+            1000,
+        ))
+        .unwrap();
+
+    let mut track_en = TrackConfig::new(
+        SampleEntry::pcm(PcmConfig {
+            bits: 16,
+            float: false,
+            big_endian: false,
+            signed: true,
+            channels: 1,
+            sample_rate: 8000.0,
+        }),
+        8000,
+    );
+    track_en.language = String::from("eng");
+    track_en.handler_name = Some(String::from("English Dub"));
+    let audio_en = movie.add_track(track_en).unwrap();
+
+    let mut track_ja = TrackConfig::new(
+        SampleEntry::pcm(PcmConfig {
+            bits: 16,
+            float: false,
+            big_endian: false,
+            signed: true,
+            channels: 1,
+            sample_rate: 8000.0,
+        }),
+        8000,
+    );
+    track_ja.language = String::from("jpn");
+    track_ja.handler_name = Some(String::from("Japanese Original"));
+    let audio_ja = movie.add_track(track_ja).unwrap();
+
+    let frame = Frame::new(32, 32, ChromaFormat::Yuv422, 10, false).unwrap();
+    let mut encoder = Encoder::new(Profile::Standard, 32, 32);
+    movie
+        .write_sample(
+            video_track,
+            WriteSample {
+                data: &encoder.encode(&frame).unwrap(),
+                duration: 2000,
+                composition_offset: 0,
+                is_sync: true,
+            },
+        )
+        .unwrap();
+    let pcm_en = 4096i16.to_le_bytes().repeat(8000);
+    movie
+        .write_sample(
+            audio_en,
+            WriteSample {
+                data: &pcm_en,
+                duration: 8000,
+                composition_offset: 0,
+                is_sync: true,
+            },
+        )
+        .unwrap();
+    let pcm_ja = 16384i16.to_le_bytes().repeat(8000);
+    movie
+        .write_sample(
+            audio_ja,
+            WriteSample {
+                data: &pcm_ja,
+                duration: 8000,
+                composition_offset: 0,
+                is_sync: true,
+            },
+        )
+        .unwrap();
+    let mov_bytes = movie.finish().unwrap().into_inner();
+    fs::write(&video_path, &mov_bytes).unwrap();
+
+    let srt_path = media_dir.join("dialogue.srt");
+    fs::write(
+        &srt_path,
+        "1\n00:00:00,200 --> 00:00:01,800\nHello from SRT\n",
+    )
+    .unwrap();
+    let vtt_path = media_dir.join("dialogue.ja.vtt");
+    fs::write(
+        &vtt_path,
+        "WEBVTT\n\n00:00:00.200 --> 00:00:01.800\nこんにちは\n",
+    )
+    .unwrap();
+
+    // 1. Verify multi-track audio enumeration and switching.
+    let cancel = Cancel::new();
+    let video = desktop_video::stream::Video::open(&video_path, Format::Mov, &cancel).unwrap();
+    let tracks = video.audio_tracks();
+    assert_eq!(tracks.len(), 2, "expected two audio tracks: {tracks:?}");
+    assert_eq!(video.default_audio_track(), Some(0));
+    assert_eq!(tracks[0].language.as_deref(), Some("eng"));
+    assert_eq!(tracks[0].title.as_deref(), Some("English Dub"));
+    assert_eq!(tracks[1].language.as_deref(), Some("jpn"));
+    assert_eq!(tracks[1].title.as_deref(), Some("Japanese Original"));
+    assert!(tracks[0].display_label().contains("English"));
+    assert!(tracks[1].display_label().contains("Japanese"));
+
+    let pcm_for_track = |container_index: usize| {
+        let source = desktop_sound::PcmSource::open(
+            &video_path,
+            Format::Mov,
+            0,
+            0,
+            Some(container_index),
+            &cancel,
+        )
+        .unwrap();
+        let mut resampled = desktop_sound::ResampledPcm::new(source, 8000, 1);
+        resampled.next_block(&cancel).unwrap().unwrap()
+    };
+    let samples_en = pcm_for_track(tracks[0].container_index);
+    let samples_ja = pcm_for_track(tracks[1].container_index);
+    let peak_en = samples_en.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+    let peak_ja = samples_ja.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+    assert!(
+        (peak_en - 0.125).abs() < 0.02,
+        "track 1 should decode ~0.125 amplitude, got {peak_en}"
+    );
+    assert!(
+        (peak_ja - 0.5).abs() < 0.02,
+        "track 2 should decode ~0.5 amplitude, got {peak_ja}"
+    );
+
+    // 2. Verify Linked library sidecar subtitle discovery.
+    let linked_catalog = fixture.0.join("linked.sqlite");
+    let linked_asset = block_on(async {
+        let mut catalog = Catalog::create(&linked_catalog, "Linked Video")
+            .await
+            .unwrap();
+        catalog
+            .add(std::slice::from_ref(&video_path))
+            .await
+            .unwrap();
+        let assets = catalog.find("dialogue.mov").await.unwrap();
+        catalog.close().await.unwrap();
+        assert_eq!(assets.len(), 1);
+        assets.into_iter().next().unwrap()
+    });
+    let linked_subs =
+        desktop_subtitles::discover_sidecars(&linked_asset.path, Some(&linked_asset.display_name));
+    assert_eq!(linked_subs.len(), 2);
+    assert_eq!(
+        linked_subs[0].active_text(500_000_000).as_deref(),
+        Some("Hello from SRT")
+    );
+    assert_eq!(
+        linked_subs[1].active_text(500_000_000).as_deref(),
+        Some("こんにちは")
+    );
+
+    // 3. Verify Managed library preserves subtitle sidecars and materializes them identically.
+    let managed_package = fixture.0.join("ManagedVideo.assetcraft");
+    fs::create_dir(&managed_package).unwrap();
+    let managed_catalog = managed_package.join(CATALOG);
+    let (managed_asset, managed_preview) = block_on(async {
+        let mut catalog = Catalog::create_with_kind(
+            &managed_catalog,
+            "Managed Video",
+            &assetcraft::Appearance::default(),
+            assetcraft::LibraryKind::Managed,
+        )
+        .await
+        .unwrap();
+        catalog
+            .add(std::slice::from_ref(&video_path))
+            .await
+            .unwrap();
+        let assets = catalog.find("dialogue.mov").await.unwrap();
+        assert_eq!(assets.len(), 1);
+        let asset = assets.into_iter().next().unwrap();
+        assert!(
+            asset.managed_compound,
+            "managed video with subtitle sidecars should be stored as a compound asset"
+        );
+        let preview_dir = fixture.0.join("managed-video-preview");
+        let preview = catalog
+            .materialize_managed_preview(asset.id, &preview_dir)
+            .await
+            .unwrap()
+            .expect("managed video with sidecars should materialize preview folder");
+        catalog.close().await.unwrap();
+        (asset, preview)
+    });
+
+    // Audio track enumeration works identically on the materialized Managed video.
+    let managed_video =
+        desktop_video::stream::Video::open(&managed_preview, Format::Mov, &cancel).unwrap();
+    assert_eq!(managed_video.audio_tracks().len(), 2);
+
+    // Sidecar subtitles are discovered identically on the materialized Managed preview.
+    let managed_subs =
+        desktop_subtitles::discover_sidecars(&managed_preview, Some(&managed_asset.display_name));
+    assert_eq!(managed_subs.len(), 2);
+    assert_eq!(
+        managed_subs[0].active_text(500_000_000).as_deref(),
+        Some("Hello from SRT")
+    );
+    assert_eq!(
+        managed_subs[1].active_text(500_000_000).as_deref(),
+        Some("こんにちは")
+    );
 }

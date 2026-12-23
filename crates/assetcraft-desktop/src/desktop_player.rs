@@ -18,7 +18,8 @@ use craft::host::{Host, Wake};
 use craft::i18n::Word;
 
 use craft::theme::{ControlSize, Srgba};
-use craft::ui::contract::{Bind, Props, Show, Sizing};
+use craft::ui::contract::{Bind, Props, Show, ShowContainer, Sizing, Trigger};
+use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::runtime::{
     env::{Env, in_room},
     focus,
@@ -29,7 +30,9 @@ use crate::{
     chrome_icon,
     desktop_audio::{self, Waveform},
     desktop_comments::{CommentEdit, PointComments},
+    desktop_movie_audio::AudioTrackInfo,
     desktop_sound::{self, Sound},
+    desktop_subtitles::{self, SubtitleTrack},
     desktop_thumbnails::decode_poster,
     desktop_transport::{PlaybackPanel, Transport},
     desktop_video::stream::{FrameUpdate, PlaybackPicture, Quality, Video},
@@ -39,11 +42,19 @@ use crate::{
 
 type Session = Arc<Mutex<Video>>;
 
+pub struct PlayerOutput {
+    pub slider: Option<Id>,
+    pub comment_edit: Option<CommentEdit>,
+    pub pick_subtitle: bool,
+}
+
 struct Clip {
     session: Option<Session>,
     marks: Arc<[i64]>,
     duration: i64,
-    audio_offset: Option<i64>,
+    audio_tracks: Vec<AudioTrackInfo>,
+    default_audio_track: Option<usize>,
+    standalone_audio: bool,
     waveform: Option<Waveform>,
 }
 
@@ -86,6 +97,7 @@ enum Update {
     Opened {
         clip: Option<Clip>,
         frame: Option<Box<ColorImage>>,
+        subtitles: Vec<SubtitleTrack>,
         error: Option<String>,
     },
     Frame(Result<FrameUpdate<ReadyFrame>, ThumbError>),
@@ -108,6 +120,10 @@ pub struct Player {
     muted: bool,
     volume_control: Option<Id>,
     sound: Sound,
+    active_audio_track: Option<usize>,
+    subtitles: Vec<SubtitleTrack>,
+    active_subtitle: Option<usize>,
+    subtitles_enabled: bool,
     error: Option<String>,
     audio_error: Option<String>,
     pixels: Option<ReadyFrame>,
@@ -143,6 +159,10 @@ impl Player {
             volume: 1.0,
             muted: false,
             volume_control: None,
+            active_audio_track: None,
+            subtitles: Vec::new(),
+            active_subtitle: None,
+            subtitles_enabled: false,
             error: None,
             audio_error: None,
             pixels: None,
@@ -167,7 +187,7 @@ impl Player {
         self.key
     }
 
-    pub fn open(&mut self, path: PathBuf, format: Format) {
+    pub fn open(&mut self, path: PathBuf, display_name: String, format: Format) {
         self.close();
         let key = self.next_key();
         self.source = Some((path.clone(), format));
@@ -186,32 +206,40 @@ impl Player {
                         Clip {
                             marks: Arc::from([]),
                             duration,
-                            audio_offset: Some(0),
+                            audio_tracks: Vec::new(),
+                            default_audio_track: None,
+                            standalone_audio: true,
                             session: None,
                             waveform,
                         },
                         None,
+                        Vec::new(),
                     ));
                 }
                 #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
                 let mut video = Video::open(&path, format, cancel)?;
                 #[cfg(target_os = "linux")]
                 video.set_gpu_interop(gpu_interop);
+                let subtitles = desktop_subtitles::discover_sidecars(&path, Some(&display_name));
                 Ok::<_, ThumbError>((
                     Clip {
                         marks: video.timeline(),
                         duration: video.duration(),
-                        audio_offset: video.audio_offset(),
+                        audio_tracks: video.audio_tracks().to_vec(),
+                        default_audio_track: video.default_audio_track(),
+                        standalone_audio: false,
                         waveform: None,
                         session: Some(Arc::new(Mutex::new(video))),
                     },
                     None,
+                    subtitles,
                 ))
             })();
             match opened {
-                Ok((clip, frame)) => Update::Opened {
+                Ok((clip, frame, subtitles)) => Update::Opened {
                     clip: Some(clip),
                     frame,
+                    subtitles,
                     error: None,
                 },
                 Err(error) => {
@@ -222,6 +250,7 @@ impl Player {
                     Update::Opened {
                         clip: None,
                         frame,
+                        subtitles: Vec::new(),
                         error: Some(error_text(error)),
                     }
                 }
@@ -268,9 +297,24 @@ impl Player {
             }
             self.pending = None;
             match job.result {
-                Update::Opened { clip, frame, error } => {
+                Update::Opened {
+                    clip,
+                    frame,
+                    subtitles,
+                    error,
+                } => {
                     self.started = true;
+                    self.active_audio_track =
+                        clip.as_ref().and_then(|clip| clip.default_audio_track);
                     self.clip = clip;
+                    self.subtitles = subtitles;
+                    if !self.subtitles.is_empty() {
+                        self.active_subtitle = Some(0);
+                        self.subtitles_enabled = true;
+                    } else {
+                        self.active_subtitle = None;
+                        self.subtitles_enabled = false;
+                    }
                     self.error = error;
                     if let Some(frame) = frame {
                         self.pixels = Some(ReadyFrame::Cpu(*frame));
@@ -449,6 +493,10 @@ impl Player {
         self.last_request = None;
         self.seek = false;
         self.volume_control = None;
+        self.active_audio_track = None;
+        self.subtitles.clear();
+        self.active_subtitle = None;
+        self.subtitles_enabled = false;
         self.transport = Transport::default();
         self.error = None;
         self.audio_error = None;
@@ -461,6 +509,42 @@ impl Player {
         self.awaiting_picture = false;
     }
 
+    /// Load an external `.srt` or `.vtt` subtitle file for the currently open video.
+    pub fn load_subtitle(&mut self, path: PathBuf) -> Result<String, String> {
+        let mut track = desktop_subtitles::load_subtitle_file(&path)?;
+        if track.cues.is_empty() {
+            return Err(String::from("No timed subtitle cues found in this file"));
+        }
+        if let Some((video_path, _)) = &self.source
+            && let Some(video_stem) = video_path.file_stem().and_then(|s| s.to_str())
+        {
+            track.label = desktop_subtitles::subtitle_label(&path, Some(video_stem));
+        }
+        let label = track.label.clone();
+        if let Some(existing) = self.subtitles.iter().position(|t| t.path == track.path) {
+            self.subtitles[existing] = track;
+            self.active_subtitle = Some(existing);
+        } else {
+            self.subtitles.push(track);
+            self.active_subtitle = Some(self.subtitles.len() - 1);
+        }
+        self.subtitles_enabled = true;
+        Ok(label)
+    }
+
+    fn active_audio_spec(&self) -> Option<(i64, Option<usize>)> {
+        let clip = self.clip.as_ref()?;
+        if clip.standalone_audio {
+            return Some((0, None));
+        }
+        let index = self
+            .active_audio_track
+            .or(clip.default_audio_track)
+            .filter(|&i| i < clip.audio_tracks.len())?;
+        let track = &clip.audio_tracks[index];
+        Some((track.offset_ns, Some(track.container_index)))
+    }
+
     fn sound_toggle(&mut self) {
         if self.awaiting_picture && self.transport.playing() {
             self.sound.stop();
@@ -468,13 +552,18 @@ impl Player {
         }
         self.awaiting_picture = false;
         if self.transport.playing()
-            && let Some(offset) = self.clip.as_ref().and_then(|clip| clip.audio_offset)
+            && let Some((offset, container_track)) = self.active_audio_spec()
             && let Some((path, format)) = self.source.clone()
         {
             self.audio_error = None;
             self.transport.defer_start();
-            self.sound
-                .start(path, format, self.transport.position, offset);
+            self.sound.start(
+                path,
+                format,
+                self.transport.position,
+                offset,
+                container_track,
+            );
         } else {
             self.sound.stop();
         }
@@ -539,7 +628,7 @@ impl Player {
         name: &str,
         comments: &mut PointComments,
         writable: bool,
-    ) -> (Option<Id>, Option<CommentEdit>) {
+    ) -> PlayerOutput {
         let audio = self
             .source
             .as_ref()
@@ -558,14 +647,10 @@ impl Player {
         audio: bool,
         comments: &mut PointComments,
         writable: bool,
-    ) -> (Option<Id>, Option<CommentEdit>) {
+    ) -> PlayerOutput {
         let real = !craft::ui::runtime::measure::active(ui.ctx()) && !ui.is_sizing_pass();
         let duration = self.clip.as_ref().map_or(0, |clip| clip.duration);
-        let has_audio = audio
-            || self
-                .clip
-                .as_ref()
-                .is_some_and(|clip| clip.audio_offset.is_some());
+        let has_audio = audio || self.active_audio_spec().is_some();
         let playing = self.transport.playing();
         let marks = self
             .clip
@@ -600,7 +685,11 @@ impl Player {
             if real && (wrapped || playing != self.transport.playing()) {
                 self.sound_toggle();
             }
-            return (None, None);
+            return PlayerOutput {
+                slider: None,
+                comment_edit: None,
+                pick_subtitle: false,
+            };
         };
         if real
             && (self.transport.playing() || playing)
@@ -732,6 +821,14 @@ impl Player {
                     Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
                     Color32::WHITE,
                 );
+                if self.subtitles_enabled
+                    && let Some(text) = self
+                        .active_subtitle
+                        .and_then(|idx| self.subtitles.get(idx))
+                        .and_then(|track| track.active_text(self.transport.position))
+                {
+                    paint_subtitle_overlay(ui, image, &text);
+                }
                 if real {
                     toggle = ui
                         .interact(media, ui.scope_id().with("video-surface"), Sense::click())
@@ -759,45 +856,129 @@ impl Player {
             self.transport
                 .show_buttons(ui, controls, duration, if audio { &[] } else { &marks });
         toggle |= buttons.toggle;
-        let control_width = (controls.width() * 0.5 - 24.0).clamp(28.0, 164.0);
-        let volume = Rect::from_min_max(
-            egui::pos2(controls.right() - control_width, controls.top()),
+        let right_width = (controls.width() * 0.5 - 24.0).max(28.0);
+        let right_area = Rect::from_min_max(
+            egui::pos2(controls.right() - right_width, controls.top()),
             controls.right_bottom(),
         );
-        if has_audio {
-            in_room(ui, volume, |ui| {
-                ui.horizontal(|ui| {
-                    let label = if self.muted { "Unmute" } else { "Mute" };
-                    if chrome_icon("track_mute", label)
-                        .id(ui.scope_id().with("mute"))
-                        .size(ControlSize::Sm)
-                        .selected(self.muted)
-                        .show(ui)
-                        .clicked()
-                    {
-                        self.muted = !self.muted;
-                    }
-                    if control_width >= 66.0 {
+        let audio_tracks: Vec<AudioTrackInfo> = self
+            .clip
+            .as_ref()
+            .map(|clip| clip.audio_tracks.clone())
+            .unwrap_or_default();
+        let show_audio_tracks = !audio && !audio_tracks.is_empty();
+        let show_subtitles = !audio;
+        let mut switched_audio_track = None;
+        let mut pick_subtitle = false;
+        let mut slider_id = None;
+        let icon_count =
+            usize::from(has_audio) + usize::from(show_subtitles) + usize::from(show_audio_tracks);
+        let icons_reserved = (icon_count as f32) * 30.0;
+        let show_volume_slider = has_audio && right_width >= icons_reserved + 56.0;
+        let slider_width = (right_width - icons_reserved - 8.0).clamp(48.0, 112.0);
+        if has_audio || show_subtitles || show_audio_tracks {
+            in_room(ui, right_area, |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if show_volume_slider {
                         let volume_text = format!("{:.0}%", self.volume * 100.0);
-                        let output = Slider::new(Bind::bound(&mut self.volume), 0.0..=1.0)
-                            .label(Word::plain("Volume"))
-                            .value_text(volume_text)
-                            .short(true)
-                            .sizing(Sizing::FillWidth)
-                            .size(ControlSize::Sm)
-                            .enabled(!self.muted)
-                            .show(ui);
-                        self.volume_control = Some(output.response.id);
-                    } else {
-                        self.volume_control = None;
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(slider_width, right_area.height()),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                let output = Slider::new(Bind::bound(&mut self.volume), 0.0..=1.0)
+                                    .label(Word::plain("Volume"))
+                                    .value_text(volume_text)
+                                    .short(true)
+                                    .sizing(Sizing::FillWidth)
+                                    .size(ControlSize::Sm)
+                                    .enabled(!self.muted)
+                                    .show(ui);
+                                slider_id = Some(output.response.id);
+                            },
+                        );
                     }
-                })
+                    if has_audio {
+                        let label = if self.muted { "Unmute" } else { "Mute" };
+                        if chrome_icon("track_mute", label)
+                            .id(ui.scope_id().with("mute"))
+                            .size(ControlSize::Sm)
+                            .selected(self.muted)
+                            .show(ui)
+                            .clicked()
+                        {
+                            self.muted = !self.muted;
+                        }
+                    }
+                    if show_subtitles {
+                        let subtitle_active = self.subtitles_enabled
+                            && self
+                                .active_subtitle
+                                .is_some_and(|idx| idx < self.subtitles.len());
+                        let opener = chrome_icon("captions", "Subtitles")
+                            .id(ui.scope_id().with("subtitles"))
+                            .size(ControlSize::Sm)
+                            .selected(subtitle_active)
+                            .show(ui);
+                        Menu::new(Word::plain("Subtitles"))
+                            .opened_by(&opener, Trigger::Click)
+                            .show(ui, |ui, _| {
+                                if MenuItem::new(Word::plain("Off"))
+                                    .check(!subtitle_active)
+                                    .show(ui)
+                                    .ran
+                                {
+                                    self.subtitles_enabled = false;
+                                }
+                                for (idx, track) in self.subtitles.iter().enumerate() {
+                                    let selected =
+                                        self.subtitles_enabled && self.active_subtitle == Some(idx);
+                                    if MenuItem::new(track.label.clone())
+                                        .check(selected)
+                                        .show(ui)
+                                        .ran
+                                    {
+                                        self.active_subtitle = Some(idx);
+                                        self.subtitles_enabled = true;
+                                    }
+                                }
+                                if MenuItem::new(Word::plain("Load subtitle…")).show(ui).ran {
+                                    pick_subtitle = true;
+                                }
+                            });
+                    }
+                    if show_audio_tracks {
+                        let opener = chrome_icon("audio", "Audio track")
+                            .id(ui.scope_id().with("audio-track"))
+                            .size(ControlSize::Sm)
+                            .show(ui);
+                        Menu::new(Word::plain("Audio track"))
+                            .opened_by(&opener, Trigger::Click)
+                            .show(ui, |ui, _| {
+                                for (idx, track) in audio_tracks.iter().enumerate() {
+                                    let selected = self.active_audio_track == Some(idx);
+                                    if MenuItem::new(track.display_label())
+                                        .check(selected)
+                                        .show(ui)
+                                        .ran
+                                        && !selected
+                                    {
+                                        switched_audio_track = Some(idx);
+                                    }
+                                }
+                            });
+                    }
+                });
             });
-        } else {
-            self.volume_control = None;
         }
+        self.volume_control = slider_id;
 
         if real {
+            let mut audio_track_changed = false;
+            if let Some(next_track) = switched_audio_track {
+                self.active_audio_track = Some(next_track);
+                self.audio_error = None;
+                audio_track_changed = true;
+            }
             let marker_seek = marker_seek_ms.map(|ms| {
                 i64::try_from(ms)
                     .unwrap_or(i64::MAX)
@@ -838,7 +1019,11 @@ impl Player {
                 self.sound
                     .set_volume(if self.muted { 0.0 } else { self.volume });
             }
-            if playing != self.transport.playing() || wrapped || seek.is_some() {
+            if playing != self.transport.playing()
+                || wrapped
+                || seek.is_some()
+                || (audio_track_changed && self.transport.playing())
+            {
                 self.sound_toggle();
                 ui.ctx().request_repaint();
             }
@@ -917,8 +1102,56 @@ impl Player {
                 }
             }
         }
-        (Some(scrub.id), comment_edit)
+        PlayerOutput {
+            slider: Some(scrub.id),
+            comment_edit,
+            pick_subtitle,
+        }
     }
+}
+
+fn paint_subtitle_overlay(ui: &Ui, video_rect: Rect, text: &str) {
+    if text.is_empty() || video_rect.width() < 40.0 || video_rect.height() < 40.0 {
+        return;
+    }
+    let font_size = (video_rect.height() * 0.048).clamp(13.0, 24.0);
+    let max_width = (video_rect.width() * 0.88).max(40.0);
+    let mut job = egui::text::LayoutJob {
+        halign: egui::Align::Center,
+        ..Default::default()
+    };
+    job.wrap.max_width = max_width;
+    job.append(
+        text,
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(font_size),
+            color: Color32::WHITE,
+            ..Default::default()
+        },
+    );
+    let painter = ui.painter().with_clip_rect(video_rect);
+    let galley = painter.layout_job(job);
+    let galley_size = galley.size();
+    let pad = egui::vec2(12.0, 6.0);
+    let bottom_margin = (video_rect.height() * 0.06).clamp(10.0, 32.0);
+    let box_size = galley_size + pad * 2.0;
+    let center_x = video_rect.center().x;
+    let box_bottom = (video_rect.bottom() - bottom_margin).max(video_rect.top() + box_size.y);
+    let box_rect = Rect::from_min_max(
+        egui::pos2(center_x - box_size.x * 0.5, box_bottom - box_size.y),
+        egui::pos2(center_x + box_size.x * 0.5, box_bottom),
+    );
+    painter.rect_filled(
+        box_rect,
+        egui::CornerRadius::same(6),
+        Color32::from_black_alpha(196),
+    );
+    let text_pos = egui::pos2(
+        box_rect.center().x - galley.rect.center().x,
+        box_rect.top() + pad.y,
+    );
+    painter.galley(text_pos, galley, Color32::WHITE);
 }
 
 fn paint_waveform(

@@ -301,6 +301,10 @@ impl Desktop {
                 }
                 return;
             }
+            ViewerAction::PickSubtitle => {
+                self.open_subtitle_picker();
+                return;
+            }
             ViewerAction::Previous => position
                 .checked_sub(1)
                 .and_then(|at| visible.get(at))
