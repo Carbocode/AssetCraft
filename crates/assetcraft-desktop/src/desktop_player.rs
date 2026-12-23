@@ -19,6 +19,7 @@ use craft::i18n::Word;
 
 use craft::theme::{ControlSize, Srgba};
 use craft::ui::contract::{Bind, Props, Show, ShowContainer, Sizing, Trigger};
+use craft::ui::display::Divider;
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::runtime::{
     env::{Env, in_room},
@@ -959,69 +960,72 @@ impl Player {
                                 if MenuItem::new(Word::plain("Load subtitle…")).show(ui).ran {
                                     pick_subtitle = true;
                                 }
-                                let size_label = match self.subtitle_prefs.font_size {
-                                    SubtitleFontSize::Small => "Size: Small",
-                                    SubtitleFontSize::Medium => "Size: Medium",
-                                    SubtitleFontSize::Large => "Size: Large",
-                                    SubtitleFontSize::ExtraLarge => "Size: Extra Large",
-                                };
-                                if MenuItem::new(Word::plain(size_label)).show(ui).ran {
-                                    self.subtitle_prefs.font_size =
-                                        match self.subtitle_prefs.font_size {
-                                            SubtitleFontSize::Small => SubtitleFontSize::Medium,
-                                            SubtitleFontSize::Medium => SubtitleFontSize::Large,
-                                            SubtitleFontSize::Large => SubtitleFontSize::ExtraLarge,
-                                            SubtitleFontSize::ExtraLarge => SubtitleFontSize::Small,
-                                        };
-                                    updated_subtitle_prefs = Some(self.subtitle_prefs);
-                                }
-                                let pos_label = match self.subtitle_prefs.position {
-                                    SubtitlePosition::Bottom => "Position: Bottom",
-                                    SubtitlePosition::Top => "Position: Top",
-                                };
-                                if MenuItem::new(Word::plain(pos_label)).show(ui).ran {
-                                    self.subtitle_prefs.position =
-                                        match self.subtitle_prefs.position {
-                                            SubtitlePosition::Bottom => SubtitlePosition::Top,
-                                            SubtitlePosition::Top => SubtitlePosition::Bottom,
-                                        };
-                                    updated_subtitle_prefs = Some(self.subtitle_prefs);
-                                }
-                                let bg_label = match self.subtitle_prefs.background {
-                                    SubtitleBackground::SemiTransparent => {
-                                        "Background: Semi-transparent"
+                                Divider::horizontal().show(ui);
+                                Menu::submenu_row(ui, Word::plain("Size"), |ui, _| {
+                                    for (size, label) in [
+                                        (SubtitleFontSize::Small, "Small"),
+                                        (SubtitleFontSize::Medium, "Medium"),
+                                        (SubtitleFontSize::Large, "Large"),
+                                        (SubtitleFontSize::ExtraLarge, "Extra Large"),
+                                    ] {
+                                        if MenuItem::new(Word::plain(label))
+                                            .check(self.subtitle_prefs.font_size == size)
+                                            .show(ui)
+                                            .ran
+                                        {
+                                            self.subtitle_prefs.font_size = size;
+                                            updated_subtitle_prefs = Some(self.subtitle_prefs);
+                                        }
                                     }
-                                    SubtitleBackground::Solid => "Background: Solid",
-                                    SubtitleBackground::OutlineOnly => "Background: Outline only",
-                                };
-                                if MenuItem::new(Word::plain(bg_label)).show(ui).ran {
-                                    self.subtitle_prefs.background =
-                                        match self.subtitle_prefs.background {
-                                            SubtitleBackground::SemiTransparent => {
-                                                SubtitleBackground::Solid
-                                            }
-                                            SubtitleBackground::Solid => {
-                                                SubtitleBackground::OutlineOnly
-                                            }
-                                            SubtitleBackground::OutlineOnly => {
-                                                SubtitleBackground::SemiTransparent
-                                            }
-                                        };
-                                    updated_subtitle_prefs = Some(self.subtitle_prefs);
-                                }
-                                let color_label = match self.subtitle_prefs.color {
-                                    SubtitleColor::White => "Color: White",
-                                    SubtitleColor::Yellow => "Color: Yellow",
-                                    SubtitleColor::Cyan => "Color: Cyan",
-                                };
-                                if MenuItem::new(Word::plain(color_label)).show(ui).ran {
-                                    self.subtitle_prefs.color = match self.subtitle_prefs.color {
-                                        SubtitleColor::White => SubtitleColor::Yellow,
-                                        SubtitleColor::Yellow => SubtitleColor::Cyan,
-                                        SubtitleColor::Cyan => SubtitleColor::White,
-                                    };
-                                    updated_subtitle_prefs = Some(self.subtitle_prefs);
-                                }
+                                });
+                                Menu::submenu_row(ui, Word::plain("Position"), |ui, _| {
+                                    for (pos, label) in [
+                                        (SubtitlePosition::Bottom, "Bottom"),
+                                        (SubtitlePosition::Top, "Top"),
+                                    ] {
+                                        if MenuItem::new(Word::plain(label))
+                                            .check(self.subtitle_prefs.position == pos)
+                                            .show(ui)
+                                            .ran
+                                        {
+                                            self.subtitle_prefs.position = pos;
+                                            updated_subtitle_prefs = Some(self.subtitle_prefs);
+                                        }
+                                    }
+                                });
+                                Menu::submenu_row(ui, Word::plain("Background"), |ui, _| {
+                                    for (bg, label) in [
+                                        (SubtitleBackground::SemiTransparent, "Semi-transparent"),
+                                        (SubtitleBackground::Solid, "Solid"),
+                                        (SubtitleBackground::OutlineOnly, "Outline only"),
+                                    ] {
+                                        if MenuItem::new(Word::plain(label))
+                                            .check(self.subtitle_prefs.background == bg)
+                                            .show(ui)
+                                            .ran
+                                        {
+                                            self.subtitle_prefs.background = bg;
+                                            updated_subtitle_prefs = Some(self.subtitle_prefs);
+                                        }
+                                    }
+                                });
+                                Menu::submenu_row(ui, Word::plain("Color"), |ui, _| {
+                                    for (color, label) in [
+                                        (SubtitleColor::White, "White"),
+                                        (SubtitleColor::Yellow, "Yellow"),
+                                        (SubtitleColor::Cyan, "Cyan"),
+                                    ] {
+                                        if MenuItem::new(Word::plain(label))
+                                            .check(self.subtitle_prefs.color == color)
+                                            .show(ui)
+                                            .ran
+                                        {
+                                            self.subtitle_prefs.color = color;
+                                            updated_subtitle_prefs = Some(self.subtitle_prefs);
+                                        }
+                                    }
+                                });
+                                Divider::horizontal().show(ui);
                                 if MenuItem::new(Word::plain("Subtitle settings…"))
                                     .show(ui)
                                     .ran
