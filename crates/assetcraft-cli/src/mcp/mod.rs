@@ -514,6 +514,7 @@ impl AssetCraftTools {
             "set_asset_categories" => self.tool_set_asset_categories(args),
             "set_asset_trashed" => self.tool_set_asset_trashed(args),
             "create_category" => self.tool_create_category(args),
+            "move_category" => self.tool_move_category(args),
             "create_smart_folder" => self.tool_create_smart_folder(args),
             "update_smart_folder" => self.tool_update_smart_folder(args),
             "delete_smart_folder" => self.tool_delete_smart_folder(args),

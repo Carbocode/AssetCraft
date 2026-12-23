@@ -25,6 +25,7 @@ use craft::ui::runtime::env::{Env, RootEnv, Word};
 
 use super::desktop_recents::{self, StartupBehavior};
 use super::desktop_semantic::SemanticPerfProfile;
+use super::desktop_shortcuts::{CaptureResult, KeyBinding, ShortcutAction, ShortcutMap};
 
 /// Global preferences edited in the Preferences window.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,6 +37,7 @@ pub(super) struct GlobalPreferences {
     pub(super) semantic_perf: SemanticPerfProfile,
     pub(super) semantic_compute: ComputeDevicePreference,
     pub(super) semantic_search_mode: SearchMode,
+    pub(super) shortcuts: ShortcutMap,
 }
 
 impl Default for GlobalPreferences {
@@ -48,6 +50,7 @@ impl Default for GlobalPreferences {
             semantic_perf: SemanticPerfProfile::Balanced,
             semantic_compute: ComputeDevicePreference::Auto,
             semantic_search_mode: SearchMode::Hybrid,
+            shortcuts: ShortcutMap::default(),
         }
     }
 }
@@ -168,6 +171,7 @@ pub(super) struct PreferencesDialog {
     saved: GlobalPreferences,
     draft: GlobalPreferences,
     appearance_draft: SelectionChange,
+    recording_shortcut: Option<ShortcutAction>,
 }
 
 impl PreferencesDialog {
@@ -183,6 +187,7 @@ impl PreferencesDialog {
             draft: saved.clone(),
             saved,
             appearance_draft: SelectionChange::default(),
+            recording_shortcut: None,
         }
     }
 
@@ -204,6 +209,7 @@ impl PreferencesDialog {
         sync_field!(semantic_perf);
         sync_field!(semantic_compute);
         sync_field!(semantic_search_mode);
+        sync_field!(shortcuts);
     }
 
     pub(super) fn show(
@@ -214,12 +220,14 @@ impl PreferencesDialog {
     ) -> PreferencesDialogOutcome {
         let mut draft = self.draft.clone();
         let mut appearance_draft = self.appearance_draft.clone();
+        let mut recording_shortcut = self.recording_shortcut;
         let suite_view = theme_state.view();
         let favorites = theme_state.favorites().to_vec();
         let mut model = PreferencesSessionModel {
             saved: &mut self.saved,
             draft: &mut draft,
             appearance_draft: &mut appearance_draft,
+            recording_shortcut: &mut recording_shortcut,
             suite_view: &suite_view,
             favorites: &favorites,
             info,
@@ -237,6 +245,7 @@ impl PreferencesDialog {
         let committed_appearance = model.committed_appearance.take();
         self.draft = draft;
         self.appearance_draft = appearance_draft;
+        self.recording_shortcut = recording_shortcut;
 
         if let Some(fav_id) = toggled_favorite {
             theme_state.toggle_favorite(&fav_id);
@@ -263,6 +272,7 @@ struct PreferencesSessionModel<'a> {
     saved: &'a mut GlobalPreferences,
     draft: &'a mut GlobalPreferences,
     appearance_draft: &'a mut SelectionChange,
+    recording_shortcut: &'a mut Option<ShortcutAction>,
     suite_view: &'a SuiteView,
     favorites: &'a [ThemeId],
     info: &'a PreferencesContextInfo,
@@ -647,6 +657,24 @@ impl PreferencesModel for PreferencesSessionModel<'_> {
         )
         .keywords("semantic ai embeddings search similar tags gpu");
 
+        let mut shortcut_rows: Vec<RowSpec<'_>> = ShortcutAction::ALL
+            .iter()
+            .map(|&action| {
+                RowSpec::new(action.pref_key(), action.label(), RowKind::Custom)
+                    .keywords(action.keywords())
+            })
+            .collect();
+        shortcut_rows.push(
+            RowSpec::new("shortcuts.reset_all", "Reset shortcuts", RowKind::Custom)
+                .keywords("reset default restore keyboard shortcuts"),
+        );
+        let shortcuts_page = PageSpec::new("shortcuts", "Keyboard Shortcuts", vec![])
+            .keywords("keyboard shortcuts hotkeys keybindings space quick preview")
+            .group(GroupSpec::new(
+                Some("Workspace & Browsing Shortcuts"),
+                shortcut_rows,
+            ));
+
         vec![
             appearance_page,
             PageSpec::new("general", "General", vec![])
@@ -655,6 +683,7 @@ impl PreferencesModel for PreferencesSessionModel<'_> {
                     Some("Workspace & Browsing"),
                     general_page.groups[0].rows.clone(),
                 )),
+            shortcuts_page,
             PageSpec::new("ocr", "Local OCR", vec![])
                 .keywords(ocr_page.keywords)
                 .group(GroupSpec::new(
@@ -964,6 +993,79 @@ impl PreferencesModel for PreferencesSessionModel<'_> {
                     }
                 });
             }
+            "shortcuts.reset_all" => {
+                let mut reset_clicked = false;
+                ui.horizontal_wrapped(|ui| {
+                    if Button::new(Word::plain("Reset all shortcuts to defaults"))
+                        .id_salt("prefs-reset-all-shortcuts")
+                        .enabled(self.draft.shortcuts.any_customized())
+                        .show(ui)
+                        .clicked()
+                    {
+                        self.draft.shortcuts.reset_all();
+                        *self.recording_shortcut = None;
+                        reset_clicked = true;
+                    }
+                });
+                return reset_clicked;
+            }
+            key if ShortcutAction::from_pref_key(key).is_some() => {
+                if let Some(action) = ShortcutAction::from_pref_key(key) {
+                    let is_recording = *self.recording_shortcut == Some(action);
+                    let mut changed = false;
+                    if is_recording {
+                        match KeyBinding::capture_from_ui(ui) {
+                            CaptureResult::Captured(binding) => {
+                                self.draft.shortcuts.set(action, binding);
+                                *self.recording_shortcut = None;
+                                changed = true;
+                            }
+                            CaptureResult::Cancelled => {
+                                *self.recording_shortcut = None;
+                            }
+                            CaptureResult::None => {}
+                        }
+                    }
+                    let binding = self.draft.shortcuts.binding(action);
+                    let conflict = self.draft.shortcuts.conflict(action, &binding);
+                    ui.vertical(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let label = if is_recording {
+                                "Press keys… (Esc to cancel)".to_owned()
+                            } else {
+                                binding.display_label()
+                            };
+                            if Button::new(label)
+                                .id_salt(("prefs-shortcut-capture", key))
+                                .show(ui)
+                                .clicked()
+                            {
+                                *self.recording_shortcut =
+                                    if is_recording { None } else { Some(action) };
+                            }
+                            if !self.draft.shortcuts.is_default(action)
+                                && Button::new(Word::plain("Reset"))
+                                    .id_salt(("prefs-shortcut-reset", key))
+                                    .show(ui)
+                                    .clicked()
+                            {
+                                self.draft.shortcuts.reset(action);
+                                if is_recording {
+                                    *self.recording_shortcut = None;
+                                }
+                                changed = true;
+                            }
+                        });
+                        if let Some(other) = conflict {
+                            Text::new(format!("Conflicts with {}", other.label()))
+                                .role(TypeRole::Caption)
+                                .tone(Tone::Warn)
+                                .show(ui);
+                        }
+                    });
+                    return changed;
+                }
+            }
             _ => {}
         }
         false
@@ -986,6 +1088,10 @@ impl PreferencesModel for PreferencesSessionModel<'_> {
             "general" => {
                 self.draft.startup_behavior = defaults.startup_behavior;
                 self.draft.hover_preview = defaults.hover_preview;
+            }
+            "shortcuts" => {
+                self.draft.shortcuts.reset_all();
+                *self.recording_shortcut = None;
             }
             "ocr" => {
                 self.draft.auto_ocr = defaults.auto_ocr;
@@ -1021,5 +1127,6 @@ impl PreferencesDraft for PreferencesSessionModel<'_> {
     fn cancel(&mut self) {
         *self.draft = self.saved.clone();
         *self.appearance_draft = SelectionChange::default();
+        *self.recording_shortcut = None;
     }
 }

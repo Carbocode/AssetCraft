@@ -28,7 +28,7 @@ pub(super) fn read_only_tools() -> Vec<Value> {
         tool(
             "list_categories",
             "List Library Categories",
-            "List all categories (folders) in the library with their UUIDs, parent hierarchy, appearance, and direct asset counts.",
+            "List all categories (folders) in the library ordered by sort_order with their UUIDs, parent hierarchy, appearance, sort_order, and recursive deduplicated asset counts.",
             object(json!({ "catalog": cat.clone() }), &[]),
             Effect::ReadOnly,
         ),
@@ -370,6 +370,25 @@ pub(super) fn write_tools() -> Vec<Value> {
                     "color": string("Optional accent color hex or token.")
                 }),
                 &["name"],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "move_category",
+            "Move or Reorder Category",
+            "Reorder a category among its siblings and/or reparent it under another category (or top-level root when parent_id is omitted or empty).",
+            object(
+                json!({
+                    "catalog": cat.clone(),
+                    "category_id": string("UUID of the category to move (from list_categories)."),
+                    "parent_id": string("Optional new parent category UUID; omit or pass empty string to move to top level."),
+                    "position": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional 0-based target index among siblings under parent_id (appends to end if omitted)."
+                    }
+                }),
+                &["category_id"],
             ),
             Effect::Edits,
         ),

@@ -431,6 +431,7 @@ fn run_cli_palette_and_mcp_suite(kind: LibraryKind) {
         assert!(!names.contains(&"set_asset_tags"));
         assert!(!names.contains(&"import_assets"));
         assert!(!names.contains(&"create_category"));
+        assert!(!names.contains(&"move_category"));
 
         let (err, info) = mcp.call_tool("library_info", json!({}));
         assert!(!err, "library_info failed: {info}");
@@ -691,6 +692,52 @@ fn run_cli_palette_and_mcp_suite(kind: LibraryKind) {
         assert!(!err, "list_categories failed: {cats}");
         assert_eq!(cats["categories"][0]["name"], "Campaigns");
         assert_eq!(cats["categories"][0]["asset_count"], 2);
+
+        // Create a second root category and move Campaigns under it via MCP `move_category`.
+        let (err, parent_cat) = mcp.call_tool(
+            "create_category",
+            json!({
+                "catalog": catalog_str,
+                "name": "Projects"
+            }),
+        );
+        assert!(!err, "create_category Projects failed: {parent_cat}");
+        let parent_cat_id = parent_cat["id"].as_str().unwrap().to_owned();
+
+        let (err, moved) = mcp.call_tool(
+            "move_category",
+            json!({
+                "catalog": catalog_str,
+                "category_id": cat_id,
+                "parent_id": parent_cat_id,
+                "position": 0
+            }),
+        );
+        assert!(!err, "move_category failed: {moved}");
+        assert_eq!(moved["parent_id"], parent_cat_id);
+        assert_eq!(moved["sort_order"], 0);
+
+        // Recursive count: Projects should now report asset_count == 2 from its child Campaigns.
+        let (err, cats_after) = mcp.call_tool("list_categories", json!({ "catalog": catalog_str }));
+        assert!(!err, "list_categories after move failed: {cats_after}");
+        let projects = cats_after["categories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == parent_cat_id)
+            .unwrap();
+        assert_eq!(projects["asset_count"], 2);
+
+        // Reject cycles via MCP `move_category`.
+        let (err, cycle_err) = mcp.call_tool(
+            "move_category",
+            json!({
+                "catalog": catalog_str,
+                "category_id": parent_cat_id,
+                "parent_id": cat_id
+            }),
+        );
+        assert!(err, "expected cycle rejection, got: {cycle_err}");
 
         // Create, update, delete Smart Folder.
         let (err, sf) = mcp.call_tool(

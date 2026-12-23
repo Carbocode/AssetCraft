@@ -435,6 +435,46 @@ impl Viewer {
         self.open.as_ref()?.catalog.as_ref().map(|(id, _)| *id)
     }
 
+    pub fn uses_space_for_playback(&self) -> bool {
+        let Some(open) = self.open.as_ref() else {
+            return false;
+        };
+        open.format
+            .is_some_and(|format| format.is_audio() || format.is_video())
+            || self.player.has_clip()
+    }
+
+    pub fn accepts_quick_preview_close(
+        &self,
+        ctx: &craft::egui::Context,
+        is_plain_space: bool,
+    ) -> bool {
+        let Some(open) = self.open.as_ref() else {
+            return false;
+        };
+        if any_open(ctx, OpenFilter::Keys) {
+            return false;
+        }
+        if is_plain_space && self.uses_space_for_playback() {
+            return false;
+        }
+        let slider_focused = [open.slider_id, open.transport_slider]
+            .into_iter()
+            .flatten()
+            .any(|id| focus::has(ctx, id));
+        !(slider_focused
+            || open.comments.editing()
+            || open.comments.saving
+            || (open.format.is_some_and(Format::is_font) && self.font.control_focused(ctx))
+            || (open.format == Some(Format::Text) && self.text.focused(ctx))
+            || (open
+                .format
+                .is_some_and(|format| format.is_audio() || format.is_video())
+                && self.player.control_focused(ctx))
+            || (open.format.is_some_and(Format::is_model) && self.scene.projection_focused(ctx))
+            || focus::focused_rec(ctx).is_some_and(|focused| focused.stop.text))
+    }
+
     pub fn path(&self) -> Option<&std::path::Path> {
         self.open.as_ref().map(|open| open.path.as_path())
     }
