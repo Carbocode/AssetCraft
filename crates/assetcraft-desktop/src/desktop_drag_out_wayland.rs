@@ -10,13 +10,12 @@
 use crate::desktop_drag_out::DragIconRgba;
 use crate::desktop_drag_out_linux::XdndPayloads;
 use craft::egui::{self, Event as EguiEvent, PointerButton, Pos2, RawInput, pos2};
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::Write;
 use std::os::fd::AsFd;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -783,15 +782,25 @@ fn run_wayland_drag_loop(
     }
     let _ = ready_tx.send(Ok(()));
 
-    let poll_timeout = Timespec {
-        tv_sec: 0,
-        tv_nsec: 15_000_000, // 15 ms
-    };
-
+    // Never call `queue.prepare_read()` / `guard.read()` on this auxiliary thread: `winit`'s
+    // main event loop owns socket reads for the shared `wl_display`, and calling `prepare_read()`
+    // concurrently stalls `winit`'s `wl_display_read_events()` on libwayland's reader barrier.
+    // `winit` automatically routes incoming events for our proxies into `queue`, so we only
+    // dispatch pending events and wake immediately on `DragCommand` via `rx.recv_timeout`.
     loop {
-        // Process any incoming drag commands first.
+        let wait = if state.has_active_self_drag() {
+            Duration::from_millis(4)
+        } else {
+            Duration::from_millis(25)
+        };
+        let first_cmd = match rx.recv_timeout(wait) {
+            Ok(cmd) => Some(cmd),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+
         let mut shutdown = false;
-        while let Ok(cmd) = rx.try_recv() {
+        for cmd in first_cmd.into_iter().chain(rx.try_iter()) {
             match cmd {
                 DragCommand::StartDrag {
                     surface,
@@ -818,16 +827,6 @@ fn run_wayland_drag_loop(
             break;
         }
         let _ = conn.flush();
-
-        if let Some(guard) = queue.prepare_read() {
-            let fd = guard.connection_fd();
-            let mut fds = [PollFd::new(&fd, PollFlags::IN)];
-            if poll(&mut fds, Some(&poll_timeout)).is_ok_and(|ready| ready > 0) {
-                let _ = guard.read();
-                let _ = queue.dispatch_pending(&mut state);
-            }
-            // Otherwise `guard` drops and cancels the read safely without blocking `winit`.
-        }
     }
 
     state.clear_offers();
