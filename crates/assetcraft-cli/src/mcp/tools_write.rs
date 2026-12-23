@@ -382,6 +382,49 @@ impl AssetCraftTools {
         })
     }
 
+    pub(super) fn tool_move_category(&self, args: &Value) -> Result<Value, String> {
+        let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), true)?;
+        let raw_id =
+            arg_str(args, "category_id").ok_or_else(|| "missing `category_id`".to_owned())?;
+        let category_id =
+            Uuid::parse_str(raw_id).map_err(|_| "category_id must be a valid UUID".to_owned())?;
+        let parent_id = match arg_str(args, "parent_id") {
+            Some(raw) if !raw.trim().is_empty() => Some(
+                Uuid::parse_str(raw.trim())
+                    .map_err(|_| "parent_id must be a valid UUID".to_owned())?,
+            ),
+            _ => None,
+        };
+        let position = args
+            .get("position")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+
+        block_on(async move {
+            let mut catalog = catalog_ref.open().await?;
+            let moved = catalog
+                .move_category(category_id, parent_id, position)
+                .await
+                .map_err(|e| e.to_string());
+            let categories = if moved.is_ok() {
+                catalog.categories().await.map_err(|e| e.to_string())
+            } else {
+                Ok(Vec::new())
+            };
+            let closed = catalog.close().await.map_err(|e| e.to_string());
+            moved?;
+            let categories = categories?;
+            closed?;
+            let updated = categories.into_iter().find(|c| c.id == category_id);
+            Ok(json!({
+                "id": category_id.to_string(),
+                "parent_id": parent_id.map(|p| p.to_string()),
+                "sort_order": updated.as_ref().map(|c| c.sort_order),
+                "name": updated.map(|c| c.name),
+            }))
+        })
+    }
+
     pub(super) fn tool_create_smart_folder(&self, args: &Value) -> Result<Value, String> {
         let catalog_ref = self.resolve_catalog(arg_str(args, "catalog"), true)?;
         let name = arg_str(args, "name")

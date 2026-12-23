@@ -43,6 +43,7 @@ mod desktop_scene_render;
 mod desktop_scene_viewer;
 mod desktop_semantic;
 mod desktop_shell;
+mod desktop_shortcuts;
 mod desktop_sound;
 mod desktop_text_page;
 mod desktop_text_syntax;
@@ -136,6 +137,7 @@ use desktop_semantic::{
     OnDemandTagSuggestJob, PendingSemanticAction, SemanticModelDialog, SemanticPerfProfile,
     SharedSemanticEngine,
 };
+use desktop_shortcuts::{ShortcutAction, ShortcutMap};
 use desktop_thumbnails::{
     ManagedPreview, PreviewSurface, Previews, SelectionPreview, paint_file_icon,
     paint_selection_ring,
@@ -257,6 +259,14 @@ enum Operation {
     ),
     CreateCategory(PathBuf, Category),
     SetCategoryAppearance(PathBuf, Uuid, Appearance),
+    MoveCategory(
+        PathBuf,
+        Uuid,
+        Option<Uuid>,
+        usize,
+        Browse,
+        Option<SemanticSearchCtx>,
+    ),
     SetLibraryAppearance(PathBuf, Appearance),
     ForgetLibrary(PathBuf),
     ForgetMissingLibraries(Vec<PathBuf>),
@@ -517,6 +527,7 @@ enum AssetOrder {
     NameDescending,
     Newest,
     Oldest,
+    Random,
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -559,6 +570,8 @@ struct ManagedResources {
 }
 
 struct DraggedAssets(Vec<Uuid>);
+
+struct DraggedCategory(Uuid);
 
 struct DraggedFiles {
     paths: Vec<PathBuf>,
@@ -860,6 +873,112 @@ const NAVIGATION_ITEMS: [(Option<AssetView>, &str, &str); 7] = [
     (None, "All Tags", "bookmark"),
     (Some(AssetView::Trash), "Trash", "trash"),
 ];
+
+fn category_is_descendant(categories: &[Category], candidate: Uuid, ancestor: Uuid) -> bool {
+    let mut cursor = Some(candidate);
+    let mut visited = HashSet::new();
+    while let Some(id) = cursor {
+        if id == ancestor {
+            return true;
+        }
+        if !visited.insert(id) {
+            break;
+        }
+        cursor = categories
+            .iter()
+            .find(|c| c.id == id)
+            .and_then(|c| c.parent);
+    }
+    false
+}
+
+fn category_sibling_position(categories: &[Category], id: Uuid) -> Option<(Option<Uuid>, usize)> {
+    let parent = categories.iter().find(|c| c.id == id)?.parent;
+    let index = categories
+        .iter()
+        .filter(|c| c.parent == parent)
+        .position(|c| c.id == id)?;
+    Some((parent, index))
+}
+
+enum CategoryDropTarget {
+    Onto(Uuid),
+    Gap(usize),
+}
+
+fn resolve_category_drop_target(
+    categories: &[Category],
+    tree_rows: &[(Uuid, Option<Uuid>)],
+    dragged: Uuid,
+    target: CategoryDropTarget,
+) -> Option<(Option<Uuid>, usize)> {
+    if dragged == DRAFT_CATEGORY {
+        return None;
+    }
+    let (old_parent, old_index) = category_sibling_position(categories, dragged)?;
+    let (new_parent, new_index) = match target {
+        CategoryDropTarget::Onto(target) => {
+            if target == DRAFT_CATEGORY
+                || target == dragged
+                || category_is_descendant(categories, target, dragged)
+            {
+                return None;
+            }
+            let child_count = categories
+                .iter()
+                .filter(|c| c.parent == Some(target) && c.id != dragged)
+                .count();
+            (Some(target), child_count)
+        }
+        CategoryDropTarget::Gap(insert) => {
+            if let Some(&(before_id, target_parent)) = tree_rows.get(insert) {
+                if before_id == DRAFT_CATEGORY {
+                    return None;
+                }
+                if target_parent == Some(dragged)
+                    || target_parent.is_some_and(|p| category_is_descendant(categories, p, dragged))
+                {
+                    return None;
+                }
+                let pos = categories
+                    .iter()
+                    .filter(|c| c.parent == target_parent && c.id != dragged)
+                    .position(|c| c.id == before_id)
+                    .unwrap_or_else(|| {
+                        categories
+                            .iter()
+                            .filter(|c| c.parent == target_parent && c.id != dragged)
+                            .count()
+                    });
+                (target_parent, pos)
+            } else {
+                let root_count = categories
+                    .iter()
+                    .filter(|c| c.parent.is_none() && c.id != dragged)
+                    .count();
+                (None, root_count)
+            }
+        }
+    };
+    if new_parent == old_parent && new_index == old_index {
+        return None;
+    }
+    Some((new_parent, new_index))
+}
+
+fn resolve_category_drop(
+    categories: &[Category],
+    tree_rows: &[(Uuid, Option<Uuid>)],
+    dragged: Uuid,
+    at: &DropAt<Uuid>,
+) -> Option<(Option<Uuid>, usize)> {
+    let target = match at {
+        DropAt::Onto(id) => CategoryDropTarget::Onto(*id),
+        DropAt::Gap { insert, .. } => CategoryDropTarget::Gap(*insert),
+        _ => return None,
+    };
+    resolve_category_drop_target(categories, tree_rows, dragged, target)
+}
 
 struct CategoryTree<'a> {
     rows: Vec<(&'a Category, usize)>,
@@ -1251,11 +1370,76 @@ fn category_sections<'a>(
     sections
 }
 
+const MIN_JUSTIFIED_ASPECT: f32 = 0.45;
+const MAX_JUSTIFIED_ASPECT: f32 = 3.0;
+
+pub(crate) fn justified_max_aspect(content_width: f32, row_height: f32, around_width: f32) -> f32 {
+    if !content_width.is_finite() || !row_height.is_finite() || !around_width.is_finite() {
+        return MAX_JUSTIFIED_ASPECT;
+    }
+    ((content_width - around_width).max(1.0) / row_height.max(1.0))
+        .clamp(MIN_JUSTIFIED_ASPECT, MAX_JUSTIFIED_ASPECT)
+}
+
+pub(crate) fn clamped_justified_aspect(width: u32, height: u32, max_aspect: f32) -> f32 {
+    if width == 0 || height == 0 {
+        return 1.0;
+    }
+    let ratio = width as f32 / height as f32;
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return 1.0;
+    }
+    let upper = if max_aspect.is_finite() {
+        max_aspect.max(MIN_JUSTIFIED_ASPECT)
+    } else {
+        MAX_JUSTIFIED_ASPECT
+    };
+    ratio.clamp(MIN_JUSTIFIED_ASPECT, upper)
+}
+
+pub(crate) fn thumb_aspect_from_size(width: u32, height: u32) -> ThumbAspect {
+    if width == 0 || height == 0 {
+        return ThumbAspect::SQUARE;
+    }
+    let max_dim = width.max(height);
+    let (w, h) = if max_dim <= 4096 {
+        (width as u16, height as u16)
+    } else {
+        let scale = 4096.0 / max_dim as f64;
+        (
+            ((width as f64 * scale).round() as u32).clamp(1, 4096) as u16,
+            ((height as f64 * scale).round() as u32).clamp(1, 4096) as u16,
+        )
+    };
+    ThumbAspect::new(w.max(1), h.max(1))
+}
+
+fn asset_dimensions(
+    previews: &Previews,
+    organization: &Organization,
+    row: &Row,
+) -> Option<(u32, u32)> {
+    if let Some(size) = previews.dimensions(&row.preview_path)
+        && size.width > 0
+        && size.height > 0
+    {
+        return Some((size.width, size.height));
+    }
+    organization
+        .assets
+        .get(&row.asset.id)
+        .and_then(|details| details.meta.as_ref())
+        .and_then(|meta| Some((meta.width?, meta.height?)))
+        .filter(|&(w, h)| w > 0 && h > 0)
+}
+
 struct Assets<'a> {
     rows: &'a [Row],
     positions: &'a HashMap<Uuid, usize>,
     grid: &'a AssetGrid,
     previews: &'a Previews,
+    organization: &'a Organization,
+    max_justified_aspect: f32,
 }
 
 impl Assets<'_> {
@@ -1287,9 +1471,9 @@ impl DisplayOrder<GridEntry> for Assets<'_> {
 impl ItemSource<GridEntry> for Assets<'_> {
     fn size_hint(&self, at: usize) -> SizeHint {
         self.row(&self.key(at))
-            .and_then(|row| self.previews.dimensions(&row.preview_path))
-            .map_or(SizeHint::Auto, |size| {
-                SizeHint::Aspect(size.width as f32 / size.height.max(1) as f32)
+            .and_then(|row| asset_dimensions(self.previews, self.organization, row))
+            .map_or(SizeHint::Auto, |(w, h)| {
+                SizeHint::Aspect(clamped_justified_aspect(w, h, self.max_justified_aspect))
             })
     }
 }
@@ -1881,20 +2065,34 @@ fn filter_menu(
     }
 }
 
-fn order_menu(ui: &mut Ui, order: &mut AssetOrder) {
+fn order_menu(ui: &mut Ui, order: &mut AssetOrder, reshuffle: &mut bool) {
     for (value, name) in [
         (AssetOrder::ViewDefault, "Default order"),
         (AssetOrder::Name, "Name A–Z"),
         (AssetOrder::NameDescending, "Name Z–A"),
         (AssetOrder::Newest, "Newest added"),
         (AssetOrder::Oldest, "Oldest added"),
+        (AssetOrder::Random, "Random / Shuffle"),
     ] {
         if MenuItem::new(Word::plain(name))
             .check(*order == value)
             .show(ui)
             .ran
         {
+            if value == AssetOrder::Random {
+                *reshuffle = true;
+            }
             *order = value;
+        }
+    }
+    if *order == AssetOrder::Random {
+        Divider::horizontal().show(ui);
+        if MenuItem::new(Word::plain("Reshuffle"))
+            .icon(IconSpec::svg(IconId::new("refresh")))
+            .show(ui)
+            .ran
+        {
+            *reshuffle = true;
         }
     }
 }
@@ -1922,6 +2120,8 @@ struct AddTagsDraft {
     assets: Vec<Uuid>,
     available: Vec<String>,
     selected: BTreeSet<String>,
+    input: String,
+    focus_input: bool,
 }
 
 #[derive(Default)]
@@ -2284,6 +2484,8 @@ struct Desktop {
     semantic_compute: assetcraft::ComputeDevicePreference,
     semantic_search_mode: assetcraft::SearchMode,
     displayed_search_mode: assetcraft::SearchMode,
+    shortcuts: ShortcutMap,
+    focus_library_search: bool,
     semantic_download_dialog: Option<SemanticModelDialog>,
     similar_label: Option<String>,
     similar_scores: HashMap<Uuid, f32>,
@@ -2505,6 +2707,8 @@ impl Desktop {
             semantic_compute,
             semantic_search_mode,
             displayed_search_mode: semantic_search_mode,
+            shortcuts: desktop_recents::shortcuts(),
+            focus_library_search: false,
             semantic_download_dialog: None,
             similar_label: None,
             similar_scores: HashMap::new(),
@@ -2964,6 +3168,7 @@ impl Desktop {
             semantic_perf: self.semantic_perf,
             semantic_compute: self.semantic_compute,
             semantic_search_mode: self.semantic_search_mode,
+            shortcuts: self.shortcuts.clone(),
         }
     }
 
@@ -3031,6 +3236,12 @@ impl Desktop {
             self.semantic_search_mode = prefs.semantic_search_mode;
             self.displayed_search_mode = prefs.semantic_search_mode;
             desktop_recents::set_semantic_search_mode(prefs.semantic_search_mode);
+        }
+        if baseline.is_none_or(|b| prefs.shortcuts != b.shortcuts)
+            && prefs.shortcuts != self.shortcuts
+        {
+            self.shortcuts = prefs.shortcuts;
+            desktop_recents::set_shortcuts(&self.shortcuts);
         }
         if profile_changed
             && assetcraft::semantic_model_status(self.semantic_profile).installed
@@ -5675,6 +5886,7 @@ impl Desktop {
                 parent,
                 name: String::new(),
                 appearance: Appearance::default(),
+                sort_order: 0,
             },
             focus: true,
         });
@@ -5705,14 +5917,69 @@ impl Desktop {
         let cancel = Cell::new(false);
         let draft_icon = Cell::new(None);
         let can_drop = idle && self.browse.view != AssetView::Trash;
+        let can_reorder = idle && draft.is_none();
+        let categories_for_between = self.categories.clone();
+        let rows_snapshot: Vec<(Uuid, Option<Uuid>)> = tree
+            .rows
+            .iter()
+            .map(|(cat, _)| (cat.id, cat.parent))
+            .collect();
+        let rows_for_between = rows_snapshot.clone();
+        let categories_for_onto = self.categories.clone();
         let mut list = List::new(Word::plain("Categories"))
             .select(SelectMode::Single)
             .tree(true)
             .tree_leaves(TreeLeaves::Aligned)
             .natural_height(true)
+            .drag_payload(move |drag| {
+                can_reorder
+                    .then(|| drag.keys.first().copied())
+                    .flatten()
+                    .filter(|&id| id != DRAFT_CATEGORY)
+                    .map(DraggedCategory)
+            })
             .takes_drop(DropKind::new::<DraggedAssets>(
                 DropPlace::Onto,
                 move |_, at| can_drop && matches!(at, DropAt::Onto(id) if *id != DRAFT_CATEGORY),
+            ))
+            .takes_drop(DropKind::new::<DraggedCategory>(
+                DropPlace::Between,
+                move |dragged, at| {
+                    if !can_reorder || dragged.0 == DRAFT_CATEGORY {
+                        return false;
+                    }
+                    let DropAt::Gap { insert, .. } = at else {
+                        return false;
+                    };
+                    if let Some(&(before_id, before_parent)) = rows_for_between.get(*insert) {
+                        if before_id == DRAFT_CATEGORY {
+                            return false;
+                        }
+                        if before_parent == Some(dragged.0)
+                            || before_parent.is_some_and(|p| {
+                                category_is_descendant(&categories_for_between, p, dragged.0)
+                            })
+                        {
+                            return false;
+                        }
+                    }
+                    true
+                },
+            ))
+            .takes_drop(DropKind::new::<DraggedCategory>(
+                DropPlace::Onto,
+                move |dragged, at| {
+                    if !can_reorder || dragged.0 == DRAFT_CATEGORY {
+                        return false;
+                    }
+                    matches!(
+                        at,
+                        DropAt::Onto(target)
+                            if *target != DRAFT_CATEGORY
+                                && *target != dragged.0
+                                && !category_is_descendant(&categories_for_onto, *target, dragged.0)
+                    )
+                },
             ))
             .activate(ActivateOn::Click)
             .selection(Bind::given(selection))
@@ -5802,15 +6069,28 @@ impl Desktop {
                     }
                 });
         }
+        let mut move_to_root = None;
         if let Some(id) = out.menu.as_ref().map(|request| request.key)
             && id != DRAFT_CATEGORY
             && let Some(at) = tree.index_of(&id)
         {
-            let appearance = &tree.rows[at].0.appearance;
+            let category = tree.rows[at].0;
+            let appearance = &category.appearance;
+            let is_nested = category.parent.is_some();
             let _ = Menu::context(Word::plain("Category appearance"), &out.response).show(
                 ui,
                 |ui, _| {
                     change = appearance_menu(ui, appearance).map(|look| (id, look));
+                    if is_nested {
+                        Divider::horizontal().show(ui);
+                        if MenuItem::new(Word::plain("Move to top level"))
+                            .enabled(idle)
+                            .show(ui)
+                            .ran
+                        {
+                            move_to_root = Some(id);
+                        }
+                    }
                     Divider::horizontal().show(ui);
                     if MenuItem::new(Word::plain("Delete category…"))
                         .enabled(idle)
@@ -5857,18 +6137,34 @@ impl Desktop {
                 );
             }
         }
+        let mut pending_category_move = move_to_root.map(|id| {
+            let root_count = self
+                .categories
+                .iter()
+                .filter(|c| c.parent.is_none() && c.id != id)
+                .count();
+            (id, None, root_count)
+        });
         for event in out.events {
             match event {
-                CollectionEvent::Dropped {
-                    at: DropAt::Onto(id),
-                    payload,
-                    ..
-                } if can_drop && id != DRAFT_CATEGORY => {
-                    if let Some(assets) = payload.get::<DraggedAssets>() {
+                CollectionEvent::Dropped { at, payload, .. } => {
+                    if let (DropAt::Onto(id), Some(assets)) = (&at, payload.get::<DraggedAssets>())
+                        && can_drop
+                        && *id != DRAFT_CATEGORY
+                    {
                         self.edit_metadata(
                             assets.0.clone(),
-                            MetadataEdit::Category { id, linked: true },
+                            MetadataEdit::Category {
+                                id: *id,
+                                linked: true,
+                            },
                         );
+                    } else if let Some(dragged) = payload.get::<DraggedCategory>()
+                        && can_reorder
+                        && let Some((new_parent, new_index)) =
+                            resolve_category_drop(&self.categories, &rows_snapshot, dragged.0, &at)
+                    {
+                        pending_category_move = Some((dragged.0, new_parent, new_index));
                     }
                 }
                 CollectionEvent::Activate(id) if id != DRAFT_CATEGORY => {
@@ -5891,6 +6187,45 @@ impl Desktop {
                 _ => {}
             }
         }
+        if let Some((id, new_parent, new_index)) = pending_category_move {
+            self.move_category(id, new_parent, new_index);
+        }
+    }
+
+    fn move_category(&mut self, id: Uuid, new_parent: Option<Uuid>, new_index: usize) {
+        if !self.idle() {
+            return;
+        }
+        let Some(library) = &self.library else {
+            return;
+        };
+        if let Some((old_parent, old_index)) = category_sibling_position(&self.categories, id)
+            && (old_parent != new_parent || old_index != new_index)
+        {
+            self.library_undo.push(desktop_undo::LibraryUndoEntry {
+                label: "Move category".to_owned(),
+                undo: vec![desktop_undo::LibraryCatalogStep::MoveCategory {
+                    id,
+                    parent: old_parent,
+                    position: old_index,
+                }],
+                redo: vec![desktop_undo::LibraryCatalogStep::MoveCategory {
+                    id,
+                    parent: new_parent,
+                    position: new_index,
+                }],
+            });
+        }
+        if let Some(parent_id) = new_parent {
+            self.open_categories.set(&parent_id, true);
+        }
+        let path = library.path.clone();
+        let browse = self.browse.clone();
+        let ctx = self.semantic_search_ctx();
+        self.submit(
+            Operation::MoveCategory(path, id, new_parent, new_index, browse, ctx),
+            Word::plain("Moving category…"),
+        );
     }
 
     fn build_metadata_undo_entry(
@@ -6813,7 +7148,7 @@ impl Desktop {
             .filter(|tag| tag_counts.get(*tag) != Some(&ids.len()));
         if Button::new(Word::plain("Add tag"))
             .size(ControlSize::Sm)
-            .enabled(enabled && available.clone().next().is_some())
+            .enabled(enabled)
             .show(ui)
             .clicked()
         {
@@ -6821,6 +7156,8 @@ impl Desktop {
                 assets: ids.to_vec(),
                 available: available.cloned().collect(),
                 selected: BTreeSet::new(),
+                input: String::new(),
+                focus_input: true,
             });
         }
 
@@ -8836,6 +9173,7 @@ impl Desktop {
             },
         );
 
+        let mut reshuffle = false;
         ui.scope_builder(
             UiBuilder::new()
                 .id_salt("search")
@@ -8852,10 +9190,15 @@ impl Desktop {
                     .show(ui);
                 let _ = Menu::new(Word::plain("Sort"))
                     .opened_by(&sort, Trigger::Click)
-                    .show(ui, |ui, _| order_menu(ui, &mut next.order));
+                    .show(ui, |ui, _| {
+                        order_menu(ui, &mut next.order, &mut reshuffle);
+                    });
                 self.display_control(ui);
             },
         );
+        if reshuffle {
+            next.shuffle = Uuid::new_v4();
+        }
 
         let search_mode_changed = self.semantic_search_mode != prev_search_mode;
         if search_mode_changed {
@@ -8919,15 +9262,18 @@ impl Desktop {
             craft::egui::vec2(width, sizes.control.md),
             Layout::left_to_right(Align::Center),
             |ui| {
-                TextField::search(Word::plain("Search assets"), Bind::bound(&mut self.query))
-                    .placeholder(Word::plain(placeholder))
-                    .sizing(Sizing::FillWidth)
-                    .clear_button(!compact)
-                    .size(ControlSize::Md)
-                    .submits()
-                    .enabled(enabled)
-                    .show(ui)
-                    .submitted
+                let mut search_field =
+                    TextField::search(Word::plain("Search assets"), Bind::bound(&mut self.query))
+                        .placeholder(Word::plain(placeholder))
+                        .sizing(Sizing::FillWidth)
+                        .clear_button(!compact)
+                        .size(ControlSize::Md)
+                        .submits()
+                        .enabled(enabled);
+                if std::mem::take(&mut self.focus_library_search) {
+                    search_field = search_field.request_focus(FocusRequest::Take);
+                }
+                search_field.show(ui).submitted
             },
         )
         .inner
@@ -10289,35 +10635,63 @@ impl Desktop {
         if !self.idle() || !self.workspace_shortcuts_enabled(ui.ctx()) {
             return;
         }
-        if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::A)) {
+        if self.shortcuts.consume(ShortcutAction::QuickPreview, ui) {
+            let lead = self
+                .selection
+                .lead
+                .and_then(GridEntry::asset)
+                .or_else(|| self.selected_library_asset_ids(None).into_iter().next());
+            if let Some(id) = lead
+                && let Some(&at) = self.positions.get(&id)
+            {
+                self.open_asset(at, ui.ctx());
+            }
+        } else if self.shortcuts.consume(ShortcutAction::SelectAll, ui) {
             self.select_all_library_assets();
-        } else if ui.input_mut(|input| {
-            input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
-                || input.consume_key(Modifiers::COMMAND, Key::Y)
-        }) {
+        } else if self.shortcuts.consume(ShortcutAction::Redo, ui)
+            || ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Y))
+        {
             if self.library_undo.can_redo() {
                 self.redo_library();
             }
-        } else if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Z)) {
+        } else if self.shortcuts.consume(ShortcutAction::Undo, ui) {
             if self.library_undo.can_undo() {
                 self.undo_library();
             }
-        } else if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::C)) {
+        } else if self.shortcuts.consume(ShortcutAction::Copy, ui) {
             let ids = self.selected_library_asset_ids(None);
             if !ids.is_empty() {
                 self.copy_library_assets(ids, None);
             }
-        } else if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::X)) {
+        } else if self.shortcuts.consume(ShortcutAction::Cut, ui) {
             if let Some(cat_id) = self.browse.category() {
                 let ids = self.selected_library_asset_ids(None);
                 if !ids.is_empty() {
                     self.copy_library_assets(ids, Some(cat_id));
                 }
             }
-        } else if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::V)) {
+        } else if self.shortcuts.consume(ShortcutAction::Paste, ui) {
             self.paste_into_library();
-        } else if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Delete)) {
+        } else if self.shortcuts.consume(ShortcutAction::MoveToTrash, ui) {
             self.trash_selected_library_assets();
+        } else if self.shortcuts.consume(ShortcutAction::FocusSearch, ui) {
+            self.focus_library_search = true;
+        } else if self.shortcuts.consume(ShortcutAction::ToggleNavigation, ui) {
+            self.navigation_hidden = !self.navigation_hidden;
+        } else if self.shortcuts.consume(ShortcutAction::ToggleInspector, ui) {
+            self.inspector_hidden = !self.inspector_hidden;
+        } else if self.shortcuts.consume(ShortcutAction::Reshuffle, ui)
+            && let Some(library) = &self.library
+        {
+            let mut next = self.browse.clone();
+            next.order = AssetOrder::Random;
+            next.shuffle = Uuid::new_v4();
+            let path = library.path.clone();
+            let ctx = self.semantic_search_ctx();
+            self.submit(
+                Operation::Find(path, next, ctx, false),
+                Word::plain("Shuffling assets…"),
+            );
         }
     }
 
@@ -10363,18 +10737,18 @@ impl Desktop {
                 let _ =
                     Menu::context(Word::plain("Library actions"), &response).show(ui, |ui, _| {
                         do_paste = MenuItem::new(Word::plain("Paste"))
-                            .shortcut(desktop_clipboard::shortcut_hint("V"))
+                            .shortcut(self.shortcuts.hint(ShortcutAction::Paste))
                             .enabled(can_paste)
                             .show(ui)
                             .ran;
                         Divider::horizontal().show(ui);
                         do_undo = MenuItem::new(undo_label.clone())
-                            .shortcut(desktop_clipboard::shortcut_hint("Z"))
+                            .shortcut(self.shortcuts.hint(ShortcutAction::Undo))
                             .enabled(idle && self.library_undo.can_undo())
                             .show(ui)
                             .ran;
                         do_redo = MenuItem::new(redo_label.clone())
-                            .shortcut(desktop_clipboard::shortcut_shift_hint("Z"))
+                            .shortcut(self.shortcuts.hint(ShortcutAction::Redo))
                             .enabled(idle && self.library_undo.can_redo())
                             .show(ui)
                             .ran;
@@ -10389,14 +10763,8 @@ impl Desktop {
             }
             return;
         }
-        let source = Assets {
-            rows: &self.rows,
-            positions: &self.positions,
-            grid: &self.asset_grid,
-            previews: &self.previews,
-        };
         let justified = self.display == DisplayMode::Justified && self.zoom < self.zoom_limit;
-        let fit_sections = !justified && !source.grid.groups.is_empty();
+        let fit_sections = !justified && !self.asset_grid.groups.is_empty();
         let showing_similar = !self.similar_scores.is_empty();
         let show_caption = self.show_details || showing_similar;
         let caption = if show_caption {
@@ -10413,16 +10781,28 @@ impl Desktop {
         } else {
             pad
         };
+        let content_width =
+            (ui.available_width() - 2.0 * (f32::from(horizontal_pad) + inset)).max(1.0);
+        let style = StyleCx::of_env(ui.ctx(), &env);
+        let surround = Tile::around_picture(&style, caption, show_caption).width();
+        let thumb = env.tokens.size.thumb.card;
+        let max_justified_aspect =
+            justified_max_aspect(content_width, self.zoom as f32 * thumb, surround);
+        let source = Assets {
+            rows: &self.rows,
+            positions: &self.positions,
+            grid: &self.asset_grid,
+            previews: &self.previews,
+            organization: &self.organization,
+            max_justified_aspect,
+        };
         let scale = if fit_sections {
-            let width = (ui.available_width() - 2.0 * (f32::from(horizontal_pad) + inset)).max(1.0);
-            let style = StyleCx::of_env(ui.ctx(), &env);
-            let surround = Tile::around_picture(&style, caption, show_caption).width();
+            let width = content_width;
             let gap = if show_caption {
                 env.tokens.space.gap.stack
             } else {
                 0.0
             };
-            let thumb = env.tokens.size.thumb.card;
             let card = self.zoom as f32 * thumb + surround;
             let columns = ((width + gap) / (card + gap)).floor().max(1.0);
             // The grouped arrangement counts columns again inside its insets.
@@ -10473,22 +10853,21 @@ impl Desktop {
                         return Tile::new("");
                     };
                     let path = &row.preview_path;
-                    let size = self.previews.dimensions(path);
+                    let dims = asset_dimensions(&self.previews, &self.organization, row);
                     let mut tile = Tile::new(row.asset.display_name.clone()).flat_thumbnail();
                     let match_pct = self
                         .similar_scores
                         .get(&row.asset.id)
                         .map(|&s| (s.clamp(0.0, 1.0) * 100.0).round() as u32);
-                    match (match_pct, self.show_details.then_some(size).flatten()) {
-                        (Some(pct), Some(size)) => {
-                            tile = tile
-                                .detail(format!("{pct}% match · {} × {}", size.width, size.height));
+                    match (match_pct, self.show_details.then_some(dims).flatten()) {
+                        (Some(pct), Some((width, height))) => {
+                            tile = tile.detail(format!("{pct}% match · {width} × {height}"));
                         }
                         (Some(pct), None) => {
                             tile = tile.detail(format!("{pct}% match"));
                         }
-                        (None, Some(size)) => {
-                            tile = tile.detail(format!("{} × {} px", size.width, size.height));
+                        (None, Some((width, height))) => {
+                            tile = tile.detail(format!("{width} × {height} px"));
                         }
                         (None, None) => {}
                     }
@@ -10497,9 +10876,8 @@ impl Desktop {
                             Word::plain("Original unavailable").into(),
                         )));
                     }
-                    let aspect = size.map_or(ThumbAspect::SQUARE, |size| {
-                        ThumbAspect::new(size.width as u16, size.height as u16)
-                    });
+                    let aspect =
+                        dims.map_or(ThumbAspect::SQUARE, |(w, h)| thumb_aspect_from_size(w, h));
                     let is_selected = selected.contains(key);
                     let previews = &self.previews;
                     tile.thumb(aspect, move |cx, rect| {
@@ -11347,14 +11725,24 @@ impl Desktop {
         self.paint_drag_preview(ui);
         self.receive_pick(ui.ctx());
         self.dialogs.run(ui);
-        if viewing
-            && !modal_open
-            && let Some(action) = self.viewer.keyboard(ui)
-        {
-            if self.browsing_files {
-                self.file_viewer_action(action);
-            } else {
-                self.viewer_action(action, ui.ctx());
+        if viewing && !modal_open {
+            let quick_binding = self.shortcuts.binding(ShortcutAction::QuickPreview);
+            if self
+                .viewer
+                .accepts_quick_preview_close(ui.ctx(), quick_binding.is_plain_space())
+                && quick_binding.consume(ui)
+            {
+                if self.browsing_files {
+                    self.file_viewer_action(ViewerAction::Back);
+                } else {
+                    self.viewer_action(ViewerAction::Back, ui.ctx());
+                }
+            } else if let Some(action) = self.viewer.keyboard(ui) {
+                if self.browsing_files {
+                    self.file_viewer_action(action);
+                } else {
+                    self.viewer_action(action, ui.ctx());
+                }
             }
         }
         if let Some(message) = self.announcement.take() {
@@ -12235,6 +12623,7 @@ mod clipboard_shortcuts_undo_tests {
                 name: "Inbox".to_owned(),
                 parent: None,
                 appearance: Appearance::default(),
+                sort_order: 0,
             };
             let created = block_on(Operation::CreateCategory(catalog_path.clone(), cat).run(None));
             desktop.apply_work(created, None, None);
@@ -12378,6 +12767,7 @@ mod clipboard_shortcuts_undo_tests {
                 name: "Favs".to_owned(),
                 parent: None,
                 appearance: Appearance::default(),
+                sort_order: 0,
             };
             let created = block_on(Operation::CreateCategory(catalog_path.clone(), cat).run(None));
             desktop.apply_work(created, None, None);
@@ -12673,5 +13063,78 @@ mod clipboard_shortcuts_undo_tests {
         desktop.cancel_pending_pick();
         assert!(desktop.pending_pick.is_none());
         assert!(desktop.file_manager_idle());
+    }
+
+    #[test]
+    fn justified_aspect_helpers_clamp_extremes_and_handle_large_dimensions() {
+        // Ultra-wide panorama on a narrow viewport must not overflow content width.
+        let max_a = justified_max_aspect(400.0, 200.0, 16.0);
+        assert!((max_a - 1.92).abs() < 0.01);
+        let wide = clamped_justified_aspect(10000, 500, max_a);
+        assert!((wide - max_a).abs() < 1e-4);
+
+        // Ultra-tall sprite strip is clamped to MIN_JUSTIFIED_ASPECT so row height stays bounded.
+        let tall = clamped_justified_aspect(100, 5000, MAX_JUSTIFIED_ASPECT);
+        assert!((tall - MIN_JUSTIFIED_ASPECT).abs() < 1e-4);
+
+        // Zero dimensions fall back safely to square.
+        assert_eq!(clamped_justified_aspect(0, 100, MAX_JUSTIFIED_ASPECT), 1.0);
+        assert_eq!(thumb_aspect_from_size(0, 100), ThumbAspect::SQUARE);
+
+        // Huge dimensions > u16::MAX scale down proportionally without u16 wraparound.
+        let big = thumb_aspect_from_size(80_000, 40_000);
+        assert_eq!(big, ThumbAspect::new(4096, 2048));
+    }
+
+    #[test]
+    fn resolve_category_drop_reorders_reparents_and_blocks_cycles() {
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let c = Uuid::new_v4();
+        let categories = vec![
+            Category {
+                id: a,
+                parent: None,
+                name: "A".to_owned(),
+                appearance: Appearance::default(),
+                sort_order: 0,
+            },
+            Category {
+                id: b,
+                parent: Some(a),
+                name: "B".to_owned(),
+                appearance: Appearance::default(),
+                sort_order: 0,
+            },
+            Category {
+                id: c,
+                parent: None,
+                name: "C".to_owned(),
+                appearance: Appearance::default(),
+                sort_order: 1,
+            },
+        ];
+        let tree_rows = vec![(a, None), (b, Some(a)), (c, None)];
+
+        // Dropping A onto its child B is rejected (cycle).
+        assert_eq!(
+            resolve_category_drop_target(&categories, &tree_rows, a, CategoryDropTarget::Onto(b)),
+            None
+        );
+        // Dropping C onto A reparents C as child of A at index 1.
+        assert_eq!(
+            resolve_category_drop_target(&categories, &tree_rows, c, CategoryDropTarget::Onto(a)),
+            Some((Some(a), 1))
+        );
+        // Dropping C before A reorders C to root index 0.
+        assert_eq!(
+            resolve_category_drop_target(&categories, &tree_rows, c, CategoryDropTarget::Gap(0)),
+            Some((None, 0))
+        );
+        // Dropping nested B past the end moves B to root.
+        assert_eq!(
+            resolve_category_drop_target(&categories, &tree_rows, b, CategoryDropTarget::Gap(3)),
+            Some((None, 2))
+        );
     }
 }

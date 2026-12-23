@@ -1,4 +1,5 @@
 use super::desktop_semantic::SemanticPerfProfile;
+use super::desktop_shortcuts::ShortcutMap;
 use assetcraft::{
     Appearance, ComputeDevicePreference, Library, LibraryKind, SearchMode, SemanticModelProfile,
     local_file,
@@ -77,6 +78,8 @@ struct DesktopSettings {
     semantic_compute: ComputeDevicePreference,
     #[serde(default)]
     semantic_search_mode: SearchMode,
+    #[serde(default)]
+    shortcuts: ShortcutMap,
 }
 
 impl Default for DesktopSettings {
@@ -97,6 +100,7 @@ impl Default for DesktopSettings {
             semantic_perf: SemanticPerfProfile::Balanced,
             semantic_compute: ComputeDevicePreference::Auto,
             semantic_search_mode: SearchMode::Hybrid,
+            shortcuts: ShortcutMap::default(),
         }
     }
 }
@@ -393,6 +397,17 @@ pub fn semantic_search_mode() -> SearchMode {
 pub fn set_semantic_search_mode(mode: SearchMode) {
     let mut store = open_settings();
     store.update(|settings| settings.semantic_search_mode = mode);
+    let _ = store.flush();
+}
+
+pub fn shortcuts() -> ShortcutMap {
+    let store = open_settings();
+    store.get().shortcuts.clone()
+}
+
+pub fn set_shortcuts(shortcuts: &ShortcutMap) {
+    let mut store = open_settings();
+    store.update(|settings| settings.shortcuts = shortcuts.clone());
     let _ = store.flush();
 }
 

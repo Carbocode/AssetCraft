@@ -99,7 +99,7 @@ use craft::sniff::HEAD;
 use sha2::{Digest, Sha256};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqliteSynchronous};
 use sqlx::{Connection, Row};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error as StdError;
 use std::fmt;
 use std::fs;
@@ -133,9 +133,11 @@ const STAGE_REVISION_VERSION: u32 = 26;
 const PROVENANCE_LICENSE_VERSION: u32 = 27;
 const WATCH_FOLDERS_VERSION: u32 = 28;
 const TIMED_COMMENTS_VERSION: u32 = 29;
-const SCHEMA_VERSION: u32 = TIMED_COMMENTS_VERSION;
+const CATEGORY_ORDER_VERSION: u32 = 30;
+const SCHEMA_VERSION: u32 = CATEGORY_ORDER_VERSION;
 const LIBRARY_FORMAT_VERSION: u32 = 1;
 const CONTENT_LIBRARY_FORMAT: u32 = 2;
+const CATEGORY_ORDER_SCHEMA: &str = include_str!("../migrations/schema_30.sql");
 const TIMED_COMMENTS_SCHEMA: &str = include_str!("../migrations/schema_29.sql");
 const WATCH_FOLDERS_SCHEMA: &str = include_str!("../migrations/schema_28.sql");
 const PROVENANCE_LICENSE_SCHEMA: &str = include_str!("../migrations/schema_27.sql");
@@ -169,6 +171,7 @@ pub enum Error {
     EmptyCategoryName,
     CategoryNameExists,
     CategoryMissing,
+    InvalidCategoryParent,
     InvalidRating,
     InvalidCommentPoint,
     InvalidCommentTimestamp,
@@ -225,6 +228,9 @@ impl fmt::Display for Error {
                 out.write_str("Enter a comment of 1 to 4096 characters without null characters")
             }
             Self::CategoryMissing => out.write_str("This category no longer exists"),
+            Self::InvalidCategoryParent => {
+                out.write_str("Cannot move a category into itself or one of its subcategories")
+            }
             Self::UnrecognizedCatalog => out.write_str("This file is not an AssetCraft catalog"),
             Self::UnsupportedSchema(version) => {
                 write!(out, "AssetCraft catalog version {version} is unsupported")
@@ -324,6 +330,7 @@ pub struct Category {
     pub parent: Option<Uuid>,
     pub name: String,
     pub appearance: CategoryAppearance,
+    pub sort_order: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1604,10 +1611,13 @@ impl Catalog {
     }
 
     async fn read_categories(db: &mut SqliteConnection) -> Result<Vec<Category>, Error> {
-        let rows =
-            sqlx::query("SELECT id, parent_id, name, icon, color FROM folder ORDER BY name, id")
-                .fetch_all(db)
-                .await?;
+        let rows = sqlx::query(
+            "SELECT id, parent_id, name, icon, color, sort_order
+             FROM folder
+             ORDER BY sort_order ASC, name COLLATE NOCASE ASC, id ASC",
+        )
+        .fetch_all(db)
+        .await?;
         rows.iter()
             .map(|row| {
                 let parent: Option<Vec<u8>> = row.try_get("parent_id")?;
@@ -1622,6 +1632,7 @@ impl Catalog {
                         icon: row.try_get("icon")?,
                         color: row.try_get("color")?,
                     },
+                    sort_order: row.try_get("sort_order")?,
                 })
             })
             .collect()
@@ -1647,18 +1658,118 @@ impl Catalog {
             return Err(Error::EmptyCategoryName);
         }
         let id = Uuid::new_v4();
-        let result = sqlx::query("INSERT INTO folder (id, parent_id, name, icon, color) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING")
-            .bind(id.as_bytes().as_slice())
-            .bind(parent.as_ref().map(|value| value.as_bytes().as_slice()))
-            .bind(name)
-            .bind(&appearance.icon)
-            .bind(appearance.color.as_deref())
-            .execute(&mut self.db)
-            .await?;
+        let next_order: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(sort_order) + 1, 0) FROM folder WHERE parent_id IS ?",
+        )
+        .bind(parent.as_ref().map(|value| value.as_bytes().as_slice()))
+        .fetch_one(&mut self.db)
+        .await?;
+        let result = sqlx::query(
+            "INSERT INTO folder (id, parent_id, name, icon, color, sort_order)
+             VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+        )
+        .bind(id.as_bytes().as_slice())
+        .bind(parent.as_ref().map(|value| value.as_bytes().as_slice()))
+        .bind(name)
+        .bind(&appearance.icon)
+        .bind(appearance.color.as_deref())
+        .bind(next_order)
+        .execute(&mut self.db)
+        .await?;
         if result.rows_affected() == 0 {
             return Err(Error::CategoryNameExists);
         }
         Ok(id)
+    }
+
+    /// Reorders a category among its siblings and/or reparents it under `new_parent`
+    /// (`None` for top-level root). Works identically on Linked and Managed libraries.
+    pub async fn move_category(
+        &mut self,
+        id: Uuid,
+        new_parent: Option<Uuid>,
+        new_index: Option<usize>,
+    ) -> Result<(), Error> {
+        let mut tx = self.db.begin_with("BEGIN IMMEDIATE").await?;
+        let categories = Self::read_categories(&mut tx).await?;
+        let Some(current) = categories.iter().find(|c| c.id == id) else {
+            return Err(Error::CategoryMissing);
+        };
+        let old_parent = current.parent;
+        let current_name = current.name.clone();
+
+        if let Some(target_parent) = new_parent {
+            if target_parent == id {
+                return Err(Error::InvalidCategoryParent);
+            }
+            if !categories.iter().any(|c| c.id == target_parent) {
+                return Err(Error::CategoryMissing);
+            }
+            // Reject cycles: walk up from target_parent to ensure we never reach `id`.
+            let parent_map: HashMap<Uuid, Option<Uuid>> =
+                categories.iter().map(|c| (c.id, c.parent)).collect();
+            let mut cursor = Some(target_parent);
+            let mut seen = HashSet::new();
+            while let Some(node) = cursor {
+                if node == id {
+                    return Err(Error::InvalidCategoryParent);
+                }
+                if !seen.insert(node) {
+                    break;
+                }
+                cursor = parent_map.get(&node).copied().flatten();
+            }
+        }
+
+        if new_parent != old_parent {
+            let duplicate = categories
+                .iter()
+                .any(|c| c.id != id && c.parent == new_parent && c.name == current_name);
+            if duplicate {
+                return Err(Error::CategoryNameExists);
+            }
+            sqlx::query("UPDATE folder SET parent_id = ? WHERE id = ?")
+                .bind(new_parent.as_ref().map(|value| value.as_bytes().as_slice()))
+                .bind(id.as_bytes().as_slice())
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        let mut target_siblings: Vec<Uuid> = categories
+            .iter()
+            .filter(|c| c.parent == new_parent && c.id != id)
+            .map(|c| c.id)
+            .collect();
+        let insert_at = new_index
+            .unwrap_or(target_siblings.len())
+            .min(target_siblings.len());
+        target_siblings.insert(insert_at, id);
+
+        for (order, sibling_id) in target_siblings.iter().enumerate() {
+            sqlx::query("UPDATE folder SET sort_order = ? WHERE id = ?")
+                .bind(order as i64)
+                .bind(sibling_id.as_bytes().as_slice())
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        if new_parent != old_parent {
+            let old_siblings: Vec<Uuid> = categories
+                .iter()
+                .filter(|c| c.parent == old_parent && c.id != id)
+                .map(|c| c.id)
+                .collect();
+            for (order, sibling_id) in old_siblings.iter().enumerate() {
+                sqlx::query("UPDATE folder SET sort_order = ? WHERE id = ?")
+                    .bind(order as i64)
+                    .bind(sibling_id.as_bytes().as_slice())
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+
+        tx.commit().await?;
+        Ok(())
     }
 
     pub async fn set_category_appearance(
@@ -2019,25 +2130,54 @@ impl Catalog {
                 .tags
                 .push(tag);
         }
-        let categories = sqlx::query("SELECT f.asset_id AS id, folder_id, COALESCE(s.trashed, 0) AS trashed FROM folder_asset f
-            LEFT JOIN asset_state s ON s.asset_id = f.asset_id")
-            .fetch_all(&mut *db).await?;
+        let folder_rows = sqlx::query("SELECT id, parent_id FROM folder")
+            .fetch_all(&mut *db)
+            .await?;
+        let mut folder_parents: HashMap<Uuid, Option<Uuid>> =
+            HashMap::with_capacity(folder_rows.len());
+        for row in folder_rows {
+            let folder_id = read_id(&row)?;
+            let parent: Option<Vec<u8>> = row.try_get("parent_id")?;
+            let parent_id = parent
+                .map(|bytes| Uuid::from_slice(&bytes))
+                .transpose()
+                .map_err(|_| Error::InvalidRecord("parent category"))?;
+            folder_parents.insert(folder_id, parent_id);
+        }
+        let categories = sqlx::query(
+            "SELECT f.asset_id AS id, folder_id, COALESCE(s.trashed, 0) AS trashed FROM folder_asset f
+            LEFT JOIN asset_state s ON s.asset_id = f.asset_id",
+        )
+        .fetch_all(&mut *db)
+        .await?;
+        let mut category_assets: HashMap<Uuid, HashSet<Uuid>> = HashMap::new();
         for row in categories {
+            let asset_id = read_id(&row)?;
             let bytes: Vec<u8> = row.try_get("folder_id")?;
             let category =
                 Uuid::from_slice(&bytes).map_err(|_| Error::InvalidRecord("category ID"))?;
             if !row.try_get::<bool, _>("trashed")? {
-                *result
-                    .counts
-                    .entry(AssetView::Category(category))
-                    .or_default() += 1;
+                let mut cursor = Some(category);
+                let mut visited = HashSet::new();
+                while let Some(cat_id) = cursor {
+                    if !visited.insert(cat_id) {
+                        break;
+                    }
+                    category_assets.entry(cat_id).or_default().insert(asset_id);
+                    cursor = folder_parents.get(&cat_id).copied().flatten();
+                }
             }
             result
                 .assets
-                .entry(read_id(&row)?)
+                .entry(asset_id)
                 .or_default()
                 .categories
                 .push(category);
+        }
+        for (cat_id, assets) in category_assets {
+            result
+                .counts
+                .insert(AssetView::Category(cat_id), assets.len() as u64);
         }
         let color_rows = sqlx::query(
             "SELECT asset_id AS id, oklab_l, oklab_a, oklab_b, rgb_hex, weight
@@ -2432,6 +2572,7 @@ async fn apply_migrations(db: &mut SqliteConnection, from_version: u32) -> Resul
         (PROVENANCE_LICENSE_VERSION, PROVENANCE_LICENSE_SCHEMA, false),
         (WATCH_FOLDERS_VERSION, WATCH_FOLDERS_SCHEMA, false),
         (TIMED_COMMENTS_VERSION, TIMED_COMMENTS_SCHEMA, false),
+        (CATEGORY_ORDER_VERSION, CATEGORY_ORDER_SCHEMA, false),
     ];
     for &(target_version, sql, check_foreign_keys) in MIGRATIONS {
         if from_version < target_version {
@@ -2455,6 +2596,28 @@ async fn apply_migrations(db: &mut SqliteConnection, from_version: u32) -> Resul
     if from_version < TIMED_COMMENTS_VERSION {
         ensure_v29_columns(db).await?;
     }
+    if from_version < CATEGORY_ORDER_VERSION {
+        ensure_v30_columns(db).await?;
+    }
+    Ok(())
+}
+
+async fn ensure_v30_columns(db: &mut SqliteConnection) -> Result<(), Error> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('folder') WHERE name = 'sort_order')",
+    )
+    .fetch_one(&mut *db)
+    .await?;
+    if !exists {
+        sqlx::raw_sql("ALTER TABLE folder ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0;")
+            .execute(&mut *db)
+            .await?;
+    }
+    sqlx::raw_sql(
+        "CREATE INDEX IF NOT EXISTS folder_parent_order ON folder(parent_id, sort_order, name, id);",
+    )
+    .execute(&mut *db)
+    .await?;
     Ok(())
 }
 

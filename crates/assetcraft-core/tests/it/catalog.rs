@@ -167,7 +167,7 @@ fn migrating_version_eight_preserves_asset_associations_and_delete_cascades() {
             .fetch_one(&mut db)
             .await
             .unwrap();
-        assert_eq!(version, 29);
+        assert_eq!(version, 30);
         let cursor_index: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'asset_cursor_order'",
         )
@@ -550,6 +550,182 @@ fn recover_hot_journal_pinned_recovers_without_migrating_schema() {
                 "hot-journal recovery must not persist a schema upgrade"
             );
             db.close().await.unwrap();
+        });
+    }
+}
+
+#[test]
+fn category_recursive_counts_deduplicate_and_exclude_trashed_for_linked_and_managed() {
+    use assetcraft::{Appearance, AssetView, LibraryKind, MetadataEdit};
+
+    for kind in [LibraryKind::Linked, LibraryKind::Managed] {
+        let fixture = Fixture::new();
+        fixture.write("a.png", PNG);
+        fixture.write("b.jpg", JPEG);
+        fixture.write("c.png", PNG);
+        let path = match kind {
+            LibraryKind::Linked => fixture.0.join(CATALOG),
+            LibraryKind::Managed => {
+                let pkg = fixture.0.join("Counts.assetcraft");
+                fs::create_dir(&pkg).unwrap();
+                pkg.join(CATALOG)
+            }
+        };
+
+        block_on(async {
+            let mut catalog =
+                Catalog::create_with_kind(&path, "Counts", &Appearance::default(), kind)
+                    .await
+                    .unwrap();
+            let added = catalog
+                .add(&[
+                    fixture.0.join("a.png"),
+                    fixture.0.join("b.jpg"),
+                    fixture.0.join("c.png"),
+                ])
+                .await
+                .unwrap();
+            let ids: Vec<_> = added
+                .into_iter()
+                .map(|item| match item {
+                    assetcraft::Added::Imported(asset) => asset.id,
+                    other => panic!("unexpected {other:?}"),
+                })
+                .collect();
+
+            let parent = catalog.create_category(None, "Parent").await.unwrap();
+            let child = catalog
+                .create_category(Some(parent), "Child")
+                .await
+                .unwrap();
+            let grandchild = catalog
+                .create_category(Some(child), "Grandchild")
+                .await
+                .unwrap();
+
+            // Asset 0 in both parent and grandchild (must only count once in parent).
+            catalog
+                .edit_metadata(
+                    &[ids[0]],
+                    &MetadataEdit::Category {
+                        id: parent,
+                        linked: true,
+                    },
+                )
+                .await
+                .unwrap();
+            catalog
+                .edit_metadata(
+                    &[ids[0]],
+                    &MetadataEdit::Category {
+                        id: grandchild,
+                        linked: true,
+                    },
+                )
+                .await
+                .unwrap();
+            // Asset 1 in child only.
+            catalog
+                .edit_metadata(
+                    &[ids[1]],
+                    &MetadataEdit::Category {
+                        id: child,
+                        linked: true,
+                    },
+                )
+                .await
+                .unwrap();
+            // Asset 2 in grandchild, then trashed (must be excluded from all counts).
+            catalog
+                .edit_metadata(
+                    &[ids[2]],
+                    &MetadataEdit::Category {
+                        id: grandchild,
+                        linked: true,
+                    },
+                )
+                .await
+                .unwrap();
+            catalog.set_trashed(ids[2], true).await.unwrap();
+
+            let org = catalog.organization().await.unwrap();
+            assert_eq!(org.counts[&AssetView::Category(grandchild)], 1);
+            assert_eq!(org.counts[&AssetView::Category(child)], 2);
+            assert_eq!(org.counts[&AssetView::Category(parent)], 2);
+            catalog.close().await.unwrap();
+        });
+    }
+}
+
+#[test]
+fn move_category_reorders_reparents_and_rejects_cycles_for_linked_and_managed() {
+    use assetcraft::{Appearance, LibraryKind};
+
+    for kind in [LibraryKind::Linked, LibraryKind::Managed] {
+        let fixture = Fixture::new();
+        let path = match kind {
+            LibraryKind::Linked => fixture.0.join(CATALOG),
+            LibraryKind::Managed => {
+                let pkg = fixture.0.join("Order.assetcraft");
+                fs::create_dir(&pkg).unwrap();
+                pkg.join(CATALOG)
+            }
+        };
+
+        block_on(async {
+            let mut catalog =
+                Catalog::create_with_kind(&path, "Order", &Appearance::default(), kind)
+                    .await
+                    .unwrap();
+            let a = catalog.create_category(None, "Alpha").await.unwrap();
+            let b = catalog.create_category(None, "Beta").await.unwrap();
+            let c = catalog.create_category(None, "Gamma").await.unwrap();
+
+            let names: Vec<_> = catalog
+                .categories()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|cat| cat.name)
+                .collect();
+            assert_eq!(names, ["Alpha", "Beta", "Gamma"]);
+
+            // Reorder Gamma to index 0 at root.
+            catalog.move_category(c, None, Some(0)).await.unwrap();
+            let names: Vec<_> = catalog
+                .categories()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|cat| cat.name)
+                .collect();
+            assert_eq!(names, ["Gamma", "Alpha", "Beta"]);
+
+            // Reparent Beta under Gamma, then Alpha under Beta.
+            catalog.move_category(b, Some(c), Some(0)).await.unwrap();
+            catalog.move_category(a, Some(b), Some(0)).await.unwrap();
+
+            // Cycle detection: Gamma cannot move under itself or its descendant Alpha.
+            assert!(matches!(
+                catalog.move_category(c, Some(c), None).await,
+                Err(assetcraft::Error::InvalidCategoryParent)
+            ));
+            assert!(matches!(
+                catalog.move_category(c, Some(a), None).await,
+                Err(assetcraft::Error::InvalidCategoryParent)
+            ));
+
+            // Persistence across close/reopen.
+            catalog.close().await.unwrap();
+            let mut reopened = Catalog::open(&path).await.unwrap();
+            let cats = reopened.categories().await.unwrap();
+            let gamma = cats.iter().find(|cat| cat.id == c).unwrap();
+            let beta = cats.iter().find(|cat| cat.id == b).unwrap();
+            let alpha = cats.iter().find(|cat| cat.id == a).unwrap();
+            assert_eq!(gamma.parent, None);
+            assert_eq!(beta.parent, Some(c));
+            assert_eq!(alpha.parent, Some(b));
+            reopened.close().await.unwrap();
         });
     }
 }

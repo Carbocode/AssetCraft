@@ -832,6 +832,15 @@ impl Operation {
                 catalog.close().await?;
                 Ok(Update::CategoryAppearanceChanged(id, appearance))
             }
+            Self::MoveCategory(path, id, new_parent, new_index, browse, semantic_ctx) => {
+                let mut catalog = Catalog::open(&path).await?;
+                catalog
+                    .move_category(id, new_parent, Some(new_index))
+                    .await?;
+                let result = refresh_with_mode(&mut catalog, &browse, semantic_ctx).await;
+                catalog.close().await?;
+                Ok(Update::Edited("Category moved", result))
+            }
             Self::SetLibraryAppearance(path, appearance) => {
                 let mut catalog = Catalog::open(&path).await?;
                 catalog.set_library_appearance(appearance).await?;
@@ -1720,6 +1729,13 @@ pub(super) fn browse_rows(assets: Vec<(Asset, AssetState)>, browse: &Browse) -> 
         })
         .collect();
     match browse.order {
+        AssetOrder::Random => {
+            rows.sort_by_cached_key(|row| {
+                let mut hash = std::collections::hash_map::DefaultHasher::new();
+                (browse.shuffle, row.asset.id).hash(&mut hash);
+                (hash.finish(), row.asset.id)
+            });
+        }
         AssetOrder::ViewDefault if browse.view == AssetView::Random => {
             rows.sort_by_cached_key(|row| {
                 let mut hash = std::collections::hash_map::DefaultHasher::new();

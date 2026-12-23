@@ -790,72 +790,204 @@ impl Desktop {
             return;
         };
         let mut open = true;
-        let has_selection = Cell::new(!draft.selected.is_empty());
+        let trimmed_initial = draft.input.trim();
+        let can_create_initial = !trimmed_initial.is_empty()
+            && !self
+                .organization
+                .tags
+                .keys()
+                .any(|t| t.eq_ignore_ascii_case(trimmed_initial));
+        let has_action = Cell::new(!draft.selected.is_empty() || can_create_initial);
+        let quick_submit = Cell::new(false);
         let buttons = [
-            FooterButton::new(Word::plain("Add selected tags"), DialogRole::Accept)
-                .enabled(idle && has_selection.get()),
+            FooterButton::new(Word::plain("Add tags"), DialogRole::Accept)
+                .enabled(idle && has_action.get()),
             FooterButton::new(Word::plain("Cancel"), DialogRole::Cancel),
         ];
         let shown = Dialog::prompt(Word::plain("Add tags"))
             .opened(Bind::bound(&mut open))
             .buttons(buttons)
-            .settle_buttons(|_, buttons| buttons[0].set_enabled(idle && has_selection.get()))
+            .settle_buttons(|_, buttons| buttons[0].set_enabled(idle && has_action.get()))
             .show(ui, |ui, _| {
                 set_tag_dialog_width(ui);
-                let height = Env::of(ui).tokens.size.control.sm;
+                let env = Env::of(ui);
+                let height = env.tokens.size.control.sm;
                 let gap = ui.spacing().item_spacing.y;
-                let visible = draft.available.len().min(8);
-                let list_height = height * visible as f32 + gap * visible.saturating_sub(1) as f32;
-                let (list_rect, _) = ui.allocate_exact_size(
-                    craft::egui::vec2(ui.available_width(), list_height),
-                    craft::egui::Sense::hover(),
-                );
-                Stack::new()
-                    .id_salt("add-tags-list")
-                    .scroll(Scroll::vertical())
-                    .show_at(ui, list_rect, |ui, _| {
-                        for tag in &draft.available {
-                            let previous = draft.selected.contains(tag);
-                            let mut selected = previous;
-                            let uses = self.organization.tags.get(tag).copied().unwrap_or_default();
-                            ui.allocate_ui_with_layout(
-                                craft::egui::vec2(ui.available_width(), height),
-                                Layout::left_to_right(Align::Center),
-                                |ui| {
-                                    Checkbox::new(Bind::bound(&mut selected))
-                                        .id_salt(tag)
-                                        .label(tag.clone())
-                                        .size(ControlSize::Sm)
-                                        .enabled(idle)
-                                        .show(ui);
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        Text::new(uses.to_string()).shade(Shade::Muted).show(ui);
-                                    });
-                                },
-                            );
-                            if selected != previous {
-                                if selected {
-                                    draft.selected.insert(tag.clone());
-                                } else {
-                                    draft.selected.remove(tag);
+
+                let mut field =
+                    TextField::new(Word::plain("Tag name"), Bind::bound(&mut draft.input))
+                        .id_salt("add-tags-input")
+                        .placeholder(Word::plain("Filter or create a new tag…"))
+                        .size(ControlSize::Sm)
+                        .submits()
+                        .enabled(idle);
+                if draft.focus_input {
+                    field = field.request_focus(FocusRequest::Take);
+                    draft.focus_input = false;
+                }
+                let field_out = field.show(ui);
+
+                let trimmed = draft.input.trim().to_owned();
+                let query_lower = trimmed.to_lowercase();
+                let exact_existing = (!trimmed.is_empty()).then(|| {
+                    self.organization
+                        .tags
+                        .keys()
+                        .find(|t| t.eq_ignore_ascii_case(&trimmed))
+                        .cloned()
+                });
+                let can_create_new = !trimmed.is_empty() && exact_existing.flatten().is_none();
+
+                if field_out.submitted && idle {
+                    if can_create_new {
+                        draft.selected.insert(trimmed.clone());
+                        draft.input.clear();
+                        quick_submit.set(true);
+                    } else if let Some(existing) = draft
+                        .available
+                        .iter()
+                        .find(|t| t.eq_ignore_ascii_case(&trimmed))
+                        .cloned()
+                    {
+                        draft.selected.insert(existing);
+                        draft.input.clear();
+                        quick_submit.set(true);
+                    } else if !draft.selected.is_empty() {
+                        quick_submit.set(true);
+                    }
+                }
+
+                if can_create_new {
+                    ui.add_space(env.tokens.space.gap.tight);
+                    if Button::new(format!("Create & add \"{trimmed}\""))
+                        .id_salt("add-tags-create-inline")
+                        .icon(IconSpec::svg(IconId::new("plus")))
+                        .size(ControlSize::Sm)
+                        .enabled(idle)
+                        .show(ui)
+                        .clicked()
+                    {
+                        draft.selected.insert(trimmed.clone());
+                        draft.input.clear();
+                        quick_submit.set(true);
+                    }
+                }
+
+                ui.add_space(env.tokens.space.gap.tight);
+                let filtered: Vec<&String> = draft
+                    .available
+                    .iter()
+                    .filter(|tag| {
+                        query_lower.is_empty() || tag.to_lowercase().contains(&query_lower)
+                    })
+                    .collect();
+
+                if filtered.is_empty() {
+                    let hint = if draft.available.is_empty() {
+                        "No existing tags yet. Type a name above to create one."
+                    } else {
+                        "No matching existing tags."
+                    };
+                    Text::new(Word::plain(hint)).shade(Shade::Muted).show(ui);
+                } else {
+                    let visible = filtered.len().min(8);
+                    let list_height =
+                        height * visible as f32 + gap * visible.saturating_sub(1) as f32;
+                    let (list_rect, _) = ui.allocate_exact_size(
+                        craft::egui::vec2(ui.available_width(), list_height),
+                        craft::egui::Sense::hover(),
+                    );
+                    Stack::new()
+                        .id_salt("add-tags-list")
+                        .scroll(Scroll::vertical())
+                        .show_at(ui, list_rect, |ui, _| {
+                            for &tag in &filtered {
+                                let previous = draft.selected.contains(tag);
+                                let mut selected = previous;
+                                let uses =
+                                    self.organization.tags.get(tag).copied().unwrap_or_default();
+                                ui.allocate_ui_with_layout(
+                                    craft::egui::vec2(ui.available_width(), height),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        Checkbox::new(Bind::bound(&mut selected))
+                                            .id_salt(tag)
+                                            .label(tag.clone())
+                                            .size(ControlSize::Sm)
+                                            .enabled(idle)
+                                            .show(ui);
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                Text::new(uses.to_string())
+                                                    .shade(Shade::Muted)
+                                                    .show(ui);
+                                            },
+                                        );
+                                    },
+                                );
+                                if selected != previous {
+                                    if selected {
+                                        draft.selected.insert(tag.clone());
+                                    } else {
+                                        draft.selected.remove(tag);
+                                    }
                                 }
                             }
-                        }
-                    });
-                has_selection.set(!draft.selected.is_empty());
+                        });
+                }
+                has_action.set(!draft.selected.is_empty() || can_create_new);
             });
-        if shown.output.closed.is_some()
-            && let Some(draft) = self.add_tags_draft.take()
-            && shown.output.picked == Some(0)
-            && !draft.selected.is_empty()
+        let accepted =
+            quick_submit.get() || (shown.output.closed.is_some() && shown.output.picked == Some(0));
+        if (accepted || shown.output.closed.is_some())
+            && let Some(mut draft) = self.add_tags_draft.take()
+            && accepted
         {
-            self.edit_metadata(
-                draft.assets,
-                MetadataEdit::Tags {
-                    add: draft.selected.into_iter().collect(),
-                    remove: Vec::new(),
-                },
-            );
+            let trimmed = draft.input.trim();
+            if !trimmed.is_empty()
+                && !self
+                    .organization
+                    .tags
+                    .keys()
+                    .any(|t| t.eq_ignore_ascii_case(trimmed))
+            {
+                draft.selected.insert(trimmed.to_owned());
+            }
+            if !draft.selected.is_empty() {
+                let tags: Vec<String> = draft.selected.into_iter().collect();
+                let needs_create = tags
+                    .iter()
+                    .any(|tag| !self.organization.tags.contains_key(tag));
+                if needs_create {
+                    if let Some(library) = &self.library {
+                        let edit = MetadataEdit::Tags {
+                            add: tags.clone(),
+                            remove: Vec::new(),
+                        };
+                        if let Some(undo_entry) =
+                            self.build_metadata_undo_entry(&draft.assets, &edit)
+                        {
+                            self.library_undo.push(undo_entry);
+                        }
+                        let path = library.path.clone();
+                        let browse = self.browse.clone();
+                        let ctx = self.semantic_search_ctx();
+                        self.submit(
+                            Operation::ApplySuggestedTags(path, draft.assets, tags, browse, ctx),
+                            Word::plain("Creating and adding tags…"),
+                        );
+                    }
+                } else {
+                    self.edit_metadata(
+                        draft.assets,
+                        MetadataEdit::Tags {
+                            add: tags,
+                            remove: Vec::new(),
+                        },
+                    );
+                }
+            }
         }
     }
 

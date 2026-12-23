@@ -1,12 +1,12 @@
 ---
-title: MCP Tools Reference (38 Tools)
-description: Complete parameter and behavior reference for all 14 read-only and 24 opt-in non-destructive write tools in assetcraft-cli mcp.
+title: MCP Tools Reference (39 Tools)
+description: Complete parameter and behavior reference for all 14 read-only and 25 opt-in non-destructive write tools in assetcraft-cli mcp.
 section: MCP Server
 order: 13
 version: next
 ---
 
-# MCP Tools Reference (38 Tools)
+# MCP Tools Reference (39 Tools)
 
 All tools accept an optional `catalog` parameter (absolute path to a Linked `.sqlite` catalog or Managed `.assetcraft` folder). When the server is launched with `--catalog <path>`, `catalog` can be omitted on every call.
 
@@ -17,7 +17,7 @@ All tools accept an optional `catalog` parameter (absolute path to a Linked `.sq
 | Tool | Required args | Description & key optional parameters |
 | --- | --- | --- |
 | `library_info` | *(none)* | Returns summary counts, library kind (`linked` / `managed`), installed local OCR & semantic model status, and discovered `shared_model_folders`. |
-| `list_categories` | *(none)* | Lists all categories with UUIDs, parent hierarchy, appearance (`icon`/`color`), and direct asset counts. |
+| `list_categories` | *(none)* | Lists all categories ordered by `sort_order` with UUIDs, parent hierarchy, appearance (`icon`/`color`), `sort_order`, and recursive deduplicated asset counts. |
 | `list_tags` | *(none)* | Lists all tags with usage counts, hex colors, parent hierarchy, and aliases. |
 | `list_smart_folders` | *(none)* | Lists all saved Smart Folders and their structured `SmartFolderRules`. |
 | `search_assets` | *(none)* | Searches assets via `query` and `mode` (`keyword` \| `hybrid` \| `semantic`), `model` (`standard` \| `max`), `device` (`auto` \| `gpu` \| `cpu`). Supports `tag`, `category_id`, `smart_folder`, `color_hex`, `color_tolerance` (default `0.16`), `orientation` (`landscape` \| `portrait` \| `square`), `min_rating` (`1`–`5`), `favorite_only`, `untagged_only`, `has_alpha`, `is_animated`, `is_hdr`, `has_text`, `has_c2pa`, `is_ai_generated`, `license` (`<id>`, `any`, or `none`), `formats` (`string[]`), `limit` (default `50`, max `200`), and `offset`. Each result includes its `craft://assetcraft/...` moniker plus `provenance` and `license` summaries when present. |
@@ -33,7 +33,7 @@ All tools accept an optional `catalog` parameter (absolute path to a Linked `.sq
 
 ---
 
-## Opt-In Non-Destructive Write Tools (24 — Requires `--allow-write`, `Effect::Edits`)
+## Opt-In Non-Destructive Write Tools (25 — Requires `--allow-write`, `Effect::Edits`)
 
 Bulk asset tools accept either a single `asset_id` or an `asset_ids` array (up to 500 UUIDs).
 
@@ -53,6 +53,7 @@ Bulk asset tools accept either a single `asset_id` or an `asset_ids` array (up t
 | Tool | Required args | Description & optional parameters |
 | --- | --- | --- |
 | `create_category` | `name` | Creates a category, optionally nested under `parent_id`, with `icon` and `color`. |
+| `move_category` | `category_id` | Reorders a category among its siblings (`position`, 0-based) and/or reparents it under `parent_id` (omit or pass empty string for top-level root). Rejects cycles and duplicate sibling names. |
 | `create_smart_folder` | `name`, `rules` | Creates a Smart Folder with a `SmartFolderRules` JSON object, optional `icon` (default `sparkles`) and `color`. |
 | `update_smart_folder` | `smart_folder_id`, `name`, `rules` | Updates an existing Smart Folder's name, rules, `icon`, or `color`. |
 | `delete_smart_folder` | `smart_folder_id` | Deletes a Smart Folder definition (assets are untouched). |
