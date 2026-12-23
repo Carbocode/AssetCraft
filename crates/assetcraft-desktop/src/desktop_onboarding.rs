@@ -73,6 +73,7 @@ pub(super) struct OnboardingAiSettings {
 
 pub(super) struct OnboardingDialog {
     pub(super) step: OnboardingStep,
+    disable_all_ai: bool,
     install_ocr: bool,
     auto_ocr: bool,
     semantic_choice: SemanticInstallChoice,
@@ -85,6 +86,7 @@ pub(super) struct OnboardingDialog {
 
 impl OnboardingDialog {
     pub(super) fn new(
+        disable_all_ai: bool,
         auto_ocr: bool,
         semantic_profile: SemanticModelProfile,
         semantic_perf: SemanticPerfProfile,
@@ -101,6 +103,7 @@ impl OnboardingDialog {
         };
         Self {
             step: OnboardingStep::Appearance,
+            disable_all_ai,
             install_ocr: ocr_installed,
             auto_ocr,
             semantic_choice,
@@ -307,12 +310,23 @@ impl OnboardingDialog {
             }
         }
 
-        let (need_ocr, need_semantic) = self.needs_download();
+        if self.disable_all_ai && self.step == OnboardingStep::LocalAi {
+            self.step = OnboardingStep::Ready;
+        }
+        let (need_ocr, need_semantic) = if self.disable_all_ai {
+            (false, None)
+        } else {
+            self.needs_download()
+        };
         let has_downloads = need_ocr || need_semantic.is_some();
 
         let (title, buttons) = match self.step {
             OnboardingStep::Appearance => (
-                "Welcome to AssetCraft (1 of 3)",
+                if self.disable_all_ai {
+                    "Welcome to AssetCraft (1 of 2)"
+                } else {
+                    "Welcome to AssetCraft (1 of 3)"
+                },
                 vec![
                     FooterButton::new(Word::plain("Next"), DialogRole::Accept),
                     FooterButton::new(Word::plain("Skip"), DialogRole::Cancel),
@@ -341,7 +355,11 @@ impl OnboardingDialog {
                 ],
             ),
             OnboardingStep::Ready => (
-                "You're Ready (3 of 3)",
+                if self.disable_all_ai {
+                    "You're Ready (2 of 2)"
+                } else {
+                    "You're Ready (3 of 3)"
+                },
                 vec![
                     FooterButton::new(Word::plain("Start browsing"), DialogRole::Accept),
                     FooterButton::new(Word::plain("Create library…"), DialogRole::Alternate),
@@ -529,39 +547,50 @@ impl OnboardingDialog {
                     OnboardingStep::Ready => {
                         Text::new(Word::plain("AssetCraft is configured and ready to use."))
                             .show(ui);
-                        ui.add_space(gap_row);
-                        let ocr_summary = if ocrs_model_status().installed {
-                            if self.auto_ocr {
-                                "Local OCR: Installed (automatic background OCR on)"
+                        if !self.disable_all_ai {
+                            ui.add_space(gap_row);
+                            let ocr_summary = if ocrs_model_status().installed {
+                                if self.auto_ocr {
+                                    "Local OCR: Installed (automatic background OCR on)"
+                                } else {
+                                    "Local OCR: Installed (manual on-demand)"
+                                }
                             } else {
-                                "Local OCR: Installed (manual on-demand)"
-                            }
-                        } else {
-                            "Local OCR: Not installed (available anytime in Preferences)"
-                        };
-                        let semantic_summary = match self.selected_semantic_profile() {
-                            Some(profile) if semantic_model_status(profile).installed => {
-                                format!("Semantic AI: {} installed", profile.display_name())
-                            }
-                            _ => "Semantic AI: Not installed (available anytime in Preferences)"
-                                .to_owned(),
-                        };
-                        Text::new(format!("• {ocr_summary}\n• {semantic_summary}"))
-                            .role(TypeRole::Caption)
-                            .shade(Shade::Muted)
-                            .show(ui);
+                                "Local OCR: Not installed (available anytime in Preferences)"
+                            };
+                            let semantic_summary = match self.selected_semantic_profile() {
+                                Some(profile) if semantic_model_status(profile).installed => {
+                                    format!("Semantic AI: {} installed", profile.display_name())
+                                }
+                                _ => {
+                                    "Semantic AI: Not installed (available anytime in Preferences)"
+                                        .to_owned()
+                                }
+                            };
+                            Text::new(format!("• {ocr_summary}\n• {semantic_summary}"))
+                                .role(TypeRole::Caption)
+                                .shade(Shade::Muted)
+                                .show(ui);
+                        }
                         ui.add_space(gap_section);
                         let shortcut = if cfg!(target_os = "macos") {
                             "Cmd+,"
                         } else {
                             "Ctrl+,"
                         };
-                        Text::new(format!(
-                            "You can adjust Appearance, Startup behavior, Local OCR, and Semantic AI anytime from Preferences ({shortcut})."
-                        ))
-                        .role(TypeRole::Caption)
-                        .shade(Shade::Muted)
-                        .show(ui);
+                        let prefs_hint = if self.disable_all_ai {
+                            format!(
+                                "You can adjust Appearance and General settings anytime from Preferences ({shortcut})."
+                            )
+                        } else {
+                            format!(
+                                "You can adjust Appearance, Startup behavior, Local OCR, and Semantic AI anytime from Preferences ({shortcut})."
+                            )
+                        };
+                        Text::new(prefs_hint)
+                            .role(TypeRole::Caption)
+                            .shade(Shade::Muted)
+                            .show(ui);
                     }
                 }
             });
@@ -570,7 +599,11 @@ impl OnboardingDialog {
             match self.step {
                 OnboardingStep::Appearance => {
                     if shown.output.picked == Some(0) {
-                        self.step = OnboardingStep::LocalAi;
+                        self.step = if self.disable_all_ai {
+                            OnboardingStep::Ready
+                        } else {
+                            OnboardingStep::LocalAi
+                        };
                     } else {
                         outcome.close = true;
                     }
@@ -608,7 +641,11 @@ impl OnboardingDialog {
                         outcome.finish_action = Some(OnboardingFinishAction::OpenLibrary);
                     }
                     Some(3) => {
-                        self.step = OnboardingStep::LocalAi;
+                        self.step = if self.disable_all_ai {
+                            OnboardingStep::Appearance
+                        } else {
+                            OnboardingStep::LocalAi
+                        };
                     }
                     _ => {
                         outcome.close = true;

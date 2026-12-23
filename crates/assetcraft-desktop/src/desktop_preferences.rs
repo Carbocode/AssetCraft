@@ -32,6 +32,7 @@ use super::desktop_shortcuts::{CaptureResult, KeyBinding, ShortcutAction, Shortc
 pub(super) struct GlobalPreferences {
     pub(super) startup_behavior: StartupBehavior,
     pub(super) hover_preview: bool,
+    pub(super) disable_all_ai: bool,
     pub(super) auto_ocr: bool,
     pub(super) semantic_profile: SemanticModelProfile,
     pub(super) semantic_perf: SemanticPerfProfile,
@@ -45,6 +46,7 @@ impl Default for GlobalPreferences {
         Self {
             startup_behavior: StartupBehavior::FileBrowser,
             hover_preview: true,
+            disable_all_ai: false,
             auto_ocr: true,
             semantic_profile: SemanticModelProfile::CompactSiglip2,
             semantic_perf: SemanticPerfProfile::Balanced,
@@ -178,7 +180,11 @@ impl PreferencesDialog {
     pub(super) fn open(saved: GlobalPreferences, initial_page: Option<&str>) -> Self {
         let mut state = PreferencesState::default();
         if let Some(page) = initial_page {
-            state.selected = page.to_owned();
+            if saved.disable_all_ai && matches!(page, "ocr" | "semantic") {
+                state.selected = "general".to_owned();
+            } else {
+                state.selected = page.to_owned();
+            }
         } else {
             state.selected = "appearance".to_owned();
         }
@@ -204,12 +210,16 @@ impl PreferencesDialog {
         }
         sync_field!(startup_behavior);
         sync_field!(hover_preview);
+        sync_field!(disable_all_ai);
         sync_field!(auto_ocr);
         sync_field!(semantic_profile);
         sync_field!(semantic_perf);
         sync_field!(semantic_compute);
         sync_field!(semantic_search_mode);
         sync_field!(shortcuts);
+        if self.draft.disable_all_ai && matches!(self.state.selected.as_str(), "ocr" | "semantic") {
+            self.state.selected = "general".to_owned();
+        }
     }
 
     pub(super) fn show(
@@ -246,6 +256,9 @@ impl PreferencesDialog {
         self.draft = draft;
         self.appearance_draft = appearance_draft;
         self.recording_shortcut = recording_shortcut;
+        if self.draft.disable_all_ai && matches!(self.state.selected.as_str(), "ocr" | "semantic") {
+            self.state.selected = "general".to_owned();
+        }
 
         if let Some(fav_id) = toggled_favorite {
             theme_state.toggle_favorite(&fav_id);
@@ -569,11 +582,18 @@ impl PreferencesModel for PreferencesSessionModel<'_> {
                 )
                 .keywords("hover scrub preview thumbnail video gif animation")
                 .help("Scrub video frames and preview animations when hovering over library thumbnails."),
+                RowSpec::new(
+                    "general.disable_all_ai",
+                    "Disable all AI features",
+                    RowKind::Bool(self.draft.disable_all_ai),
+                )
+                .keywords("ai disable turn off hide ocr semantic embeddings similar tags local models")
+                .help("Hide all AI controls, semantic search modes, OCR triggers, tag suggestions, and AI onboarding prompts. Core browsing, keyword (FTS5) search, color search, and external MCP stay unaffected, and existing indexed data is kept if you re-enable AI later."),
                 RowSpec::new("general.onboarding", "Welcome setup", RowKind::Custom)
                     .keywords("onboarding welcome wizard setup first launch"),
             ],
         )
-        .keywords("general startup browsing hover preview onboarding");
+        .keywords("general startup browsing hover preview ai disable onboarding");
 
         let ocr_page = PageSpec::new(
             "ocr",
@@ -675,7 +695,7 @@ impl PreferencesModel for PreferencesSessionModel<'_> {
                 shortcut_rows,
             ));
 
-        vec![
+        let mut pages = vec![
             appearance_page,
             PageSpec::new("general", "General", vec![])
                 .keywords(general_page.keywords)
@@ -684,19 +704,26 @@ impl PreferencesModel for PreferencesSessionModel<'_> {
                     general_page.groups[0].rows.clone(),
                 )),
             shortcuts_page,
-            PageSpec::new("ocr", "Local OCR", vec![])
-                .keywords(ocr_page.keywords)
-                .group(GroupSpec::new(
-                    Some("Local Text Extraction"),
-                    ocr_page.groups[0].rows.clone(),
-                )),
-            PageSpec::new("semantic", "Semantic AI", vec![])
-                .keywords(semantic_page.keywords)
-                .group(GroupSpec::new(
-                    Some("Multimodal Semantic Search"),
-                    semantic_page.groups[0].rows.clone(),
-                )),
-        ]
+        ];
+        if !self.draft.disable_all_ai {
+            pages.push(
+                PageSpec::new("ocr", "Local OCR", vec![])
+                    .keywords(ocr_page.keywords)
+                    .group(GroupSpec::new(
+                        Some("Local Text Extraction"),
+                        ocr_page.groups[0].rows.clone(),
+                    )),
+            );
+            pages.push(
+                PageSpec::new("semantic", "Semantic AI", vec![])
+                    .keywords(semantic_page.keywords)
+                    .group(GroupSpec::new(
+                        Some("Multimodal Semantic Search"),
+                        semantic_page.groups[0].rows.clone(),
+                    )),
+            );
+        }
+        pages
     }
 
     fn set(&mut self, key: &str, value: PrefValue) {
@@ -744,6 +771,9 @@ impl PreferencesModel for PreferencesSessionModel<'_> {
             }
             ("general.hover_preview", PrefValue::Bool(enabled)) => {
                 self.draft.hover_preview = enabled;
+            }
+            ("general.disable_all_ai", PrefValue::Bool(disabled)) => {
+                self.draft.disable_all_ai = disabled;
             }
             ("ocr.auto_ocr", PrefValue::Bool(enabled)) => {
                 self.draft.auto_ocr = enabled;
@@ -794,13 +824,16 @@ impl PreferencesModel for PreferencesSessionModel<'_> {
                 return self.show_theme_chips(ui, true);
             }
             "general.onboarding" => {
+                let caption = if self.draft.disable_all_ai {
+                    "Re-open the first-launch assistant to review appearance."
+                } else {
+                    "Re-open the first-launch assistant to review appearance and local AI models."
+                };
                 ui.vertical(|ui| {
-                    Text::new(Word::plain(
-                        "Re-open the first-launch assistant to review appearance and local AI models.",
-                    ))
-                    .role(TypeRole::Caption)
-                    .shade(Shade::Muted)
-                    .show(ui);
+                    Text::new(Word::plain(caption))
+                        .role(TypeRole::Caption)
+                        .shade(Shade::Muted)
+                        .show(ui);
                     ui.add_space(gap);
                     if Button::new(Word::plain("Run welcome setup…"))
                         .id_salt("prefs-run-onboarding")
@@ -1088,6 +1121,7 @@ impl PreferencesModel for PreferencesSessionModel<'_> {
             "general" => {
                 self.draft.startup_behavior = defaults.startup_behavior;
                 self.draft.hover_preview = defaults.hover_preview;
+                self.draft.disable_all_ai = defaults.disable_all_ai;
             }
             "shortcuts" => {
                 self.draft.shortcuts.reset_all();

@@ -10,6 +10,15 @@ version: next
 
 All AI capabilities in AssetCraft are **100% local, offline after opt-in model installation, and stored directly inside the portable SQLite catalog**. No images, text, or queries ever leave your machine. You can opt in during the **First-Launch Onboarding** assistant or configure models, compute devices, and background profiles anytime in **Preferences (`Ctrl+,` / `Cmd+,`) → Local OCR** and **Semantic AI**.
 
+## Turn Off All AI (Master Toggle)
+
+Prefer a strictly non-AI desktop workspace? Enable **Disable all AI features** in **Preferences (`Ctrl+,` / `Cmd+,`) → General**:
+
+- Hides all AI-related controls across the desktop app: the status-bar **AI** pill, **Local OCR** and **Semantic AI** Preferences pages, semantic search mode toggles, **Search by image…**, **Find visually similar**, zero-shot **Suggest tags (AI)** buttons/chips, Inspector OCR triggers, library menu OCR/Semantic actions, and the onboarding AI step.
+- Stops any active/queued background OCR or semantic embedding jobs and unloads loaded models from RAM.
+- Leaves core local browsing, **SQLite FTS5** keyword search, **OkLab** color search, structured filters, Smart Folders, duplicate detection, and external **MCP** (`assetcraft-cli mcp`) completely unaffected.
+- **Non-destructive:** Toggling **Disable all AI features** back off restores your previous opt-in AI preferences and UI controls cleanly without losing any existing OCR text or semantic embeddings stored in your catalogs.
+
 ## Local Pure-Rust OCR (`ocrs` + `rten`)
 
 - **What it reads:** Decodable raster images (screenshots, UI mockups, scans, photos), including RGB JPEG-LS with line- or sample-interleaved scans, and scanned/text-less PDFs (up to 20 pages in background jobs).
