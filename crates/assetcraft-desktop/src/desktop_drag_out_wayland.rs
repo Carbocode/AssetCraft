@@ -167,7 +167,12 @@ pub(super) fn apply_wayland_self_drag_to_raw_input(
             WaylandSelfDragEvent::Enter { x, y } | WaylandSelfDragEvent::Motion { x, y } => {
                 let pos = pos2(x, y);
                 bridge.last_pos = Some(pos);
-                raw_input.events.push(EguiEvent::PointerMoved(pos));
+                // Coalesce consecutive Motion events within the same frame to avoid egui input lag.
+                if let Some(EguiEvent::PointerMoved(prev)) = raw_input.events.last_mut() {
+                    *prev = pos;
+                } else {
+                    raw_input.events.push(EguiEvent::PointerMoved(pos));
+                }
             }
             WaylandSelfDragEvent::Leave => {
                 raw_input.events.push(EguiEvent::PointerGone);
@@ -1044,10 +1049,7 @@ mod tests {
         assert!(raw.dropped_files.is_empty());
         assert_eq!(
             raw.events,
-            vec![
-                EguiEvent::PointerMoved(pos2(140.0, 180.0)),
-                EguiEvent::PointerMoved(pos2(160.0, 200.0)),
-            ]
+            vec![EguiEvent::PointerMoved(pos2(160.0, 200.0))]
         );
 
         // Frame 2: pointer leaves window (dragged toward Nautilus).

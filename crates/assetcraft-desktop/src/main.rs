@@ -6618,28 +6618,68 @@ impl Desktop {
             }
         }
 
-        let paths = if let Some(files) = active_files {
-            files.paths.clone()
+        let (paths, preview_paths) = if let Some(files) = active_files {
+            let preview_paths: Vec<PathBuf> = files.paths.iter().take(3).cloned().collect();
+            (files.paths.clone(), preview_paths)
         } else if let Some(assets) = active_assets {
             let Some(library) = &self.library else {
                 return;
             };
-            match self.drag_out_staging.prepare_library_paths(
-                &library.path,
-                library.library.kind,
-                &assets.0,
-            ) {
-                Ok(paths) => paths,
-                Err(err) => {
-                    self.outbound_drag_triggered = true;
-                    self.set_status(
-                        Tone::Warn,
-                        "Could not prepare assets for external drag-and-drop".to_owned(),
-                        vec![err],
-                    );
-                    return;
+            let preview_paths: Vec<PathBuf> = assets
+                .0
+                .iter()
+                .filter_map(|id| self.positions.get(id).and_then(|&at| self.rows.get(at)))
+                .filter(|row| row.available)
+                .take(3)
+                .map(|row| row.preview_path.clone())
+                .collect();
+            let paths = if library.library.kind == LibraryKind::Linked {
+                let in_memory: Vec<PathBuf> = assets
+                    .0
+                    .iter()
+                    .filter_map(|id| self.positions.get(id).and_then(|&at| self.rows.get(at)))
+                    .filter(|row| row.available && row.asset.path.is_file())
+                    .map(|row| row.asset.path.clone())
+                    .collect();
+                if in_memory.len() == assets.0.len() {
+                    in_memory
+                } else {
+                    match self.drag_out_staging.prepare_library_paths(
+                        &library.path,
+                        library.library.kind,
+                        &assets.0,
+                    ) {
+                        Ok(paths) => paths,
+                        Err(err) => {
+                            self.outbound_drag_triggered = true;
+                            self.set_status(
+                                Tone::Warn,
+                                "Could not prepare assets for external drag-and-drop".to_owned(),
+                                vec![err],
+                            );
+                            return;
+                        }
+                    }
                 }
-            }
+            } else {
+                match self.drag_out_staging.prepare_library_paths(
+                    &library.path,
+                    library.library.kind,
+                    &assets.0,
+                ) {
+                    Ok(paths) => paths,
+                    Err(err) => {
+                        self.outbound_drag_triggered = true;
+                        self.set_status(
+                            Tone::Warn,
+                            "Could not prepare assets for external drag-and-drop".to_owned(),
+                            vec![err],
+                        );
+                        return;
+                    }
+                }
+            };
+            (paths, preview_paths)
         } else {
             return;
         };
@@ -6655,6 +6695,8 @@ impl Desktop {
             frame,
             Some(ctx),
             &paths,
+            &preview_paths,
+            Some(&self.previews),
             &palette,
             initial_pos,
         ) {

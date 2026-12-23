@@ -133,6 +133,7 @@ struct Original {
     dimensions: Option<PixelSize>,
     properties: Vec<(&'static str, String)>,
     text_page: Option<Arc<TextPage>>,
+    drag_thumb: Option<Arc<(u32, u32, Vec<u8>)>>,
     unsupported: bool,
     animated: Option<bool>,
 }
@@ -258,6 +259,12 @@ impl ThumbDecoder for ImageDecoder {
         }
         let (thumb_width, thumb_height, rgba) =
             downscale_rgba(&image, request.side.min(width.max(height)));
+        let drag_thumb = downscale_rgba(&image, 96.min(width.max(height)));
+        if let Ok(mut originals) = self.originals.lock()
+            && let Some(original) = originals.get_mut(path)
+        {
+            original.drag_thumb = Some(Arc::new(drag_thumb));
+        }
         Ok(DecodedThumb {
             width: thumb_width,
             height: thumb_height,
@@ -1297,6 +1304,7 @@ impl Previews {
             dimensions: None,
             properties: Vec::new(),
             text_page: None,
+            drag_thumb: None,
             unsupported: false,
             animated: None,
         });
@@ -1329,6 +1337,7 @@ impl Previews {
                 dimensions: None,
                 properties: Vec::new(),
                 text_page: None,
+                drag_thumb: None,
                 unsupported: false,
                 animated: None,
             };
@@ -1370,6 +1379,33 @@ impl Previews {
             resize.hold_until = None;
         }
         self.textures.hold(false);
+    }
+
+    /// Return a drag preview RGBA8 buffer for `path` without ever blocking the UI thread on
+    /// heavy codecs (e.g. video/VA-API/4K images): reuses the already-decoded thumbnail or
+    /// `TextPage` cached in memory by the background thumbnail worker, and renders folders
+    /// and documents directly.
+    pub(crate) fn cached_drag_icon_rgba(
+        &self,
+        path: &Path,
+        max_edge: u32,
+        palette: &DragPreviewPalette,
+    ) -> (u32, u32, Vec<u8>) {
+        let edge = max_edge.clamp(24, 256);
+        if path.is_dir() {
+            return rasterize_folder_icon_rgba(edge, palette);
+        }
+        if let Ok(originals) = self.decoder.originals.lock()
+            && let Some(original) = originals.get(path)
+        {
+            if let Some(thumb) = &original.drag_thumb {
+                return (thumb.0, thumb.1, thumb.2.clone());
+            }
+            if let Some(page) = &original.text_page {
+                return page.rasterize_rgba(edge, palette.paper, palette.border, &palette.syntax);
+            }
+        }
+        rasterize_document_icon_rgba(edge, palette)
     }
 
     pub fn paint(
@@ -2334,6 +2370,7 @@ fn compound_thumbnail_reads_materialized_dependencies_without_an_originals_folde
             dimensions: None,
             properties: Vec::new(),
             text_page: None,
+            drag_thumb: None,
             unsupported: false,
             animated: None,
         },
@@ -2499,6 +2536,7 @@ fn static_png_and_webp_hover_probe_records_non_animated_without_full_decode() {
             dimensions: None,
             properties: Vec::new(),
             text_page: None,
+            drag_thumb: None,
             unsupported: false,
             animated: None,
         },
@@ -2551,6 +2589,7 @@ fn original_metadata_and_unsupported_cache_when_stat_is_none() {
             dimensions: None,
             properties: Vec::new(),
             text_page: None,
+            drag_thumb: None,
             unsupported: false,
             animated: None,
         },
