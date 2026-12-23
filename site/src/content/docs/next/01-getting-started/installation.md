@@ -24,12 +24,27 @@ You can verify your download against `SHA256SUMS` using `sha256sum -c SHA256SUMS
 
 > Release builds are currently unsigned. On macOS, allow execution via **System Settings → Privacy & Security → Open Anyway** if Gatekeeper prompts on first launch; on Windows, select **More info → Run anyway** in SmartScreen.
 
-## Linux Test Packages (DEB, RPM, Arch)
+## Linux AppImage
 
-Maintainer test workflows build Debian and Fedora packages, macOS disk images, and Windows installers for x86-64 and ARM64. The Arch Linux test package uses the official x86-64 Arch Linux container.
+Portable AppImage bundles are published for both **x86-64** (`assetcraft-<version>-linux-x86_64.AppImage`) and **ARM64** (`assetcraft-<version>-linux-aarch64.AppImage`) on the [AssetCraft release page](https://github.com/Carbocode/AssetCraft/releases/latest), with checksums included in `SHA256SUMS` / `SHA256SUMS.txt`.
 
-The following commands reinstall the same version on x86-64 Linux. For Debian or Fedora on ARM64, use the package with `aarch64` in its filename.
+Make the downloaded AppImage executable and run it directly:
 
+```sh
+chmod +x ./assetcraft-<version>-linux-x86_64.AppImage
+./assetcraft-<version>-linux-x86_64.AppImage
+```
+
+- **CLI access:** Pass `--cli` (or invoke via an `assetcraft-cli` symlink) to run the bundled `assetcraft-cli`, e.g. `./assetcraft-<version>-linux-x86_64.AppImage --cli --help`.
+- **Systems without FUSE:** Pass `--appimage-extract-and-run` (or set `APPIMAGE_EXTRACT_AND_RUN=1`) to run without `libfuse`.
+
+## Linux Packages (DEB, RPM, Arch, AppImage)
+
+Release and maintainer test workflows build Debian, Fedora, and AppImage packages, macOS disk images, and Windows installers for x86-64 and ARM64. The Arch Linux package uses the official x86-64 Arch Linux container.
+
+The following commands reinstall the same version on x86-64 Linux. For Debian, Fedora, or AppImage on ARM64, use the file with `aarch64` in its filename.
+
+- **AppImage (`.AppImage`):** `chmod +x ./assetcraft-linux-x86_64.AppImage && ./assetcraft-linux-x86_64.AppImage`
 - **Debian / Ubuntu (`.deb`):** `sudo apt install --reinstall ./assetcraft-linux-x86_64.deb`
 - **Fedora / RHEL (`.rpm`):** `sudo dnf reinstall ./assetcraft-linux-x86_64.rpm`
 - **Arch Linux (`.pkg.tar.zst`):** `sudo pacman -U ./assetcraft-<version>-1-x86_64.pkg.tar.zst`

@@ -99,13 +99,21 @@ These captures show AssetCraft v0.5.0 on Linux with the public demo library. Ope
 
 Download the archive for your operating system and processor from the [Releases page](https://github.com/Carbocode/AssetCraft/releases). Extract the archive and run `assetcraft-desktop` from the extracted directory (`assetcraft-desktop.exe` on Windows). The archives contain unsigned builds.
 
-For testing, download the `assetcraft-test-installers-*` artifact from a maintainer-run [Release workflow on main](https://github.com/Carbocode/AssetCraft/actions/workflows/release-preview.yml?query=branch%3Amain+event%3Aworkflow_dispatch). The workflow builds Windows MSI, macOS DMG, and Linux DEB and RPM packages for x86-64 and ARM64, plus an x86-64 Arch `.pkg.tar.zst` package. The `assetcraft-ci-installers-*` artifacts are for CI validation. Windows test installers are unsigned and the macOS disk image is not notarized.
+For testing, download the `assetcraft-test-installers-*` artifact from a maintainer-run [Release workflow on main](https://github.com/Carbocode/AssetCraft/actions/workflows/release-preview.yml?query=branch%3Amain+event%3Aworkflow_dispatch). The workflow builds Windows MSI, macOS DMG, and Linux AppImage, DEB, and RPM packages for x86-64 and ARM64, plus an x86-64 Arch `.pkg.tar.zst` package. The `assetcraft-ci-installers-*` artifacts are for CI validation. Windows test installers are unsigned and the macOS disk image is not notarized.
+
+On Linux, you can run the AppImage directly without installing a system package (use `linux-aarch64` on ARM64, and pass `--appimage-extract-and-run` if FUSE is unavailable or `--cli` to invoke `assetcraft-cli`):
+
+```sh
+chmod +x ./assetcraft-<version>-linux-x86_64.AppImage
+./assetcraft-<version>-linux-x86_64.AppImage
+```
 
 Linux test builds can share the same package version. To replace a same-version build, run the command for your package from the download directory:
 
 - DEB: `sudo apt install --reinstall ./assetcraft-linux-x86_64.deb`
 - RPM: `sudo dnf reinstall ./assetcraft-linux-x86_64.rpm`
 - Arch: `sudo pacman -U ./assetcraft-<version>-1-x86_64.pkg.tar.zst` (use the downloaded filename and confirm reinstallation).
+- AppImage: `chmod +x ./assetcraft-linux-x86_64.AppImage && ./assetcraft-linux-x86_64.AppImage`
 
 To build from source, install Rust 1.95 or newer and the platform C toolchain. On Linux, also install the native windowing, ALSA and PipeWire build dependencies listed in the [Linux CI workflow](.github/workflows/ci.yml).
 

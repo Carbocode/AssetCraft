@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.carbocode.assetcraft</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <name>AssetCraft</name>
+  <summary>Organize and preview creative assets</summary>
+  <description>
+    <p>
+      AssetCraft is a local library for creative references. Browse files directly on disk,
+      create a Linked library to keep originals in place, or create a Managed library to store
+      deduplicated, SHA-256 verified copies inside a portable package.
+    </p>
+    <p>
+      Preview images, animations, 3D meshes, textures, video, audio, fonts, PDFs, and design
+      files with optional offline OCR and multimodal semantic search.
+    </p>
+  </description>
+  <launchable type="desktop-id">com.carbocode.assetcraft.desktop</launchable>
+  <url type="homepage">https://github.com/Carbocode/AssetCraft</url>
+  <url type="bugtracker">https://github.com/Carbocode/AssetCraft/issues</url>
+  <url type="vcs-browser">https://github.com/Carbocode/AssetCraft</url>
+  <developer id="com.carbocode">
+    <name>Carbocode</name>
+  </developer>
+  <content_rating type="oars-1.1" />
+  <provides>
+    <binary>assetcraft-desktop</binary>
+    <binary>assetcraft-cli</binary>
+  </provides>
+  <!-- RELEASE_PLACEHOLDER -->
+</component>
