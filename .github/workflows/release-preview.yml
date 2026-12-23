@@ -144,7 +144,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends rpm desktop-file-utils
+          sudo apt-get install -y --no-install-recommends rpm desktop-file-utils appstream
           bash packaging/linux/package.sh "$VERSION" "portable/assetcraft-$PLATFORM.tar.gz" installers
           sudo apt-get install -y "$PWD/installers/assetcraft-$PLATFORM.deb"
           assetcraft-cli --help
@@ -167,6 +167,24 @@ jobs:
             test ! -e /usr/bin/assetcraft-cli
             test ! -e /usr/share/applications/assetcraft.desktop
           '
+      - name: Build and verify the Linux AppImage
+        if: runner.os == 'Linux'
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+        run: |
+          set -euo pipefail
+          bash packaging/linux/package-appimage.sh "$VERSION" "portable/assetcraft-$PLATFORM.tar.gz" installers
+          appimage=$(realpath "installers/assetcraft-$PLATFORM.AppImage")
+          test -x "$appimage"
+          "$appimage" --appimage-extract-and-run --cli --help
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          (cd "$work" && "$appimage" --appimage-extract >/dev/null)
+          test -x "$work/squashfs-root/usr/bin/assetcraft-desktop"
+          test -x "$work/squashfs-root/usr/bin/assetcraft-cli"
+          test -f "$work/squashfs-root/usr/share/icons/hicolor/512x512/apps/assetcraft.png"
+          desktop-file-validate "$work/squashfs-root/com.carbocode.assetcraft.desktop"
+          appstreamcli validate --no-net "$work/squashfs-root/usr/share/metainfo/com.carbocode.assetcraft.metainfo.xml"
       - name: Build and verify the Arch Linux package
         if: matrix.platform == 'linux-x86_64'
         env:
@@ -287,6 +305,8 @@ jobs:
             "release-assets/assetcraft-$VERSION-linux-x86_64.deb"
           cp release-installers/assetcraft-release-installers-linux-x86_64/assetcraft-linux-x86_64.rpm \
             "release-assets/assetcraft-$VERSION-linux-x86_64.rpm"
+          cp release-installers/assetcraft-release-installers-linux-x86_64/assetcraft-linux-x86_64.AppImage \
+            "release-assets/assetcraft-$VERSION-linux-x86_64.AppImage"
           arch_pkg=$(find release-installers/assetcraft-release-installers-linux-x86_64 -maxdepth 1 -name '*.pkg.tar.zst' | head -n 1)
           test -n "$arch_pkg"
           cp "$arch_pkg" "release-assets/assetcraft-$VERSION-linux-x86_64.pkg.tar.zst"
@@ -295,6 +315,8 @@ jobs:
             "release-assets/assetcraft-$VERSION-linux-aarch64.deb"
           cp release-installers/assetcraft-release-installers-linux-aarch64/assetcraft-linux-aarch64.rpm \
             "release-assets/assetcraft-$VERSION-linux-aarch64.rpm"
+          cp release-installers/assetcraft-release-installers-linux-aarch64/assetcraft-linux-aarch64.AppImage \
+            "release-assets/assetcraft-$VERSION-linux-aarch64.AppImage"
 
           cp release-installers/assetcraft-release-installers-macos-aarch64/assetcraft-macos-aarch64.dmg \
             "release-assets/assetcraft-$VERSION-macos-aarch64.dmg"
