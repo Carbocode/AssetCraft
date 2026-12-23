@@ -11236,6 +11236,16 @@ impl ShellApp for Desktop {
     }
 }
 
+fn startup_path_arg<I>(args: I) -> Option<PathBuf>
+where
+    I: IntoIterator<Item = std::ffi::OsString>,
+{
+    args.into_iter()
+        .skip(1)
+        .find(|arg| !arg.to_str().is_some_and(|s| s.starts_with("-psn_")))
+        .map(PathBuf::from)
+}
+
 fn main() -> eframe::Result {
     if let Some(code) = craft::dwg::serve_if_asked() {
         std::process::exit(code);
@@ -11260,7 +11270,7 @@ fn main() -> eframe::Result {
         Defaults::new([1200.0, 760.0], [420.0, 320.0]),
     )
     .frame(frame);
-    let catalog = std::env::args_os().nth(1).map(PathBuf::from);
+    let catalog = startup_path_arg(std::env::args_os());
     desktop_shell::run(spec, move |ctx, render_state| {
         let mut desktop = Desktop::new(ctx);
         desktop.viewer.set_scene_gpu(render_state, ctx);
@@ -12479,5 +12489,24 @@ mod clipboard_shortcuts_undo_tests {
         desktop.apply_work(redo_rename, None, None);
         assert!(beta.is_file());
         assert!(!file.exists());
+    }
+
+    #[test]
+    fn startup_path_arg_skips_macos_launch_services_psn() {
+        let only_psn = [
+            std::ffi::OsString::from("assetcraft-desktop"),
+            std::ffi::OsString::from("-psn_0_123456"),
+        ];
+        assert_eq!(startup_path_arg(only_psn), None);
+
+        let psn_then_path = [
+            std::ffi::OsString::from("assetcraft-desktop"),
+            std::ffi::OsString::from("-psn_0_123456"),
+            std::ffi::OsString::from("/tmp/Studio.assetcraft"),
+        ];
+        assert_eq!(
+            startup_path_arg(psn_then_path),
+            Some(PathBuf::from("/tmp/Studio.assetcraft"))
+        );
     }
 }

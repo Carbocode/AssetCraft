@@ -8,21 +8,39 @@ version: next
 
 # Installation & First Launch
 
-AssetCraft is distributed as portable unsigned archives for Linux, macOS, and Windows on x86-64 and ARM64. Each archive includes the desktop app, the CLI and MCP server, and the license notices.
+AssetCraft is distributed as native installers (`.dmg`, `.msi`, `.deb`, `.rpm`, `.pkg.tar.zst`) and portable unsigned archives for Linux, macOS, and Windows on x86-64 and ARM64. Portable archives include the desktop app, the CLI and MCP server, and the license notices.
 
-## Downloading a Release Archive
+## Downloading a Release
 
-Choose the archive for your operating system and processor on the [AssetCraft release page](https://github.com/Carbocode/AssetCraft/releases/latest).
+Choose the installer or portable archive for your operating system and processor on the [AssetCraft release page](https://github.com/Carbocode/AssetCraft/releases/latest).
 
 | Operating system | x86-64 | ARM64 |
 | --- | --- | --- |
-| Linux | `assetcraft-linux-x86_64.tar.gz` | `assetcraft-linux-aarch64.tar.gz` |
-| macOS | `assetcraft-macos-x86_64.tar.gz` (Intel) | `assetcraft-macos-aarch64.tar.gz` (Apple Silicon) |
-| Windows | `assetcraft-windows-x86_64.zip` | `assetcraft-windows-aarch64.zip` |
+| macOS (`.dmg` recommended) | `assetcraft-<version>-macos-x86_64.dmg` (Intel) | `assetcraft-<version>-macos-aarch64.dmg` (Apple Silicon) |
+| macOS (portable CLI + binary) | `assetcraft-macos-x86_64.tar.gz` (Intel) | `assetcraft-macos-aarch64.tar.gz` (Apple Silicon) |
+| Linux (portable) | `assetcraft-linux-x86_64.tar.gz` | `assetcraft-linux-aarch64.tar.gz` |
+| Windows (portable) | `assetcraft-windows-x86_64.zip` | `assetcraft-windows-aarch64.zip` |
 
-You can verify your download against `SHA256SUMS` using `sha256sum -c SHA256SUMS --ignore-missing`. Then extract the archive and launch `assetcraft-desktop` (`assetcraft-desktop.exe` on Windows).
+You can verify your download against `SHA256SUMS` (or `SHA256SUMS.txt`) using `sha256sum -c SHA256SUMS --ignore-missing` (or `shasum -a 256 -c SHA256SUMS --ignore-missing` on macOS).
 
-> Release builds are currently unsigned. On macOS, allow execution via **System Settings → Privacy & Security → Open Anyway** if Gatekeeper prompts on first launch; on Windows, select **More info → Run anyway** in SmartScreen.
+### Installing on macOS (`.dmg` & Gatekeeper)
+
+For the macOS desktop app, download the `.dmg` disk image rather than the `.tar.gz` archive. Double-clicking the raw `assetcraft-desktop` binary extracted from `.tar.gz` opens Terminal, whereas the `.dmg` installs a proper `AssetCraft.app` bundle.
+
+1. Download `assetcraft-<version>-macos-aarch64.dmg` (Apple Silicon) or `assetcraft-<version>-macos-x86_64.dmg` (Intel).
+2. Double-click the `.dmg` to mount it, drag **AssetCraft.app** onto the **Applications** shortcut, and eject the disk image.
+3. **First launch (unsigned build / Gatekeeper):** Release builds are ad-hoc signed and not yet notarized with an Apple Developer ID, so macOS Gatekeeper blocks the first launch (on macOS 15 Sequoia, right-clicking and choosing **Open** no longer bypasses this dialog). Allow AssetCraft once using either method:
+   - **System Settings (no Terminal required):** Try opening **AssetCraft** from **Applications** once, click **Done** on the Gatekeeper alert, then open **System Settings → Privacy & Security**, scroll to **Security**, and click **Open Anyway** next to AssetCraft.
+   - **Terminal one-liner:** Remove the browser download quarantine attribute from the installed app bundle, then open **AssetCraft** normally from Applications or Spotlight:
+     ```sh
+     xattr -dr com.apple.quarantine /Applications/AssetCraft.app
+     ```
+
+### Installing on Linux & Windows
+
+Extract the portable archive and launch `assetcraft-desktop` (`assetcraft-desktop.exe` on Windows), or install one of the native packages attached to the release.
+
+> Release builds are currently unsigned. On Windows, select **More info → Run anyway** in SmartScreen if prompted on first launch.
 
 ## Linux Test Packages (DEB, RPM, Arch)
 

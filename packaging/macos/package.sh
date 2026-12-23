@@ -29,14 +29,31 @@ for size in 16 32 128 256 512; do
     fi
 done
 iconutil -c icns "$work/AssetCraft.iconset" -o "$app/Contents/Resources/AssetCraft.icns"
+printf 'APPL????' > "$app/Contents/PkgInfo"
+chmod 644 "$app/Contents/PkgInfo"
 /usr/libexec/PlistBuddy -c 'Add :CFBundleName string AssetCraft' \
+    -c 'Add :CFBundleDisplayName string AssetCraft' \
     -c 'Add :CFBundleExecutable string assetcraft-desktop' \
     -c 'Add :CFBundleIdentifier string com.carbocode.assetcraft' \
     -c 'Add :CFBundleIconFile string AssetCraft.icns' \
+    -c 'Add :CFBundleInfoDictionaryVersion string 6.0' \
+    -c 'Add :CFBundleDevelopmentRegion string en' \
     -c 'Add :CFBundlePackageType string APPL' \
+    -c 'Add :CFBundleSignature string ????' \
     -c "Add :CFBundleShortVersionString string $version" \
-    -c "Add :CFBundleVersion string $version" "$app/Contents/Info.plist"
+    -c "Add :CFBundleVersion string $version" \
+    -c 'Add :LSMinimumSystemVersion string 11.0' \
+    -c 'Add :LSApplicationCategoryType string public.app-category.graphics-design' \
+    -c 'Add :NSHighResolutionCapable bool true' \
+    -c 'Add :NSSupportsAutomaticGraphicsSwitching bool true' \
+    -c 'Add :CFBundleSupportedPlatforms array' \
+    -c 'Add :CFBundleSupportedPlatforms:0 string MacOSX' \
+    "$app/Contents/Info.plist"
+chmod 644 "$app/Contents/Info.plist"
+xattr -cr "$app"
+codesign --force --sign - "$app/Contents/MacOS/assetcraft-desktop"
 codesign --force --sign - "$app"
+codesign --verify --deep --strict "$app"
 ln -s /Applications "$work/image/Applications"
-hdiutil create -ov -format UDZO -volname AssetCraft -srcfolder "$work/image" \
+hdiutil create -ov -fs HFS+ -format UDZO -volname AssetCraft -srcfolder "$work/image" \
     "$output/assetcraft-$platform.dmg"

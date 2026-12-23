@@ -193,9 +193,16 @@ jobs:
           trap 'hdiutil detach "$work/mount" >/dev/null && rm -rf "$work"' EXIT
           test "$(readlink "$work/mount/Applications")" = /Applications
           ditto "$work/mount/AssetCraft.app" "$work/AssetCraft.app"
-          codesign --verify --strict "$work/AssetCraft.app"
+          codesign --verify --deep --strict --verbose=2 "$work/AssetCraft.app"
           plutil -lint "$work/AssetCraft.app/Contents/Info.plist"
+          test "$(cat "$work/AssetCraft.app/Contents/PkgInfo")" = "APPL????"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$work/AssetCraft.app/Contents/Info.plist")" = "assetcraft-desktop"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundlePackageType' "$work/AssetCraft.app/Contents/Info.plist")" = "APPL"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleInfoDictionaryVersion' "$work/AssetCraft.app/Contents/Info.plist")" = "6.0"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :NSHighResolutionCapable' "$work/AssetCraft.app/Contents/Info.plist")" = "true"
           test -x "$work/AssetCraft.app/Contents/MacOS/assetcraft-desktop"
+          expected_arch=$([[ "$PLATFORM" == "macos-aarch64" ]] && echo arm64 || echo x86_64)
+          test "$(lipo -archs "$work/AssetCraft.app/Contents/MacOS/assetcraft-desktop")" = "$expected_arch"
       - name: Build and verify the Windows installer
         if: runner.os == 'Windows'
         env:
