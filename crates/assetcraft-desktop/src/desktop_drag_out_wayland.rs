@@ -7,18 +7,21 @@
 //! `text/uri-list`, `x-special/gnome-copied-files`, `UTF8_STRING`,
 //! `text/plain;charset=utf-8`, and `text/plain`.
 
-use crate::desktop_drag_out::DragIconRgba;
+use crate::desktop_drag_out::{DragIconRgba, materialize_library_paths_into};
 use crate::desktop_drag_out_linux::XdndPayloads;
+use assetcraft::LibraryKind;
 use craft::egui::{self, Event as EguiEvent, PointerButton, Pos2, RawInput, pos2};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::Write;
 use std::os::fd::AsFd;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
+use uuid::Uuid;
 use wayland_backend::sys::client::{Backend, ObjectId};
 use wayland_client::protocol::wl_buffer::{self, WlBuffer};
 use wayland_client::protocol::wl_compositor::WlCompositor;
@@ -65,6 +68,52 @@ impl SendPtr {
     }
 }
 
+/// Payload source for a native Wayland drag session.
+pub(super) enum WaylandDragPayload {
+    /// Concrete filesystem paths already encoded as XDND/URI payloads.
+    Ready(XdndPayloads),
+    /// Managed library assets materialized lazily on a background thread only if an
+    /// external application requests `wl_data_source::Event::Send`.
+    ManagedLazy(Arc<ManagedLazyPayload>),
+}
+
+pub(super) struct ManagedLazyPayload {
+    catalog_path: PathBuf,
+    asset_ids: Vec<Uuid>,
+    staging_dir: PathBuf,
+    resolved: OnceLock<XdndPayloads>,
+}
+
+impl WaylandDragPayload {
+    pub(super) fn managed_lazy(
+        catalog_path: PathBuf,
+        asset_ids: Vec<Uuid>,
+        staging_dir: PathBuf,
+    ) -> Self {
+        Self::ManagedLazy(Arc::new(ManagedLazyPayload {
+            catalog_path,
+            asset_ids,
+            staging_dir,
+            resolved: OnceLock::new(),
+        }))
+    }
+}
+
+impl ManagedLazyPayload {
+    fn resolve(&self) -> &XdndPayloads {
+        self.resolved.get_or_init(|| {
+            let paths = materialize_library_paths_into(
+                &self.catalog_path,
+                LibraryKind::Managed,
+                &self.asset_ids,
+                Some(&self.staging_dir),
+            )
+            .unwrap_or_default();
+            XdndPayloads::from_paths(&paths)
+        })
+    }
+}
+
 struct DragIconBuffer {
     width: i32,
     height: i32,
@@ -74,7 +123,7 @@ struct DragIconBuffer {
 enum DragCommand {
     StartDrag {
         surface: SendPtr,
-        payloads: XdndPayloads,
+        payloads: WaylandDragPayload,
         icon: DragIconBuffer,
         reply: Sender<Result<(), String>>,
     },
@@ -326,7 +375,7 @@ impl WaylandDragController {
     pub(super) fn start_drag(
         &self,
         surface_ptr: *mut c_void,
-        payloads: XdndPayloads,
+        payloads: WaylandDragPayload,
         icon: &DragIconRgba,
     ) -> Result<(), String> {
         if surface_ptr.is_null() {
@@ -386,7 +435,7 @@ impl DragIconResources {
 
 struct ActiveDrag {
     source: WlDataSource,
-    payloads: XdndPayloads,
+    payloads: WaylandDragPayload,
     icon: Option<DragIconResources>,
 }
 
@@ -407,6 +456,7 @@ struct WaylandDragState {
     data_device_manager: Option<WlDataDeviceManager>,
     data_device: Option<WlDataDevice>,
     last_button_serial: Option<u32>,
+    pointer_button_down: bool,
     origin_surface_id: Option<ObjectId>,
     pending_offers: Vec<WlDataOffer>,
     active_self_offer: Option<WlDataOffer>,
@@ -424,6 +474,7 @@ impl WaylandDragState {
             data_device_manager: None,
             data_device: None,
             last_button_serial: None,
+            pointer_button_down: false,
             origin_surface_id: None,
             pending_offers: Vec::new(),
             active_self_offer: None,
@@ -533,11 +584,20 @@ impl Dispatch<WlPointer, ()> for WaylandDragState {
     ) {
         if let wl_pointer::Event::Button {
             serial,
-            state: WEnum::Value(ButtonState::Pressed),
+            state: WEnum::Value(button_state),
             ..
         } = event
         {
-            state.last_button_serial = Some(serial);
+            match button_state {
+                ButtonState::Pressed => {
+                    state.last_button_serial = Some(serial);
+                    state.pointer_button_down = true;
+                }
+                ButtonState::Released => {
+                    state.pointer_button_down = false;
+                }
+                _ => {}
+            }
         }
     }
 }
@@ -691,19 +751,35 @@ impl Dispatch<WlDataSource, ()> for WaylandDragState {
                 if drag_debug_enabled() {
                     eprintln!("[wayland-drag] data_source::Send mime={mime_type}");
                 }
-                if let Some(active) = state.active_sources.get(&source.id())
-                    && let Some(bytes) = payload_for_mime(&active.payloads, &mime_type)
-                {
-                    let owned = bytes.to_vec();
-                    let mut file = File::from(fd);
-                    if owned.len() <= INLINE_PIPE_WRITE_LIMIT {
-                        let _ = file.write_all(&owned);
-                    } else {
-                        let _ = std::thread::Builder::new()
-                            .name("assetcraft-wl-dnd-send".to_owned())
-                            .spawn(move || {
-                                let _ = file.write_all(&owned);
-                            });
+                if let Some(active) = state.active_sources.get(&source.id()) {
+                    match &active.payloads {
+                        WaylandDragPayload::Ready(payloads) => {
+                            if let Some(bytes) = payload_for_mime(payloads, &mime_type) {
+                                let owned = bytes.to_vec();
+                                let mut file = File::from(fd);
+                                if owned.len() <= INLINE_PIPE_WRITE_LIMIT {
+                                    let _ = file.write_all(&owned);
+                                } else {
+                                    let _ = std::thread::Builder::new()
+                                        .name("assetcraft-wl-dnd-send".to_owned())
+                                        .spawn(move || {
+                                            let _ = file.write_all(&owned);
+                                        });
+                                }
+                            }
+                        }
+                        WaylandDragPayload::ManagedLazy(lazy) => {
+                            let lazy = Arc::clone(lazy);
+                            let mut file = File::from(fd);
+                            let _ = std::thread::Builder::new()
+                                .name("assetcraft-wl-dnd-send".to_owned())
+                                .spawn(move || {
+                                    let payloads = lazy.resolve();
+                                    if let Some(bytes) = payload_for_mime(payloads, &mime_type) {
+                                        let _ = file.write_all(bytes);
+                                    }
+                                });
+                        }
                     }
                 }
             }
@@ -968,7 +1044,7 @@ fn initiate_drag(
     qh: &QueueHandle<WaylandDragState>,
     state: &mut WaylandDragState,
     surface: SendPtr,
-    payloads: XdndPayloads,
+    payloads: WaylandDragPayload,
     icon_buffer: &DragIconBuffer,
 ) -> Result<(), String> {
     let Some(manager) = &state.data_device_manager else {
@@ -977,6 +1053,9 @@ fn initiate_drag(
     let Some(data_device) = &state.data_device else {
         return Err("Wayland wl_data_device is unavailable".to_owned());
     };
+    if !state.pointer_button_down {
+        return Err("Wayland pointer button is no longer pressed for drag-and-drop".to_owned());
+    }
     let Some(serial) = state.last_button_serial else {
         return Err("No active Wayland pointer button serial for drag-and-drop".to_owned());
     };

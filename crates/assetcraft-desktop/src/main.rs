@@ -6618,6 +6618,49 @@ impl Desktop {
             }
         }
 
+        let palette =
+            desktop_thumbnails::DragPreviewPalette::from_colors(&Env::of(ui).tokens.color);
+
+        // On native Wayland with a Managed library, start `wl_data_device.start_drag` immediately
+        // without materializing files on the UI thread; files are materialized lazily off-thread
+        // only if an external app actually requests `wl_data_source::Event::Send`.
+        #[cfg(target_os = "linux")]
+        if native_wayland
+            && let Some(assets) = &active_assets
+            && let Some(library) = &self.library
+            && library.library.kind == LibraryKind::Managed
+        {
+            let preview_paths: Vec<PathBuf> = assets
+                .0
+                .iter()
+                .filter_map(|id| self.positions.get(id).and_then(|&at| self.rows.get(at)))
+                .filter(|row| row.available)
+                .take(3)
+                .map(|row| row.preview_path.clone())
+                .collect();
+            self.outbound_drag_triggered = true;
+            if let desktop_drag_out::OutboundDragOutcome::Unavailable(err) =
+                self.drag_out_staging.begin_outbound_wayland_managed_drag(
+                    frame,
+                    Some(ctx),
+                    &library.path,
+                    &assets.0,
+                    &preview_paths,
+                    Some(&self.previews),
+                    &palette,
+                    initial_pos,
+                )
+                && frame.is_some()
+            {
+                self.set_status(
+                    Tone::Warn,
+                    "Could not start external drag-and-drop".to_owned(),
+                    vec![err],
+                );
+            }
+            return;
+        }
+
         let (paths, preview_paths) = if let Some(files) = active_files {
             let preview_paths: Vec<PathBuf> = files.paths.iter().take(3).cloned().collect();
             (files.paths.clone(), preview_paths)
@@ -6634,33 +6677,13 @@ impl Desktop {
                 .map(|row| row.preview_path.clone())
                 .collect();
             let paths = if library.library.kind == LibraryKind::Linked {
-                let in_memory: Vec<PathBuf> = assets
+                assets
                     .0
                     .iter()
                     .filter_map(|id| self.positions.get(id).and_then(|&at| self.rows.get(at)))
-                    .filter(|row| row.available && row.asset.path.is_file())
+                    .filter(|row| row.available)
                     .map(|row| row.asset.path.clone())
-                    .collect();
-                if in_memory.len() == assets.0.len() {
-                    in_memory
-                } else {
-                    match self.drag_out_staging.prepare_library_paths(
-                        &library.path,
-                        library.library.kind,
-                        &assets.0,
-                    ) {
-                        Ok(paths) => paths,
-                        Err(err) => {
-                            self.outbound_drag_triggered = true;
-                            self.set_status(
-                                Tone::Warn,
-                                "Could not prepare assets for external drag-and-drop".to_owned(),
-                                vec![err],
-                            );
-                            return;
-                        }
-                    }
-                }
+                    .collect()
             } else {
                 match self.drag_out_staging.prepare_library_paths(
                     &library.path,
@@ -6688,8 +6711,6 @@ impl Desktop {
             return;
         }
 
-        let palette =
-            desktop_thumbnails::DragPreviewPalette::from_colors(&Env::of(ui).tokens.color);
         self.outbound_drag_triggered = true;
         match self.drag_out_staging.begin_outbound_os_drag(
             frame,

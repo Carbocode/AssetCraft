@@ -181,31 +181,6 @@ impl OutboundDragStaging {
                 .map(|h| h.as_raw());
             match display {
                 Some(RawDisplayHandle::Wayland(wl_display)) => {
-                    let window = frame
-                        .and_then(|f| f.window_handle().ok())
-                        .map(|h| h.as_raw());
-                    let Some(RawWindowHandle::Wayland(wl_window)) = window else {
-                        return OutboundDragOutcome::Unavailable(
-                            "No native Wayland surface handle available for outbound drag"
-                                .to_owned(),
-                        );
-                    };
-                    let display_ptr = wl_display.display.as_ptr();
-                    if !self
-                        .wayland
-                        .as_ref()
-                        .is_some_and(|controller| controller.matches_display(display_ptr))
-                    {
-                        match crate::desktop_drag_out_wayland::WaylandDragController::connect(
-                            display_ptr,
-                        ) {
-                            Ok(controller) => {
-                                self.wayland = Some(controller);
-                                self.wayland_init_failed = false;
-                            }
-                            Err(err) => return OutboundDragOutcome::Unavailable(err),
-                        }
-                    }
                     let payloads =
                         crate::desktop_drag_out_linux::XdndPayloads::from_paths(&existing);
                     if payloads.uri_list.is_empty() {
@@ -220,22 +195,15 @@ impl OutboundDragStaging {
                     };
                     let icon =
                         build_selection_drag_icon(icon_sources, existing.len(), previews, palette);
-                    let controller = self
-                        .wayland
-                        .as_ref()
-                        .expect("wayland controller initialized");
-                    if let Some(ctx) = ctx {
-                        controller.set_wake_ctx(ctx.clone());
-                    }
-                    match controller.start_drag(wl_window.surface.as_ptr(), payloads, &icon) {
-                        Ok(()) => {
-                            self.wayland_bridge.begin(initial_pos);
-                            OutboundDragOutcome::Started {
-                                staged_paths: existing,
-                            }
-                        }
-                        Err(err) => OutboundDragOutcome::Unavailable(err),
-                    }
+                    self.start_wayland_drag_with_payload(
+                        frame,
+                        wl_display.display.as_ptr(),
+                        ctx,
+                        crate::desktop_drag_out_wayland::WaylandDragPayload::Ready(payloads),
+                        &icon,
+                        initial_pos,
+                        existing,
+                    )
                 }
                 Some(RawDisplayHandle::Xlib(_)) | Some(RawDisplayHandle::Xcb(_)) => {
                     match crate::desktop_drag_out_linux::start_xdnd_file_drag(existing.clone()) {
@@ -287,6 +255,100 @@ impl OutboundDragStaging {
         }
     }
 
+    /// Initiate a native Wayland drag for Managed library assets without blocking the UI thread:
+    /// files are only materialized into a staging directory lazily on a background thread if an
+    /// external application actually requests `wl_data_source::Event::Send`.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn begin_outbound_wayland_managed_drag(
+        &mut self,
+        frame: Option<&eframe::Frame>,
+        ctx: Option<&Context>,
+        catalog_path: &Path,
+        asset_ids: &[Uuid],
+        preview_paths: &[PathBuf],
+        previews: Option<&Previews>,
+        palette: &DragPreviewPalette,
+        initial_pos: Option<Pos2>,
+    ) -> OutboundDragOutcome {
+        let Some(RawDisplayHandle::Wayland(wl_display)) = frame
+            .and_then(|f| f.display_handle().ok())
+            .map(|h| h.as_raw())
+        else {
+            return OutboundDragOutcome::Unavailable(
+                "No native Wayland display handle available for outbound drag".to_owned(),
+            );
+        };
+        let staging_dir = match self.create_batch_dir() {
+            Ok(dir) => dir,
+            Err(err) => return OutboundDragOutcome::Unavailable(err),
+        };
+        let icon = build_selection_drag_icon(preview_paths, asset_ids.len(), previews, palette);
+        let payload = crate::desktop_drag_out_wayland::WaylandDragPayload::managed_lazy(
+            catalog_path.to_path_buf(),
+            asset_ids.to_vec(),
+            staging_dir,
+        );
+        self.start_wayland_drag_with_payload(
+            frame,
+            wl_display.display.as_ptr(),
+            ctx,
+            payload,
+            &icon,
+            initial_pos,
+            Vec::new(),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    fn start_wayland_drag_with_payload(
+        &mut self,
+        frame: Option<&eframe::Frame>,
+        display_ptr: *mut std::ffi::c_void,
+        ctx: Option<&Context>,
+        payload: crate::desktop_drag_out_wayland::WaylandDragPayload,
+        icon: &DragIconRgba,
+        initial_pos: Option<Pos2>,
+        staged_paths: Vec<PathBuf>,
+    ) -> OutboundDragOutcome {
+        let window = frame
+            .and_then(|f| f.window_handle().ok())
+            .map(|h| h.as_raw());
+        let Some(RawWindowHandle::Wayland(wl_window)) = window else {
+            return OutboundDragOutcome::Unavailable(
+                "No native Wayland surface handle available for outbound drag".to_owned(),
+            );
+        };
+        if !self
+            .wayland
+            .as_ref()
+            .is_some_and(|controller| controller.matches_display(display_ptr))
+        {
+            match crate::desktop_drag_out_wayland::WaylandDragController::connect(display_ptr) {
+                Ok(controller) => {
+                    self.wayland = Some(controller);
+                    self.wayland_init_failed = false;
+                }
+                Err(err) => return OutboundDragOutcome::Unavailable(err),
+            }
+        }
+        let controller = self
+            .wayland
+            .as_ref()
+            .expect("wayland controller initialized");
+        if let Some(ctx) = ctx {
+            controller.set_wake_ctx(ctx.clone());
+        }
+        match controller.start_drag(wl_window.surface.as_ptr(), payload, icon) {
+            Ok(()) => {
+                self.wayland_bridge.begin(initial_pos);
+                OutboundDragOutcome::Started { staged_paths }
+            }
+            Err(err) => OutboundDragOutcome::Unavailable(err),
+        }
+    }
+
     fn create_batch_dir(&mut self) -> Result<PathBuf, String> {
         let temp = tempfile::Builder::new()
             .prefix("assetcraft-drag-out-")
@@ -317,39 +379,48 @@ impl OutboundDragStaging {
         } else {
             None
         };
+        materialize_library_paths_into(catalog_path, kind, asset_ids, staging_root.as_deref())
+    }
+}
 
-        block_on(async move {
-            let mut catalog = Catalog::open_read_only(catalog_path)
-                .await
-                .map_err(|err| err.to_string())?;
-            let mut paths = Vec::with_capacity(asset_ids.len());
-            for &id in asset_ids {
-                let asset = catalog.asset(id).await.map_err(|err| err.to_string())?;
-                let Some((asset, _)) = asset else { continue };
-                match (&staging_root, kind) {
-                    (Some(root), LibraryKind::Managed) => {
-                        let slot = root.join(id.to_string());
-                        if let Some(materialized) = catalog
-                            .materialize_managed_asset(id, &slot)
-                            .await
-                            .map_err(|err| err.to_string())?
-                        {
-                            paths.push(materialized);
-                        } else if asset.path.is_file() {
-                            paths.push(asset.path);
-                        }
+/// Materialize/resolve `asset_ids` into concrete filesystem paths (using `staging_root` for Managed).
+pub(super) fn materialize_library_paths_into(
+    catalog_path: &Path,
+    kind: LibraryKind,
+    asset_ids: &[Uuid],
+    staging_root: Option<&Path>,
+) -> Result<Vec<PathBuf>, String> {
+    block_on(async move {
+        let mut catalog = Catalog::open_read_only(catalog_path)
+            .await
+            .map_err(|err| err.to_string())?;
+        let mut paths = Vec::with_capacity(asset_ids.len());
+        for &id in asset_ids {
+            let asset = catalog.asset(id).await.map_err(|err| err.to_string())?;
+            let Some((asset, _)) = asset else { continue };
+            match (staging_root, kind) {
+                (Some(root), LibraryKind::Managed) => {
+                    let slot = root.join(id.to_string());
+                    if let Some(materialized) = catalog
+                        .materialize_managed_asset(id, &slot)
+                        .await
+                        .map_err(|err| err.to_string())?
+                    {
+                        paths.push(materialized);
+                    } else if asset.path.is_file() {
+                        paths.push(asset.path);
                     }
-                    _ => {
-                        if asset.path.is_file() {
-                            paths.push(asset.path);
-                        }
+                }
+                _ => {
+                    if asset.path.is_file() {
+                        paths.push(asset.path);
                     }
                 }
             }
-            catalog.close().await.map_err(|err| err.to_string())?;
-            Ok(paths)
-        })
-    }
+        }
+        catalog.close().await.map_err(|err| err.to_string())?;
+        Ok(paths)
+    })
 }
 
 /// Build a unified drag-out preview icon (RGBA8) matching AssetCraft's in-app selection preview:
