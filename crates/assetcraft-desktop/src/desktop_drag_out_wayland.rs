@@ -789,7 +789,7 @@ fn run_wayland_drag_loop(
     // dispatch pending events and wake immediately on `DragCommand` via `rx.recv_timeout`.
     loop {
         let wait = if state.has_active_self_drag() {
-            Duration::from_millis(4)
+            Duration::from_millis(1)
         } else {
             Duration::from_millis(25)
         };

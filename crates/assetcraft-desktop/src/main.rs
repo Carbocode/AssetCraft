@@ -6596,26 +6596,27 @@ impl Desktop {
         }
         let native_wayland = self.drag_out_staging.is_native_wayland(frame);
         let initial_pos = ctx.input(|input| input.pointer.latest_pos());
-        if !native_wayland {
-            // On X11/macOS/Windows, hand off to the OS when the pointer leaves the inner window
-            // bounds while primary button is held and no in-app drop target is highlighted.
-            if drag::mark(ctx).is_some() {
-                return;
+        // Hand off to the OS when the pointer leaves the inner window bounds while
+        // primary button is held and no in-app drop target is highlighted.
+        // Keeping pure in-app drags inside egui avoids materializing Managed batches or
+        // fighting `winit`'s `wl_data_device` during normal library organization, while
+        // `WaylandSelfDragBridge` still handles re-entering the window seamlessly.
+        if drag::mark(ctx).is_some() {
+            return;
+        }
+        let window = ctx.content_rect();
+        let inner = window.shrink(6.0);
+        let crossed_edge = ctx.input(|input| {
+            if !input.pointer.primary_down() {
+                return false;
             }
-            let window = ctx.content_rect();
-            let inner = window.shrink(6.0);
-            let crossed_edge = ctx.input(|input| {
-                if !input.pointer.primary_down() {
-                    return false;
-                }
-                match input.pointer.hover_pos() {
-                    None => true,
-                    Some(pos) => !inner.contains(pos),
-                }
-            });
-            if !crossed_edge {
-                return;
+            match input.pointer.hover_pos() {
+                None => true,
+                Some(pos) => !inner.contains(pos),
             }
+        });
+        if !crossed_edge {
+            return;
         }
 
         let (paths, preview_paths) = if let Some(files) = active_files {
