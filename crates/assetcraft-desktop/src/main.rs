@@ -11918,7 +11918,46 @@ impl Desktop {
         self.previews.begin_frame(ui.ctx());
         let opened = !self.browsing_files && self.library.is_some();
         let file_viewing = self.browsing_files && self.files.open_file.is_some();
-        let viewing = file_viewing || (opened && self.viewed_position().is_some());
+        let mut viewing = file_viewing || (opened && self.viewed_position().is_some());
+        // Consume Quick Preview (`Spacebar` by default) before toolbar/sidebar/grid widgets run
+        // so focused chrome buttons or collection rows cannot steal Space and shift focus instead
+        // of opening the selected asset/file.
+        if !viewing && self.workspace_shortcuts_enabled(ui.ctx()) {
+            if self.browsing_files {
+                if self.file_manager_idle()
+                    && !self.files.editing_directory_address
+                    && let Some(index) = self
+                        .files
+                        .file_selection
+                        .lead
+                        .or_else(|| self.files.file_selection.items.first().copied())
+                    && self
+                        .files
+                        .directory
+                        .as_ref()
+                        .and_then(|dir| dir.entries.get(index))
+                        .is_some_and(|entry| !entry.directory)
+                    && self.shortcuts.consume(ShortcutAction::QuickPreview, ui)
+                {
+                    self.open_entry(index);
+                    viewing = true;
+                    ui.ctx().request_repaint();
+                }
+            } else if opened
+                && self.idle()
+                && let Some(id) = self
+                    .selection
+                    .lead
+                    .and_then(GridEntry::asset)
+                    .or_else(|| self.selected_library_asset_ids(None).into_iter().next())
+                && let Some(&at) = self.positions.get(&id)
+                && self.shortcuts.consume(ShortcutAction::QuickPreview, ui)
+            {
+                self.open_asset(at, ui.ctx());
+                viewing = true;
+                ui.ctx().request_repaint();
+            }
+        }
         let width = ui.ctx().content_rect().width()
             - sidebar_width(ui, self.navigation_hidden)
             - sidebar_width(ui, self.inspector_hidden);

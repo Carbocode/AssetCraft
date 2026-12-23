@@ -1676,7 +1676,7 @@ impl Desktop {
         }
     }
 
-    fn open_entry(&mut self, index: usize) {
+    pub(super) fn open_entry(&mut self, index: usize) {
         if !self.file_manager_idle() {
             return;
         }
