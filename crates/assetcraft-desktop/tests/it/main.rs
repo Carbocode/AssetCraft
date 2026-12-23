@@ -168,6 +168,8 @@ mod desktop_movie_audio;
 mod desktop_scene_gpu_thumb;
 #[path = "../../src/desktop_scene_render.rs"]
 mod desktop_scene_render;
+#[path = "../../src/desktop_subtitles.rs"]
+mod desktop_subtitles;
 #[cfg(any(target_os = "linux", windows))]
 #[path = "../../src/desktop_trash.rs"]
 #[cfg_attr(

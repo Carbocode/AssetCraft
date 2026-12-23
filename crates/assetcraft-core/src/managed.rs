@@ -510,7 +510,15 @@ pub(super) fn verify_legacy_original(
     let parent = path
         .parent()
         .ok_or(Error::InvalidRecord("managed original location"))?;
-    let referenced = discover(asset.format, &mut local_file::open_read(path)?, parent)?;
+    let stem = Path::new(&asset.display_name)
+        .file_stem()
+        .or_else(|| path.file_stem());
+    let referenced = discover(
+        asset.format,
+        &mut local_file::open_read(path)?,
+        parent,
+        stem,
+    )?;
     if bundle_directory(root, path).is_none()
         && (!referenced.local.is_empty() || !referenced.unresolved.is_empty())
     {
@@ -572,8 +580,12 @@ fn publish_original(root: &Path, asset: &Asset, resume: bool) -> Result<Publishe
         .path
         .parent()
         .ok_or(Error::InvalidRecord("asset folder"))?;
-    let resources =
-        crate::managed_resources::discover(asset.format, &mut source, source_directory)?;
+    let resources = crate::managed_resources::discover(
+        asset.format,
+        &mut source,
+        source_directory,
+        asset.path.file_stem(),
+    )?;
     source.rewind()?;
     if !resources.local.is_empty() || !resources.unresolved.is_empty() {
         ensure_directory(&originals)?;
@@ -791,6 +803,7 @@ fn publish_bundle(
         asset.format,
         &mut local_file::open_read(&primary)?,
         bundle.path(),
+        asset.path.file_stem(),
     )? != *resources
     {
         return Err(Error::FileChanged);
@@ -844,7 +857,12 @@ fn verify_source_resources(
     let source_dir = source
         .parent()
         .ok_or(Error::InvalidRecord("asset folder"))?;
-    let resources = discover(format, &mut local_file::open_read(source)?, source_dir)?;
+    let resources = discover(
+        format,
+        &mut local_file::open_read(source)?,
+        source_dir,
+        source.file_stem(),
+    )?;
     if !resources.unresolved.is_empty() || resources.local.len() != expected.len() {
         return Err(Error::FileChanged);
     }

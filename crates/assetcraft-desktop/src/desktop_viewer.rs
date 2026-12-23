@@ -110,6 +110,7 @@ pub enum ViewerAction {
     AddTimedComment,
     EditComment(CommentEdit),
     OpenExternal,
+    PickSubtitle,
 }
 
 struct ViewerPan {
@@ -439,6 +440,10 @@ impl Viewer {
         self.open.as_ref().map(|open| open.path.as_path())
     }
 
+    pub fn load_subtitle(&mut self, path: PathBuf) -> Result<String, String> {
+        self.player.load_subtitle(path)
+    }
+
     pub fn open(
         &mut self,
         path: PathBuf,
@@ -479,7 +484,7 @@ impl Viewer {
             return;
         }
         if format.is_video() || format.is_audio() {
-            self.player.open(path, format);
+            self.player.open(path, display_name.to_owned(), format);
             if let Some(open) = self.open.as_ref() {
                 Self::load_comments(&self.comment_queue, generation, open);
             }
@@ -997,9 +1002,12 @@ impl Viewer {
                         Self::load_comments(&self.comment_queue, self.generation, open);
                     }
                 }
-                let (slider, edit) = self.player.show(ui, name, &mut open.comments, writable);
-                open.transport_slider = slider;
-                return edit.map(ViewerAction::EditComment);
+                let output = self.player.show(ui, name, &mut open.comments, writable);
+                open.transport_slider = output.slider;
+                if output.pick_subtitle {
+                    return Some(ViewerAction::PickSubtitle);
+                }
+                return output.comment_edit.map(ViewerAction::EditComment);
             }
             if format.is_font() {
                 self.font.show(ui);

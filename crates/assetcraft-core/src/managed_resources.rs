@@ -3,6 +3,7 @@ mod advanced;
 use crate::{Error, Format};
 use cap_primitives::fs;
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
@@ -25,6 +26,7 @@ pub(super) fn missing_for_linked(asset: &crate::Asset) -> Result<Vec<PathBuf>, E
         asset.format,
         &mut crate::local_file::open_read(&asset.path)?,
         directory,
+        asset.path.file_stem(),
     )?;
     if resources.local.is_empty() {
         return Ok(resources.unresolved.into_iter().collect());
@@ -45,6 +47,7 @@ pub(super) fn discover(
     format: Format,
     file: &mut File,
     directory: &Path,
+    primary_stem: Option<&OsStr>,
 ) -> Result<Resources, Error> {
     let mut unresolved = BTreeSet::new();
     let mut decoded_budget = MAX_METADATA;
@@ -53,6 +56,7 @@ pub(super) fn discover(
         file,
         directory,
         Path::new(""),
+        primary_stem,
         &mut decoded_budget,
         &mut unresolved,
     )?;
@@ -117,6 +121,7 @@ pub(super) fn discover(
                 &mut nested,
                 directory,
                 parent,
+                None,
                 &mut decoded_budget,
                 &mut unresolved,
             )?
@@ -147,10 +152,15 @@ fn discover_direct(
     file: &mut File,
     directory: &Path,
     document_parent: &Path,
+    primary_stem: Option<&OsStr>,
     decoded_budget: &mut u64,
     unresolved: &mut BTreeSet<PathBuf>,
 ) -> Result<BTreeSet<PathBuf>, Error> {
     let mut resources = BTreeSet::new();
+    if format.is_video() {
+        discover_video_subtitles(directory, primary_stem, &mut resources)?;
+        return Ok(resources);
+    }
     match format {
         Format::Gltf | Format::Glb => {
             let len = file.metadata()?.len();
@@ -330,6 +340,51 @@ fn discover_direct(
         _ => {}
     }
     Ok(resources)
+}
+
+fn discover_video_subtitles(
+    directory: &Path,
+    primary_stem: Option<&OsStr>,
+    resources: &mut BTreeSet<PathBuf>,
+) -> Result<(), Error> {
+    let Some(video_stem) = primary_stem.and_then(|s| s.to_str()) else {
+        return Ok(());
+    };
+    if video_stem.is_empty() {
+        return Ok(());
+    }
+    let stem_lower = video_stem.to_ascii_lowercase();
+    let prefix_lower = format!("{stem_lower}.");
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(_) => return Ok(()),
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let is_sub = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("srt") || e.eq_ignore_ascii_case("vtt"));
+        if !is_sub {
+            continue;
+        }
+        let Some(sub_stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let sub_stem_lower = sub_stem.to_ascii_lowercase();
+        if (sub_stem_lower == stem_lower || sub_stem_lower.starts_with(&prefix_lower))
+            && let Some(name) = path.file_name()
+        {
+            add(resources, PathBuf::from(name))?;
+        }
+    }
+    Ok(())
 }
 
 fn xml_resources(
