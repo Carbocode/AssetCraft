@@ -11,6 +11,7 @@
 
 use crate::desktop_thumbnails::{DragPreviewPalette, Previews};
 use assetcraft::{Catalog, LibraryKind};
+use craft::egui::{Context, Pos2, RawInput};
 use futures_executor::block_on;
 #[cfg(target_os = "linux")]
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
@@ -55,11 +56,72 @@ pub(super) struct OutboundDragStaging {
     wayland: Option<crate::desktop_drag_out_wayland::WaylandDragController>,
     #[cfg(target_os = "linux")]
     wayland_init_failed: bool,
+    #[cfg(target_os = "linux")]
+    wayland_bridge: crate::desktop_drag_out_wayland::WaylandSelfDragBridge,
 }
 
 impl OutboundDragStaging {
     pub(super) fn clear(&mut self) {
         self.batches.clear();
+    }
+
+    pub(super) fn is_native_wayland(&self, frame: Option<&eframe::Frame>) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            matches!(
+                frame
+                    .and_then(|f| f.display_handle().ok())
+                    .map(|h| h.as_raw()),
+                Some(RawDisplayHandle::Wayland(_))
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = frame;
+            false
+        }
+    }
+
+    pub(super) fn is_wayland_self_drag_active(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.wayland_bridge.is_active()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    /// Route queued Wayland `wl_data_device` self-drag events into `raw_input` before egui
+    /// processes the frame, returning `true` if the in-app drag should be cancelled (dropped outside).
+    pub(super) fn apply_wayland_self_drag_raw_input(
+        &mut self,
+        ctx: &Context,
+        raw_input: &mut RawInput,
+    ) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let events = if let Some(controller) = &self.wayland {
+                controller.set_wake_ctx(ctx.clone());
+                controller.drain_self_drag_events()
+            } else {
+                Vec::new()
+            };
+            matches!(
+                crate::desktop_drag_out_wayland::apply_wayland_self_drag_to_raw_input(
+                    &mut self.wayland_bridge,
+                    &events,
+                    raw_input,
+                ),
+                crate::desktop_drag_out_wayland::WaylandBridgeAction::CancelInAppDrag
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (ctx, raw_input);
+            false
+        }
     }
 
     /// Ensure any persistent platform drag listener (such as the native Wayland
@@ -96,13 +158,16 @@ impl OutboundDragStaging {
     }
 
     /// Initiate a native OS outbound file drag for `paths` using the active `eframe::Frame`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn begin_outbound_os_drag(
         &mut self,
         frame: Option<&eframe::Frame>,
+        ctx: Option<&Context>,
         paths: &[PathBuf],
         preview_paths: &[PathBuf],
         previews: Option<&Previews>,
         palette: &DragPreviewPalette,
+        initial_pos: Option<Pos2>,
     ) -> OutboundDragOutcome {
         let existing: Vec<PathBuf> = paths.iter().filter(|p| p.exists()).cloned().collect();
         if existing.is_empty() {
@@ -159,10 +224,16 @@ impl OutboundDragStaging {
                         .wayland
                         .as_ref()
                         .expect("wayland controller initialized");
+                    if let Some(ctx) = ctx {
+                        controller.set_wake_ctx(ctx.clone());
+                    }
                     match controller.start_drag(wl_window.surface.as_ptr(), payloads, &icon) {
-                        Ok(()) => OutboundDragOutcome::Started {
-                            staged_paths: existing,
-                        },
+                        Ok(()) => {
+                            self.wayland_bridge.begin(initial_pos);
+                            OutboundDragOutcome::Started {
+                                staged_paths: existing,
+                            }
+                        }
                         Err(err) => OutboundDragOutcome::Unavailable(err),
                     }
                 }
@@ -182,6 +253,7 @@ impl OutboundDragStaging {
 
         #[cfg(any(target_os = "macos", windows))]
         {
+            let _ = (ctx, initial_pos);
             let Some(frame) = frame else {
                 return OutboundDragOutcome::Unavailable(
                     "No native window handle available for outbound drag".to_owned(),
@@ -208,7 +280,7 @@ impl OutboundDragStaging {
 
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
-            let _ = (frame, preview_paths, previews, palette);
+            let _ = (frame, ctx, preview_paths, previews, palette, initial_pos);
             OutboundDragOutcome::Unavailable(
                 "Outbound OS drag-and-drop is unavailable on this platform".to_owned(),
             )
@@ -764,10 +836,12 @@ mod tests {
 
             let outcome = staging.begin_outbound_os_drag(
                 None,
+                None,
                 &paths,
                 &paths,
                 None,
                 &DragPreviewPalette::default(),
+                None,
             );
             assert!(
                 matches!(outcome, OutboundDragOutcome::Unavailable(_)),

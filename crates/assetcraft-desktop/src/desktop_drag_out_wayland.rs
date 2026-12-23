@@ -9,12 +9,14 @@
 
 use crate::desktop_drag_out::DragIconRgba;
 use crate::desktop_drag_out_linux::XdndPayloads;
+use craft::egui::{self, Event as EguiEvent, PointerButton, Pos2, RawInput, pos2};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::Write;
 use std::os::fd::AsFd;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use wayland_backend::sys::client::{Backend, ObjectId};
@@ -79,10 +81,195 @@ enum DragCommand {
     Shutdown,
 }
 
+fn drag_debug_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("ASSETCRAFT_DRAG_DEBUG").is_some())
+}
+
+/// Wayland compositor drag events routed back to egui while AssetCraft owns an active
+/// native `wl_data_device.start_drag` session, enabling Nautilus-like seamless in-app and
+/// cross-app drag-and-drop (including leaving and re-entering the window).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum WaylandSelfDragEvent {
+    Enter { x: f32, y: f32 },
+    Motion { x: f32, y: f32 },
+    Leave,
+    Drop,
+    Ended,
+}
+
+/// Action returned by `apply_wayland_self_drag_to_raw_input` for the desktop shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WaylandBridgeAction {
+    None,
+    /// Native drag finished outside the window (or was cancelled): cancel the in-app drag state.
+    CancelInAppDrag,
+}
+
+/// Pure, deterministically testable bridge state that translates Wayland `wl_data_device`
+/// self-drag events into synthetic `egui::RawInput` pointer events.
+#[derive(Debug, Default)]
+pub(super) struct WaylandSelfDragBridge {
+    active: bool,
+    last_pos: Option<Pos2>,
+    dropped_inside: bool,
+    suppress_next_external_drop_frame: bool,
+}
+
+impl WaylandSelfDragBridge {
+    pub(super) fn begin(&mut self, initial_pos: Option<Pos2>) {
+        self.active = true;
+        self.last_pos = initial_pos;
+        self.dropped_inside = false;
+        self.suppress_next_external_drop_frame = false;
+    }
+
+    pub(super) fn is_active(&self) -> bool {
+        self.active
+    }
+}
+
+/// Translate queued `WaylandSelfDragEvent`s into `egui::RawInput` pointer events while
+/// suppressing duplicate `winit` `PointerGone`/`DroppedFile` events during a self-drag.
+pub(super) fn apply_wayland_self_drag_to_raw_input(
+    bridge: &mut WaylandSelfDragBridge,
+    events: &[WaylandSelfDragEvent],
+    raw_input: &mut RawInput,
+) -> WaylandBridgeAction {
+    if !bridge.active && events.is_empty() {
+        if bridge.suppress_next_external_drop_frame {
+            raw_input.dropped_files.clear();
+            raw_input.hovered_files.clear();
+            bridge.suppress_next_external_drop_frame = false;
+        }
+        return WaylandBridgeAction::None;
+    }
+
+    // Safety net: Wayland grabs all pointer buttons during an active DnD session, so if `winit`
+    // delivers a fresh button press, no Wayland self-drag can still be active. Reset immediately
+    // so the UI can never get stuck ignoring clicks even if a compositor omits `Cancelled`/`DndFinished`.
+    if bridge.active
+        && raw_input
+            .events
+            .iter()
+            .any(|ev| matches!(ev, EguiEvent::PointerButton { pressed: true, .. }))
+    {
+        if drag_debug_enabled() {
+            eprintln!(
+                "[wayland-drag] safety reset: fresh PointerButton(pressed=true) while active"
+            );
+        }
+        bridge.active = false;
+        bridge.dropped_inside = false;
+        return WaylandBridgeAction::CancelInAppDrag;
+    }
+
+    // Never let `winit`'s own DnD events for our self-drag trigger external-file import.
+    raw_input.dropped_files.clear();
+    raw_input.hovered_files.clear();
+
+    // While Wayland owns the drag grab, strip `winit`'s `PointerGone` (from `wl_pointer::leave`)
+    // and any synthetic primary-button release so our `wl_data_device` events stay authoritative.
+    if bridge.active {
+        raw_input.events.retain(|ev| {
+            !matches!(
+                ev,
+                EguiEvent::PointerGone
+                    | EguiEvent::PointerButton {
+                        button: PointerButton::Primary,
+                        pressed: false,
+                        ..
+                    }
+            )
+        });
+    }
+
+    let mut action = WaylandBridgeAction::None;
+    for &event in events {
+        match event {
+            WaylandSelfDragEvent::Enter { x, y } | WaylandSelfDragEvent::Motion { x, y } => {
+                let pos = pos2(x, y);
+                bridge.last_pos = Some(pos);
+                // Coalesce consecutive Motion events within the same frame to avoid egui input lag.
+                if let Some(EguiEvent::PointerMoved(prev)) = raw_input.events.last_mut() {
+                    *prev = pos;
+                } else {
+                    raw_input.events.push(EguiEvent::PointerMoved(pos));
+                }
+            }
+            WaylandSelfDragEvent::Leave => {
+                raw_input.events.push(EguiEvent::PointerGone);
+            }
+            WaylandSelfDragEvent::Drop => {
+                bridge.dropped_inside = true;
+                bridge.suppress_next_external_drop_frame = true;
+                if let Some(pos) = bridge.last_pos {
+                    raw_input.events.push(EguiEvent::PointerMoved(pos));
+                    raw_input.events.push(EguiEvent::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+            }
+            WaylandSelfDragEvent::Ended => {
+                let dropped_inside = bridge.dropped_inside;
+                bridge.active = false;
+                bridge.dropped_inside = false;
+                bridge.suppress_next_external_drop_frame = true;
+                if !dropped_inside {
+                    action = WaylandBridgeAction::CancelInAppDrag;
+                }
+            }
+        }
+    }
+    action
+}
+
+struct SharedEventSink {
+    events: Mutex<Vec<WaylandSelfDragEvent>>,
+    wake_ctx: Mutex<Option<egui::Context>>,
+}
+
+impl SharedEventSink {
+    fn new() -> Self {
+        Self {
+            events: Mutex::new(Vec::new()),
+            wake_ctx: Mutex::new(None),
+        }
+    }
+
+    fn set_wake_ctx(&self, ctx: egui::Context) {
+        if let Ok(mut guard) = self.wake_ctx.lock() {
+            *guard = Some(ctx);
+        }
+    }
+
+    fn push(&self, event: WaylandSelfDragEvent) {
+        if let Ok(mut guard) = self.events.lock() {
+            guard.push(event);
+        }
+        if let Ok(guard) = self.wake_ctx.lock()
+            && let Some(ctx) = guard.as_ref()
+        {
+            ctx.request_repaint();
+        }
+    }
+
+    fn drain(&self) -> Vec<WaylandSelfDragEvent> {
+        self.events
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default()
+    }
+}
+
 /// Persistent native Wayland drag-out controller bound to the active `wl_display`.
 pub(super) struct WaylandDragController {
     display_addr: usize,
     tx: Sender<DragCommand>,
+    sink: Arc<SharedEventSink>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -96,16 +283,19 @@ impl WaylandDragController {
         let display = SendPtr::new(display_ptr);
         let (tx, rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
+        let sink = Arc::new(SharedEventSink::new());
+        let worker_sink = Arc::clone(&sink);
 
         let worker = std::thread::Builder::new()
             .name("assetcraft-wayland-drag".to_owned())
-            .spawn(move || run_wayland_drag_loop(display, rx, ready_tx))
+            .spawn(move || run_wayland_drag_loop(display, rx, ready_tx, worker_sink))
             .map_err(|err| format!("Could not spawn Wayland drag thread: {err}"))?;
 
         match ready_rx.recv_timeout(Duration::from_secs(2)) {
             Ok(Ok(())) => Ok(Self {
                 display_addr: display.0,
                 tx,
+                sink,
                 worker: Some(worker),
             }),
             Ok(Err(err)) => {
@@ -122,6 +312,14 @@ impl WaylandDragController {
 
     pub(super) fn matches_display(&self, display_ptr: *mut c_void) -> bool {
         self.display_addr == display_ptr as usize
+    }
+
+    pub(super) fn set_wake_ctx(&self, ctx: egui::Context) {
+        self.sink.set_wake_ctx(ctx);
+    }
+
+    pub(super) fn drain_self_drag_events(&self) -> Vec<WaylandSelfDragEvent> {
+        self.sink.drain()
     }
 
     /// Initiate a native `wl_data_device.start_drag` session on `surface_ptr`.
@@ -209,11 +407,15 @@ struct WaylandDragState {
     data_device_manager: Option<WlDataDeviceManager>,
     data_device: Option<WlDataDevice>,
     last_button_serial: Option<u32>,
+    origin_surface_id: Option<ObjectId>,
+    pending_offers: Vec<WlDataOffer>,
+    active_self_offer: Option<WlDataOffer>,
     active_sources: HashMap<ObjectId, ActiveDrag>,
+    sink: Arc<SharedEventSink>,
 }
 
 impl WaylandDragState {
-    fn new() -> Self {
+    fn new(sink: Arc<SharedEventSink>) -> Self {
         Self {
             compositor: None,
             shm: None,
@@ -222,12 +424,25 @@ impl WaylandDragState {
             data_device_manager: None,
             data_device: None,
             last_button_serial: None,
+            origin_surface_id: None,
+            pending_offers: Vec::new(),
+            active_self_offer: None,
             active_sources: HashMap::new(),
+            sink,
         }
     }
 
-    fn has_active_drag(&self) -> bool {
+    fn has_active_self_drag(&self) -> bool {
         !self.active_sources.is_empty()
+    }
+
+    fn clear_offers(&mut self) {
+        if let Some(offer) = self.active_self_offer.take() {
+            offer.destroy();
+        }
+        for offer in self.pending_offers.drain(..) {
+            offer.destroy();
+        }
     }
 
     fn ensure_data_device(&mut self, qh: &QueueHandle<Self>) {
@@ -341,17 +556,107 @@ impl Dispatch<WlDataDeviceManager, ()> for WaylandDragState {
 
 impl Dispatch<WlDataDevice, ()> for WaylandDragState {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         _: &WlDataDevice,
         event: wl_data_device::Event,
         _: &(),
-        _: &Connection,
+        conn: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        // Destroy any inbound selection/DnD offers sent to this auxiliary data device
-        // so we never leak Wayland object IDs or compete with `winit`'s own data device.
-        if let wl_data_device::Event::DataOffer { id } = event {
-            id.destroy();
+        match event {
+            wl_data_device::Event::DataOffer { id } => {
+                if state.has_active_self_drag() {
+                    // Retain until `Enter` claims it or `Selection`/`Leave`/`Ended` destroys it.
+                    state.pending_offers.push(id);
+                } else {
+                    // Outside a self-drag, destroy immediately so we never leak object IDs.
+                    id.destroy();
+                }
+            }
+            wl_data_device::Event::Enter {
+                serial,
+                surface,
+                x,
+                y,
+                id,
+            } => {
+                if drag_debug_enabled() {
+                    eprintln!(
+                        "[wayland-drag] data_device::Enter active={} surface_match={} x={x:.1} y={y:.1} has_offer={}",
+                        state.has_active_self_drag(),
+                        state.origin_surface_id.as_ref() == Some(&surface.id()),
+                        id.is_some()
+                    );
+                }
+                if state.has_active_self_drag()
+                    && state.origin_surface_id.as_ref() == Some(&surface.id())
+                {
+                    if let Some(prev) = state.active_self_offer.take() {
+                        prev.destroy();
+                    }
+                    if let Some(offer) = id {
+                        state.pending_offers.retain(|o| o.id() != offer.id());
+                        offer.accept(serial, Some("text/uri-list".to_owned()));
+                        if offer.version() >= 3 {
+                            offer.set_actions(DndAction::Copy, DndAction::Copy);
+                        }
+                        state.active_self_offer = Some(offer);
+                        let _ = conn.flush();
+                    }
+                    state.sink.push(WaylandSelfDragEvent::Enter {
+                        x: x as f32,
+                        y: y as f32,
+                    });
+                } else if let Some(offer) = id {
+                    state.pending_offers.retain(|o| o.id() != offer.id());
+                    offer.destroy();
+                }
+            }
+            wl_data_device::Event::Motion { x, y, .. } => {
+                if state.has_active_self_drag() {
+                    state.sink.push(WaylandSelfDragEvent::Motion {
+                        x: x as f32,
+                        y: y as f32,
+                    });
+                }
+            }
+            wl_data_device::Event::Leave => {
+                if drag_debug_enabled() {
+                    eprintln!(
+                        "[wayland-drag] data_device::Leave active={}",
+                        state.has_active_self_drag()
+                    );
+                }
+                if let Some(offer) = state.active_self_offer.take() {
+                    offer.destroy();
+                }
+                if state.has_active_self_drag() {
+                    state.sink.push(WaylandSelfDragEvent::Leave);
+                }
+            }
+            wl_data_device::Event::Drop => {
+                if drag_debug_enabled() {
+                    eprintln!(
+                        "[wayland-drag] data_device::Drop active={}",
+                        state.has_active_self_drag()
+                    );
+                }
+                if let Some(offer) = state.active_self_offer.take() {
+                    if offer.version() >= 3 {
+                        offer.finish();
+                    }
+                    offer.destroy();
+                    let _ = conn.flush();
+                }
+                if state.has_active_self_drag() {
+                    state.sink.push(WaylandSelfDragEvent::Drop);
+                }
+            }
+            wl_data_device::Event::Selection { id: Some(offer) } => {
+                state.pending_offers.retain(|o| o.id() != offer.id());
+                offer.destroy();
+            }
+            _ => {}
         }
     }
 
@@ -383,6 +688,9 @@ impl Dispatch<WlDataSource, ()> for WaylandDragState {
     ) {
         match event {
             wl_data_source::Event::Send { mime_type, fd } => {
+                if drag_debug_enabled() {
+                    eprintln!("[wayland-drag] data_source::Send mime={mime_type}");
+                }
                 if let Some(active) = state.active_sources.get(&source.id())
                     && let Some(bytes) = payload_for_mime(&active.payloads, &mime_type)
                 {
@@ -400,8 +708,16 @@ impl Dispatch<WlDataSource, ()> for WaylandDragState {
                 }
             }
             wl_data_source::Event::DndFinished | wl_data_source::Event::Cancelled => {
+                if drag_debug_enabled() {
+                    eprintln!("[wayland-drag] data_source::{event:?}");
+                }
                 if let Some(active) = state.active_sources.remove(&source.id()) {
                     active.destroy();
+                }
+                if state.active_sources.is_empty() {
+                    state.clear_offers();
+                    state.origin_surface_id = None;
+                    state.sink.push(WaylandSelfDragEvent::Ended);
                 }
             }
             _ => {}
@@ -485,6 +801,7 @@ fn run_wayland_drag_loop(
     display_ptr: SendPtr,
     rx: Receiver<DragCommand>,
     ready_tx: Sender<Result<(), String>>,
+    sink: Arc<SharedEventSink>,
 ) {
     // SAFETY: `display_ptr` comes from `eframe::Frame::display_handle()` as
     // `RawDisplayHandle::Wayland`, which is the live `wl_display*` owned by `winit`
@@ -494,7 +811,7 @@ fn run_wayland_drag_loop(
     let conn = Connection::from_backend(backend);
     let mut queue = conn.new_event_queue::<WaylandDragState>();
     let qh = queue.handle();
-    let mut state = WaylandDragState::new();
+    let mut state = WaylandDragState::new(sink);
 
     let display = conn.display();
     let _registry = display.get_registry(&qh, ());
@@ -521,8 +838,8 @@ fn run_wayland_drag_loop(
     // `winit` automatically routes incoming events for our proxies into `queue`, so we only
     // dispatch pending events and wake immediately on `DragCommand` via `rx.recv_timeout`.
     loop {
-        let wait = if state.has_active_drag() {
-            Duration::from_millis(2)
+        let wait = if state.has_active_self_drag() {
+            Duration::from_millis(4)
         } else {
             Duration::from_millis(25)
         };
@@ -562,6 +879,7 @@ fn run_wayland_drag_loop(
         let _ = conn.flush();
     }
 
+    state.clear_offers();
     for (_, active) in state.active_sources.drain() {
         active.destroy();
     }
@@ -684,11 +1002,18 @@ fn initiate_drag(
     let icon_surface_ref = icon.as_ref().map(|res| &res.surface);
 
     data_device.start_drag(Some(&source), &origin_surface, icon_surface_ref, serial);
+    if drag_debug_enabled() {
+        eprintln!(
+            "[wayland-drag] start_drag serial={serial} icon={}x{}",
+            icon_buffer.width, icon_buffer.height
+        );
+    }
     // Attach and commit the drag icon buffer after `start_drag` assigns the `dnd_icon` role,
     // which is required by compositors such as Mutter/GNOME Shell to map the drag surface.
     if let Some(icon) = &icon {
         icon.commit();
     }
+    state.origin_surface_id = Some(origin_surface.id());
     state.active_sources.insert(
         source.id(),
         ActiveDrag {
@@ -751,5 +1076,111 @@ mod tests {
         assert_eq!(&converted.argb[0..4], &[0, 0, 255, 255]);
         assert_eq!(&converted.argb[8..12], &[255, 0, 0, 255]);
         assert_eq!(&converted.argb[12..16], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn self_drag_bridge_tracks_motion_leave_reenter_and_in_app_drop() {
+        let mut bridge = WaylandSelfDragBridge::default();
+        bridge.begin(Some(pos2(100.0, 120.0)));
+        assert!(bridge.is_active());
+
+        // Frame 1: winit emits PointerGone (from wl_pointer::leave) and an external hovered file,
+        // while Wayland sends Enter + Motion inside the window.
+        let mut raw = RawInput {
+            events: vec![EguiEvent::PointerGone],
+            hovered_files: vec![Default::default()],
+            ..RawInput::default()
+        };
+        let action = apply_wayland_self_drag_to_raw_input(
+            &mut bridge,
+            &[
+                WaylandSelfDragEvent::Enter { x: 140.0, y: 180.0 },
+                WaylandSelfDragEvent::Motion { x: 160.0, y: 200.0 },
+            ],
+            &mut raw,
+        );
+        assert_eq!(action, WaylandBridgeAction::None);
+        assert!(raw.hovered_files.is_empty());
+        assert!(raw.dropped_files.is_empty());
+        assert_eq!(
+            raw.events,
+            vec![EguiEvent::PointerMoved(pos2(160.0, 200.0))]
+        );
+
+        // Frame 2: pointer leaves window (dragged toward Nautilus).
+        let mut raw_leave = RawInput::default();
+        let action = apply_wayland_self_drag_to_raw_input(
+            &mut bridge,
+            &[WaylandSelfDragEvent::Leave],
+            &mut raw_leave,
+        );
+        assert_eq!(action, WaylandBridgeAction::None);
+        assert_eq!(raw_leave.events, vec![EguiEvent::PointerGone]);
+
+        // Frame 3: pointer re-enters window and drops on a folder at (240, 310).
+        let mut raw_drop = RawInput {
+            hovered_files: vec![Default::default()],
+            ..RawInput::default()
+        };
+        let action = apply_wayland_self_drag_to_raw_input(
+            &mut bridge,
+            &[
+                WaylandSelfDragEvent::Enter { x: 240.0, y: 310.0 },
+                WaylandSelfDragEvent::Drop,
+                WaylandSelfDragEvent::Ended,
+            ],
+            &mut raw_drop,
+        );
+        assert_eq!(action, WaylandBridgeAction::None);
+        assert!(!bridge.is_active());
+        assert!(raw_drop.dropped_files.is_empty());
+        assert!(raw_drop.events.iter().any(|ev| matches!(
+            ev,
+            EguiEvent::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                ..
+            } if *pos == pos2(240.0, 310.0)
+        )));
+    }
+
+    #[test]
+    fn self_drag_bridge_cancels_in_app_drag_when_dropped_externally_or_cancelled() {
+        let mut bridge = WaylandSelfDragBridge::default();
+        bridge.begin(Some(pos2(50.0, 60.0)));
+
+        let mut raw = RawInput::default();
+        let action = apply_wayland_self_drag_to_raw_input(
+            &mut bridge,
+            &[WaylandSelfDragEvent::Leave, WaylandSelfDragEvent::Ended],
+            &mut raw,
+        );
+        assert_eq!(action, WaylandBridgeAction::CancelInAppDrag);
+        assert!(!bridge.is_active());
+        assert!(
+            !raw.events
+                .iter()
+                .any(|ev| matches!(ev, EguiEvent::PointerButton { .. })),
+            "external drop/cancel must not synthesize an in-app drop release"
+        );
+    }
+
+    #[test]
+    fn self_drag_bridge_resets_if_fresh_pointer_press_arrives_from_winit() {
+        let mut bridge = WaylandSelfDragBridge::default();
+        bridge.begin(Some(pos2(10.0, 20.0)));
+        let mut raw = RawInput {
+            events: vec![EguiEvent::PointerButton {
+                pos: pos2(30.0, 40.0),
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..RawInput::default()
+        };
+        let action = apply_wayland_self_drag_to_raw_input(&mut bridge, &[], &mut raw);
+        assert_eq!(action, WaylandBridgeAction::CancelInAppDrag);
+        assert!(!bridge.is_active());
     }
 }
