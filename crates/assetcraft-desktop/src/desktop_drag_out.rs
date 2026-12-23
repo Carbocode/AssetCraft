@@ -139,8 +139,11 @@ impl OutboundDragStaging {
                         .wayland
                         .as_ref()
                         .expect("wayland controller initialized")
-                        .start_drag(wl_window.surface.as_ptr(), payloads)
-                    {
+                        .start_drag(
+                            wl_window.surface.as_ptr(),
+                            payloads,
+                            existing.first().map(PathBuf::as_path),
+                        ) {
                         Ok(()) => OutboundDragOutcome::Started {
                             staged_paths: existing,
                         },

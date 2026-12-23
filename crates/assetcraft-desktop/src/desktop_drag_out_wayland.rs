@@ -13,10 +13,14 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::Write;
+use std::os::fd::AsFd;
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use wayland_backend::sys::client::{Backend, ObjectId};
+use wayland_client::protocol::wl_buffer::{self, WlBuffer};
+use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_data_device::{self, WlDataDevice};
 use wayland_client::protocol::wl_data_device_manager::{DndAction, WlDataDeviceManager};
 use wayland_client::protocol::wl_data_offer::{self, WlDataOffer};
@@ -24,8 +28,17 @@ use wayland_client::protocol::wl_data_source::{self, WlDataSource};
 use wayland_client::protocol::wl_pointer::{self, ButtonState, WlPointer};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::{self, Capability, WlSeat};
+use wayland_client::protocol::wl_shm::{self, WlShm};
+use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, event_created_child};
+
+/// Fallback icon PNG rendered onto the Wayland drag surface when the dragged file
+/// is not a directly decodable PNG/GIF thumbnail.
+const FALLBACK_DRAG_ICON: &[u8] = include_bytes!("../../../assets/icon.png");
+
+/// Logical/buffer pixel size for the Wayland drag icon surface.
+const DRAG_ICON_SIZE: i32 = 48;
 
 /// Offered MIME types in preference order for Wayland file drag-and-drop.
 const OFFERED_MIME_TYPES: &[&str] = &[
@@ -62,6 +75,7 @@ enum DragCommand {
     StartDrag {
         surface: SendPtr,
         payloads: XdndPayloads,
+        icon_argb: Vec<u8>,
         reply: Sender<Result<(), String>>,
     },
     Shutdown,
@@ -117,15 +131,18 @@ impl WaylandDragController {
         &self,
         surface_ptr: *mut c_void,
         payloads: XdndPayloads,
+        preview_path: Option<&Path>,
     ) -> Result<(), String> {
         if surface_ptr.is_null() {
             return Err("Wayland surface pointer is null".to_owned());
         }
+        let icon_argb = build_drag_icon_argb8888(preview_path);
         let (reply_tx, reply_rx) = mpsc::channel();
         self.tx
             .send(DragCommand::StartDrag {
                 surface: SendPtr::new(surface_ptr),
                 payloads,
+                icon_argb,
                 reply: reply_tx,
             })
             .map_err(|_| "Wayland drag controller thread is no longer running".to_owned())?;
@@ -144,18 +161,63 @@ impl Drop for WaylandDragController {
     }
 }
 
+struct DragIconResources {
+    surface: WlSurface,
+    buffer: WlBuffer,
+    pool: WlShmPool,
+    _file: File,
+}
+
+impl DragIconResources {
+    fn commit(&self) {
+        self.surface.attach(Some(&self.buffer), 0, 0);
+        if self.surface.version() >= 4 {
+            self.surface
+                .damage_buffer(0, 0, DRAG_ICON_SIZE, DRAG_ICON_SIZE);
+        } else {
+            self.surface.damage(0, 0, DRAG_ICON_SIZE, DRAG_ICON_SIZE);
+        }
+        self.surface.commit();
+    }
+
+    fn destroy(self) {
+        self.buffer.destroy();
+        self.pool.destroy();
+        self.surface.destroy();
+    }
+}
+
+struct ActiveDrag {
+    source: WlDataSource,
+    payloads: XdndPayloads,
+    icon: Option<DragIconResources>,
+}
+
+impl ActiveDrag {
+    fn destroy(self) {
+        self.source.destroy();
+        if let Some(icon) = self.icon {
+            icon.destroy();
+        }
+    }
+}
+
 struct WaylandDragState {
+    compositor: Option<WlCompositor>,
+    shm: Option<WlShm>,
     seat: Option<WlSeat>,
     pointer: Option<WlPointer>,
     data_device_manager: Option<WlDataDeviceManager>,
     data_device: Option<WlDataDevice>,
     last_button_serial: Option<u32>,
-    active_sources: HashMap<ObjectId, (WlDataSource, XdndPayloads)>,
+    active_sources: HashMap<ObjectId, ActiveDrag>,
 }
 
 impl WaylandDragState {
     fn new() -> Self {
         Self {
+            compositor: None,
+            shm: None,
             seat: None,
             pointer: None,
             data_device_manager: None,
@@ -190,6 +252,15 @@ impl Dispatch<WlRegistry, ()> for WaylandDragState {
         } = event
         {
             match interface.as_str() {
+                "wl_compositor" if state.compositor.is_none() => {
+                    let compositor =
+                        registry.bind::<WlCompositor, _, _>(name, version.min(6), qh, ());
+                    state.compositor = Some(compositor);
+                }
+                "wl_shm" if state.shm.is_none() => {
+                    let shm = registry.bind::<WlShm, _, _>(name, version.min(1), qh, ());
+                    state.shm = Some(shm);
+                }
                 "wl_seat" if state.seat.is_none() => {
                     let seat = registry.bind::<WlSeat, _, _>(name, version.min(9), qh, ());
                     state.seat = Some(seat);
@@ -309,8 +380,8 @@ impl Dispatch<WlDataSource, ()> for WaylandDragState {
     ) {
         match event {
             wl_data_source::Event::Send { mime_type, fd } => {
-                if let Some((_, payloads)) = state.active_sources.get(&source.id())
-                    && let Some(bytes) = payload_for_mime(payloads, &mime_type)
+                if let Some(active) = state.active_sources.get(&source.id())
+                    && let Some(bytes) = payload_for_mime(&active.payloads, &mime_type)
                 {
                     let owned = bytes.to_vec();
                     let mut file = File::from(fd);
@@ -326,12 +397,60 @@ impl Dispatch<WlDataSource, ()> for WaylandDragState {
                 }
             }
             wl_data_source::Event::DndFinished | wl_data_source::Event::Cancelled => {
-                if let Some((src, _)) = state.active_sources.remove(&source.id()) {
-                    src.destroy();
+                if let Some(active) = state.active_sources.remove(&source.id()) {
+                    active.destroy();
                 }
             }
             _ => {}
         }
+    }
+}
+
+impl Dispatch<WlCompositor, ()> for WaylandDragState {
+    fn event(
+        _: &mut Self,
+        _: &WlCompositor,
+        _: wayland_client::protocol::wl_compositor::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WlShm, ()> for WaylandDragState {
+    fn event(
+        _: &mut Self,
+        _: &WlShm,
+        _: wl_shm::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WlShmPool, ()> for WaylandDragState {
+    fn event(
+        _: &mut Self,
+        _: &WlShmPool,
+        _: wayland_client::protocol::wl_shm_pool::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WlBuffer, ()> for WaylandDragState {
+    fn event(
+        _: &mut Self,
+        _: &WlBuffer,
+        _: wl_buffer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
     }
 }
 
@@ -406,11 +525,13 @@ fn run_wayland_drag_loop(
                 DragCommand::StartDrag {
                     surface,
                     payloads,
+                    icon_argb,
                     reply,
                 } => {
                     // Drain any freshly queued pointer button events before reading serial.
                     let _ = queue.dispatch_pending(&mut state);
-                    let result = initiate_drag(&conn, &qh, &mut state, surface, payloads);
+                    let result =
+                        initiate_drag(&conn, &qh, &mut state, surface, payloads, &icon_argb);
                     let _ = reply.send(result);
                 }
                 DragCommand::Shutdown => {
@@ -439,8 +560,8 @@ fn run_wayland_drag_loop(
         }
     }
 
-    for (_, (source, _)) in state.active_sources.drain() {
-        source.destroy();
+    for (_, active) in state.active_sources.drain() {
+        active.destroy();
     }
     if let Some(pointer) = state.pointer.take()
         && pointer.version() >= 3
@@ -455,12 +576,83 @@ fn run_wayland_drag_loop(
     let _ = conn.flush();
 }
 
+fn create_drag_icon_surface(
+    qh: &QueueHandle<WaylandDragState>,
+    state: &WaylandDragState,
+    argb_pixels: &[u8],
+) -> Option<DragIconResources> {
+    let compositor = state.compositor.as_ref()?;
+    let shm = state.shm.as_ref()?;
+    let expected_len = (DRAG_ICON_SIZE * DRAG_ICON_SIZE * 4) as usize;
+    if argb_pixels.len() != expected_len {
+        return None;
+    }
+    let mut file = tempfile::tempfile().ok()?;
+    file.write_all(argb_pixels).ok()?;
+    file.flush().ok()?;
+    let pool = shm.create_pool(file.as_fd(), expected_len as i32, qh, ());
+    let buffer = pool.create_buffer(
+        0,
+        DRAG_ICON_SIZE,
+        DRAG_ICON_SIZE,
+        DRAG_ICON_SIZE * 4,
+        wl_shm::Format::Argb8888,
+        qh,
+        (),
+    );
+    let surface = compositor.create_surface(qh, ());
+    Some(DragIconResources {
+        surface,
+        buffer,
+        pool,
+        _file: file,
+    })
+}
+
+/// Build a premultiplied little-endian ARGB8888 48×48 drag icon from the first
+/// dragged raster image (when small & decodable) or the embedded AssetCraft icon.
+fn build_drag_icon_argb8888(preview_path: Option<&Path>) -> Vec<u8> {
+    let loaded = preview_path
+        .filter(|path| {
+            std::fs::metadata(path)
+                .is_ok_and(|meta| meta.is_file() && meta.len() <= 8 * 1024 * 1024)
+        })
+        .and_then(|path| image::open(path).ok())
+        .or_else(|| image::load_from_memory(FALLBACK_DRAG_ICON).ok());
+
+    let size = DRAG_ICON_SIZE as u32;
+    let mut argb = vec![0u8; (size * size * 4) as usize];
+    if let Some(img) = loaded {
+        let thumb = img.thumbnail_exact(size, size).to_rgba8();
+        for (i, px) in thumb.pixels().enumerate() {
+            let [r, g, b, a] = px.0;
+            // Premultiply alpha for Wayland `wl_shm::Format::Argb8888` (little-endian BGRA).
+            let af = u16::from(a);
+            let pr = ((u16::from(r) * af + 127) / 255) as u8;
+            let pg = ((u16::from(g) * af + 127) / 255) as u8;
+            let pb = ((u16::from(b) * af + 127) / 255) as u8;
+            let off = i * 4;
+            argb[off] = pb;
+            argb[off + 1] = pg;
+            argb[off + 2] = pr;
+            argb[off + 3] = a;
+        }
+    } else {
+        // Solid neutral fallback badge if image decoding ever fails.
+        for chunk in argb.chunks_exact_mut(4) {
+            chunk.copy_from_slice(&[0xC8, 0xA0, 0x80, 0xE6]);
+        }
+    }
+    argb
+}
+
 fn initiate_drag(
     conn: &Connection,
     qh: &QueueHandle<WaylandDragState>,
     state: &mut WaylandDragState,
     surface: SendPtr,
     payloads: XdndPayloads,
+    icon_argb: &[u8],
 ) -> Result<(), String> {
     let Some(manager) = &state.data_device_manager else {
         return Err("Wayland wl_data_device_manager is unavailable".to_owned());
@@ -489,10 +681,23 @@ fn initiate_drag(
         source.set_actions(DndAction::Copy);
     }
 
-    state
-        .active_sources
-        .insert(source.id(), (source.clone(), payloads));
-    data_device.start_drag(Some(&source), &origin_surface, None, serial);
+    let icon = create_drag_icon_surface(qh, state, icon_argb);
+    let icon_surface_ref = icon.as_ref().map(|res| &res.surface);
+
+    data_device.start_drag(Some(&source), &origin_surface, icon_surface_ref, serial);
+    // Attach and commit the drag icon buffer after `start_drag` assigns the `dnd_icon` role,
+    // which is required by compositors such as Mutter/GNOME Shell to map the drag surface.
+    if let Some(icon) = &icon {
+        icon.commit();
+    }
+    state.active_sources.insert(
+        source.id(),
+        ActiveDrag {
+            source,
+            payloads,
+            icon,
+        },
+    );
     conn.flush()
         .map_err(|err| format!("Could not flush Wayland start_drag request: {err}"))?;
     Ok(())
@@ -527,5 +732,15 @@ mod tests {
             Some(payloads.plain_text.as_slice())
         );
         assert_eq!(payload_for_mime(&payloads, "image/png"), None);
+    }
+
+    #[test]
+    fn build_drag_icon_produces_exact_argb8888_buffer() {
+        let fallback = build_drag_icon_argb8888(None);
+        assert_eq!(
+            fallback.len(),
+            (DRAG_ICON_SIZE * DRAG_ICON_SIZE * 4) as usize
+        );
+        assert!(fallback.chunks_exact(4).any(|px| px[3] > 0));
     }
 }
