@@ -10,10 +10,6 @@ use craft::ui::shell::{
 use eframe::egui_wgpu::{RenderState, WgpuSetup, wgpu};
 
 pub(super) trait FrameShellApp: ShellApp {
-    fn raw_input_hook(&mut self, ctx: &Context, raw_input: &mut RawInput) {
-        let _ = (ctx, raw_input);
-    }
-
     fn ui_with_frame(&mut self, ui: &mut Ui, frame: Option<&eframe::Frame>) {
         let _ = frame;
         self.ui(ui);
@@ -23,8 +19,7 @@ pub(super) trait FrameShellApp: ShellApp {
 struct Driver<A>(A);
 
 impl<A: FrameShellApp> eframe::App for Driver<A> {
-    fn raw_input_hook(&mut self, ctx: &Context, raw_input: &mut RawInput) {
-        self.0.raw_input_hook(ctx, raw_input);
+    fn raw_input_hook(&mut self, ctx: &Context, _: &mut RawInput) {
         embed::before_input(ctx, |output| {
             self.0.output(output);
             self.0.frame_input()

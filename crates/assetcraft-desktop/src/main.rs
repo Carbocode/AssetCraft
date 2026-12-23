@@ -6594,13 +6594,8 @@ impl Desktop {
         if self.outbound_drag_triggered {
             return;
         }
-        let native_wayland = self.drag_out_staging.is_native_wayland(frame);
-        let initial_pos = ctx.input(|input| input.pointer.latest_pos());
         // Hand off to the OS when the pointer leaves the inner window bounds while
         // primary button is held and no in-app drop target is highlighted.
-        // Keeping pure in-app drags inside egui avoids materializing Managed batches or
-        // fighting `winit`'s `wl_data_device` during normal library organization, while
-        // `WaylandSelfDragBridge` still handles re-entering the window seamlessly.
         if drag::mark(ctx).is_some() {
             return;
         }
@@ -6694,19 +6689,13 @@ impl Desktop {
         self.outbound_drag_triggered = true;
         match self.drag_out_staging.begin_outbound_os_drag(
             frame,
-            Some(ctx),
             &paths,
             &preview_paths,
             Some(&self.previews),
             &palette,
-            initial_pos,
         ) {
             desktop_drag_out::OutboundDragOutcome::Started { .. } => {
-                // On native Wayland, keep the in-app drag active so `wl_data_device` Enter/Motion/Drop
-                // events seamlessly drive in-app drop targets both before leaving and after re-entering.
-                if !native_wayland {
-                    drag::cancel(ctx, craft::behavior::CancelReason::HostChanged);
-                }
+                drag::cancel(ctx, craft::behavior::CancelReason::HostChanged);
             }
             desktop_drag_out::OutboundDragOutcome::Unavailable(err) => {
                 if frame.is_some() {
@@ -6721,9 +6710,6 @@ impl Desktop {
     }
 
     fn paint_drag_preview(&self, ui: &Ui) {
-        if self.drag_out_staging.is_wayland_self_drag_active() {
-            return;
-        }
         let ctx = ui.ctx();
         let files = drag::active::<DraggedFiles>(ctx);
         let (paths, count) = if let Some(files) = &files {
@@ -11799,19 +11785,6 @@ impl ShellApp for Desktop {
 }
 
 impl desktop_shell::FrameShellApp for Desktop {
-    fn raw_input_hook(
-        &mut self,
-        ctx: &craft::egui::Context,
-        raw_input: &mut craft::egui::RawInput,
-    ) {
-        if self
-            .drag_out_staging
-            .apply_wayland_self_drag_raw_input(ctx, raw_input)
-        {
-            drag::cancel(ctx, craft::behavior::CancelReason::HostChanged);
-        }
-    }
-
     fn ui_with_frame(&mut self, ui: &mut Ui, frame: Option<&eframe::Frame>) {
         self.ui_with_frame_impl(ui, frame);
     }
