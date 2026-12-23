@@ -2570,6 +2570,7 @@ struct Desktop {
     revealed_bundle: Option<tempfile::TempDir>,
     opened_bundles: Vec<tempfile::TempDir>,
     restore_grid_focus: bool,
+    pending_quick_preview_close: bool,
     library_view_revision: u64,
     selection: Selection<GridEntry>,
     display: DisplayMode,
@@ -2816,6 +2817,7 @@ impl Desktop {
             revealed_bundle: None,
             opened_bundles: Vec::new(),
             restore_grid_focus: false,
+            pending_quick_preview_close: false,
             library_view_revision: 0,
             selection: Selection::default(),
             display: DisplayMode::default(),
@@ -10463,9 +10465,18 @@ impl Desktop {
             .resizable()
             .movable(),
         ];
+        let space_preview = self
+            .shortcuts
+            .binding(ShortcutAction::QuickPreview)
+            .is_plain_space();
         let mut table = Table::new(Word::plain("Library assets"), columns)
             .select(SelectMode::Multi)
             .activate(ActivateOn::DoubleClick)
+            .space(if space_preview {
+                craft::ui::contract::SpaceAction::Preview
+            } else {
+                craft::ui::contract::SpaceAction::Activate
+            })
             .selection(Bind::bound(&mut self.selection))
             .takes_drop(DropKind::new::<DraggedFiles>(DropPlace::Between, |_, _| {
                 true
@@ -10550,6 +10561,7 @@ impl Desktop {
             .inner;
         let mut dropped = None;
         let mut activated = None;
+        let mut previewed = None;
         if self.asset_location_menu(
             ui,
             shown.menu.as_ref().and_then(|request| request.key.asset()),
@@ -10565,6 +10577,7 @@ impl Desktop {
                         .map(|files| files.paths.clone());
                 }
                 CollectionEvent::Activate(entry) => activated = Some(entry),
+                CollectionEvent::Preview(entry) => previewed = Some(entry),
                 _ => {}
             }
         }
@@ -10583,6 +10596,11 @@ impl Desktop {
                     }
                 }
             }
+        } else if idle
+            && let Some(GridEntry::Asset { id, .. }) = previewed
+            && let Some(&at) = self.positions.get(&id)
+        {
+            self.open_asset(at, ui.ctx());
         }
     }
 
@@ -11129,8 +11147,17 @@ impl Desktop {
         let zoom = self.zoom_spec(scale);
         let shown_zoom = self.zoom * scale;
         let mut grid_zoom = shown_zoom;
+        let space_preview = self
+            .shortcuts
+            .binding(ShortcutAction::QuickPreview)
+            .is_plain_space();
         let mut grid = TileGrid::new(Word::plain("Files"))
             .activate(ActivateOn::DoubleClick)
+            .space(if space_preview {
+                craft::ui::contract::SpaceAction::Preview
+            } else {
+                craft::ui::contract::SpaceAction::Activate
+            })
             .drag_payload(|drag| Some(DraggedAssets(unique_assets(&drag.keys))))
             .drag_preview(RowPreview::None)
             .takes_drop(DropKind::new::<DraggedFiles>(DropPlace::Between, |_, _| {
@@ -11227,7 +11254,9 @@ impl Desktop {
                     .events
                     .into_iter()
                     .find_map(|event| match event {
-                        CollectionEvent::Activate(key) => key.asset(),
+                        CollectionEvent::Activate(key) | CollectionEvent::Preview(key) => {
+                            key.asset()
+                        }
                         _ => None,
                     });
                 let menu = shown.response.menu.and_then(|request| request.key.asset());
@@ -11906,11 +11935,44 @@ impl desktop_shell::FrameShellApp for Desktop {
         {
             drag::cancel(ctx, craft::behavior::CancelReason::HostChanged);
         }
+        let opened = !self.browsing_files && self.library.is_some();
+        let file_viewing = self.browsing_files && self.files.open_file.is_some();
+        let viewing = file_viewing || (opened && self.viewed_position().is_some());
+        if viewing
+            && !self.any_modal_open()
+            && self
+                .shortcuts
+                .binding(ShortcutAction::QuickPreview)
+                .is_plain_space()
+            && self.viewer.accepts_quick_preview_close(ctx, true)
+            && consume_plain_space_raw_input(raw_input)
+        {
+            self.pending_quick_preview_close = true;
+        }
     }
 
     fn ui_with_frame(&mut self, ui: &mut Ui, frame: Option<&eframe::Frame>) {
         self.ui_with_frame_impl(ui, frame);
     }
+}
+
+fn consume_plain_space_raw_input(raw_input: &mut craft::egui::RawInput) -> bool {
+    let mut consumed = false;
+    raw_input.events.retain(|event| match event {
+        craft::egui::Event::Key {
+            key: craft::egui::Key::Space,
+            pressed: true,
+            repeat: false,
+            modifiers,
+            ..
+        } if !modifiers.any() => {
+            consumed = true;
+            false
+        }
+        craft::egui::Event::Text(text) if consumed && text == " " => false,
+        _ => true,
+    });
+    consumed
 }
 
 impl Desktop {
@@ -12095,13 +12157,17 @@ impl Desktop {
         self.paint_drag_preview(ui);
         self.receive_pick(ui.ctx());
         self.dialogs.run(ui);
+        if !viewing || modal_open {
+            self.pending_quick_preview_close = false;
+        }
         if viewing && !modal_open {
             let quick_binding = self.shortcuts.binding(ShortcutAction::QuickPreview);
-            if self
-                .viewer
-                .accepts_quick_preview_close(ui.ctx(), quick_binding.is_plain_space())
-                && quick_binding.consume(ui)
-            {
+            let close_preview = std::mem::take(&mut self.pending_quick_preview_close)
+                || (self
+                    .viewer
+                    .accepts_quick_preview_close(ui.ctx(), quick_binding.is_plain_space())
+                    && quick_binding.consume(ui));
+            if close_preview {
                 if self.browsing_files {
                     self.file_viewer_action(ViewerAction::Back);
                 } else {
@@ -13661,5 +13727,51 @@ mod clipboard_shortcuts_undo_tests {
             resolve_category_reorder(&categories, &tree_rows, &open, b, None, 2),
             Some((None, 2))
         );
+    }
+
+    #[test]
+    fn consume_plain_space_raw_input_strips_plain_space_and_preserves_modified_or_other_keys() {
+        let mut raw = craft::egui::RawInput {
+            events: vec![
+                craft::egui::Event::Key {
+                    key: craft::egui::Key::Space,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: craft::egui::Modifiers::NONE,
+                },
+                craft::egui::Event::Text(" ".to_owned()),
+                craft::egui::Event::Key {
+                    key: craft::egui::Key::A,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: craft::egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(consume_plain_space_raw_input(&mut raw));
+        assert_eq!(raw.events.len(), 1);
+        assert!(matches!(
+            raw.events[0],
+            craft::egui::Event::Key {
+                key: craft::egui::Key::A,
+                ..
+            }
+        ));
+
+        let mut modified = craft::egui::RawInput {
+            events: vec![craft::egui::Event::Key {
+                key: craft::egui::Key::Space,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: craft::egui::Modifiers::CTRL,
+            }],
+            ..Default::default()
+        };
+        assert!(!consume_plain_space_raw_input(&mut modified));
+        assert_eq!(modified.events.len(), 1);
     }
 }

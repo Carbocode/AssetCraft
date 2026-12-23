@@ -258,6 +258,7 @@ impl Desktop {
     pub(super) fn close_file_viewer(&mut self) {
         if self.files.open_file.take().is_some() {
             self.viewer.close();
+            self.restore_grid_focus = true;
             self.announcement = Some(Word::plain("Files").english.to_owned());
         }
     }
@@ -710,6 +711,8 @@ impl Desktop {
                 zoom: &mut self.zoom,
                 zoom_spec,
                 idle,
+                space_preview: false,
+                restore_focus: false,
                 drag_source: None,
             }
             .show(ui, &entries, &visible);
@@ -2345,6 +2348,12 @@ impl Desktop {
             return;
         }
         let zoom_spec = self.zoom_spec(1.0);
+        let space_preview = self
+            .shortcuts
+            .binding(super::desktop_shortcuts::ShortcutAction::QuickPreview)
+            .is_plain_space();
+        let restore_focus = !craft::ui::runtime::measure::active(ui.ctx())
+            && std::mem::take(&mut self.restore_grid_focus);
         let collection = ui
             .push_id(&directory.path, |ui| {
                 FileCollectionRender {
@@ -2358,6 +2367,8 @@ impl Desktop {
                     zoom: &mut self.zoom,
                     zoom_spec,
                     idle,
+                    space_preview,
+                    restore_focus,
                     drag_source: Some(directory.entries.clone()),
                 }
                 .show(ui, &directory.entries, &visible)
@@ -2365,6 +2376,7 @@ impl Desktop {
             .inner;
         let FileCollectionOutput {
             activated,
+            previewed,
             dropped,
             background,
             menu,
@@ -2381,6 +2393,15 @@ impl Desktop {
                 );
             }
         } else if idle && let Some(index) = activated {
+            self.files.context_menu = None;
+            self.open_entry(index);
+        } else if idle
+            && let Some(index) = previewed
+            && directory
+                .entries
+                .get(index)
+                .is_some_and(|entry| !entry.directory)
+        {
             self.files.context_menu = None;
             self.open_entry(index);
         }
@@ -2422,11 +2443,14 @@ struct FileCollectionRender<'a> {
     zoom: &'a mut f64,
     zoom_spec: super::TileZoom,
     idle: bool,
+    space_preview: bool,
+    restore_focus: bool,
     drag_source: Option<std::sync::Arc<[FileEntry]>>,
 }
 
 struct FileCollectionOutput {
     activated: Option<usize>,
+    previewed: Option<usize>,
     dropped: Option<(PathBuf, Vec<PathBuf>)>,
     background: bool,
     menu: Option<usize>,
@@ -2489,7 +2513,7 @@ impl FileCollectionRender<'_> {
         let list_thumb = super::thumb_size_for_zoom(zoom_value);
         let current_sort = self.sort.clone();
         let selected: HashSet<usize> = self.selection.items.iter().copied().collect();
-        let (activated, sort, dropped, background, menu, response) = {
+        let (activated, previewed, sort, dropped, background, menu, response) = {
             let _ = idle;
             if display != DisplayMode::List {
                 let mut zoom = zoom_value;
@@ -2517,6 +2541,11 @@ impl FileCollectionRender<'_> {
                 let mut grid = TileGrid::new(Word::plain("Files and folders"))
                             .select(self.select)
                             .activate(ActivateOn::DoubleClick)
+                            .space(if self.space_preview {
+                                craft::ui::contract::SpaceAction::Preview
+                            } else {
+                                craft::ui::contract::SpaceAction::Activate
+                            })
                             .selection(Bind::bound(&mut *self.selection))
                             .drag_payload(move |drag| {
                                 let drag_entries = drag_entries.as_ref()?;
@@ -2546,6 +2575,9 @@ impl FileCollectionRender<'_> {
                     grid.aspect(4.0 / 3.0)
                         .column_rule(craft::ui::tile_grid::ColumnRule::FillRow)
                 };
+                if self.restore_focus {
+                    grid = grid.request_focus(super::FocusRequest::Take);
+                }
                 let collection = grid
                     .show_items(ui, &source, &mut |&index, _| {
                         let entry = &entries[index];
@@ -2590,8 +2622,10 @@ impl FileCollectionRender<'_> {
                     .any(|event| matches!(event, CollectionEvent::EmptyContextMenu { .. }));
                 let sort = sort_change(&collection.events, &current_sort);
                 let dropped = dropped_into(&collection.events, entries);
+                let (activated, previewed) = activated_or_previewed_index(collection.events);
                 (
-                    activated_index(collection.events),
+                    activated,
+                    previewed,
                     sort,
                     dropped,
                     background,
@@ -2618,68 +2652,77 @@ impl FileCollectionRender<'_> {
                         .movable()
                         .hideable(),
                 ];
-                let collection = Table::new(Word::plain("Files and folders"), columns)
-                            .select(self.select)
-                            .activate(ActivateOn::DoubleClick)
-                            .selection(Bind::bound(&mut *self.selection))
-                            .column_layout(Bind::bound(&mut *self.columns))
-                            .sort(self.sort.clone())
-                            .takes_drop(DropKind::new::<DraggedFiles>(
-                                DropPlace::Onto,
-                                |_, at| {
-                                    self.drag_source.is_some() && desktop_files::FILE_TRANSFER && matches!(at, DropAt::Onto(index) if entries.get(*index).is_some_and(|entry: &FileEntry| entry.directory))
-                                },
-                            ))
-                            .sizing(Sizing::FillWidth)
-                            .show_items(ui, &source, &mut |&index, cx| {
-                                let entry = &entries[index];
-                                let row = ListRow::new(entry.name.clone())
-                                    .cells(cx.cells())
-                                    .tooltip(entry.name.clone())
-                                    .cell_lines(
-                                        SIZE,
-                                        entry
-                                            .stat
-                                            .map_or_else(String::new, |stat| file_size(stat.len)),
-                                    )
-                                    .cell_lines(
-                                        MODIFIED,
-                                        entry
-                                            .stat
-                                            .and_then(|stat| stat.modified)
-                                            .map_or_else(String::new, |modified| {
-                                                format_local_date(modified.into())
-                                            }),
-                                    );
-                                if entry.directory {
-                                    row.thumb(list_thumb, paint_folder_tile)
-                                } else if let Some(stat) = entry.stat {
-                                    self.previews.observe(&entry.path, Some(stat), None);
-                                    row.thumb(
-                                        list_thumb,
-                                        |cx, rect| {
-                                            if !self.previews.paint(
-                                                cx,
-                                                rect,
-                                                &entry.path,
-                                                PreviewSurface::Grid,
-                                            ) {
-                                                paint_file_icon(cx, rect, &entry.path);
-                                            }
-                                        },
-                                    )
-                                } else {
-                                    row.thumb(list_thumb, |cx, rect| paint_file_icon(cx, rect, &entry.path))
-                                }
-                            });
+                let mut table = Table::new(Word::plain("Files and folders"), columns)
+                    .select(self.select)
+                    .activate(ActivateOn::DoubleClick)
+                    .space(if self.space_preview {
+                        craft::ui::contract::SpaceAction::Preview
+                    } else {
+                        craft::ui::contract::SpaceAction::Activate
+                    })
+                    .selection(Bind::bound(&mut *self.selection))
+                    .column_layout(Bind::bound(&mut *self.columns))
+                    .sort(self.sort.clone())
+                    .takes_drop(DropKind::new::<DraggedFiles>(
+                        DropPlace::Onto,
+                        |_, at| {
+                            self.drag_source.is_some()
+                                && desktop_files::FILE_TRANSFER
+                                && matches!(at, DropAt::Onto(index) if entries.get(*index).is_some_and(|entry: &FileEntry| entry.directory))
+                        },
+                    ))
+                    .sizing(Sizing::FillWidth);
+                if self.restore_focus {
+                    table = table.request_focus(super::FocusRequest::Take);
+                }
+                let collection = table.show_items(ui, &source, &mut |&index, cx| {
+                    let entry = &entries[index];
+                    let row = ListRow::new(entry.name.clone())
+                        .cells(cx.cells())
+                        .tooltip(entry.name.clone())
+                        .cell_lines(
+                            SIZE,
+                            entry
+                                .stat
+                                .map_or_else(String::new, |stat| file_size(stat.len)),
+                        )
+                        .cell_lines(
+                            MODIFIED,
+                            entry
+                                .stat
+                                .and_then(|stat| stat.modified)
+                                .map_or_else(String::new, |modified| {
+                                    format_local_date(modified.into())
+                                }),
+                        );
+                    if entry.directory {
+                        row.thumb(list_thumb, paint_folder_tile)
+                    } else if let Some(stat) = entry.stat {
+                        self.previews.observe(&entry.path, Some(stat), None);
+                        row.thumb(list_thumb, |cx, rect| {
+                            if !self
+                                .previews
+                                .paint(cx, rect, &entry.path, PreviewSurface::Grid)
+                            {
+                                paint_file_icon(cx, rect, &entry.path);
+                            }
+                        })
+                    } else {
+                        row.thumb(list_thumb, |cx, rect| {
+                            paint_file_icon(cx, rect, &entry.path)
+                        })
+                    }
+                });
                 let background = collection
                     .events
                     .iter()
                     .any(|event| matches!(event, CollectionEvent::EmptyContextMenu { .. }));
                 let sort = sort_change(&collection.events, &current_sort);
                 let dropped = dropped_into(&collection.events, entries);
+                let (activated, previewed) = activated_or_previewed_index(collection.events);
                 (
-                    activated_index(collection.events),
+                    activated,
+                    previewed,
                     sort,
                     dropped,
                     background,
@@ -2694,6 +2737,7 @@ impl FileCollectionRender<'_> {
         }
         FileCollectionOutput {
             activated,
+            previewed,
             dropped,
             background,
             menu,
@@ -2772,11 +2816,19 @@ fn sort_files(visible: &mut [usize], entries: &[FileEntry], sort: Option<&Column
     }
 }
 
-fn activated_index<E>(events: Vec<CollectionEvent<usize, E>>) -> Option<usize> {
-    events.into_iter().find_map(|event| match event {
-        CollectionEvent::Activate(index) => Some(index),
-        _ => None,
-    })
+fn activated_or_previewed_index<E>(
+    events: Vec<CollectionEvent<usize, E>>,
+) -> (Option<usize>, Option<usize>) {
+    let mut activated = None;
+    let mut previewed = None;
+    for event in events {
+        match event {
+            CollectionEvent::Activate(index) => activated = Some(index),
+            CollectionEvent::Preview(index) => previewed = Some(index),
+            _ => {}
+        }
+    }
+    (activated, previewed)
 }
 
 fn dropped_into<E>(
