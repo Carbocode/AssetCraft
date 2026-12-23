@@ -107,6 +107,85 @@ impl TextPage {
         let painter = painter.with_clip_rect(printable.intersect(painter.clip_rect()));
         painter.galley(printable.min, painter.layout_job(layout), palette[0]);
     }
+
+    /// Rasterize a crisp A4 page thumbnail (proportional to `WIDTH × HEIGHT`) into RGBA8
+    /// for native OS drag-and-drop previews.
+    pub(super) fn rasterize_rgba(&self, max_edge: u32) -> (u32, u32, Vec<u8>) {
+        let height = max_edge.clamp(24, 256);
+        let width = ((height as f32 * (WIDTH / HEIGHT)).round() as u32).clamp(16, height);
+        let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
+        let set_px = |buf: &mut [u8], x: u32, y: u32, color: [u8; 4]| {
+            if x < width && y < height {
+                let off = ((y * width + x) as usize) * 4;
+                buf[off..off + 4].copy_from_slice(&color);
+            }
+        };
+
+        // Light paper sheet with crisp neutral border.
+        let paper = [246u8, 247, 250, 255];
+        let border = [170u8, 178, 190, 255];
+        for y in 0..height {
+            for x in 0..width {
+                let is_border = x == 0 || y == 0 || x + 1 == width || y + 1 == height;
+                set_px(&mut rgba, x, y, if is_border { border } else { paper });
+            }
+        }
+
+        // High-contrast ink palette matching `desktop_text_syntax::TONES` (7 tones).
+        const INK: [[u8; 4]; desktop_text_syntax::TONES] = [
+            [52, 58, 68, 255],    // normal
+            [138, 146, 158, 255], // muted / comment
+            [42, 128, 78, 255],   // green / string
+            [178, 62, 62, 255],   // red / constant
+            [136, 68, 168, 255],  // magenta / keyword
+            [46, 102, 184, 255],  // blue / type or fn
+            [180, 106, 36, 255],  // accent
+        ];
+
+        let margin_x = ((width as f32 * (MARGIN / WIDTH)).round() as u32).max(4);
+        let margin_y = ((height as f32 * (MARGIN / HEIGHT)).round() as u32).max(5);
+        let inner_w = width.saturating_sub(margin_x * 2).max(1);
+        let inner_h = height.saturating_sub(margin_y * 2).max(1);
+        let row_step = (inner_h as f32 / (ROWS.max(1) as f32)).max(2.0);
+        let max_rows = ((inner_h as f32 / row_step).floor() as usize).min(self.lines.len());
+
+        for (row, line) in self.lines.iter().take(max_rows).enumerate() {
+            let y = margin_y + (row as f32 * row_step).round() as u32;
+            if y >= height.saturating_sub(margin_y) {
+                break;
+            }
+            let total_cols = COLUMNS.max(1) as f32;
+            let mut col = 0usize;
+            for (byte_idx, ch) in line.text.char_indices() {
+                let advance = if ch == '\t' {
+                    4
+                } else {
+                    ch.width().unwrap_or(1).max(1)
+                };
+                if !ch.is_whitespace() {
+                    let tone = line
+                        .spans
+                        .iter()
+                        .find(|(range, _)| range.contains(&byte_idx))
+                        .map_or(0, |(_, tone)| (*tone).min(INK.len() - 1));
+                    let x0 = margin_x + ((col as f32 / total_cols) * inner_w as f32).floor() as u32;
+                    let x1 = (margin_x
+                        + (((col + advance) as f32 / total_cols) * inner_w as f32).ceil() as u32)
+                        .max(x0 + 1)
+                        .min(width.saturating_sub(margin_x));
+                    for x in x0..x1 {
+                        set_px(&mut rgba, x, y, INK[tone]);
+                    }
+                }
+                col += advance;
+                if col >= COLUMNS {
+                    break;
+                }
+            }
+        }
+
+        (width, height, rgba)
+    }
 }
 
 fn printable_line_end(text: &str) -> usize {

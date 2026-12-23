@@ -7,6 +7,7 @@
 //! `text/uri-list`, `x-special/gnome-copied-files`, `UTF8_STRING`,
 //! `text/plain;charset=utf-8`, and `text/plain`.
 
+use crate::desktop_drag_out::DragIconRgba;
 use crate::desktop_drag_out_linux::XdndPayloads;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::collections::HashMap;
@@ -14,7 +15,6 @@ use std::ffi::c_void;
 use std::fs::File;
 use std::io::Write;
 use std::os::fd::AsFd;
-use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -32,16 +32,6 @@ use wayland_client::protocol::wl_shm::{self, WlShm};
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, event_created_child};
-
-/// Fallback icon PNG rendered onto the Wayland drag surface when the dragged file
-/// is not a directly decodable PNG/GIF thumbnail.
-const FALLBACK_DRAG_ICON: &[u8] = include_bytes!("../../../assets/icon.png");
-
-/// Maximum pixel edge for the Wayland drag preview surface (aspect ratio preserved).
-const DRAG_ICON_MAX_EDGE: u32 = 96;
-
-/// Pixel edge for the embedded AssetCraft fallback icon when the dragged item has no preview.
-const FALLBACK_ICON_EDGE: u32 = 48;
 
 /// Offered MIME types in preference order for Wayland file drag-and-drop.
 const OFFERED_MIME_TYPES: &[&str] = &[
@@ -140,12 +130,12 @@ impl WaylandDragController {
         &self,
         surface_ptr: *mut c_void,
         payloads: XdndPayloads,
-        preview_path: Option<&Path>,
+        icon: &DragIconRgba,
     ) -> Result<(), String> {
         if surface_ptr.is_null() {
             return Err("Wayland surface pointer is null".to_owned());
         }
-        let icon = build_drag_icon_argb8888(preview_path);
+        let icon = build_drag_icon_argb8888(icon);
         let (reply_tx, reply_rx) = mpsc::channel();
         self.tx
             .send(DragCommand::StartDrag {
@@ -642,42 +632,13 @@ fn rgba_to_premultiplied_argb8888(rgba: &[u8]) -> Vec<u8> {
     argb
 }
 
-/// Build a premultiplied little-endian ARGB8888 drag preview from the first dragged
-/// item using AssetCraft's full thumbnail decoder (JPEG, PNG, WebP, AVIF, HEIC, JXL,
-/// SVG, PDF, PSD, video, Blender, etc.), falling back to the embedded AssetCraft icon.
-fn build_drag_icon_argb8888(preview_path: Option<&Path>) -> DragIconBuffer {
-    if let Some((width, height, rgba)) = preview_path
-        .and_then(|path| crate::desktop_thumbnails::decode_drag_icon_rgba(path, DRAG_ICON_MAX_EDGE))
-        && width > 0
-        && height > 0
-        && rgba.len() == (width as usize) * (height as usize) * 4
-    {
-        return DragIconBuffer {
-            width: width as i32,
-            height: height as i32,
-            argb: rgba_to_premultiplied_argb8888(&rgba),
-        };
-    }
-
-    let size = FALLBACK_ICON_EDGE;
-    if let Ok(img) = image::load_from_memory(FALLBACK_DRAG_ICON) {
-        let thumb = img.thumbnail_exact(size, size).to_rgba8();
-        return DragIconBuffer {
-            width: size as i32,
-            height: size as i32,
-            argb: rgba_to_premultiplied_argb8888(thumb.as_raw()),
-        };
-    }
-
-    // Solid neutral fallback badge if image decoding ever fails.
-    let mut argb = vec![0u8; (size * size * 4) as usize];
-    for chunk in argb.chunks_exact_mut(4) {
-        chunk.copy_from_slice(&[0xC8, 0xA0, 0x80, 0xE6]);
-    }
+/// Convert a unified RGBA8 drag preview into premultiplied little-endian ARGB8888
+/// for Wayland `wl_shm::Format::Argb8888`.
+fn build_drag_icon_argb8888(icon: &DragIconRgba) -> DragIconBuffer {
     DragIconBuffer {
-        width: size as i32,
-        height: size as i32,
-        argb,
+        width: icon.width as i32,
+        height: icon.height as i32,
+        argb: rgba_to_premultiplied_argb8888(&icon.rgba),
     }
 }
 
@@ -771,13 +732,21 @@ mod tests {
 
     #[test]
     fn build_drag_icon_produces_exact_argb8888_buffer() {
-        let fallback = build_drag_icon_argb8888(None);
-        assert_eq!(fallback.width, FALLBACK_ICON_EDGE as i32);
-        assert_eq!(fallback.height, FALLBACK_ICON_EDGE as i32);
-        assert_eq!(
-            fallback.argb.len(),
-            (FALLBACK_ICON_EDGE * FALLBACK_ICON_EDGE * 4) as usize
-        );
-        assert!(fallback.argb.chunks_exact(4).any(|px| px[3] > 0));
+        let sample = DragIconRgba {
+            width: 2,
+            height: 2,
+            rgba: vec![
+                255, 0, 0, 255, // red
+                0, 255, 0, 128, // semi-transparent green
+                0, 0, 255, 255, // blue
+                0, 0, 0, 0, // transparent
+            ],
+        };
+        let converted = build_drag_icon_argb8888(&sample);
+        assert_eq!(converted.width, 2);
+        assert_eq!(converted.height, 2);
+        assert_eq!(&converted.argb[0..4], &[0, 0, 255, 255]);
+        assert_eq!(&converted.argb[8..12], &[255, 0, 0, 255]);
+        assert_eq!(&converted.argb[12..16], &[0, 0, 0, 0]);
     }
 }

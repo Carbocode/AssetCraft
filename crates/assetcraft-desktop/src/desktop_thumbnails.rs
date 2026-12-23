@@ -456,24 +456,192 @@ pub fn decode_poster(path: &Path, format: Format, cancel: &Cancel) -> Result<Ima
 }
 
 /// Decode a small aspect-preserving RGBA preview (up to `max_edge` px on the longest side)
-/// for native OS outbound drag-and-drop icons using AssetCraft's full codec pipeline.
-#[cfg(target_os = "linux")]
+/// for native OS outbound drag-and-drop icons using AssetCraft's full codec pipeline,
+/// including A4 text-page thumbnails, folders, and a clean document fallback.
 pub(crate) fn decode_drag_icon_rgba(path: &Path, max_edge: u32) -> Option<(u32, u32, Vec<u8>)> {
-    let edge = max_edge.clamp(16, 256);
-    let cancel = Cancel::new();
-    let (source, _) = read_asset_source(path, None, &cancel).ok()?;
-    let preview = match source {
-        AssetSource::Media(file, format) => decode_media(file, format, edge, &cancel),
-        AssetSource::Blender(file) => decode_blender(file),
-        AssetSource::Image(bytes, format) => decode_still(path, bytes, format, edge, &cancel),
-        AssetSource::Text => return None,
-    };
-    let image = preview.image.ok()?;
-    let (width, height) = image.dimensions();
-    if width == 0 || height == 0 {
-        return None;
+    let edge = max_edge.clamp(24, 256);
+    if path.is_dir() {
+        return Some(rasterize_folder_icon_rgba(edge));
     }
-    Some(downscale_rgba(&image, edge.min(width.max(height))))
+    let cancel = Cancel::new();
+    if let Ok((source, _)) = read_asset_source(path, None, &cancel) {
+        match source {
+            AssetSource::Text => {
+                if let Ok(preview) = TextPreview::open(path) {
+                    let page = TextPage::first(&preview.text, path);
+                    return Some(page.rasterize_rgba(edge));
+                }
+            }
+            AssetSource::Media(file, format) => {
+                if let Ok(image) = decode_media(file, format, edge, &cancel).image {
+                    let (width, height) = image.dimensions();
+                    if width > 0 && height > 0 {
+                        return Some(downscale_rgba(&image, edge.min(width.max(height))));
+                    }
+                }
+            }
+            AssetSource::Blender(file) => {
+                if let Ok(image) = decode_blender(file).image {
+                    let (width, height) = image.dimensions();
+                    if width > 0 && height > 0 {
+                        return Some(downscale_rgba(&image, edge.min(width.max(height))));
+                    }
+                }
+            }
+            AssetSource::Image(bytes, format) => {
+                if let Ok(image) = decode_still(path, bytes, format, edge, &cancel).image {
+                    let (width, height) = image.dimensions();
+                    if width > 0 && height > 0 {
+                        return Some(downscale_rgba(&image, edge.min(width.max(height))));
+                    }
+                }
+            }
+        }
+    }
+    Some(rasterize_document_icon_rgba(edge))
+}
+
+fn rasterize_folder_icon_rgba(max_edge: u32) -> (u32, u32, Vec<u8>) {
+    let width = max_edge.clamp(24, 256);
+    let height = ((width as f32 * 0.80).round() as u32).clamp(20, width);
+    let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
+    let w = width as f32;
+    let h = height as f32;
+
+    let tab_right = w * 0.44;
+    let tab_bottom = h * 0.24;
+    let body_top = h * 0.18;
+    let flap_top = h * 0.30;
+    let radius = (w * 0.08).max(2.0);
+
+    let back_fill = [76u8, 122, 186, 255];
+    let front_top = [110u8, 162, 232, 255];
+    let front_bot = [86u8, 138, 210, 255];
+    let border = [56u8, 94, 148, 255];
+    let highlight = [148u8, 192, 246, 255];
+
+    let in_rounded_rect = |px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32| -> bool {
+        if px < x0 || px > x1 || py < y0 || py > y1 {
+            return false;
+        }
+        let cx = px.clamp(x0 + r, x1 - r);
+        let cy = py.clamp(y0 + r, y1 - r);
+        let dx = px - cx;
+        let dy = py - cy;
+        dx * dx + dy * dy <= r * r
+    };
+
+    for y in 0..height {
+        for x in 0..width {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            let in_tab = in_rounded_rect(px, py, 1.0, 1.0, tab_right, tab_bottom + radius, radius);
+            let in_back = in_rounded_rect(px, py, 1.0, body_top, w - 1.0, h - 1.0, radius);
+            let in_front = in_rounded_rect(px, py, 1.0, flap_top, w - 1.0, h - 1.0, radius);
+            if !(in_tab || in_back || in_front) {
+                continue;
+            }
+            let inner_tab = in_rounded_rect(
+                px,
+                py,
+                2.2,
+                2.2,
+                tab_right - 1.2,
+                tab_bottom + radius,
+                (radius - 1.0).max(1.0),
+            );
+            let inner_back = in_rounded_rect(
+                px,
+                py,
+                2.2,
+                body_top + 1.2,
+                w - 2.2,
+                h - 2.2,
+                (radius - 1.0).max(1.0),
+            );
+            let color = if !(inner_tab || inner_back) {
+                border
+            } else if in_front {
+                if (py - flap_top).abs() < 1.3 {
+                    highlight
+                } else {
+                    let t = ((py - flap_top) / (h - flap_top).max(1.0)).clamp(0.0, 1.0);
+                    [
+                        (front_top[0] as f32 * (1.0 - t) + front_bot[0] as f32 * t) as u8,
+                        (front_top[1] as f32 * (1.0 - t) + front_bot[1] as f32 * t) as u8,
+                        (front_top[2] as f32 * (1.0 - t) + front_bot[2] as f32 * t) as u8,
+                        255,
+                    ]
+                }
+            } else {
+                back_fill
+            };
+            let off = ((y * width + x) as usize) * 4;
+            rgba[off..off + 4].copy_from_slice(&color);
+        }
+    }
+    (width, height, rgba)
+}
+
+fn rasterize_document_icon_rgba(max_edge: u32) -> (u32, u32, Vec<u8>) {
+    let height = max_edge.clamp(24, 256);
+    let width = ((height as f32 * 0.76).round() as u32).clamp(18, height);
+    let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
+    let fold = (width / 4).max(6);
+    let paper = [242u8, 244, 248, 255];
+    let fold_fill = [214u8, 220, 230, 255];
+    let border = [148u8, 158, 174, 255];
+    let line_ink = [166u8, 174, 188, 255];
+
+    for y in 0..height {
+        for x in 0..width {
+            let from_right = width - 1 - x;
+            // Cut off top-right diagonal outside folded dog-ear.
+            if y < fold && from_right < fold && x + y > width - 1 {
+                continue;
+            }
+            let is_border = x == 0
+                || y == 0
+                || x + 1 == width
+                || y + 1 == height
+                || (y < fold
+                    && from_right < fold
+                    && (x + y == width - 1 || x + y + 1 == width - 1))
+                || (y == fold && x >= width - fold)
+                || (x == width - fold && y <= fold);
+            let is_fold = y < fold && x >= width - fold && x + y < width;
+            let color = if is_border {
+                border
+            } else if is_fold {
+                fold_fill
+            } else {
+                paper
+            };
+            let off = ((y * width + x) as usize) * 4;
+            rgba[off..off + 4].copy_from_slice(&color);
+        }
+    }
+
+    // Subtle placeholder document lines inside the sheet.
+    let left = (width / 6).max(4);
+    let right = width.saturating_sub(left);
+    for row in 0..4u32 {
+        let y = fold + 8 + row * ((height.saturating_sub(fold + 14)) / 4).max(4);
+        if y + 2 >= height {
+            break;
+        }
+        let row_right = if row == 3 {
+            left + (right.saturating_sub(left)) * 2 / 3
+        } else {
+            right
+        };
+        for x in left..row_right {
+            let off = ((y * width + x) as usize) * 4;
+            rgba[off..off + 4].copy_from_slice(&line_ink);
+        }
+    }
+
+    (width, height, rgba)
 }
 
 pub(crate) fn decode_detail(

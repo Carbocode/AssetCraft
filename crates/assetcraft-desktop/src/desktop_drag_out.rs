@@ -23,9 +23,18 @@ use uuid::Uuid;
 /// asynchronously read dropped files. All are cleaned up on library switch or app exit.
 const MAX_STAGING_BATCHES: usize = 4;
 
-/// Embedded app icon fallback used as the drag preview image on macOS/Windows when the
-/// dragged selection has no direct raster thumbnail.
-#[cfg(any(target_os = "macos", windows))]
+/// Maximum pixel edge for native OS outbound drag preview icons.
+pub(super) const DRAG_ICON_MAX_EDGE: u32 = 96;
+
+/// Premultiplication-ready straight RGBA8 drag preview image shared by Wayland, macOS, and Windows.
+#[derive(Debug, Clone)]
+pub(super) struct DragIconRgba {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) rgba: Vec<u8>,
+}
+
+/// Embedded app icon fallback used only when no preview can be generated at all.
 const FALLBACK_DRAG_ICON: &[u8] = include_bytes!("../../../assets/icon.png");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,15 +144,13 @@ impl OutboundDragStaging {
                             "Could not encode file URIs for drag-and-drop".to_owned(),
                         );
                     }
+                    let icon = build_selection_drag_icon(&existing);
                     match self
                         .wayland
                         .as_ref()
                         .expect("wayland controller initialized")
-                        .start_drag(
-                            wl_window.surface.as_ptr(),
-                            payloads,
-                            existing.first().map(PathBuf::as_path),
-                        ) {
+                        .start_drag(wl_window.surface.as_ptr(), payloads, &icon)
+                    {
                         Ok(()) => OutboundDragOutcome::Started {
                             staged_paths: existing,
                         },
@@ -259,18 +266,310 @@ impl OutboundDragStaging {
     }
 }
 
+/// Build a unified drag-out preview icon (RGBA8) matching AssetCraft's in-app selection preview:
+/// - Single item: aspect-preserving thumbnail (image, video, PDF, SVG, PSD, A4 text page, folder,
+///   or clean folded-corner document).
+/// - Multiple items: 96×96 fanned card stack of up to 3 real item previews + top-right count badge.
+pub(super) fn build_selection_drag_icon(paths: &[PathBuf]) -> DragIconRgba {
+    if paths.len() == 1
+        && let Some((width, height, rgba)) =
+            crate::desktop_thumbnails::decode_drag_icon_rgba(&paths[0], DRAG_ICON_MAX_EDGE)
+        && width > 0
+        && height > 0
+        && rgba.len() == (width as usize) * (height as usize) * 4
+    {
+        return DragIconRgba {
+            width,
+            height,
+            rgba,
+        };
+    }
+
+    if paths.len() > 1 {
+        return composite_multi_selection_drag_icon(paths);
+    }
+
+    fallback_app_drag_icon()
+}
+
+fn fallback_app_drag_icon() -> DragIconRgba {
+    let size = 48u32;
+    if let Ok(img) = image::load_from_memory(FALLBACK_DRAG_ICON) {
+        let thumb = img.thumbnail_exact(size, size).to_rgba8();
+        return DragIconRgba {
+            width: size,
+            height: size,
+            rgba: thumb.into_raw(),
+        };
+    }
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
+    for chunk in rgba.chunks_exact_mut(4) {
+        chunk.copy_from_slice(&[0x80, 0xA0, 0xC8, 0xE6]);
+    }
+    DragIconRgba {
+        width: size,
+        height: size,
+        rgba,
+    }
+}
+
+fn composite_multi_selection_drag_icon(paths: &[PathBuf]) -> DragIconRgba {
+    let side = DRAG_ICON_MAX_EDGE;
+    let mut canvas = vec![0u8; (side * side * 4) as usize];
+    let count = paths.len();
+    let card_slot = (side as f32 * 0.62).round();
+    let pad = 3.0f32;
+    let offset = side as f32 * 0.07;
+    let placement: &[(f32, f32, f32)] = match count {
+        2 => &[(1.0, 0.55, 0.12), (-1.0, -0.55, -0.15)],
+        _ => &[(0.9, 0.85, 0.09), (-1.2, 0.0, -0.15), (0.55, -1.25, 0.16)],
+    };
+
+    let item_edge = (card_slot as u32).clamp(32, 64);
+    for (path, &(ox, oy, angle)) in paths.iter().zip(placement.iter()).rev() {
+        let (tw, th, thumb) = crate::desktop_thumbnails::decode_drag_icon_rgba(path, item_edge)
+            .unwrap_or_else(|| {
+                let fb = fallback_app_drag_icon();
+                (fb.width, fb.height, fb.rgba)
+            });
+        let cx = side as f32 * 0.5 + ox * offset;
+        let cy = side as f32 * 0.5 + oy * offset;
+
+        // Fit thumbnail inside `card_slot - 2*pad` preserving aspect ratio.
+        let inner_max = (card_slot - pad * 2.0).max(16.0);
+        let scale = (inner_max / tw.max(1) as f32).min(inner_max / th.max(1) as f32);
+        let pic_w = (tw as f32 * scale).max(10.0);
+        let pic_h = (th as f32 * scale).max(10.0);
+        let card_hw = pic_w * 0.5 + pad;
+        let card_hh = pic_h * 0.5 + pad;
+
+        draw_rotated_preview_card(
+            &mut canvas,
+            side,
+            cx,
+            cy,
+            angle,
+            card_hw,
+            card_hh,
+            pic_w * 0.5,
+            pic_h * 0.5,
+            tw,
+            th,
+            &thumb,
+        );
+    }
+
+    draw_count_badge(&mut canvas, side, count);
+
+    DragIconRgba {
+        width: side,
+        height: side,
+        rgba: canvas,
+    }
+}
+
+fn blend_pixel(dst: &mut [u8], src: [u8; 4]) {
+    let sa = src[3] as f32 / 255.0;
+    if sa <= 0.0 {
+        return;
+    }
+    if sa >= 1.0 {
+        dst.copy_from_slice(&src);
+        return;
+    }
+    let da = dst[3] as f32 / 255.0;
+    let out_a = sa + da * (1.0 - sa);
+    if out_a <= 0.0 {
+        return;
+    }
+    for c in 0..3 {
+        let s = src[c] as f32 / 255.0;
+        let d = dst[c] as f32 / 255.0;
+        let out = (s * sa + d * da * (1.0 - sa)) / out_a;
+        dst[c] = (out.clamp(0.0, 1.0) * 255.0).round() as u8;
+    }
+    dst[3] = (out_a.clamp(0.0, 1.0) * 255.0).round() as u8;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_rotated_preview_card(
+    canvas: &mut [u8],
+    side: u32,
+    cx: f32,
+    cy: f32,
+    angle: f32,
+    card_hw: f32,
+    card_hh: f32,
+    pic_hw: f32,
+    pic_hh: f32,
+    tw: u32,
+    th: u32,
+    thumb: &[u8],
+) {
+    let cos = angle.cos();
+    let sin = angle.sin();
+    let paper = [245u8, 247, 250, 255];
+    let border = [148u8, 158, 174, 255];
+    let shadow = [15u8, 23, 42, 64];
+
+    for y in 0..side {
+        for x in 0..side {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+
+            // Subtle offset drop shadow beneath the rotated card.
+            let sdx = px - (cx + 1.5);
+            let sdy = py - (cy + 2.0);
+            let slx = sdx * cos + sdy * sin;
+            let sly = -sdx * sin + sdy * cos;
+            let off = ((y * side + x) as usize) * 4;
+            if slx.abs() <= card_hw && sly.abs() <= card_hh {
+                blend_pixel(&mut canvas[off..off + 4], shadow);
+            }
+
+            // Transform pixel into card-local coordinates.
+            let dx = px - cx;
+            let dy = py - cy;
+            let lx = dx * cos + dy * sin;
+            let ly = -dx * sin + dy * cos;
+            if lx.abs() > card_hw || ly.abs() > card_hh {
+                continue;
+            }
+            let is_border = (card_hw - lx.abs()) < 1.2 || (card_hh - ly.abs()) < 1.2;
+            if is_border {
+                blend_pixel(&mut canvas[off..off + 4], border);
+                continue;
+            }
+            blend_pixel(&mut canvas[off..off + 4], paper);
+            if lx.abs() <= pic_hw && ly.abs() <= pic_hh && tw > 0 && th > 0 {
+                let u = ((lx + pic_hw) / (pic_hw * 2.0)).clamp(0.0, 1.0);
+                let v = ((ly + pic_hh) / (pic_hh * 2.0)).clamp(0.0, 1.0);
+                let sx = ((u * (tw - 1) as f32).round() as u32).min(tw - 1);
+                let sy = ((v * (th - 1) as f32).round() as u32).min(th - 1);
+                let soff = ((sy * tw + sx) as usize) * 4;
+                let pixel = [
+                    thumb[soff],
+                    thumb[soff + 1],
+                    thumb[soff + 2],
+                    thumb[soff + 3],
+                ];
+                blend_pixel(&mut canvas[off..off + 4], pixel);
+            }
+        }
+    }
+}
+
+fn digit_bitmap(ch: char) -> [u8; 7] {
+    match ch {
+        '0' => [
+            0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
+        ],
+        '1' => [
+            0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        '2' => [
+            0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111,
+        ],
+        '3' => [
+            0b01110, 0b10001, 0b00001, 0b00110, 0b00001, 0b10001, 0b01110,
+        ],
+        '4' => [
+            0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+        ],
+        '5' => [
+            0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
+        ],
+        '6' => [
+            0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110,
+        ],
+        '7' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+        ],
+        '8' => [
+            0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+        ],
+        '9' => [
+            0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100,
+        ],
+        '+' => [
+            0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000,
+        ],
+        _ => [0; 7],
+    }
+}
+
+fn draw_count_badge(canvas: &mut [u8], side: u32, count: usize) {
+    let label = if count > 999 {
+        "999+".to_owned()
+    } else {
+        count.to_string()
+    };
+    let char_w = 5u32;
+    let char_h = 7u32;
+    let gap = 1u32;
+    let text_w = (label.len() as u32) * char_w + (label.len().saturating_sub(1) as u32) * gap;
+    let pill_h = 17u32;
+    let pill_w = (text_w + 10).max(pill_h);
+    let x1 = side.saturating_sub(2);
+    let x0 = x1.saturating_sub(pill_w);
+    let y0 = 2u32;
+    let y1 = (y0 + pill_h).min(side);
+    let radius = pill_h as f32 * 0.5;
+
+    let fill = [37u8, 99, 235, 255];
+    let ring = [255u8, 255, 255, 255];
+
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            let cx = px.clamp(x0 as f32 + radius, x1 as f32 - radius);
+            let cy = y0 as f32 + radius;
+            let dist = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
+            if dist > radius {
+                continue;
+            }
+            let off = ((y * side + x) as usize) * 4;
+            let color = if dist > radius - 1.4 { ring } else { fill };
+            blend_pixel(&mut canvas[off..off + 4], color);
+        }
+    }
+
+    let text_x = x0 + (pill_w.saturating_sub(text_w)) / 2;
+    let text_y = y0 + (pill_h.saturating_sub(char_h)) / 2;
+    for (idx, ch) in label.chars().enumerate() {
+        let glyph = digit_bitmap(ch);
+        let gx = text_x + (idx as u32) * (char_w + gap);
+        for (row, bits) in glyph.iter().enumerate() {
+            for col in 0..char_w {
+                if (bits >> (char_w - 1 - col)) & 1 != 0 {
+                    let px = gx + col;
+                    let py = text_y + row as u32;
+                    if px < side && py < side {
+                        let off = ((py * side + px) as usize) * 4;
+                        canvas[off..off + 4].copy_from_slice(&ring);
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(any(target_os = "macos", windows))]
 fn choose_drag_icon(paths: &[PathBuf]) -> drag::Image {
-    const MAX_ICON_BYTES: u64 = 4 * 1024 * 1024;
-    if let Some(path) = paths.first()
-        && let Some(ext) = path.extension().and_then(|e| e.to_str())
-        && matches!(
-            ext.to_ascii_lowercase().as_str(),
-            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico"
-        )
-        && fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_ICON_BYTES)
+    let icon = build_selection_drag_icon(paths);
+    let mut png_bytes = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new(&mut png_bytes);
+    if image::ImageEncoder::write_image(
+        encoder,
+        &icon.rgba,
+        icon.width,
+        icon.height,
+        image::ExtendedColorType::Rgba8,
+    )
+    .is_ok()
     {
-        return drag::Image::File(path.clone());
+        return drag::Image::Raw(png_bytes);
     }
     drag::Image::Raw(FALLBACK_DRAG_ICON.to_vec())
 }
@@ -442,5 +741,38 @@ mod tests {
             assert_eq!(copied, 1);
             assert_eq!(fs::read(export_dir.join("sample.png")).unwrap(), PNG);
         }
+    }
+
+    #[test]
+    fn selection_drag_icon_renders_text_folder_and_multi_selection_stack() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("Shots");
+        fs::create_dir_all(&folder).unwrap();
+        let text = root.path().join("notes.rs");
+        fs::write(&text, "fn main() {\n    println!(\"hello\");\n}\n").unwrap();
+        let img = root.path().join("pixel.png");
+        fs::write(&img, PNG).unwrap();
+
+        let text_icon = build_selection_drag_icon(std::slice::from_ref(&text));
+        assert!(
+            text_icon.height > text_icon.width,
+            "A4 text page should be portrait"
+        );
+        assert_eq!(
+            text_icon.rgba.len(),
+            (text_icon.width * text_icon.height * 4) as usize
+        );
+
+        let folder_icon = build_selection_drag_icon(std::slice::from_ref(&folder));
+        assert!(
+            folder_icon.width > folder_icon.height,
+            "Folder icon should be landscape"
+        );
+        assert!(folder_icon.rgba.chunks_exact(4).any(|px| px[3] > 0));
+
+        let multi_icon = build_selection_drag_icon(&[folder, text, img]);
+        assert_eq!(multi_icon.width, DRAG_ICON_MAX_EDGE);
+        assert_eq!(multi_icon.height, DRAG_ICON_MAX_EDGE);
+        assert!(multi_icon.rgba.chunks_exact(4).any(|px| px[3] > 0));
     }
 }
