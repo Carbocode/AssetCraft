@@ -1660,6 +1660,10 @@ enum Update {
         organization: Organization,
     },
     CategoryCreated(Uuid, Option<Uuid>, Vec<Category>),
+    CategoryMoved(
+        Vec<Category>,
+        Result<(Vec<Row>, Organization, assetcraft::SearchMode), Error>,
+    ),
     CategoryAppearanceChanged(Uuid, Appearance),
     LibraryAppearanceChanged(
         PathBuf,
@@ -4986,6 +4990,27 @@ impl Desktop {
                 self.query.clear();
                 self.replace_rows(Vec::new());
                 self.announcement = Some("Category created".to_owned());
+            }
+            Ok(Update::CategoryMoved(categories, rows)) => {
+                self.categories = categories;
+                self.library_view_revision += 1;
+                match rows {
+                    Ok((rows, organization, search_mode)) => {
+                        self.similar_label = None;
+                        self.similar_scores.clear();
+                        self.similar_thumb_raw = None;
+                        self.similar_thumb = None;
+                        self.displayed_search_mode = search_mode;
+                        self.organization = organization;
+                        self.replace_rows(rows);
+                        self.announcement = Some("Category moved".to_owned());
+                    }
+                    Err(error) => self.set_status(
+                        Tone::Warn,
+                        "Category moved".to_owned(),
+                        vec![error.to_string()],
+                    ),
+                }
             }
             Ok(Update::CategoryAppearanceChanged(id, appearance)) => {
                 if let Some(category) = self

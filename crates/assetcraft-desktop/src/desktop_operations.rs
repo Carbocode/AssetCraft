@@ -837,9 +837,10 @@ impl Operation {
                 catalog
                     .move_category(id, new_parent, Some(new_index))
                     .await?;
+                let categories = catalog.categories().await?;
                 let result = refresh_with_mode(&mut catalog, &browse, semantic_ctx).await;
                 catalog.close().await?;
-                Ok(Update::Edited("Category moved", result))
+                Ok(Update::CategoryMoved(categories, result))
             }
             Self::SetLibraryAppearance(path, appearance) => {
                 let mut catalog = Catalog::open(&path).await?;
