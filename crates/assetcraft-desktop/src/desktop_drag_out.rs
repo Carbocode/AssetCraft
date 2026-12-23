@@ -9,7 +9,9 @@
 //! - **Linux (X11 / XWayland)**: pure safe-Rust XDND v5 (`text/uri-list`,
 //!   `x-special/gnome-copied-files`, `UTF8_STRING`, `text/plain`) via `x11rb`.
 
+use crate::desktop_thumbnails::DragPreviewPalette;
 use assetcraft::{Catalog, LibraryKind};
+use craft::egui::{Context, Pos2, RawInput};
 use futures_executor::block_on;
 #[cfg(target_os = "linux")]
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
@@ -54,11 +56,72 @@ pub(super) struct OutboundDragStaging {
     wayland: Option<crate::desktop_drag_out_wayland::WaylandDragController>,
     #[cfg(target_os = "linux")]
     wayland_init_failed: bool,
+    #[cfg(target_os = "linux")]
+    wayland_bridge: crate::desktop_drag_out_wayland::WaylandSelfDragBridge,
 }
 
 impl OutboundDragStaging {
     pub(super) fn clear(&mut self) {
         self.batches.clear();
+    }
+
+    pub(super) fn is_native_wayland(&self, frame: Option<&eframe::Frame>) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            matches!(
+                frame
+                    .and_then(|f| f.display_handle().ok())
+                    .map(|h| h.as_raw()),
+                Some(RawDisplayHandle::Wayland(_))
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = frame;
+            false
+        }
+    }
+
+    pub(super) fn is_wayland_self_drag_active(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.wayland_bridge.is_active()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    /// Route queued Wayland `wl_data_device` self-drag events into `raw_input` before egui
+    /// processes the frame, returning `true` if the in-app drag should be cancelled (dropped outside).
+    pub(super) fn apply_wayland_self_drag_raw_input(
+        &mut self,
+        ctx: &Context,
+        raw_input: &mut RawInput,
+    ) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let events = if let Some(controller) = &self.wayland {
+                controller.set_wake_ctx(ctx.clone());
+                controller.drain_self_drag_events()
+            } else {
+                Vec::new()
+            };
+            matches!(
+                crate::desktop_drag_out_wayland::apply_wayland_self_drag_to_raw_input(
+                    &mut self.wayland_bridge,
+                    &events,
+                    raw_input,
+                ),
+                crate::desktop_drag_out_wayland::WaylandBridgeAction::CancelInAppDrag
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (ctx, raw_input);
+            false
+        }
     }
 
     /// Ensure any persistent platform drag listener (such as the native Wayland
@@ -98,7 +161,10 @@ impl OutboundDragStaging {
     pub(super) fn begin_outbound_os_drag(
         &mut self,
         frame: Option<&eframe::Frame>,
+        ctx: Option<&Context>,
         paths: &[PathBuf],
+        palette: &DragPreviewPalette,
+        initial_pos: Option<Pos2>,
     ) -> OutboundDragOutcome {
         let existing: Vec<PathBuf> = paths.iter().filter(|p| p.exists()).cloned().collect();
         if existing.is_empty() {
@@ -144,16 +210,21 @@ impl OutboundDragStaging {
                             "Could not encode file URIs for drag-and-drop".to_owned(),
                         );
                     }
-                    let icon = build_selection_drag_icon(&existing);
-                    match self
+                    let icon = build_selection_drag_icon(&existing, palette);
+                    let controller = self
                         .wayland
                         .as_ref()
-                        .expect("wayland controller initialized")
-                        .start_drag(wl_window.surface.as_ptr(), payloads, &icon)
-                    {
-                        Ok(()) => OutboundDragOutcome::Started {
-                            staged_paths: existing,
-                        },
+                        .expect("wayland controller initialized");
+                    if let Some(ctx) = ctx {
+                        controller.set_wake_ctx(ctx.clone());
+                    }
+                    match controller.start_drag(wl_window.surface.as_ptr(), payloads, &icon) {
+                        Ok(()) => {
+                            self.wayland_bridge.begin(initial_pos);
+                            OutboundDragOutcome::Started {
+                                staged_paths: existing,
+                            }
+                        }
                         Err(err) => OutboundDragOutcome::Unavailable(err),
                     }
                 }
@@ -173,12 +244,13 @@ impl OutboundDragStaging {
 
         #[cfg(any(target_os = "macos", windows))]
         {
+            let _ = (ctx, initial_pos);
             let Some(frame) = frame else {
                 return OutboundDragOutcome::Unavailable(
                     "No native window handle available for outbound drag".to_owned(),
                 );
             };
-            let preview_icon = choose_drag_icon(&existing);
+            let preview_icon = choose_drag_icon(&existing, palette);
             let item = drag::DragItem::Files(existing.clone());
             let options = drag::Options {
                 mode: drag::DragMode::Copy,
@@ -194,7 +266,7 @@ impl OutboundDragStaging {
 
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
-            let _ = frame;
+            let _ = (frame, ctx, palette, initial_pos);
             OutboundDragOutcome::Unavailable(
                 "Outbound OS drag-and-drop is unavailable on this platform".to_owned(),
             )
@@ -268,12 +340,15 @@ impl OutboundDragStaging {
 
 /// Build a unified drag-out preview icon (RGBA8) matching AssetCraft's in-app selection preview:
 /// - Single item: aspect-preserving thumbnail (image, video, PDF, SVG, PSD, A4 text page, folder,
-///   or clean folded-corner document).
+///   or clean folded-corner document) styled with the active theme palette.
 /// - Multiple items: 96×96 fanned card stack of up to 3 real item previews + top-right count badge.
-pub(super) fn build_selection_drag_icon(paths: &[PathBuf]) -> DragIconRgba {
+pub(super) fn build_selection_drag_icon(
+    paths: &[PathBuf],
+    palette: &DragPreviewPalette,
+) -> DragIconRgba {
     if paths.len() == 1
         && let Some((width, height, rgba)) =
-            crate::desktop_thumbnails::decode_drag_icon_rgba(&paths[0], DRAG_ICON_MAX_EDGE)
+            crate::desktop_thumbnails::decode_drag_icon_rgba(&paths[0], DRAG_ICON_MAX_EDGE, palette)
         && width > 0
         && height > 0
         && rgba.len() == (width as usize) * (height as usize) * 4
@@ -286,7 +361,7 @@ pub(super) fn build_selection_drag_icon(paths: &[PathBuf]) -> DragIconRgba {
     }
 
     if paths.len() > 1 {
-        return composite_multi_selection_drag_icon(paths);
+        return composite_multi_selection_drag_icon(paths, palette);
     }
 
     fallback_app_drag_icon()
@@ -313,7 +388,10 @@ fn fallback_app_drag_icon() -> DragIconRgba {
     }
 }
 
-fn composite_multi_selection_drag_icon(paths: &[PathBuf]) -> DragIconRgba {
+fn composite_multi_selection_drag_icon(
+    paths: &[PathBuf],
+    palette: &DragPreviewPalette,
+) -> DragIconRgba {
     let side = DRAG_ICON_MAX_EDGE;
     let mut canvas = vec![0u8; (side * side * 4) as usize];
     let count = paths.len();
@@ -327,11 +405,12 @@ fn composite_multi_selection_drag_icon(paths: &[PathBuf]) -> DragIconRgba {
 
     let item_edge = (card_slot as u32).clamp(32, 64);
     for (path, &(ox, oy, angle)) in paths.iter().zip(placement.iter()).rev() {
-        let (tw, th, thumb) = crate::desktop_thumbnails::decode_drag_icon_rgba(path, item_edge)
-            .unwrap_or_else(|| {
-                let fb = fallback_app_drag_icon();
-                (fb.width, fb.height, fb.rgba)
-            });
+        let (tw, th, thumb) =
+            crate::desktop_thumbnails::decode_drag_icon_rgba(path, item_edge, palette)
+                .unwrap_or_else(|| {
+                    let fb = fallback_app_drag_icon();
+                    (fb.width, fb.height, fb.rgba)
+                });
         let cx = side as f32 * 0.5 + ox * offset;
         let cy = side as f32 * 0.5 + oy * offset;
 
@@ -356,10 +435,11 @@ fn composite_multi_selection_drag_icon(paths: &[PathBuf]) -> DragIconRgba {
             tw,
             th,
             &thumb,
+            palette,
         );
     }
 
-    draw_count_badge(&mut canvas, side, count);
+    draw_count_badge(&mut canvas, side, count, palette);
 
     DragIconRgba {
         width: side,
@@ -405,12 +485,13 @@ fn draw_rotated_preview_card(
     tw: u32,
     th: u32,
     thumb: &[u8],
+    palette: &DragPreviewPalette,
 ) {
     let cos = angle.cos();
     let sin = angle.sin();
-    let paper = [245u8, 247, 250, 255];
-    let border = [148u8, 158, 174, 255];
-    let shadow = [15u8, 23, 42, 64];
+    let paper = palette.raised;
+    let border = palette.frame;
+    let shadow = [0u8, 0, 0, 76];
 
     for y in 0..side {
         for x in 0..side {
@@ -498,7 +579,7 @@ fn digit_bitmap(ch: char) -> [u8; 7] {
     }
 }
 
-fn draw_count_badge(canvas: &mut [u8], side: u32, count: usize) {
+fn draw_count_badge(canvas: &mut [u8], side: u32, count: usize, palette: &DragPreviewPalette) {
     let label = if count > 999 {
         "999+".to_owned()
     } else {
@@ -516,8 +597,8 @@ fn draw_count_badge(canvas: &mut [u8], side: u32, count: usize) {
     let y1 = (y0 + pill_h).min(side);
     let radius = pill_h as f32 * 0.5;
 
-    let fill = [37u8, 99, 235, 255];
-    let ring = [255u8, 255, 255, 255];
+    let fill = palette.accent_fill;
+    let ring = palette.accent_text;
 
     for y in y0..y1 {
         for x in x0..x1 {
@@ -556,8 +637,8 @@ fn draw_count_badge(canvas: &mut [u8], side: u32, count: usize) {
 }
 
 #[cfg(any(target_os = "macos", windows))]
-fn choose_drag_icon(paths: &[PathBuf]) -> drag::Image {
-    let icon = build_selection_drag_icon(paths);
+fn choose_drag_icon(paths: &[PathBuf], palette: &DragPreviewPalette) -> drag::Image {
+    let icon = build_selection_drag_icon(paths, palette);
     let mut png_bytes = Vec::new();
     let encoder = image::codecs::png::PngEncoder::new(&mut png_bytes);
     if image::ImageEncoder::write_image(
@@ -719,7 +800,13 @@ mod tests {
             assert!(paths[0].is_file());
             assert_eq!(fs::read(&paths[0]).unwrap(), PNG);
 
-            let outcome = staging.begin_outbound_os_drag(None, &paths);
+            let outcome = staging.begin_outbound_os_drag(
+                None,
+                None,
+                &paths,
+                &DragPreviewPalette::default(),
+                None,
+            );
             assert!(
                 matches!(outcome, OutboundDragOutcome::Unavailable(_)),
                 "without a live frame, begin_outbound_os_drag reports Unavailable: {outcome:?}"
@@ -753,7 +840,8 @@ mod tests {
         let img = root.path().join("pixel.png");
         fs::write(&img, PNG).unwrap();
 
-        let text_icon = build_selection_drag_icon(std::slice::from_ref(&text));
+        let palette = DragPreviewPalette::default();
+        let text_icon = build_selection_drag_icon(std::slice::from_ref(&text), &palette);
         assert!(
             text_icon.height > text_icon.width,
             "A4 text page should be portrait"
@@ -763,14 +851,14 @@ mod tests {
             (text_icon.width * text_icon.height * 4) as usize
         );
 
-        let folder_icon = build_selection_drag_icon(std::slice::from_ref(&folder));
+        let folder_icon = build_selection_drag_icon(std::slice::from_ref(&folder), &palette);
         assert!(
             folder_icon.width > folder_icon.height,
             "Folder icon should be landscape"
         );
         assert!(folder_icon.rgba.chunks_exact(4).any(|px| px[3] > 0));
 
-        let multi_icon = build_selection_drag_icon(&[folder, text, img]);
+        let multi_icon = build_selection_drag_icon(&[folder, text, img], &palette);
         assert_eq!(multi_icon.width, DRAG_ICON_MAX_EDGE);
         assert_eq!(multi_icon.height, DRAG_ICON_MAX_EDGE);
         assert!(multi_icon.rgba.chunks_exact(4).any(|px| px[3] > 0));
