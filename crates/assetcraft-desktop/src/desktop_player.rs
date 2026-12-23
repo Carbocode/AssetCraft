@@ -32,7 +32,9 @@ use crate::{
     desktop_comments::{CommentEdit, PointComments},
     desktop_movie_audio::AudioTrackInfo,
     desktop_sound::{self, Sound},
-    desktop_subtitles::{self, SubtitleTrack},
+    desktop_subtitles::{
+        self, SubtitleBackground, SubtitlePosition, SubtitlePreferences, SubtitleTrack,
+    },
     desktop_thumbnails::decode_poster,
     desktop_transport::{PlaybackPanel, Transport},
     desktop_video::stream::{FrameUpdate, PlaybackPicture, Quality, Video},
@@ -124,6 +126,7 @@ pub struct Player {
     subtitles: Vec<SubtitleTrack>,
     active_subtitle: Option<usize>,
     subtitles_enabled: bool,
+    subtitle_prefs: SubtitlePreferences,
     error: Option<String>,
     audio_error: Option<String>,
     pixels: Option<ReadyFrame>,
@@ -163,6 +166,7 @@ impl Player {
             subtitles: Vec::new(),
             active_subtitle: None,
             subtitles_enabled: false,
+            subtitle_prefs: SubtitlePreferences::default(),
             error: None,
             audio_error: None,
             pixels: None,
@@ -308,7 +312,7 @@ impl Player {
                         clip.as_ref().and_then(|clip| clip.default_audio_track);
                     self.clip = clip;
                     self.subtitles = subtitles;
-                    if !self.subtitles.is_empty() {
+                    if !self.subtitles.is_empty() && self.subtitle_prefs.auto_load {
                         self.active_subtitle = Some(0);
                         self.subtitles_enabled = true;
                     } else {
@@ -507,6 +511,10 @@ impl Player {
             gpu.clear();
         }
         self.awaiting_picture = false;
+    }
+
+    pub fn set_subtitle_preferences(&mut self, prefs: SubtitlePreferences) {
+        self.subtitle_prefs = prefs;
     }
 
     /// Load an external `.srt` or `.vtt` subtitle file for the currently open video.
@@ -827,7 +835,7 @@ impl Player {
                         .and_then(|idx| self.subtitles.get(idx))
                         .and_then(|track| track.active_text(self.transport.position))
                 {
-                    paint_subtitle_overlay(ui, image, &text);
+                    paint_subtitle_overlay(ui, image, &text, self.subtitle_prefs);
                 }
                 if real {
                     toggle = ui
@@ -1110,48 +1118,92 @@ impl Player {
     }
 }
 
-fn paint_subtitle_overlay(ui: &Ui, video_rect: Rect, text: &str) {
+fn paint_subtitle_overlay(ui: &Ui, video_rect: Rect, text: &str, prefs: SubtitlePreferences) {
     if text.is_empty() || video_rect.width() < 40.0 || video_rect.height() < 40.0 {
         return;
     }
-    let font_size = (video_rect.height() * 0.048).clamp(13.0, 24.0);
+    let base_size = (video_rect.height() * 0.048).clamp(13.0, 24.0);
+    let font_size = (base_size * prefs.font_size.scale()).clamp(10.0, 42.0);
     let max_width = (video_rect.width() * 0.88).max(40.0);
-    let mut job = egui::text::LayoutJob {
-        halign: egui::Align::Center,
-        ..Default::default()
-    };
-    job.wrap.max_width = max_width;
-    job.append(
-        text,
-        0.0,
-        egui::TextFormat {
-            font_id: egui::FontId::proportional(font_size),
-            color: Color32::WHITE,
+    let [r, g, b] = prefs.color.to_rgb();
+    let text_color = Color32::from_rgb(r, g, b);
+    let make_job = |color: Color32| {
+        let mut job = egui::text::LayoutJob {
+            halign: egui::Align::Center,
             ..Default::default()
-        },
-    );
+        };
+        job.wrap.max_width = max_width;
+        job.append(
+            text,
+            0.0,
+            egui::TextFormat {
+                font_id: egui::FontId::proportional(font_size),
+                color,
+                ..Default::default()
+            },
+        );
+        job
+    };
     let painter = ui.painter().with_clip_rect(video_rect);
-    let galley = painter.layout_job(job);
+    let galley = painter.layout_job(make_job(text_color));
     let galley_size = galley.size();
     let pad = egui::vec2(12.0, 6.0);
-    let bottom_margin = (video_rect.height() * 0.06).clamp(10.0, 32.0);
+    let edge_margin = (video_rect.height() * 0.06).clamp(10.0, 32.0);
     let box_size = galley_size + pad * 2.0;
     let center_x = video_rect.center().x;
-    let box_bottom = (video_rect.bottom() - bottom_margin).max(video_rect.top() + box_size.y);
-    let box_rect = Rect::from_min_max(
-        egui::pos2(center_x - box_size.x * 0.5, box_bottom - box_size.y),
-        egui::pos2(center_x + box_size.x * 0.5, box_bottom),
-    );
-    painter.rect_filled(
-        box_rect,
-        egui::CornerRadius::same(6),
-        Color32::from_black_alpha(196),
-    );
+    let box_rect = match prefs.position {
+        SubtitlePosition::Bottom => {
+            let box_bottom = (video_rect.bottom() - edge_margin).max(video_rect.top() + box_size.y);
+            Rect::from_min_max(
+                egui::pos2(center_x - box_size.x * 0.5, box_bottom - box_size.y),
+                egui::pos2(center_x + box_size.x * 0.5, box_bottom),
+            )
+        }
+        SubtitlePosition::Top => {
+            let box_top = (video_rect.top() + edge_margin).min(video_rect.bottom() - box_size.y);
+            Rect::from_min_max(
+                egui::pos2(center_x - box_size.x * 0.5, box_top),
+                egui::pos2(center_x + box_size.x * 0.5, box_top + box_size.y),
+            )
+        }
+    };
     let text_pos = egui::pos2(
         box_rect.center().x - galley.rect.center().x,
         box_rect.top() + pad.y,
     );
-    painter.galley(text_pos, galley, Color32::WHITE);
+    match prefs.background {
+        SubtitleBackground::SemiTransparent => {
+            painter.rect_filled(
+                box_rect,
+                egui::CornerRadius::same(6),
+                Color32::from_black_alpha(196),
+            );
+        }
+        SubtitleBackground::Solid => {
+            painter.rect_filled(box_rect, egui::CornerRadius::same(6), Color32::BLACK);
+        }
+        SubtitleBackground::OutlineOnly => {
+            let outline = painter.layout_job(make_job(Color32::from_black_alpha(230)));
+            let d = (font_size * 0.08).clamp(1.2, 2.5);
+            for (dx, dy) in [
+                (-d, 0.0),
+                (d, 0.0),
+                (0.0, -d),
+                (0.0, d),
+                (-d, -d),
+                (d, -d),
+                (-d, d),
+                (d, d),
+            ] {
+                painter.galley(
+                    text_pos + egui::vec2(dx, dy),
+                    outline.clone(),
+                    Color32::BLACK,
+                );
+            }
+        }
+    }
+    painter.galley(text_pos, galley, text_color);
 }
 
 fn paint_waveform(

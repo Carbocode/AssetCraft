@@ -1,5 +1,6 @@
 use super::desktop_semantic::SemanticPerfProfile;
 use super::desktop_shortcuts::ShortcutMap;
+use super::desktop_subtitles::SubtitlePreferences;
 use assetcraft::{
     Appearance, ComputeDevicePreference, Library, LibraryKind, SearchMode, SemanticModelProfile,
     local_file,
@@ -82,6 +83,8 @@ struct DesktopSettings {
     semantic_search_mode: SearchMode,
     #[serde(default)]
     shortcuts: ShortcutMap,
+    #[serde(default)]
+    subtitles: SubtitlePreferences,
 }
 
 impl Default for DesktopSettings {
@@ -104,6 +107,7 @@ impl Default for DesktopSettings {
             semantic_compute: ComputeDevicePreference::Auto,
             semantic_search_mode: SearchMode::Hybrid,
             shortcuts: ShortcutMap::default(),
+            subtitles: SubtitlePreferences::default(),
         }
     }
 }
@@ -367,6 +371,17 @@ pub fn disable_all_ai() -> bool {
 pub fn set_disable_all_ai(disabled: bool) {
     let mut store = open_settings();
     store.update(|settings| settings.disable_all_ai = disabled);
+    let _ = store.flush();
+}
+
+pub fn subtitle_preferences() -> SubtitlePreferences {
+    let store = open_settings();
+    store.get().subtitles
+}
+
+pub fn set_subtitle_preferences(subtitles: SubtitlePreferences) {
+    let mut store = open_settings();
+    store.update(|settings| settings.subtitles = subtitles);
     let _ = store.flush();
 }
 

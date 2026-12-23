@@ -26,6 +26,9 @@ use craft::ui::runtime::env::{Env, RootEnv, Word};
 use super::desktop_recents::{self, StartupBehavior};
 use super::desktop_semantic::SemanticPerfProfile;
 use super::desktop_shortcuts::{CaptureResult, KeyBinding, ShortcutAction, ShortcutMap};
+use super::desktop_subtitles::{
+    SubtitleBackground, SubtitleColor, SubtitleFontSize, SubtitlePosition, SubtitlePreferences,
+};
 
 /// Global preferences edited in the Preferences window.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,6 +42,7 @@ pub(super) struct GlobalPreferences {
     pub(super) semantic_compute: ComputeDevicePreference,
     pub(super) semantic_search_mode: SearchMode,
     pub(super) shortcuts: ShortcutMap,
+    pub(super) subtitles: SubtitlePreferences,
 }
 
 impl Default for GlobalPreferences {
@@ -53,6 +57,7 @@ impl Default for GlobalPreferences {
             semantic_compute: ComputeDevicePreference::Auto,
             semantic_search_mode: SearchMode::Hybrid,
             shortcuts: ShortcutMap::default(),
+            subtitles: SubtitlePreferences::default(),
         }
     }
 }
@@ -217,6 +222,7 @@ impl PreferencesDialog {
         sync_field!(semantic_compute);
         sync_field!(semantic_search_mode);
         sync_field!(shortcuts);
+        sync_field!(subtitles);
         if self.draft.disable_all_ai && matches!(self.state.selected.as_str(), "ocr" | "semantic") {
             self.state.selected = "general".to_owned();
         }
@@ -373,6 +379,38 @@ impl PreferencesSessionModel<'_> {
             MotionChoice::Full => "full",
             MotionChoice::Reduced => "reduced",
             _ => "system",
+        }
+    }
+
+    fn subtitle_font_size_id(size: SubtitleFontSize) -> &'static str {
+        match size {
+            SubtitleFontSize::Small => "small",
+            SubtitleFontSize::Medium => "medium",
+            SubtitleFontSize::Large => "large",
+            SubtitleFontSize::ExtraLarge => "extra_large",
+        }
+    }
+
+    fn subtitle_position_id(pos: SubtitlePosition) -> &'static str {
+        match pos {
+            SubtitlePosition::Bottom => "bottom",
+            SubtitlePosition::Top => "top",
+        }
+    }
+
+    fn subtitle_background_id(bg: SubtitleBackground) -> &'static str {
+        match bg {
+            SubtitleBackground::SemiTransparent => "semi_transparent",
+            SubtitleBackground::Solid => "solid",
+            SubtitleBackground::OutlineOnly => "outline_only",
+        }
+    }
+
+    fn subtitle_color_id(color: SubtitleColor) -> &'static str {
+        match color {
+            SubtitleColor::White => "white",
+            SubtitleColor::Yellow => "yellow",
+            SubtitleColor::Cyan => "cyan",
         }
     }
 
@@ -591,9 +629,68 @@ impl PreferencesModel for PreferencesSessionModel<'_> {
                 .help("Hide all AI controls, semantic search modes, OCR triggers, tag suggestions, and AI onboarding prompts. Core browsing, keyword (FTS5) search, color search, and external MCP stay unaffected, and existing indexed data is kept if you re-enable AI later."),
                 RowSpec::new("general.onboarding", "Welcome setup", RowKind::Custom)
                     .keywords("onboarding welcome wizard setup first launch"),
+                RowSpec::new(
+                    "general.subtitles.auto_load",
+                    "Auto-load sidecar subtitles",
+                    RowKind::Bool(self.draft.subtitles.auto_load),
+                )
+                .keywords("subtitles captions srt vtt sidecar auto load video")
+                .help("Automatically enable matching .srt or .vtt sidecar subtitles when opening a video."),
+                RowSpec::new(
+                    "general.subtitles.font_size",
+                    "Subtitle font size",
+                    RowKind::choice(
+                        Self::subtitle_font_size_id(self.draft.subtitles.font_size),
+                        vec![
+                            Entry::new("small", Word::plain("Small")),
+                            Entry::new("medium", Word::plain("Medium")),
+                            Entry::new("large", Word::plain("Large")),
+                            Entry::new("extra_large", Word::plain("Extra Large")),
+                        ],
+                    ),
+                )
+                .keywords("subtitles captions font size scale text video"),
+                RowSpec::new(
+                    "general.subtitles.position",
+                    "Subtitle position",
+                    RowKind::choice(
+                        Self::subtitle_position_id(self.draft.subtitles.position),
+                        vec![
+                            Entry::new("bottom", Word::plain("Bottom")),
+                            Entry::new("top", Word::plain("Top")),
+                        ],
+                    ),
+                )
+                .keywords("subtitles captions position bottom top video"),
+                RowSpec::new(
+                    "general.subtitles.background",
+                    "Subtitle background",
+                    RowKind::choice(
+                        Self::subtitle_background_id(self.draft.subtitles.background),
+                        vec![
+                            Entry::new("semi_transparent", Word::plain("Semi-transparent")),
+                            Entry::new("solid", Word::plain("Solid")),
+                            Entry::new("outline_only", Word::plain("Outline only")),
+                        ],
+                    ),
+                )
+                .keywords("subtitles captions background pill box outline video"),
+                RowSpec::new(
+                    "general.subtitles.color",
+                    "Subtitle text color",
+                    RowKind::choice(
+                        Self::subtitle_color_id(self.draft.subtitles.color),
+                        vec![
+                            Entry::new("white", Word::plain("White")),
+                            Entry::new("yellow", Word::plain("Yellow")),
+                            Entry::new("cyan", Word::plain("Cyan")),
+                        ],
+                    ),
+                )
+                .keywords("subtitles captions color white yellow cyan text video"),
             ],
         )
-        .keywords("general startup browsing hover preview ai disable onboarding");
+        .keywords("general startup browsing hover preview ai disable onboarding subtitles captions");
 
         let ocr_page = PageSpec::new(
             "ocr",
@@ -774,6 +871,37 @@ impl PreferencesModel for PreferencesSessionModel<'_> {
             }
             ("general.disable_all_ai", PrefValue::Bool(disabled)) => {
                 self.draft.disable_all_ai = disabled;
+            }
+            ("general.subtitles.auto_load", PrefValue::Bool(enabled)) => {
+                self.draft.subtitles.auto_load = enabled;
+            }
+            ("general.subtitles.font_size", PrefValue::Choice(choice)) => {
+                self.draft.subtitles.font_size = match choice.as_str() {
+                    "small" => SubtitleFontSize::Small,
+                    "large" => SubtitleFontSize::Large,
+                    "extra_large" => SubtitleFontSize::ExtraLarge,
+                    _ => SubtitleFontSize::Medium,
+                };
+            }
+            ("general.subtitles.position", PrefValue::Choice(choice)) => {
+                self.draft.subtitles.position = match choice.as_str() {
+                    "top" => SubtitlePosition::Top,
+                    _ => SubtitlePosition::Bottom,
+                };
+            }
+            ("general.subtitles.background", PrefValue::Choice(choice)) => {
+                self.draft.subtitles.background = match choice.as_str() {
+                    "solid" => SubtitleBackground::Solid,
+                    "outline_only" => SubtitleBackground::OutlineOnly,
+                    _ => SubtitleBackground::SemiTransparent,
+                };
+            }
+            ("general.subtitles.color", PrefValue::Choice(choice)) => {
+                self.draft.subtitles.color = match choice.as_str() {
+                    "yellow" => SubtitleColor::Yellow,
+                    "cyan" => SubtitleColor::Cyan,
+                    _ => SubtitleColor::White,
+                };
             }
             ("ocr.auto_ocr", PrefValue::Bool(enabled)) => {
                 self.draft.auto_ocr = enabled;
@@ -1122,6 +1250,7 @@ impl PreferencesModel for PreferencesSessionModel<'_> {
                 self.draft.startup_behavior = defaults.startup_behavior;
                 self.draft.hover_preview = defaults.hover_preview;
                 self.draft.disable_all_ai = defaults.disable_all_ai;
+                self.draft.subtitles = defaults.subtitles;
             }
             "shortcuts" => {
                 self.draft.shortcuts.reset_all();

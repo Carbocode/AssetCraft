@@ -484,6 +484,13 @@ impl Viewer {
         self.player.load_subtitle(path)
     }
 
+    pub fn set_subtitle_preferences(
+        &mut self,
+        prefs: crate::desktop_subtitles::SubtitlePreferences,
+    ) {
+        self.player.set_subtitle_preferences(prefs);
+    }
+
     pub fn open(
         &mut self,
         path: PathBuf,

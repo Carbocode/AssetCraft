@@ -2487,6 +2487,7 @@ struct Desktop {
     auto_ocr: bool,
     hover_preview: bool,
     disable_all_ai: bool,
+    subtitles: desktop_subtitles::SubtitlePreferences,
     ocr_download_dialog: Option<OcrModelDownloadDialog>,
     on_demand_ocr: Option<OnDemandOcrJob>,
     asset_text_cache: Option<(PathBuf, Uuid, assetcraft::AssetText)>,
@@ -2655,7 +2656,7 @@ impl Desktop {
         let startup_recents_check =
             JobQueue::new(host.jobs_shared().clone(), wake.clone(), options.clone());
         let catalog_queue = JobQueue::new(host.jobs_shared().clone(), wake.clone(), options);
-        let viewer = Viewer::new(&host, wake);
+        let mut viewer = Viewer::new(&host, wake);
         let recents = desktop_recents::load();
         if !recents.is_empty() {
             let paths: Vec<_> = recents
@@ -2672,6 +2673,8 @@ impl Desktop {
         let semantic_search_mode = desktop_recents::semantic_search_mode();
         let auto_ocr = desktop_recents::auto_ocr_enabled();
         let disable_all_ai = desktop_recents::disable_all_ai();
+        let subtitles = desktop_recents::subtitle_preferences();
+        viewer.set_subtitle_preferences(subtitles);
         let startup_behavior = desktop_recents::startup_behavior();
         let startup_auto_open_pending = (startup_behavior == StartupBehavior::LastLibrary)
             .then(desktop_recents::last_opened_library)
@@ -2719,6 +2722,7 @@ impl Desktop {
             auto_ocr,
             hover_preview,
             disable_all_ai,
+            subtitles,
             ocr_download_dialog: None,
             on_demand_ocr: None,
             asset_text_cache: None,
@@ -3195,6 +3199,7 @@ impl Desktop {
             semantic_compute: self.semantic_compute,
             semantic_search_mode: self.semantic_search_mode,
             shortcuts: self.shortcuts.clone(),
+            subtitles: self.subtitles,
         }
     }
 
@@ -3222,6 +3227,13 @@ impl Desktop {
             self.hover_preview = prefs.hover_preview;
             desktop_recents::set_hover_preview_enabled(prefs.hover_preview);
             self.previews.set_hover_preview_enabled(prefs.hover_preview);
+        }
+        if baseline.is_none_or(|b| prefs.subtitles != b.subtitles)
+            && prefs.subtitles != self.subtitles
+        {
+            self.subtitles = prefs.subtitles;
+            desktop_recents::set_subtitle_preferences(prefs.subtitles);
+            self.viewer.set_subtitle_preferences(prefs.subtitles);
         }
         if baseline.is_none_or(|b| prefs.disable_all_ai != b.disable_all_ai)
             && prefs.disable_all_ai != self.disable_all_ai

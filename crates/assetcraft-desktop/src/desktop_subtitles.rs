@@ -1,4 +1,5 @@
-//! External subtitle (`.srt` / `.vtt`) parsing, sidecar discovery, and timed cue lookup.
+//! External subtitle (`.srt` / `.vtt`) parsing, sidecar discovery, timed cue lookup,
+//! and global subtitle display preferences.
 
 use std::{
     io::Read,
@@ -6,8 +7,103 @@ use std::{
 };
 
 use assetcraft::local_file;
+use serde::{Deserialize, Serialize};
 
 use crate::desktop_movie_audio::language_display_name;
+
+/// Relative font scale for the video player's subtitle overlay.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtitleFontSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+    ExtraLarge,
+}
+
+impl SubtitleFontSize {
+    #[allow(dead_code)]
+    pub fn scale(self) -> f32 {
+        match self {
+            Self::Small => 0.80,
+            Self::Medium => 1.0,
+            Self::Large => 1.25,
+            Self::ExtraLarge => 1.50,
+        }
+    }
+}
+
+/// Vertical placement of the subtitle overlay inside the video frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtitlePosition {
+    #[default]
+    Bottom,
+    Top,
+}
+
+/// Background style behind rendered subtitle text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtitleBackground {
+    #[default]
+    SemiTransparent,
+    Solid,
+    OutlineOnly,
+}
+
+/// Text color preset for the subtitle overlay.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtitleColor {
+    #[default]
+    White,
+    Yellow,
+    Cyan,
+}
+
+impl SubtitleColor {
+    #[allow(dead_code)]
+    pub fn to_rgb(self) -> [u8; 3] {
+        match self {
+            Self::White => [255, 255, 255],
+            Self::Yellow => [255, 232, 92],
+            Self::Cyan => [125, 238, 255],
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Global user preferences for video subtitle discovery and overlay appearance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubtitlePreferences {
+    #[serde(default = "default_true")]
+    pub auto_load: bool,
+    #[serde(default)]
+    pub font_size: SubtitleFontSize,
+    #[serde(default)]
+    pub position: SubtitlePosition,
+    #[serde(default)]
+    pub background: SubtitleBackground,
+    #[serde(default)]
+    pub color: SubtitleColor,
+}
+
+impl Default for SubtitlePreferences {
+    fn default() -> Self {
+        Self {
+            auto_load: true,
+            font_size: SubtitleFontSize::Medium,
+            position: SubtitlePosition::Bottom,
+            background: SubtitleBackground::SemiTransparent,
+            color: SubtitleColor::White,
+        }
+    }
+}
 
 const MAX_SUBTITLE_BYTES: u64 = 16 << 20;
 const MAX_CUES: usize = 100_000;
@@ -570,5 +666,26 @@ mod tests {
         assert_eq!(managed_sidecars.len(), 2);
         assert_eq!(managed_sidecars[0].path, exact);
         assert_eq!(managed_sidecars[1].path, ja);
+    }
+
+    #[test]
+    fn subtitle_preferences_default_and_round_trip_through_json() {
+        let defaults = SubtitlePreferences::default();
+        assert!(defaults.auto_load);
+        assert_eq!(defaults.font_size, SubtitleFontSize::Medium);
+        assert_eq!(defaults.position, SubtitlePosition::Bottom);
+        assert_eq!(defaults.background, SubtitleBackground::SemiTransparent);
+        assert_eq!(defaults.color, SubtitleColor::White);
+
+        let custom = SubtitlePreferences {
+            auto_load: false,
+            font_size: SubtitleFontSize::Large,
+            position: SubtitlePosition::Top,
+            background: SubtitleBackground::OutlineOnly,
+            color: SubtitleColor::Yellow,
+        };
+        let encoded = serde_json::to_string(&custom).unwrap();
+        let decoded: SubtitlePreferences = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, custom);
     }
 }
