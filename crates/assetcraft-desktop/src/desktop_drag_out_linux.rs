@@ -7,6 +7,7 @@
 
 use crate::desktop_clipboard;
 use std::path::PathBuf;
+#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
