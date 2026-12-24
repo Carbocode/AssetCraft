@@ -48,11 +48,18 @@ pub(super) enum OutboundDragOutcome {
     Unavailable(String),
 }
 
+#[derive(Default)]
+pub(super) struct StagingBatches {
+    generation: u64,
+    dirs: VecDeque<TempDir>,
+    errors: Vec<String>,
+}
+
 /// Desktop-owned staging directories for materializing Managed library assets during drag-out.
 /// Dropped automatically when switching libraries or exiting the app (zero temp leaks).
 #[derive(Default)]
 pub(super) struct OutboundDragStaging {
-    batches: Arc<Mutex<VecDeque<TempDir>>>,
+    batches: Arc<Mutex<StagingBatches>>,
     #[cfg(target_os = "linux")]
     wayland: Option<crate::desktop_drag_out_wayland::WaylandDragController>,
     #[cfg(target_os = "linux")]
@@ -61,11 +68,27 @@ pub(super) struct OutboundDragStaging {
     wayland_bridge: crate::desktop_drag_out_wayland::WaylandSelfDragBridge,
 }
 
+impl Drop for OutboundDragStaging {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
 impl OutboundDragStaging {
     pub(super) fn clear(&mut self) {
         if let Ok(mut batches) = self.batches.lock() {
-            batches.clear();
+            batches.generation = batches.generation.wrapping_add(1);
+            batches.dirs.clear();
+            batches.errors.clear();
         }
+    }
+
+    pub(super) fn take_async_errors(&self) -> Vec<String> {
+        self.batches
+            .lock()
+            .ok()
+            .map(|mut batches| std::mem::take(&mut batches.errors))
+            .unwrap_or_default()
     }
 
     pub(super) fn is_native_wayland(&self, frame: Option<&eframe::Frame>) -> bool {
@@ -282,11 +305,18 @@ impl OutboundDragStaging {
                 "No native Wayland display handle available for outbound drag".to_owned(),
             );
         };
+        let generation = self
+            .batches
+            .lock()
+            .map(|b| b.generation)
+            .unwrap_or_default();
         let icon = build_selection_drag_icon(preview_paths, asset_ids.len(), previews, palette);
         let payload = crate::desktop_drag_out_wayland::WaylandDragPayload::managed_lazy(
             catalog_path.to_path_buf(),
             asset_ids.to_vec(),
             Arc::clone(&self.batches),
+            generation,
+            ctx.cloned(),
         );
         self.start_wayland_drag_with_payload(
             frame,
@@ -349,7 +379,12 @@ impl OutboundDragStaging {
     }
 
     fn create_batch_dir(&mut self) -> Result<PathBuf, String> {
-        allocate_staging_batch_dir(&self.batches)
+        let generation = self
+            .batches
+            .lock()
+            .map(|b| b.generation)
+            .unwrap_or_default();
+        allocate_staging_batch_dir(&self.batches, generation)
     }
 
     /// Resolve selected Library assets to concrete filesystem paths for outbound drag-out.
@@ -374,21 +409,34 @@ impl OutboundDragStaging {
 }
 
 pub(super) fn allocate_staging_batch_dir(
-    batches: &Arc<Mutex<VecDeque<TempDir>>>,
+    batches: &Arc<Mutex<StagingBatches>>,
+    expected_generation: u64,
 ) -> Result<PathBuf, String> {
+    let mut guard = batches
+        .lock()
+        .map_err(|_| "Drag-out staging lock poisoned".to_owned())?;
+    if guard.generation != expected_generation {
+        return Err(String::new());
+    }
     let temp = tempfile::Builder::new()
         .prefix("assetcraft-drag-out-")
         .tempdir()
         .map_err(|err| format!("Could not create drag-out staging folder: {err}"))?;
     let path = temp.path().to_path_buf();
-    let mut guard = batches
-        .lock()
-        .map_err(|_| "Drag-out staging lock poisoned".to_owned())?;
-    while guard.len() >= MAX_STAGING_BATCHES {
-        guard.pop_front();
+    while guard.dirs.len() >= MAX_STAGING_BATCHES {
+        guard.dirs.pop_front();
     }
-    guard.push_back(temp);
+    guard.dirs.push_back(temp);
     Ok(path)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn record_staging_async_error(batches: &Arc<Mutex<StagingBatches>>, error: String) {
+    if !error.is_empty()
+        && let Ok(mut guard) = batches.lock()
+    {
+        guard.errors.push(error);
+    }
 }
 
 /// Materialize/resolve `asset_ids` into concrete filesystem paths (using `staging_root` for Managed).
@@ -992,5 +1040,27 @@ mod tests {
                 .iter()
                 .any(|px| px[3] > 0)
         );
+    }
+
+    #[test]
+    fn staging_clear_invalidates_stale_generations_and_drains_tempdirs() {
+        let mut staging = OutboundDragStaging::default();
+        let gen0 = staging.batches.lock().unwrap().generation;
+        let dir0 = allocate_staging_batch_dir(&staging.batches, gen0).expect("alloc gen0");
+        assert!(dir0.exists());
+
+        staging.clear();
+        assert!(!dir0.exists(), "clear() must drop staged TempDirs");
+
+        // Stale generation from before clear() must be rejected without allocating a new TempDir.
+        assert!(allocate_staging_batch_dir(&staging.batches, gen0).is_err());
+        assert!(staging.batches.lock().unwrap().dirs.is_empty());
+
+        // Fresh generation after clear() succeeds and cleans up on Drop.
+        let gen1 = staging.batches.lock().unwrap().generation;
+        let dir1 = allocate_staging_batch_dir(&staging.batches, gen1).expect("alloc gen1");
+        assert!(dir1.exists());
+        drop(staging);
+        assert!(!dir1.exists(), "Drop must drain staged TempDirs");
     }
 }

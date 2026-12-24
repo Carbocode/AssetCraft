@@ -12353,6 +12353,14 @@ impl Desktop {
         }
         self.panels.pump_with(&mut self.dialogs, frame);
         self.drag_out_staging.ensure_platform_ready(frame);
+        let drag_errors = self.drag_out_staging.take_async_errors();
+        if !drag_errors.is_empty() {
+            self.set_status(
+                Tone::Warn,
+                "Could not export dragged assets".to_owned(),
+                drag_errors,
+            );
+        }
         self.drive_outbound_drag(ui, frame);
         self.paint_drag_preview(ui);
         self.receive_pick(ui.ctx());

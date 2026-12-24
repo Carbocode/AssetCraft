@@ -8,7 +8,8 @@
 //! `text/plain;charset=utf-8`, and `text/plain`.
 
 use crate::desktop_drag_out::{
-    DragIconRgba, allocate_staging_batch_dir, materialize_library_paths_into,
+    DragIconRgba, StagingBatches, allocate_staging_batch_dir, materialize_library_paths_into,
+    record_staging_async_error,
 };
 use crate::desktop_drag_out_linux::XdndPayloads;
 use assetcraft::LibraryKind;
@@ -82,7 +83,9 @@ pub(super) enum WaylandDragPayload {
 pub(super) struct ManagedLazyPayload {
     catalog_path: PathBuf,
     asset_ids: Vec<Uuid>,
-    batches: Arc<Mutex<std::collections::VecDeque<tempfile::TempDir>>>,
+    batches: Arc<Mutex<StagingBatches>>,
+    expected_generation: u64,
+    wake_ctx: Option<craft::egui::Context>,
     resolved: OnceLock<XdndPayloads>,
 }
 
@@ -90,12 +93,16 @@ impl WaylandDragPayload {
     pub(super) fn managed_lazy(
         catalog_path: PathBuf,
         asset_ids: Vec<Uuid>,
-        batches: Arc<Mutex<std::collections::VecDeque<tempfile::TempDir>>>,
+        batches: Arc<Mutex<StagingBatches>>,
+        expected_generation: u64,
+        wake_ctx: Option<craft::egui::Context>,
     ) -> Self {
         Self::ManagedLazy(Arc::new(ManagedLazyPayload {
             catalog_path,
             asset_ids,
             batches,
+            expected_generation,
+            wake_ctx,
             resolved: OnceLock::new(),
         }))
     }
@@ -104,16 +111,32 @@ impl WaylandDragPayload {
 impl ManagedLazyPayload {
     fn resolve(&self) -> &XdndPayloads {
         self.resolved.get_or_init(|| {
-            let Ok(staging_dir) = allocate_staging_batch_dir(&self.batches) else {
-                return XdndPayloads::from_paths(&[]);
-            };
-            let paths = materialize_library_paths_into(
+            let staging_dir =
+                match allocate_staging_batch_dir(&self.batches, self.expected_generation) {
+                    Ok(dir) => dir,
+                    Err(err) => {
+                        record_staging_async_error(&self.batches, err);
+                        if let Some(ctx) = &self.wake_ctx {
+                            ctx.request_repaint();
+                        }
+                        return XdndPayloads::from_paths(&[]);
+                    }
+                };
+            let paths = match materialize_library_paths_into(
                 &self.catalog_path,
                 LibraryKind::Managed,
                 &self.asset_ids,
                 Some(&staging_dir),
-            )
-            .unwrap_or_default();
+            ) {
+                Ok(paths) => paths,
+                Err(err) => {
+                    record_staging_async_error(&self.batches, err);
+                    if let Some(ctx) = &self.wake_ctx {
+                        ctx.request_repaint();
+                    }
+                    Vec::new()
+                }
+            };
             XdndPayloads::from_paths(&paths)
         })
     }
