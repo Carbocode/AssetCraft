@@ -787,35 +787,33 @@ impl Desktop {
             return;
         };
         let mut open = true;
-        let trimmed_initial = draft.input.trim();
-        let can_create_initial = !trimmed_initial.is_empty()
-            && !self
-                .organization
-                .tags
-                .keys()
-                .any(|t| t.eq_ignore_ascii_case(trimmed_initial));
-        let has_action = Cell::new(!draft.selected.is_empty() || can_create_initial);
+        let action_count = Cell::new(draft.selected.len());
         let quick_submit = Cell::new(false);
-        let buttons = [
-            FooterButton::new(Word::plain("Add tags"), DialogRole::Accept)
-                .enabled(idle && has_action.get()),
-            FooterButton::new(Word::plain("Cancel"), DialogRole::Cancel),
-        ];
         let shown = Dialog::prompt(Word::plain("Add tags"))
+            .id_salt("add-tags-dialog")
             .opened(Bind::bound(&mut open))
-            .buttons(buttons)
-            .settle_buttons(|_, buttons| buttons[0].set_enabled(idle && has_action.get()))
+            .buttons([
+                FooterButton::new(Word::plain("Add tag"), DialogRole::Accept),
+                FooterButton::new(Word::plain("Cancel"), DialogRole::Cancel),
+            ])
+            .settle_buttons(|_, buttons| {
+                let count = action_count.get();
+                buttons[0].set_enabled(idle && count > 0);
+                if count > 1 {
+                    buttons[0].set_label(format!("Add {count} tags"));
+                }
+            })
             .show(ui, |ui, _| {
                 set_tag_dialog_width(ui);
                 let env = Env::of(ui);
-                let height = env.tokens.size.control.sm;
-                let gap = ui.spacing().item_spacing.y;
+                let height = env.tokens.size.control.md;
+                let gap = env.tokens.space.gap;
+                ui.spacing_mut().item_spacing.y = gap.tight;
 
                 let mut field =
                     TextField::new(Word::plain("Tag name"), Bind::bound(&mut draft.input))
                         .id_salt("add-tags-input")
-                        .placeholder(Word::plain("Filter or create a new tag…"))
-                        .size(ControlSize::Sm)
+                        .placeholder(Word::plain("Search tags or type a new name…"))
                         .submits()
                         .enabled(idle);
                 if draft.focus_input {
@@ -826,14 +824,12 @@ impl Desktop {
 
                 let trimmed = draft.input.trim().to_owned();
                 let query_lower = trimmed.to_lowercase();
-                let exact_existing = (!trimmed.is_empty()).then(|| {
-                    self.organization
+                let can_create_new = !trimmed.is_empty()
+                    && !self
+                        .organization
                         .tags
                         .keys()
-                        .find(|t| t.eq_ignore_ascii_case(&trimmed))
-                        .cloned()
-                });
-                let can_create_new = !trimmed.is_empty() && exact_existing.flatten().is_none();
+                        .any(|tag| tag.eq_ignore_ascii_case(&trimmed));
 
                 if field_out.submitted && idle {
                     if can_create_new {
@@ -855,13 +851,15 @@ impl Desktop {
                 }
 
                 if can_create_new {
-                    ui.add_space(env.tokens.space.gap.tight);
-                    if Button::new(format!("Create & add \"{trimmed}\""))
+                    let (rect, _) = ui.allocate_exact_size(
+                        craft::egui::vec2(ui.available_width(), height),
+                        craft::egui::Sense::hover(),
+                    );
+                    if Button::new(format!("Create & add “{trimmed}”"))
                         .id_salt("add-tags-create-inline")
                         .icon(IconSpec::svg(IconId::new("plus")))
-                        .size(ControlSize::Sm)
                         .enabled(idle)
-                        .show(ui)
+                        .show_at(ui, rect)
                         .clicked()
                     {
                         draft.selected.insert(trimmed.clone());
@@ -869,8 +867,38 @@ impl Desktop {
                         quick_submit.set(true);
                     }
                 }
+                Text::new(Word::plain(
+                    "Press Enter to add an exact match or create a new tag.",
+                ))
+                .role(TypeRole::Caption)
+                .shade(Shade::Muted)
+                .show(ui);
 
-                ui.add_space(env.tokens.space.gap.tight);
+                if !draft.selected.is_empty() {
+                    ui.add_space(gap.row);
+                    Text::new(format!("Selected ({})", draft.selected.len()))
+                        .id_salt("add-tags-selected-heading")
+                        .role(TypeRole::SectionCaption)
+                        .show(ui);
+                    let width = ui.available_width();
+                    ui.horizontal_wrapped(|ui| {
+                        draft.selected.retain(|tag| {
+                            !membership_chip(
+                                ui,
+                                ("add-tags-selected", tag),
+                                tag_icon(&self.organization.tag_infos, tag),
+                                tag.clone(),
+                                format!("Remove from selection: {tag}"),
+                                width,
+                                idle,
+                            )
+                        });
+                    });
+                }
+
+                ui.add_space(gap.row);
+                Divider::horizontal().show(ui);
+                ui.add_space(gap.tight);
                 let filtered: Vec<&String> = draft
                     .available
                     .iter()
@@ -879,17 +907,23 @@ impl Desktop {
                     })
                     .collect();
 
+                Text::new(format!("Available tags ({})", filtered.len()))
+                    .id_salt("add-tags-available-heading")
+                    .role(TypeRole::SectionCaption)
+                    .show(ui);
                 if filtered.is_empty() {
-                    let hint = if draft.available.is_empty() {
+                    let hint = if self.organization.tags.is_empty() {
                         "No existing tags yet. Type a name above to create one."
+                    } else if draft.available.is_empty() {
+                        "All existing tags are already applied."
                     } else {
-                        "No matching existing tags."
+                        "No matching tags."
                     };
                     Text::new(Word::plain(hint)).shade(Shade::Muted).show(ui);
                 } else {
                     let visible = filtered.len().min(8);
                     let list_height =
-                        height * visible as f32 + gap * visible.saturating_sub(1) as f32;
+                        height * visible as f32 + gap.tight * visible.saturating_sub(1) as f32;
                     let (list_rect, _) = ui.allocate_exact_size(
                         craft::egui::vec2(ui.available_width(), list_height),
                         craft::egui::Sense::hover(),
@@ -908,7 +942,7 @@ impl Desktop {
                                     Layout::left_to_right(Align::Center),
                                     |ui| {
                                         Checkbox::new(Bind::bound(&mut selected))
-                                            .id_salt(tag)
+                                            .id_salt(("add-tags-checkbox", tag))
                                             .label(tag.clone())
                                             .size(ControlSize::Sm)
                                             .enabled(idle)
@@ -917,6 +951,8 @@ impl Desktop {
                                             Layout::right_to_left(Align::Center),
                                             |ui| {
                                                 Text::new(uses.to_string())
+                                                    .id_salt(("add-tags-uses", tag))
+                                                    .role(TypeRole::Caption)
                                                     .shade(Shade::Muted)
                                                     .show(ui);
                                             },
@@ -933,7 +969,7 @@ impl Desktop {
                             }
                         });
                 }
-                has_action.set(!draft.selected.is_empty() || can_create_new);
+                action_count.set(draft.selected.len() + usize::from(can_create_new));
             });
         let accepted =
             quick_submit.get() || (shown.output.closed.is_some() && shown.output.picked == Some(0));

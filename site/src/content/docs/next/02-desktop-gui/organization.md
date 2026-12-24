@@ -41,7 +41,7 @@ At startup, AssetCraft checks the catalog files of recent libraries. If any are 
 
 ## Tags: Colors, Hierarchy & Aliases
 
-- Add or remove tags directly in the right-hand **Inspector** (multiple tags can be added in one action). Click **Add tag** to filter existing tags or type a new tag name directly inside the dialog and press **Enter** (or click **Create & add**) to create and assign it in one step.
+- Add or remove tags directly in the right-hand **Inspector** (multiple tags can be added in one action). Click **Add tag** and check tags to select them. The **Selected** pills stay visible as you filter. Click a pill’s × to remove it from the selection. Press **Enter** on an exact match to apply it with your selection. For a new name, press **Enter** or click **Create & add** to create and apply it with your selection.
 - Open **All Tags** (or the **Tag Manager**) to:
   - Assign custom **accent colors** (rendered as swatches in the Tag Manager and Inspector chips).
   - Organize tags into a **parent/child hierarchy** (filtering by a parent tag automatically includes child tags).
