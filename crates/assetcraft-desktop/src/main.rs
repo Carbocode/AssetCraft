@@ -2905,33 +2905,64 @@ impl Desktop {
         if let Some(job) = self.on_demand_ocr.as_ref()
             && let Some(done) = job.poll(ctx)
         {
+            let title = job.title();
             self.on_demand_ocr = None;
             let matches_open = self
                 .library
                 .as_ref()
                 .is_some_and(|open| open.path == done.catalog_path);
-            match done.text {
-                Ok(text) => {
-                    if matches_open {
-                        if let Some((path, id, cached)) = self.asset_text_cache.as_mut()
-                            && *path == done.catalog_path
-                            && *id == done.asset_id
-                        {
-                            cached.ocr_text = text.clone();
-                        } else {
-                            self.asset_text_cache = None;
-                        }
+            if done.cancelled {
+                self.record_job(
+                    title,
+                    Status {
+                        tone: Tone::Warn,
+                        summary: "Cancelled".to_owned(),
+                        details: Vec::new(),
+                    },
+                );
+                if matches_open {
+                    self.set_status(Tone::Warn, "OCR cancelled".to_owned(), Vec::new());
+                }
+            } else {
+                match done.text {
+                    Ok(text) => {
                         let summary = if text.is_empty() {
                             "OCR complete (no text detected)".to_owned()
                         } else {
                             "OCR text extracted".to_owned()
                         };
-                        notify_model_result(ctx, Tone::Good, summary, Vec::new());
+                        self.record_job(
+                            title,
+                            Status {
+                                tone: Tone::Good,
+                                summary: summary.clone(),
+                                details: Vec::new(),
+                            },
+                        );
+                        if matches_open {
+                            if let Some((path, id, cached)) = self.asset_text_cache.as_mut()
+                                && *path == done.catalog_path
+                                && *id == done.asset_id
+                            {
+                                cached.ocr_text = text;
+                            } else {
+                                self.asset_text_cache = None;
+                            }
+                            notify_model_result(ctx, Tone::Good, summary, Vec::new());
+                        }
                     }
-                }
-                Err(err) => {
-                    if matches_open {
-                        notify_model_result(ctx, Tone::Bad, "OCR failed", vec![err]);
+                    Err(err) => {
+                        self.record_job(
+                            title,
+                            Status {
+                                tone: Tone::Bad,
+                                summary: "OCR failed".to_owned(),
+                                details: vec![err.clone()],
+                            },
+                        );
+                        if matches_open {
+                            notify_model_result(ctx, Tone::Bad, "OCR failed", vec![err]);
+                        }
                     }
                 }
             }
@@ -3060,25 +3091,70 @@ impl Desktop {
         if let Some(job) = self.tag_suggest_job.as_ref()
             && let Some(done) = job.poll(ctx)
         {
+            let title = job.title();
             self.tag_suggest_job = None;
-            if self
+            let matches_open = self
                 .library
                 .as_ref()
-                .is_some_and(|open| open.path == done.catalog_path)
-            {
+                .is_some_and(|open| open.path == done.catalog_path);
+            if done.cancelled {
+                self.record_job(
+                    title,
+                    Status {
+                        tone: Tone::Warn,
+                        summary: "Cancelled".to_owned(),
+                        details: Vec::new(),
+                    },
+                );
+                if matches_open {
+                    self.set_status(
+                        Tone::Warn,
+                        "Tag suggestion cancelled".to_owned(),
+                        Vec::new(),
+                    );
+                }
+            } else {
                 match done.suggestions {
                     Ok(tags) => {
-                        if tags.is_empty() {
-                            self.set_status(
-                                Tone::Warn,
-                                "No matching tag suggestions found".to_owned(),
-                                Vec::new(),
-                            );
+                        let count = tags.len();
+                        let (tone, summary) = if count == 0 {
+                            (Tone::Warn, "No matching tag suggestions found".to_owned())
+                        } else if count == 1 {
+                            (Tone::Good, "Found 1 tag suggestion".to_owned())
+                        } else {
+                            (Tone::Good, format!("Found {count} tag suggestions"))
+                        };
+                        self.record_job(
+                            title,
+                            Status {
+                                tone,
+                                summary: summary.clone(),
+                                details: Vec::new(),
+                            },
+                        );
+                        if matches_open {
+                            if count == 0 {
+                                self.set_status(tone, summary, Vec::new());
+                            }
+                            self.suggested_tags = Some((done.asset_ids, tags));
                         }
-                        self.suggested_tags = Some((done.asset_ids, tags));
                     }
                     Err(err) => {
-                        self.set_status(Tone::Bad, "Tag suggestion failed".to_owned(), vec![err]);
+                        self.record_job(
+                            title,
+                            Status {
+                                tone: Tone::Bad,
+                                summary: "Tag suggestion failed".to_owned(),
+                                details: vec![err.clone()],
+                            },
+                        );
+                        if matches_open {
+                            self.set_status(
+                                Tone::Bad,
+                                "Tag suggestion failed".to_owned(),
+                                vec![err],
+                            );
+                        }
                     }
                 }
             }
@@ -7494,7 +7570,10 @@ impl Desktop {
             let mut apply_tags: Vec<String> = Vec::new();
             ui.horizontal_wrapped(|ui| {
                 let label = if suggesting {
-                    "Suggesting tags…".to_owned()
+                    self.tag_suggest_job.as_ref().map_or_else(
+                        || "Suggesting tags…".to_owned(),
+                        OnDemandTagSuggestJob::status_label,
+                    )
                 } else if cached_for_selection.is_some() {
                     "Refresh".to_owned()
                 } else if ids.len() == 1 {
@@ -9951,6 +10030,8 @@ impl Desktop {
         self.poll_background_jobs(ui.ctx());
         let active = usize::from(self.catalog_job.is_some())
             + usize::from(self.work.is_some())
+            + usize::from(self.tag_suggest_job.is_some())
+            + usize::from(self.on_demand_ocr.is_some())
             + self.background_jobs.active_count();
         let queued = self.queued_catalog_jobs.len() + self.background_jobs.queued().len();
         if Button::new(Word::plain("Jobs"))

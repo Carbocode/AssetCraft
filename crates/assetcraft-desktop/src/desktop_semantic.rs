@@ -833,11 +833,14 @@ pub(super) struct TagSuggestionResult {
     pub(super) catalog_path: PathBuf,
     pub(super) asset_ids: Vec<Uuid>,
     pub(super) suggestions: TagSuggestOutcome,
+    pub(super) cancelled: bool,
 }
 
 pub(super) struct OnDemandTagSuggestJob {
     pub(super) catalog_path: PathBuf,
     pub(super) asset_ids: Vec<Uuid>,
+    stage: Arc<Mutex<String>>,
+    cancel: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
     result: Arc<Mutex<Option<TagSuggestOutcome>>>,
 }
@@ -845,6 +848,34 @@ pub(super) struct OnDemandTagSuggestJob {
 const MAX_BATCH_SUGGEST_ASSETS: usize = 24;
 
 impl OnDemandTagSuggestJob {
+    pub(super) fn title(&self) -> String {
+        if self.asset_ids.len() <= 1 {
+            "Suggest tags (AI)".to_owned()
+        } else {
+            format!("Suggest tags ({} assets)", self.asset_ids.len())
+        }
+    }
+
+    pub(super) fn status_label(&self) -> String {
+        if self.cancel.load(Ordering::Acquire) {
+            "Cancelling…".to_owned()
+        } else {
+            self.stage
+                .lock()
+                .ok()
+                .map(|s| s.clone())
+                .unwrap_or_else(|| "Running".to_owned())
+        }
+    }
+
+    pub(super) fn cancel(&self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+
+    pub(super) fn is_cancelling(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+
     pub(super) fn start(
         path: PathBuf,
         asset_ids: Vec<Uuid>,
@@ -853,12 +884,22 @@ impl OnDemandTagSuggestJob {
         compute: ComputeDevicePreference,
         shared_engine: SharedSemanticEngine,
     ) -> Self {
+        let stage = Arc::new(Mutex::new("Loading semantic model…".to_owned()));
+        let cancel = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
         let result = Arc::new(Mutex::new(None));
+        let w_stage = Arc::clone(&stage);
+        let w_cancel = Arc::clone(&cancel);
         let w_done = Arc::clone(&done);
-        let w_result = Arc::clone(&result);
+        let result_ref = Arc::clone(&result);
         let targets = asset_ids.clone();
         let catalog_path = path.clone();
+
+        let set_stage = move |stage: &Arc<Mutex<String>>, text: String| {
+            if let Ok(mut guard) = stage.lock() {
+                *guard = text;
+            }
+        };
 
         if let Err(err) = std::thread::Builder::new()
             .name("assetcraft-suggest-tags".to_owned())
@@ -872,110 +913,132 @@ impl OnDemandTagSuggestJob {
                 let _finish_guard = FinishGuard(w_done);
                 let _interactive_guard = shared_engine.acquire_interactive();
                 let engine_for_task = shared_engine.clone();
-                let outcome = match shared_engine.get_or_load(profile, eg2_soft_tokens, compute) {
-                    Ok(engine) => block_on(async move {
-                        let mut catalog = Catalog::open(&path).await.map_err(|e| e.to_string())?;
-                        let vocab = engine_for_task
-                            .get_or_build_vocab(&path, &mut catalog, engine.as_ref())
-                            .await?;
-                        let sample: Vec<Uuid> = targets
-                            .iter()
-                            .copied()
-                            .take(MAX_BATCH_SUGGEST_ASSETS)
-                            .collect();
-                        let res = if sample.len() == 1 {
-                            let id = sample[0];
-                            let _ = catalog
-                                .embed_asset_with_providers(
-                                    id,
-                                    engine.as_ref(),
-                                    &DesktopMediaProvider,
-                                    &DesktopMediaProvider,
-                                )
-                                .await
-                                .map_err(|e| e.to_string())?;
-                            catalog
-                                .suggest_tags_with_vocab(
-                                    id,
-                                    engine.model_id(),
-                                    &vocab,
-                                    engine.min_similarity_threshold(),
-                                    8,
-                                )
-                                .await
-                                .map_err(|e| e.to_string())
-                        } else {
-                            use std::collections::HashMap;
-                            let mut accum: HashMap<String, (String, f32, usize, bool)> =
-                                HashMap::new();
-                            let threshold = engine.min_similarity_threshold();
-                            for id in &sample {
+                let outcome = if w_cancel.load(Ordering::Acquire) {
+                    Ok(Vec::new())
+                } else {
+                    match shared_engine.get_or_load(profile, eg2_soft_tokens, compute) {
+                        Ok(engine) => block_on(async move {
+                            if w_cancel.load(Ordering::Acquire) {
+                                return Ok(Vec::new());
+                            }
+                            set_stage(&w_stage, "Building tag vocabulary…".to_owned());
+                            let mut catalog =
+                                Catalog::open(&path).await.map_err(|e| e.to_string())?;
+                            let vocab = engine_for_task
+                                .get_or_build_vocab(&path, &mut catalog, engine.as_ref())
+                                .await?;
+                            if w_cancel.load(Ordering::Acquire) {
+                                let _ = catalog.close().await;
+                                return Ok(Vec::new());
+                            }
+                            let sample: Vec<Uuid> = targets
+                                .iter()
+                                .copied()
+                                .take(MAX_BATCH_SUGGEST_ASSETS)
+                                .collect();
+                            let res = if sample.len() == 1 {
+                                set_stage(&w_stage, "Analyzing asset & matching tags…".to_owned());
+                                let id = sample[0];
                                 let _ = catalog
                                     .embed_asset_with_providers(
-                                        *id,
+                                        id,
                                         engine.as_ref(),
                                         &DesktopMediaProvider,
                                         &DesktopMediaProvider,
                                     )
-                                    .await;
-                                if let Ok(list) = catalog
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                                catalog
                                     .suggest_tags_with_vocab(
-                                        *id,
+                                        id,
                                         engine.model_id(),
                                         &vocab,
-                                        threshold,
-                                        12,
+                                        engine.min_similarity_threshold(),
+                                        8,
                                     )
                                     .await
-                                {
-                                    for item in list {
-                                        let key = item.tag.to_ascii_lowercase();
-                                        accum
-                                            .entry(key)
-                                            .and_modify(|e| {
-                                                e.1 += item.score;
-                                                e.2 += 1;
-                                                e.3 |= item.is_library_tag;
-                                            })
-                                            .or_insert((
-                                                item.tag,
-                                                item.score,
-                                                1,
-                                                item.is_library_tag,
-                                            ));
+                                    .map_err(|e| e.to_string())
+                            } else {
+                                use std::collections::HashMap;
+                                let mut accum: HashMap<String, (String, f32, usize, bool)> =
+                                    HashMap::new();
+                                let threshold = engine.min_similarity_threshold();
+                                let total = sample.len();
+                                for (idx, id) in sample.iter().enumerate() {
+                                    if w_cancel.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                    set_stage(
+                                        &w_stage,
+                                        format!("Analyzing asset {}/{total}…", idx + 1),
+                                    );
+                                    let _ = catalog
+                                        .embed_asset_with_providers(
+                                            *id,
+                                            engine.as_ref(),
+                                            &DesktopMediaProvider,
+                                            &DesktopMediaProvider,
+                                        )
+                                        .await;
+                                    if let Ok(list) = catalog
+                                        .suggest_tags_with_vocab(
+                                            *id,
+                                            engine.model_id(),
+                                            &vocab,
+                                            threshold,
+                                            12,
+                                        )
+                                        .await
+                                    {
+                                        for item in list {
+                                            let key = item.tag.to_ascii_lowercase();
+                                            accum
+                                                .entry(key)
+                                                .and_modify(|e| {
+                                                    e.1 += item.score;
+                                                    e.2 += 1;
+                                                    e.3 |= item.is_library_tag;
+                                                })
+                                                .or_insert((
+                                                    item.tag,
+                                                    item.score,
+                                                    1,
+                                                    item.is_library_tag,
+                                                ));
+                                        }
                                     }
                                 }
-                            }
-                            let denom = sample.len().max(1) as f32;
-                            let mut merged: Vec<TagSuggestion> = accum
-                                .into_values()
-                                .map(|(tag, sum, count, is_library_tag)| {
-                                    // Weight both average confidence and coverage across selection.
-                                    let avg = sum / (count as f32);
-                                    let coverage = (count as f32) / denom;
-                                    TagSuggestion {
-                                        tag,
-                                        score: avg * (0.65 + 0.35 * coverage),
-                                        is_library_tag,
-                                    }
-                                })
-                                .collect();
-                            merged.sort_by(|a, b| {
-                                b.score
-                                    .total_cmp(&a.score)
-                                    .then_with(|| b.is_library_tag.cmp(&a.is_library_tag))
-                                    .then_with(|| a.tag.cmp(&b.tag))
-                            });
-                            merged.truncate(8);
-                            Ok(merged)
-                        };
-                        let _ = catalog.close().await;
-                        engine_for_task.touch();
-                        res
-                    }),
-                    Err(err) => Err(err),
+                                let denom = sample.len().max(1) as f32;
+                                let mut merged: Vec<TagSuggestion> = accum
+                                    .into_values()
+                                    .map(|(tag, sum, count, is_library_tag)| {
+                                        // Weight both average confidence and coverage across selection.
+                                        let avg = sum / (count as f32);
+                                        let coverage = (count as f32) / denom;
+                                        TagSuggestion {
+                                            tag,
+                                            score: avg * (0.65 + 0.35 * coverage),
+                                            is_library_tag,
+                                        }
+                                    })
+                                    .collect();
+                                merged.sort_by(|a, b| {
+                                    b.score
+                                        .total_cmp(&a.score)
+                                        .then_with(|| b.is_library_tag.cmp(&a.is_library_tag))
+                                        .then_with(|| a.tag.cmp(&b.tag))
+                                });
+                                merged.truncate(8);
+                                Ok(merged)
+                            };
+                            let _ = catalog.close().await;
+                            engine_for_task.touch();
+                            res
+                        }),
+                        Err(err) => Err(err),
+                    }
                 };
-                if let Ok(mut guard) = w_result.lock() {
+                if let Ok(mut guard) = result_ref.lock() {
                     *guard = Some(outcome);
                 }
             })
@@ -989,6 +1052,8 @@ impl OnDemandTagSuggestJob {
         Self {
             catalog_path,
             asset_ids,
+            stage,
+            cancel,
             done,
             result,
         }
@@ -1009,6 +1074,7 @@ impl OnDemandTagSuggestJob {
             catalog_path: self.catalog_path.clone(),
             asset_ids: self.asset_ids.clone(),
             suggestions,
+            cancelled: self.cancel.load(Ordering::Acquire),
         })
     }
 }

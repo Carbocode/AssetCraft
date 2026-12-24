@@ -187,24 +187,55 @@ pub(super) struct OnDemandOcrResult {
     pub(super) catalog_path: PathBuf,
     pub(super) asset_id: Uuid,
     pub(super) text: Result<String, String>,
+    pub(super) cancelled: bool,
 }
 
 pub(super) struct OnDemandOcrJob {
     pub(super) catalog_path: PathBuf,
     pub(super) asset_id: Uuid,
+    stage: Arc<Mutex<String>>,
+    cancel: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
     result: Arc<Mutex<Option<Result<String, String>>>>,
 }
 
 impl OnDemandOcrJob {
+    pub(super) fn title(&self) -> String {
+        "Extract text (OCR)".to_owned()
+    }
+
+    pub(super) fn status_label(&self) -> String {
+        if self.cancel.load(Ordering::Acquire) {
+            "Cancelling…".to_owned()
+        } else {
+            self.stage
+                .lock()
+                .ok()
+                .map(|s| s.clone())
+                .unwrap_or_else(|| "Running".to_owned())
+        }
+    }
+
+    pub(super) fn cancel(&self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+
+    pub(super) fn is_cancelling(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+
     pub(super) fn start(
         path: PathBuf,
         asset_id: Uuid,
         force_pdf: bool,
         shared_engine: SharedOcrEngine,
     ) -> Self {
+        let stage = Arc::new(Mutex::new("Loading OCR model…".to_owned()));
+        let cancel = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
         let result = Arc::new(Mutex::new(None));
+        let w_stage = Arc::clone(&stage);
+        let w_cancel = Arc::clone(&cancel);
         let w_done = Arc::clone(&done);
         let w_result = Arc::clone(&result);
         let catalog_path = path.clone();
@@ -219,22 +250,33 @@ impl OnDemandOcrJob {
                     }
                 }
                 let _guard = FinishGuard(w_done);
-                let outcome = match shared_engine.get_or_load() {
-                    Ok(engine) => block_on(async move {
-                        let mut catalog = Catalog::open(&path).await.map_err(|e| e.to_string())?;
-                        let res = catalog
-                            .ocr_asset(
-                                asset_id,
-                                engine.as_ref(),
-                                DEFAULT_BACKGROUND_PDF_MAX_PAGES,
-                                force_pdf,
-                            )
-                            .await
-                            .map_err(|e| e.to_string());
-                        let _ = catalog.close().await;
-                        res
-                    }),
-                    Err(err) => Err(err),
+                let outcome = if w_cancel.load(Ordering::Acquire) {
+                    Ok(String::new())
+                } else {
+                    match shared_engine.get_or_load() {
+                        Ok(engine) => block_on(async move {
+                            if w_cancel.load(Ordering::Acquire) {
+                                return Ok(String::new());
+                            }
+                            if let Ok(mut guard) = w_stage.lock() {
+                                *guard = "Extracting text…".to_owned();
+                            }
+                            let mut catalog =
+                                Catalog::open(&path).await.map_err(|e| e.to_string())?;
+                            let res = catalog
+                                .ocr_asset(
+                                    asset_id,
+                                    engine.as_ref(),
+                                    DEFAULT_BACKGROUND_PDF_MAX_PAGES,
+                                    force_pdf,
+                                )
+                                .await
+                                .map_err(|e| e.to_string());
+                            let _ = catalog.close().await;
+                            res
+                        }),
+                        Err(err) => Err(err),
+                    }
                 };
                 if let Ok(mut guard) = w_result.lock() {
                     *guard = Some(outcome);
@@ -250,6 +292,8 @@ impl OnDemandOcrJob {
         Self {
             catalog_path,
             asset_id,
+            stage,
+            cancel,
             done,
             result,
         }
@@ -270,6 +314,7 @@ impl OnDemandOcrJob {
             catalog_path: self.catalog_path.clone(),
             asset_id: self.asset_id,
             text,
+            cancelled: self.cancel.load(Ordering::Acquire),
         })
     }
 }

@@ -1743,6 +1743,8 @@ impl Desktop {
         let max_height = (viewport.height() * 0.55).clamp(48.0, 400.0);
         let active = usize::from(self.catalog_job.is_some())
             + usize::from(self.work.is_some())
+            + usize::from(self.tag_suggest_job.is_some())
+            + usize::from(self.on_demand_ocr.is_some())
             + self.background_jobs.active_count();
         let queued = self.queued_catalog_jobs.len() + self.background_jobs.queued().len();
         let paused = self.background_jobs.paused().len();
@@ -1761,6 +1763,8 @@ impl Desktop {
         let mut dismiss_report: Option<usize> = None;
         let mut copied_report = false;
         let mut cancel_transfer = false;
+        let mut cancel_tag_suggest = false;
+        let mut cancel_ocr = false;
         let shown = Dialog::prompt(Word::plain("Jobs"))
             .opened(Bind::bound(&mut open))
             .buttons([FooterButton::new(Word::plain("Close"), DialogRole::Accept)])
@@ -1819,6 +1823,34 @@ impl Desktop {
 
                         if let Some(job) = &self.catalog_job {
                             row_with_actions(ui, "play", job.label(), "Running", &[], &mut |_| {});
+                        }
+                        if let Some(job) = &self.tag_suggest_job {
+                            let status = job.status_label();
+                            let can_cancel = !job.is_cancelling();
+                            row_with_actions(ui, "play", job.title(), &status, &[], &mut |ui| {
+                                if chrome_icon("close", "Cancel tag suggestion")
+                                    .enabled(can_cancel)
+                                    .show(ui)
+                                    .clicked()
+                                {
+                                    cancel_tag_suggest = true;
+                                }
+                            });
+                            ui.ctx().request_repaint_after(Duration::from_millis(150));
+                        }
+                        if let Some(job) = &self.on_demand_ocr {
+                            let status = job.status_label();
+                            let can_cancel = !job.is_cancelling();
+                            row_with_actions(ui, "play", job.title(), &status, &[], &mut |ui| {
+                                if chrome_icon("close", "Cancel OCR")
+                                    .enabled(can_cancel)
+                                    .show(ui)
+                                    .clicked()
+                                {
+                                    cancel_ocr = true;
+                                }
+                            });
+                            ui.ctx().request_repaint_after(Duration::from_millis(150));
                         }
                         for job in self.background_jobs.active_jobs() {
                             let id = job.id;
@@ -1994,6 +2026,12 @@ impl Desktop {
         }
         if cancel_transfer && let Some(transfer) = &self.file_transfer {
             transfer.cancel.cancel();
+        }
+        if cancel_tag_suggest && let Some(job) = &self.tag_suggest_job {
+            job.cancel();
+        }
+        if cancel_ocr && let Some(job) = &self.on_demand_ocr {
+            job.cancel();
         }
         if shown.output.closed.is_some() || shown.output.picked.is_some() {
             self.job_history_open = false;
