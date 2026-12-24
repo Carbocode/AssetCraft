@@ -7,7 +7,9 @@
 //! `text/uri-list`, `x-special/gnome-copied-files`, `UTF8_STRING`,
 //! `text/plain;charset=utf-8`, and `text/plain`.
 
-use crate::desktop_drag_out::{DragIconRgba, materialize_library_paths_into};
+use crate::desktop_drag_out::{
+    DragIconRgba, allocate_staging_batch_dir, materialize_library_paths_into,
+};
 use crate::desktop_drag_out_linux::XdndPayloads;
 use assetcraft::LibraryKind;
 use craft::egui::{self, Event as EguiEvent, PointerButton, Pos2, RawInput, pos2};
@@ -80,7 +82,7 @@ pub(super) enum WaylandDragPayload {
 pub(super) struct ManagedLazyPayload {
     catalog_path: PathBuf,
     asset_ids: Vec<Uuid>,
-    staging_dir: PathBuf,
+    batches: Arc<Mutex<std::collections::VecDeque<tempfile::TempDir>>>,
     resolved: OnceLock<XdndPayloads>,
 }
 
@@ -88,12 +90,12 @@ impl WaylandDragPayload {
     pub(super) fn managed_lazy(
         catalog_path: PathBuf,
         asset_ids: Vec<Uuid>,
-        staging_dir: PathBuf,
+        batches: Arc<Mutex<std::collections::VecDeque<tempfile::TempDir>>>,
     ) -> Self {
         Self::ManagedLazy(Arc::new(ManagedLazyPayload {
             catalog_path,
             asset_ids,
-            staging_dir,
+            batches,
             resolved: OnceLock::new(),
         }))
     }
@@ -102,11 +104,14 @@ impl WaylandDragPayload {
 impl ManagedLazyPayload {
     fn resolve(&self) -> &XdndPayloads {
         self.resolved.get_or_init(|| {
+            let Ok(staging_dir) = allocate_staging_batch_dir(&self.batches) else {
+                return XdndPayloads::from_paths(&[]);
+            };
             let paths = materialize_library_paths_into(
                 &self.catalog_path,
                 LibraryKind::Managed,
                 &self.asset_ids,
-                Some(&self.staging_dir),
+                Some(&staging_dir),
             )
             .unwrap_or_default();
             XdndPayloads::from_paths(&paths)

@@ -401,12 +401,21 @@ impl Operation {
             } => {
                 let mut catalog = Catalog::open(&catalog_path).await?;
                 desktop_undo::apply_library_steps(&mut catalog, &steps).await?;
+                let has_category_move = steps.iter().any(|step| {
+                    matches!(step, desktop_undo::LibraryCatalogStep::MoveCategory { .. })
+                });
+                let categories = if has_category_move {
+                    catalog.categories().await.ok()
+                } else {
+                    None
+                };
                 let result = refresh_with_mode(&mut catalog, &browse, semantic_ctx).await;
                 catalog.close().await?;
                 Ok(Update::LibraryStepsApplied {
                     label,
                     history_entry,
                     is_undo,
+                    categories,
                     result,
                 })
             }

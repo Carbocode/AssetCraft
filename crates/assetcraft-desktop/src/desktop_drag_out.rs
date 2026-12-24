@@ -18,12 +18,13 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, Raw
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 use uuid::Uuid;
 
 /// Maximum number of recent Managed staging directories retained while external apps
 /// asynchronously read dropped files. All are cleaned up on library switch or app exit.
-const MAX_STAGING_BATCHES: usize = 4;
+const MAX_STAGING_BATCHES: usize = 8;
 
 /// Maximum pixel edge for native OS outbound drag preview icons.
 pub(super) const DRAG_ICON_MAX_EDGE: u32 = 96;
@@ -51,7 +52,7 @@ pub(super) enum OutboundDragOutcome {
 /// Dropped automatically when switching libraries or exiting the app (zero temp leaks).
 #[derive(Default)]
 pub(super) struct OutboundDragStaging {
-    batches: VecDeque<TempDir>,
+    batches: Arc<Mutex<VecDeque<TempDir>>>,
     #[cfg(target_os = "linux")]
     wayland: Option<crate::desktop_drag_out_wayland::WaylandDragController>,
     #[cfg(target_os = "linux")]
@@ -62,7 +63,9 @@ pub(super) struct OutboundDragStaging {
 
 impl OutboundDragStaging {
     pub(super) fn clear(&mut self) {
-        self.batches.clear();
+        if let Ok(mut batches) = self.batches.lock() {
+            batches.clear();
+        }
     }
 
     pub(super) fn is_native_wayland(&self, frame: Option<&eframe::Frame>) -> bool {
@@ -279,15 +282,11 @@ impl OutboundDragStaging {
                 "No native Wayland display handle available for outbound drag".to_owned(),
             );
         };
-        let staging_dir = match self.create_batch_dir() {
-            Ok(dir) => dir,
-            Err(err) => return OutboundDragOutcome::Unavailable(err),
-        };
         let icon = build_selection_drag_icon(preview_paths, asset_ids.len(), previews, palette);
         let payload = crate::desktop_drag_out_wayland::WaylandDragPayload::managed_lazy(
             catalog_path.to_path_buf(),
             asset_ids.to_vec(),
-            staging_dir,
+            Arc::clone(&self.batches),
         );
         self.start_wayland_drag_with_payload(
             frame,
@@ -350,16 +349,7 @@ impl OutboundDragStaging {
     }
 
     fn create_batch_dir(&mut self) -> Result<PathBuf, String> {
-        let temp = tempfile::Builder::new()
-            .prefix("assetcraft-drag-out-")
-            .tempdir()
-            .map_err(|err| format!("Could not create drag-out staging folder: {err}"))?;
-        let path = temp.path().to_path_buf();
-        while self.batches.len() >= MAX_STAGING_BATCHES {
-            self.batches.pop_front();
-        }
-        self.batches.push_back(temp);
-        Ok(path)
+        allocate_staging_batch_dir(&self.batches)
     }
 
     /// Resolve selected Library assets to concrete filesystem paths for outbound drag-out.
@@ -381,6 +371,24 @@ impl OutboundDragStaging {
         };
         materialize_library_paths_into(catalog_path, kind, asset_ids, staging_root.as_deref())
     }
+}
+
+pub(super) fn allocate_staging_batch_dir(
+    batches: &Arc<Mutex<VecDeque<TempDir>>>,
+) -> Result<PathBuf, String> {
+    let temp = tempfile::Builder::new()
+        .prefix("assetcraft-drag-out-")
+        .tempdir()
+        .map_err(|err| format!("Could not create drag-out staging folder: {err}"))?;
+    let path = temp.path().to_path_buf();
+    let mut guard = batches
+        .lock()
+        .map_err(|_| "Drag-out staging lock poisoned".to_owned())?;
+    while guard.len() >= MAX_STAGING_BATCHES {
+        guard.pop_front();
+    }
+    guard.push_back(temp);
+    Ok(path)
 }
 
 /// Materialize/resolve `asset_ids` into concrete filesystem paths (using `staging_root` for Managed).

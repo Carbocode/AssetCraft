@@ -284,10 +284,12 @@ pub fn subtitle_label(path: &Path, video_stem: Option<&str>) -> String {
     let suffix = video_stem
         .and_then(|vs| {
             if stem.len() > vs.len() + 1
-                && stem[..vs.len()].eq_ignore_ascii_case(vs)
-                && stem.as_bytes()[vs.len()] == b'.'
+                && stem
+                    .get(..vs.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(vs))
+                && stem.as_bytes().get(vs.len()) == Some(&b'.')
             {
-                Some(&stem[vs.len() + 1..])
+                stem.get(vs.len() + 1..)
             } else {
                 None
             }
@@ -670,6 +672,16 @@ mod tests {
         assert_eq!(managed_sidecars.len(), 2);
         assert_eq!(managed_sidecars[0].path, exact);
         assert_eq!(managed_sidecars[1].path, ja);
+    }
+
+    #[test]
+    fn subtitle_label_handles_multibyte_utf8_stems_without_panicking() {
+        // Multi-byte UTF-8 video stem whose byte length (5) lands mid-character in an emoji stem.
+        let label = subtitle_label(Path::new("🎉🎉.srt"), Some("café"));
+        assert_eq!(label, "🎉🎉.srt");
+
+        let matched = subtitle_label(Path::new("café.it.srt"), Some("café"));
+        assert_eq!(matched, "Italian (it) · SRT");
     }
 
     #[test]
