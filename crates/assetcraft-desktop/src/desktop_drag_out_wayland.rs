@@ -1014,17 +1014,18 @@ fn create_drag_icon_surface(
 
 fn rgba_to_premultiplied_argb8888(rgba: &[u8]) -> Vec<u8> {
     let mut argb = vec![0u8; rgba.len()];
-    for (src, dst) in rgba.chunks_exact(4).zip(argb.chunks_exact_mut(4)) {
-        let [r, g, b, a] = [src[0], src[1], src[2], src[3]];
+    for (&[r, g, b, a], dst) in rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(argb.as_chunks_mut::<4>().0.iter_mut())
+    {
         // Premultiply alpha for Wayland `wl_shm::Format::Argb8888` (little-endian BGRA).
         let af = u16::from(a);
         let pr = ((u16::from(r) * af + 127) / 255) as u8;
         let pg = ((u16::from(g) * af + 127) / 255) as u8;
         let pb = ((u16::from(b) * af + 127) / 255) as u8;
-        dst[0] = pb;
-        dst[1] = pg;
-        dst[2] = pr;
-        dst[3] = a;
+        *dst = [pb, pg, pr, a];
     }
     argb
 }

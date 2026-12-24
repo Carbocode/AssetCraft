@@ -474,8 +474,8 @@ fn fallback_app_drag_icon() -> DragIconRgba {
         };
     }
     let mut rgba = vec![0u8; (size * size * 4) as usize];
-    for chunk in rgba.chunks_exact_mut(4) {
-        chunk.copy_from_slice(&[0x80, 0xA0, 0xC8, 0xE6]);
+    for chunk in rgba.as_chunks_mut::<4>().0 {
+        *chunk = [0x80, 0xA0, 0xC8, 0xE6];
     }
     DragIconRgba {
         width: size,
@@ -964,11 +964,25 @@ mod tests {
             folder_icon.width > folder_icon.height,
             "Folder icon should be landscape"
         );
-        assert!(folder_icon.rgba.chunks_exact(4).any(|px| px[3] > 0));
+        assert!(
+            folder_icon
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[3] > 0)
+        );
 
         let multi_icon = build_selection_drag_icon(&[folder, text, img], 3, None, &palette);
         assert_eq!(multi_icon.width, DRAG_ICON_MAX_EDGE);
         assert_eq!(multi_icon.height, DRAG_ICON_MAX_EDGE);
-        assert!(multi_icon.rgba.chunks_exact(4).any(|px| px[3] > 0));
+        assert!(
+            multi_icon
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[3] > 0)
+        );
     }
 }
