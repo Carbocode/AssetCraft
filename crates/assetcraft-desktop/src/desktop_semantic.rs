@@ -254,7 +254,7 @@ struct CachedTagVectors {
 
 const TAG_VOCAB_CACHE_MAGIC: &[u8; 4] = b"ACVB";
 const TAG_VOCAB_CACHE_VERSION: u32 = 1;
-const TAG_VOCAB_CACHE_FILE: &str = "builtin_tag_vocab_v1.bin";
+const TAG_VOCAB_CACHE_FILE: &str = "tag_vocab_v1.bin";
 
 fn tag_vocab_cache_path(profile: SemanticModelProfile) -> Option<PathBuf> {
     assetcraft::primary_semantic_model_dir(profile).map(|dir| dir.join(TAG_VOCAB_CACHE_FILE))
@@ -498,6 +498,114 @@ impl SharedSemanticEngine {
         self.interactive_count.load(Ordering::Acquire) > 0
     }
 
+    fn load_cached_tag_vectors(
+        &self,
+        profile: SemanticModelProfile,
+        model_id: &str,
+    ) -> Result<std::collections::HashMap<String, Vec<f32>>, String> {
+        let mut guard = self
+            .tag_vector_cache
+            .lock()
+            .map_err(|_| "Tag vector cache lock poisoned".to_owned())?;
+        let needs_disk = guard
+            .as_ref()
+            .is_none_or(|c| c.model_id != model_id || !c.disk_loaded);
+        if needs_disk {
+            let mut by_lower = load_tag_vocab_disk_cache(profile, model_id);
+            if let Some(prev) = guard.as_ref().filter(|c| c.model_id == model_id) {
+                for (k, v) in &prev.by_lower {
+                    by_lower.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            }
+            *guard = Some(CachedTagVectors {
+                model_id: model_id.to_owned(),
+                by_lower: by_lower.clone(),
+                disk_loaded: true,
+            });
+            Ok(by_lower)
+        } else {
+            Ok(guard
+                .as_ref()
+                .map(|c| c.by_lower.clone())
+                .unwrap_or_default())
+        }
+    }
+
+    /// Return deduplicated tag names (library tags + built-in creative vocabulary) not yet in
+    /// the RAM/disk cache for `profile`. Never loads the semantic model.
+    pub(super) fn missing_vocab_tags(
+        &self,
+        profile: SemanticModelProfile,
+        library_tags: &[String],
+    ) -> Vec<String> {
+        let model_id = profile.model_id();
+        let cached = self
+            .load_cached_tag_vectors(profile, model_id)
+            .unwrap_or_default();
+        let mut seen = std::collections::HashSet::new();
+        let mut missing = Vec::new();
+        for tag in library_tags
+            .iter()
+            .map(String::as_str)
+            .chain(assetcraft::BUILTIN_TAG_VOCABULARY.iter().copied())
+        {
+            let trimmed = tag.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if seen.insert(lower.clone()) && !cached.contains_key(&lower) {
+                missing.push(trimmed.to_owned());
+            }
+        }
+        missing
+    }
+
+    /// Embed a batch of uncached tag names, merge them into the RAM and disk caches for
+    /// `profile`, and return how many tags were embedded.
+    pub(super) fn embed_vocab_batch(
+        &self,
+        profile: SemanticModelProfile,
+        eg2_soft_tokens: usize,
+        compute: ComputeDevicePreference,
+        tags: &[String],
+    ) -> Result<usize, String> {
+        if tags.is_empty() {
+            return Ok(0);
+        }
+        let engine = self.get_or_load(profile, eg2_soft_tokens, compute)?;
+        let model_id = engine.model_id();
+        let mut newly_embedded = Vec::with_capacity(tags.len());
+        for tag in tags {
+            let mut v = engine
+                .embed_text_query(tag)
+                .map_err(|err| err.to_string())?;
+            let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            if norm > 1e-12 {
+                for x in &mut v {
+                    *x /= norm;
+                }
+            }
+            newly_embedded.push((tag.to_ascii_lowercase(), v));
+        }
+        let count = newly_embedded.len();
+        let mut snapshot = self.load_cached_tag_vectors(profile, model_id)?;
+        for (lower, vec) in newly_embedded {
+            snapshot.insert(lower, vec);
+        }
+        save_tag_vocab_disk_cache(profile, model_id, &snapshot);
+        if let Ok(mut guard) = self.tag_vector_cache.lock() {
+            *guard = Some(CachedTagVectors {
+                model_id: model_id.to_owned(),
+                by_lower: snapshot,
+                disk_loaded: true,
+            });
+        }
+        self.invalidate_vocab_cache();
+        self.touch();
+        Ok(count)
+    }
+
     pub(super) async fn get_or_build_vocab(
         &self,
         catalog_path: &PathBuf,
@@ -516,58 +624,27 @@ impl SharedSemanticEngine {
 
         // Load reusable per-tag vectors (from RAM, seeded once per model from disk cache) so
         // built-in tags and unchanged library tags are never re-embedded across restarts or edits.
-        let mut seed_vectors = {
-            let mut guard = self
-                .tag_vector_cache
-                .lock()
-                .map_err(|_| "Tag vector cache lock poisoned".to_owned())?;
-            let needs_disk = guard
-                .as_ref()
-                .is_none_or(|c| c.model_id != model_id || !c.disk_loaded);
-            if needs_disk {
-                let mut by_lower = load_tag_vocab_disk_cache(profile, model_id);
-                if let Some(prev) = guard.as_ref().filter(|c| c.model_id == model_id) {
-                    for (k, v) in &prev.by_lower {
-                        by_lower.entry(k.clone()).or_insert_with(|| v.clone());
-                    }
-                }
-                *guard = Some(CachedTagVectors {
-                    model_id: model_id.to_owned(),
-                    by_lower: by_lower.clone(),
-                    disk_loaded: true,
-                });
-                by_lower
-            } else {
-                guard
-                    .as_ref()
-                    .map(|c| c.by_lower.clone())
-                    .unwrap_or_default()
-            }
-        };
-
+        let mut seed_vectors = self.load_cached_tag_vectors(profile, model_id)?;
         let prev_count = seed_vectors.len();
         let vectors = catalog
             .precompute_tag_vocabulary_cached(engine, true, &seed_vectors)
             .await
             .map_err(|err| err.to_string())?;
 
-        // Persist newly computed built-in tag embeddings to disk (and keep all tag vectors in RAM).
-        let mut builtin_changed = false;
-        let mut builtin_map = std::collections::HashMap::new();
+        // Persist all newly computed tag embeddings (both built-in and custom library tags) to
+        // disk so future sessions and tag edits reuse them in < 1 ms.
+        let mut changed = false;
         for item in &vectors {
             let lower = item.tag.to_ascii_lowercase();
-            let inserted = seed_vectors
-                .insert(lower.clone(), item.vector_unit.clone())
-                .is_none();
-            if !item.is_library_tag {
-                if inserted {
-                    builtin_changed = true;
-                }
-                builtin_map.insert(lower, item.vector_unit.clone());
+            if seed_vectors
+                .insert(lower, item.vector_unit.clone())
+                .is_none()
+            {
+                changed = true;
             }
         }
-        if builtin_changed || prev_count == 0 {
-            save_tag_vocab_disk_cache(profile, model_id, &builtin_map);
+        if changed || prev_count == 0 {
+            save_tag_vocab_disk_cache(profile, model_id, &seed_vectors);
         }
         if let Ok(mut guard) = self.tag_vector_cache.lock() {
             *guard = Some(CachedTagVectors {

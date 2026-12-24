@@ -5586,6 +5586,10 @@ impl Desktop {
             }
             Ok(Update::Edited(message, rows)) => match rows {
                 Ok((rows, organization, search_mode)) => {
+                    let has_new_tags = organization
+                        .tags
+                        .keys()
+                        .any(|tag| !self.organization.tags.contains_key(tag));
                     self.similar_label = None;
                     self.similar_scores.clear();
                     self.similar_thumb_raw = None;
@@ -5594,6 +5598,15 @@ impl Desktop {
                     self.organization = organization;
                     self.replace_rows(rows);
                     self.announcement = Some(message.to_owned());
+                    if has_new_tags && let Some(library) = &self.library {
+                        self.background_jobs
+                            .shared_semantic_engine()
+                            .invalidate_vocab_cache();
+                        self.background_jobs.enqueue_tag_vocabulary(
+                            library.path.clone(),
+                            library.library.name.clone(),
+                        );
+                    }
                 }
                 Err(error) => {
                     self.set_status(Tone::Warn, message.to_owned(), vec![error.to_string()])

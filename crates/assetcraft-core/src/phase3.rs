@@ -1593,6 +1593,14 @@ impl Catalog {
         Ok(out)
     }
 
+    /// Return all tag names defined in the library, sorted case-insensitively.
+    pub async fn library_tag_names(&mut self) -> Result<Vec<String>, Error> {
+        sqlx::query_scalar("SELECT name FROM library_tag ORDER BY name COLLATE NOCASE")
+            .fetch_all(&mut self.db)
+            .await
+            .map_err(Error::from)
+    }
+
     /// Build precomputed unit vectors for the library's existing tags (plus optionally the
     /// built-in creative vocabulary) so zero-shot tag suggestions run in < 0.1 ms per asset.
     pub async fn precompute_tag_vocabulary(
