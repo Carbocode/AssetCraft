@@ -1,5 +1,5 @@
 use super::desktop_semantic::SemanticPerfProfile;
-use super::desktop_shortcuts::ShortcutMap;
+use super::desktop_shortcuts::{QuickPreviewMode, ShortcutMap};
 use super::desktop_subtitles::SubtitlePreferences;
 use assetcraft::{
     Appearance, ComputeDevicePreference, Library, LibraryKind, SearchMode, SemanticModelProfile,
@@ -84,6 +84,8 @@ struct DesktopSettings {
     #[serde(default)]
     shortcuts: ShortcutMap,
     #[serde(default)]
+    quick_preview_mode: QuickPreviewMode,
+    #[serde(default)]
     subtitles: SubtitlePreferences,
 }
 
@@ -107,6 +109,7 @@ impl Default for DesktopSettings {
             semantic_compute: ComputeDevicePreference::Auto,
             semantic_search_mode: SearchMode::Hybrid,
             shortcuts: ShortcutMap::default(),
+            quick_preview_mode: QuickPreviewMode::default(),
             subtitles: SubtitlePreferences::default(),
         }
     }
@@ -382,6 +385,17 @@ pub fn subtitle_preferences() -> SubtitlePreferences {
 pub fn set_subtitle_preferences(subtitles: SubtitlePreferences) {
     let mut store = open_settings();
     store.update(|settings| settings.subtitles = subtitles);
+    let _ = store.flush();
+}
+
+pub fn quick_preview_mode() -> QuickPreviewMode {
+    let store = open_settings();
+    store.get().quick_preview_mode
+}
+
+pub fn set_quick_preview_mode(mode: QuickPreviewMode) {
+    let mut store = open_settings();
+    store.update(|settings| settings.quick_preview_mode = mode);
     let _ = store.flush();
 }
 

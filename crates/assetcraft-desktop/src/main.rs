@@ -140,7 +140,7 @@ use desktop_semantic::{
     OnDemandTagSuggestJob, PendingSemanticAction, SemanticModelDialog, SemanticPerfProfile,
     SharedSemanticEngine,
 };
-use desktop_shortcuts::{ShortcutAction, ShortcutMap};
+use desktop_shortcuts::{QuickPreviewMode, ShortcutAction, ShortcutMap};
 use desktop_thumbnails::{
     ManagedPreview, PreviewSurface, Previews, SelectionPreview, paint_file_icon,
     paint_selection_ring,
@@ -2487,6 +2487,7 @@ struct Desktop {
     semantic_search_mode: assetcraft::SearchMode,
     displayed_search_mode: assetcraft::SearchMode,
     shortcuts: ShortcutMap,
+    quick_preview_mode: QuickPreviewMode,
     focus_library_search: bool,
     semantic_download_dialog: Option<SemanticModelDialog>,
     similar_label: Option<String>,
@@ -2571,6 +2572,7 @@ struct Desktop {
     opened_bundles: Vec<tempfile::TempDir>,
     restore_grid_focus: bool,
     pending_quick_preview_close: bool,
+    quick_preview_hold_started: Option<std::time::Instant>,
     library_view_revision: u64,
     selection: Selection<GridEntry>,
     display: DisplayMode,
@@ -2727,6 +2729,7 @@ impl Desktop {
                 semantic_search_mode
             },
             shortcuts: desktop_recents::shortcuts(),
+            quick_preview_mode: desktop_recents::quick_preview_mode(),
             focus_library_search: false,
             semantic_download_dialog: None,
             similar_label: None,
@@ -2818,6 +2821,7 @@ impl Desktop {
             opened_bundles: Vec::new(),
             restore_grid_focus: false,
             pending_quick_preview_close: false,
+            quick_preview_hold_started: None,
             library_view_revision: 0,
             selection: Selection::default(),
             display: DisplayMode::default(),
@@ -3190,6 +3194,7 @@ impl Desktop {
             semantic_compute: self.semantic_compute,
             semantic_search_mode: self.semantic_search_mode,
             shortcuts: self.shortcuts.clone(),
+            quick_preview_mode: self.quick_preview_mode,
             subtitles: self.subtitles,
         }
     }
@@ -3335,6 +3340,12 @@ impl Desktop {
         {
             self.shortcuts = prefs.shortcuts;
             desktop_recents::set_shortcuts(&self.shortcuts);
+        }
+        if baseline.is_none_or(|b| prefs.quick_preview_mode != b.quick_preview_mode)
+            && prefs.quick_preview_mode != self.quick_preview_mode
+        {
+            self.quick_preview_mode = prefs.quick_preview_mode;
+            desktop_recents::set_quick_preview_mode(prefs.quick_preview_mode);
         }
         if !self.disable_all_ai
             && profile_changed
@@ -10600,6 +10611,7 @@ impl Desktop {
             && let Some(GridEntry::Asset { id, .. }) = previewed
             && let Some(&at) = self.positions.get(&id)
         {
+            self.quick_preview_hold_started = Some(std::time::Instant::now());
             self.open_asset(at, ui.ctx());
         }
     }
@@ -11254,9 +11266,8 @@ impl Desktop {
                     .events
                     .into_iter()
                     .find_map(|event| match event {
-                        CollectionEvent::Activate(key) | CollectionEvent::Preview(key) => {
-                            key.asset()
-                        }
+                        CollectionEvent::Activate(key) => key.asset().map(|id| (id, false)),
+                        CollectionEvent::Preview(key) => key.asset().map(|id| (id, true)),
                         _ => None,
                     });
                 let menu = shown.response.menu.and_then(|request| request.key.asset());
@@ -11286,8 +11297,10 @@ impl Desktop {
             self.refresh_grid();
             ui.ctx().request_repaint();
         } else if self.idle()
-            && let Some(at) = opened.and_then(|id| self.positions.get(&id).copied())
+            && let Some((id, from_preview)) = opened
+            && let Some(&at) = self.positions.get(&id)
         {
+            self.quick_preview_hold_started = from_preview.then(std::time::Instant::now);
             self.open_asset(at, ui.ctx());
         }
     }
@@ -11938,14 +11951,19 @@ impl desktop_shell::FrameShellApp for Desktop {
         let opened = !self.browsing_files && self.library.is_some();
         let file_viewing = self.browsing_files && self.files.open_file.is_some();
         let viewing = file_viewing || (opened && self.viewed_position().is_some());
-        if viewing
-            && !self.any_modal_open()
-            && self
-                .shortcuts
-                .binding(ShortcutAction::QuickPreview)
-                .is_plain_space()
-            && self.viewer.accepts_quick_preview_close(ctx, true)
-            && consume_plain_space_raw_input(raw_input)
+        let quick_binding = self.shortcuts.binding(ShortcutAction::QuickPreview);
+        if !self.any_modal_open()
+            && let Some(key) = quick_binding.to_egui_key()
+            && handle_quick_preview_raw_input(
+                raw_input,
+                key,
+                quick_binding.is_plain_space(),
+                self.quick_preview_mode,
+                viewing,
+                self.viewer.accepts_quick_preview_close(ctx, true),
+                &mut self.quick_preview_hold_started,
+                std::time::Instant::now(),
+            )
         {
             self.pending_quick_preview_close = true;
         }
@@ -11954,6 +11972,65 @@ impl desktop_shell::FrameShellApp for Desktop {
     fn ui_with_frame(&mut self, ui: &mut Ui, frame: Option<&eframe::Frame>) {
         self.ui_with_frame_impl(ui, frame);
     }
+}
+
+const QUICK_PREVIEW_HOLD_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(250);
+
+#[allow(clippy::too_many_arguments)]
+fn handle_quick_preview_raw_input(
+    raw_input: &mut craft::egui::RawInput,
+    quick_key: craft::egui::Key,
+    is_plain_space: bool,
+    mode: QuickPreviewMode,
+    viewing: bool,
+    accepts_plain_space_close: bool,
+    hold_started: &mut Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    if let Some(started) = *hold_started {
+        let mut released = false;
+        let mut stripped_repeat = false;
+        raw_input.events.retain(|event| match event {
+            craft::egui::Event::Key {
+                key,
+                pressed: false,
+                ..
+            } if *key == quick_key => {
+                released = true;
+                true
+            }
+            craft::egui::Event::Key {
+                key,
+                pressed: true,
+                repeat: true,
+                ..
+            } if *key == quick_key => {
+                stripped_repeat = true;
+                false
+            }
+            craft::egui::Event::Text(text) if stripped_repeat && is_plain_space && text == " " => {
+                false
+            }
+            _ => true,
+        });
+        if released {
+            *hold_started = None;
+            return match mode {
+                QuickPreviewMode::Toggle => false,
+                QuickPreviewMode::Hold => true,
+                QuickPreviewMode::Hybrid => {
+                    now.saturating_duration_since(started) >= QUICK_PREVIEW_HOLD_THRESHOLD
+                }
+            };
+        }
+        return false;
+    }
+
+    if viewing && is_plain_space && accepts_plain_space_close {
+        return consume_plain_space_raw_input(raw_input);
+    }
+
+    false
 }
 
 fn consume_plain_space_raw_input(raw_input: &mut craft::egui::RawInput) -> bool {
@@ -12001,6 +12078,7 @@ impl Desktop {
                         .is_some_and(|entry| !entry.directory)
                     && self.shortcuts.consume(ShortcutAction::QuickPreview, ui)
                 {
+                    self.quick_preview_hold_started = Some(std::time::Instant::now());
                     self.open_entry(index);
                     viewing = true;
                     ui.ctx().request_repaint();
@@ -12015,6 +12093,7 @@ impl Desktop {
                 && let Some(&at) = self.positions.get(&id)
                 && self.shortcuts.consume(ShortcutAction::QuickPreview, ui)
             {
+                self.quick_preview_hold_started = Some(std::time::Instant::now());
                 self.open_asset(at, ui.ctx());
                 viewing = true;
                 ui.ctx().request_repaint();
@@ -12157,8 +12236,11 @@ impl Desktop {
         self.paint_drag_preview(ui);
         self.receive_pick(ui.ctx());
         self.dialogs.run(ui);
-        if !viewing || modal_open {
+        if (!viewing && (!self.browsing_files || self.file_manager_idle())) || modal_open {
             self.pending_quick_preview_close = false;
+            if modal_open {
+                self.quick_preview_hold_started = None;
+            }
         }
         if viewing && !modal_open {
             let quick_binding = self.shortcuts.binding(ShortcutAction::QuickPreview);
@@ -12168,12 +12250,16 @@ impl Desktop {
                     .accepts_quick_preview_close(ui.ctx(), quick_binding.is_plain_space())
                     && quick_binding.consume(ui));
             if close_preview {
+                self.quick_preview_hold_started = None;
                 if self.browsing_files {
                     self.file_viewer_action(ViewerAction::Back);
                 } else {
                     self.viewer_action(ViewerAction::Back, ui.ctx());
                 }
             } else if let Some(action) = self.viewer.keyboard(ui) {
+                if matches!(action, ViewerAction::Back) {
+                    self.quick_preview_hold_started = None;
+                }
                 if self.browsing_files {
                     self.file_viewer_action(action);
                 } else {
@@ -13773,5 +13859,124 @@ mod clipboard_shortcuts_undo_tests {
         };
         assert!(!consume_plain_space_raw_input(&mut modified));
         assert_eq!(modified.events.len(), 1);
+    }
+
+    #[test]
+    fn quick_preview_modes_support_hybrid_toggle_and_hold() {
+        let t0 = std::time::Instant::now();
+        let make_release = || craft::egui::RawInput {
+            events: vec![craft::egui::Event::Key {
+                key: craft::egui::Key::Space,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: craft::egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+
+        // Hybrid: quick tap release (< 250ms) stays open and clears hold tracking.
+        let mut hold = Some(t0);
+        assert!(!handle_quick_preview_raw_input(
+            &mut make_release(),
+            craft::egui::Key::Space,
+            true,
+            QuickPreviewMode::Hybrid,
+            true,
+            true,
+            &mut hold,
+            t0 + std::time::Duration::from_millis(120),
+        ));
+        assert!(hold.is_none());
+
+        // Subsequent tap when hold is None closes preview if accepts_plain_space_close is true.
+        let mut tap_close = craft::egui::RawInput {
+            events: vec![craft::egui::Event::Key {
+                key: craft::egui::Key::Space,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: craft::egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        assert!(handle_quick_preview_raw_input(
+            &mut tap_close,
+            craft::egui::Key::Space,
+            true,
+            QuickPreviewMode::Hybrid,
+            true,
+            true,
+            &mut hold,
+            t0 + std::time::Duration::from_millis(500),
+        ));
+
+        // Hybrid hold (>= 250ms): auto-repeat is stripped while held, and release closes even on video.
+        let mut hold = Some(t0);
+        let mut repeat_while_held = craft::egui::RawInput {
+            events: vec![
+                craft::egui::Event::Key {
+                    key: craft::egui::Key::Space,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: true,
+                    modifiers: craft::egui::Modifiers::NONE,
+                },
+                craft::egui::Event::Text(" ".to_owned()),
+            ],
+            ..Default::default()
+        };
+        assert!(!handle_quick_preview_raw_input(
+            &mut repeat_while_held,
+            craft::egui::Key::Space,
+            true,
+            QuickPreviewMode::Hybrid,
+            true,
+            false,
+            &mut hold,
+            t0 + std::time::Duration::from_millis(300),
+        ));
+        assert!(repeat_while_held.events.is_empty());
+        assert!(hold.is_some());
+
+        assert!(handle_quick_preview_raw_input(
+            &mut make_release(),
+            craft::egui::Key::Space,
+            true,
+            QuickPreviewMode::Hybrid,
+            true,
+            false,
+            &mut hold,
+            t0 + std::time::Duration::from_millis(350),
+        ));
+        assert!(hold.is_none());
+
+        // Toggle mode: never closes on release even after a long hold.
+        let mut hold = Some(t0);
+        assert!(!handle_quick_preview_raw_input(
+            &mut make_release(),
+            craft::egui::Key::Space,
+            true,
+            QuickPreviewMode::Toggle,
+            true,
+            true,
+            &mut hold,
+            t0 + std::time::Duration::from_millis(600),
+        ));
+        assert!(hold.is_none());
+
+        // Hold mode: closes immediately on release even for a short tap.
+        let mut hold = Some(t0);
+        assert!(handle_quick_preview_raw_input(
+            &mut make_release(),
+            craft::egui::Key::Space,
+            true,
+            QuickPreviewMode::Hold,
+            true,
+            false,
+            &mut hold,
+            t0 + std::time::Duration::from_millis(80),
+        ));
+        assert!(hold.is_none());
     }
 }

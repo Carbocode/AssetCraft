@@ -2,6 +2,19 @@ use craft::egui::{Event, Key, Modifiers, Ui};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// How the Quick Preview shortcut (`Space` by default) opens and closes the viewer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickPreviewMode {
+    /// Quick tap (< 250ms) stays open until pressed again or Esc; hold (>= 250ms) closes on release.
+    #[default]
+    Hybrid,
+    /// Press to open, press again (or Esc) to close (Eagle / macOS Quick Look style).
+    Toggle,
+    /// Preview stays open only while the shortcut key is held down and closes immediately on release.
+    Hold,
+}
+
 /// Customizable keyboard shortcut actions across Library and File Browser workspaces.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

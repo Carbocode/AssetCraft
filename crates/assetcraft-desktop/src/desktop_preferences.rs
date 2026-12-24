@@ -25,7 +25,9 @@ use craft::ui::runtime::env::{Env, RootEnv, Word};
 
 use super::desktop_recents::{self, StartupBehavior};
 use super::desktop_semantic::SemanticPerfProfile;
-use super::desktop_shortcuts::{CaptureResult, KeyBinding, ShortcutAction, ShortcutMap};
+use super::desktop_shortcuts::{
+    CaptureResult, KeyBinding, QuickPreviewMode, ShortcutAction, ShortcutMap,
+};
 use super::desktop_subtitles::{
     SubtitleBackground, SubtitleColor, SubtitleFontSize, SubtitlePosition, SubtitlePreferences,
 };
@@ -42,6 +44,7 @@ pub(super) struct GlobalPreferences {
     pub(super) semantic_compute: ComputeDevicePreference,
     pub(super) semantic_search_mode: SearchMode,
     pub(super) shortcuts: ShortcutMap,
+    pub(super) quick_preview_mode: QuickPreviewMode,
     pub(super) subtitles: SubtitlePreferences,
 }
 
@@ -57,6 +60,7 @@ impl Default for GlobalPreferences {
             semantic_compute: ComputeDevicePreference::Auto,
             semantic_search_mode: SearchMode::Hybrid,
             shortcuts: ShortcutMap::default(),
+            quick_preview_mode: QuickPreviewMode::default(),
             subtitles: SubtitlePreferences::default(),
         }
     }
@@ -785,8 +789,32 @@ impl PreferencesModel for PreferencesSessionModel<'_> {
             RowSpec::new("shortcuts.reset_all", "Reset shortcuts", RowKind::Custom)
                 .keywords("reset default restore keyboard shortcuts"),
         );
+        let quick_preview_mode_id = match self.draft.quick_preview_mode {
+            QuickPreviewMode::Hybrid => "hybrid",
+            QuickPreviewMode::Toggle => "toggle",
+            QuickPreviewMode::Hold => "hold",
+        };
         let shortcuts_page = PageSpec::new("shortcuts", "Keyboard Shortcuts", vec![])
-            .keywords("keyboard shortcuts hotkeys keybindings space quick preview")
+            .keywords("keyboard shortcuts hotkeys keybindings space quick preview hold toggle hybrid")
+            .group(GroupSpec::new(
+                Some("Quick Preview"),
+                vec![
+                    RowSpec::new(
+                        "shortcuts.quick_preview_mode",
+                        "Quick Preview behavior",
+                        RowKind::choice(
+                            quick_preview_mode_id,
+                            vec![
+                                Entry::new("hybrid", Word::plain("Hybrid (tap or hold)")),
+                                Entry::new("toggle", Word::plain("Toggle (press to open / close)")),
+                                Entry::new("hold", Word::plain("Hold (release to close)")),
+                            ],
+                        ),
+                    )
+                    .keywords("quick preview spacebar hold toggle hybrid tap release")
+                    .help("Choose whether Quick Preview toggles on tap, closes when you release the key (hold), or supports both automatically (hybrid)."),
+                ],
+            ))
             .group(GroupSpec::new(
                 Some("Workspace & Browsing Shortcuts"),
                 shortcut_rows,
@@ -901,6 +929,13 @@ impl PreferencesModel for PreferencesSessionModel<'_> {
                     "yellow" => SubtitleColor::Yellow,
                     "cyan" => SubtitleColor::Cyan,
                     _ => SubtitleColor::White,
+                };
+            }
+            ("shortcuts.quick_preview_mode", PrefValue::Choice(choice)) => {
+                self.draft.quick_preview_mode = match choice.as_str() {
+                    "toggle" => QuickPreviewMode::Toggle,
+                    "hold" => QuickPreviewMode::Hold,
+                    _ => QuickPreviewMode::Hybrid,
                 };
             }
             ("ocr.auto_ocr", PrefValue::Bool(enabled)) => {

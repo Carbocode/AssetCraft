@@ -258,6 +258,7 @@ impl Desktop {
     pub(super) fn close_file_viewer(&mut self) {
         if self.files.open_file.take().is_some() {
             self.viewer.close();
+            self.quick_preview_hold_started = None;
             self.restore_grid_focus = true;
             self.announcement = Some(Word::plain("Files").english.to_owned());
         }
@@ -2251,6 +2252,7 @@ impl Desktop {
                     && let Some(entry) = directory.entries.get(index)
                     && !entry.directory
                 {
+                    self.quick_preview_hold_started = Some(std::time::Instant::now());
                     self.open_entry(index);
                     ui.ctx().request_repaint();
                 }
@@ -2403,6 +2405,7 @@ impl Desktop {
                 .is_some_and(|entry| !entry.directory)
         {
             self.files.context_menu = None;
+            self.quick_preview_hold_started = Some(std::time::Instant::now());
             self.open_entry(index);
         }
         if let Some(index) = menu {

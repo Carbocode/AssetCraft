@@ -67,7 +67,7 @@ AssetCraft provides a unified, customizable shortcut and clipboard workflow acro
 
 | Default Shortcut | Action |
 | --- | --- |
-| `Space` | **Quick Preview** — open the selected asset or file in the viewer, or press again to close (for video/audio, `Space` continues to toggle playback and `Esc` closes the viewer) |
+| `Space` | **Quick Preview** — open the selected asset or file in the viewer. Configurable in **Preferences → Keyboard Shortcuts → Quick Preview behavior** between **Hybrid** (default: quick tap stays open until pressed again / `Esc`, holding closes on release), **Toggle** (press to open/close), and **Hold** (closes immediately on key release). When kept open on video/audio, `Space` continues to toggle playback and `Esc` closes the viewer |
 | `Ctrl/Cmd + A` | Select all visible assets in the current view |
 | `Ctrl/Cmd + C` | Copy selected assets to the OS clipboard (paste into File Browser or external OS apps; Managed assets materialize cleanly) |
 | `Ctrl/Cmd + X` | Cut selected assets from the current category to move them into another category |
