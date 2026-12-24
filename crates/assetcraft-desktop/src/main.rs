@@ -1626,6 +1626,7 @@ enum Update {
         label: String,
         history_entry: Option<desktop_undo::LibraryUndoEntry>,
         is_undo: Option<bool>,
+        categories: Option<Vec<Category>>,
         result: Result<(Vec<Row>, Organization, assetcraft::SearchMode), Error>,
     },
     FileHistoryApplied {
@@ -3320,8 +3321,12 @@ impl Desktop {
                 if let Some(dialog) = self.semantic_download_dialog.take() {
                     dialog.cancel();
                 }
-                self.on_demand_ocr = None;
-                self.tag_suggest_job = None;
+                if let Some(job) = self.on_demand_ocr.take() {
+                    job.cancel();
+                }
+                if let Some(job) = self.tag_suggest_job.take() {
+                    job.cancel();
+                }
                 self.suggested_tags = None;
                 self.displayed_search_mode = assetcraft::SearchMode::Keyword;
                 let cleared_similar = self.similar_label.take().is_some();
@@ -3969,10 +3974,14 @@ impl Desktop {
         self.similar_scores.clear();
         self.similar_thumb_raw = None;
         self.similar_thumb = None;
-        self.on_demand_ocr = None;
+        if let Some(job) = self.on_demand_ocr.take() {
+            job.cancel();
+        }
         self.asset_text_cache = None;
         self.asset_text_job = None;
-        self.tag_suggest_job = None;
+        if let Some(job) = self.tag_suggest_job.take() {
+            job.cancel();
+        }
         self.suggested_tags = None;
         self.pending_background_refresh = false;
         self.displayed_search_mode = if self.disable_all_ai {
@@ -4820,6 +4829,7 @@ impl Desktop {
                 label,
                 history_entry,
                 is_undo,
+                categories,
                 result,
             }) => {
                 if let Some(entry) = history_entry {
@@ -4828,6 +4838,9 @@ impl Desktop {
                         Some(false) => self.library_undo.push_undo_without_clearing_redo(entry),
                         None => self.library_undo.push(entry),
                     }
+                }
+                if let Some(categories) = categories {
+                    self.categories = categories;
                 }
                 match result {
                     Ok((rows, organization, mode)) => {
@@ -12340,6 +12353,14 @@ impl Desktop {
         }
         self.panels.pump_with(&mut self.dialogs, frame);
         self.drag_out_staging.ensure_platform_ready(frame);
+        let drag_errors = self.drag_out_staging.take_async_errors();
+        if !drag_errors.is_empty() {
+            self.set_status(
+                Tone::Warn,
+                "Could not export dragged assets".to_owned(),
+                drag_errors,
+            );
+        }
         self.drive_outbound_drag(ui, frame);
         self.paint_drag_preview(ui);
         self.receive_pick(ui.ctx());
