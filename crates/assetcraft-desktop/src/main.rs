@@ -11988,32 +11988,49 @@ fn handle_quick_preview_raw_input(
     now: std::time::Instant,
 ) -> bool {
     if let Some(started) = *hold_started {
-        let mut released = false;
-        let mut stripped_repeat = false;
+        let has_press = raw_input.events.iter().any(|event| {
+            matches!(
+                event,
+                craft::egui::Event::Key {
+                    key,
+                    pressed: true,
+                    ..
+                } if *key == quick_key
+            )
+        });
+        let has_release = raw_input.events.iter().any(|event| {
+            matches!(
+                event,
+                craft::egui::Event::Key {
+                    key,
+                    pressed: false,
+                    ..
+                } if *key == quick_key
+            )
+        });
+        // Strip every key-repeat press (even if the backend reports `repeat: false`) while the
+        // shortcut key is being held so repeats cannot toggle playback or close/re-open the viewer.
+        // If a backend emits a release+press pair in the same frame for auto-repeat, treat it as a
+        // repeat rather than a real release.
+        let mut stripped_press = false;
         raw_input.events.retain(|event| match event {
+            craft::egui::Event::Key {
+                key, pressed: true, ..
+            } if *key == quick_key => {
+                stripped_press = true;
+                false
+            }
             craft::egui::Event::Key {
                 key,
                 pressed: false,
                 ..
-            } if *key == quick_key => {
-                released = true;
-                true
-            }
-            craft::egui::Event::Key {
-                key,
-                pressed: true,
-                repeat: true,
-                ..
-            } if *key == quick_key => {
-                stripped_repeat = true;
-                false
-            }
-            craft::egui::Event::Text(text) if stripped_repeat && is_plain_space && text == " " => {
+            } if *key == quick_key && has_press => false,
+            craft::egui::Event::Text(text) if stripped_press && is_plain_space && text == " " => {
                 false
             }
             _ => true,
         });
-        if released {
+        if has_release && !has_press {
             *hold_started = None;
             return match mode {
                 QuickPreviewMode::Toggle => false,
@@ -12245,9 +12262,10 @@ impl Desktop {
         if viewing && !modal_open {
             let quick_binding = self.shortcuts.binding(ShortcutAction::QuickPreview);
             let close_preview = std::mem::take(&mut self.pending_quick_preview_close)
-                || (self
-                    .viewer
-                    .accepts_quick_preview_close(ui.ctx(), quick_binding.is_plain_space())
+                || (self.quick_preview_hold_started.is_none()
+                    && self
+                        .viewer
+                        .accepts_quick_preview_close(ui.ctx(), quick_binding.is_plain_space())
                     && quick_binding.consume(ui));
             if close_preview {
                 self.quick_preview_hold_started = None;
@@ -13911,7 +13929,8 @@ mod clipboard_shortcuts_undo_tests {
             t0 + std::time::Duration::from_millis(500),
         ));
 
-        // Hybrid hold (>= 250ms): auto-repeat is stripped while held, and release closes even on video.
+        // Hybrid hold (>= 250ms): auto-repeat is stripped while held (even if repeat=false or
+        // emitted as a release+press pair), and standalone release closes even on video.
         let mut hold = Some(t0);
         let mut repeat_while_held = craft::egui::RawInput {
             events: vec![
@@ -13919,7 +13938,7 @@ mod clipboard_shortcuts_undo_tests {
                     key: craft::egui::Key::Space,
                     physical_key: None,
                     pressed: true,
-                    repeat: true,
+                    repeat: false,
                     modifiers: craft::egui::Modifiers::NONE,
                 },
                 craft::egui::Event::Text(" ".to_owned()),
@@ -13937,6 +13956,38 @@ mod clipboard_shortcuts_undo_tests {
             t0 + std::time::Duration::from_millis(300),
         ));
         assert!(repeat_while_held.events.is_empty());
+        assert!(hold.is_some());
+
+        let mut release_press_pair = craft::egui::RawInput {
+            events: vec![
+                craft::egui::Event::Key {
+                    key: craft::egui::Key::Space,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: craft::egui::Modifiers::NONE,
+                },
+                craft::egui::Event::Key {
+                    key: craft::egui::Key::Space,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: true,
+                    modifiers: craft::egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(!handle_quick_preview_raw_input(
+            &mut release_press_pair,
+            craft::egui::Key::Space,
+            true,
+            QuickPreviewMode::Hybrid,
+            true,
+            true,
+            &mut hold,
+            t0 + std::time::Duration::from_millis(320),
+        ));
+        assert!(release_press_pair.events.is_empty());
         assert!(hold.is_some());
 
         assert!(handle_quick_preview_raw_input(
