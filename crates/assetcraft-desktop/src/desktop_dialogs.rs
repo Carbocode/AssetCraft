@@ -943,10 +943,22 @@ impl Desktop {
                                     |ui| {
                                         Checkbox::new(Bind::bound(&mut selected))
                                             .id_salt(("add-tags-checkbox", tag))
-                                            .label(tag.clone())
                                             .size(ControlSize::Sm)
                                             .enabled(idle)
                                             .show(ui);
+                                        Icon::new(tag_icon(&self.organization.tag_infos, tag))
+                                            .size(ControlSize::Sm)
+                                            .show(ui);
+                                        if Button::new(tag.clone())
+                                            .id_salt(("add-tags-label", tag))
+                                            .variant(Variant::GHOST)
+                                            .size(ControlSize::Sm)
+                                            .enabled(idle)
+                                            .show(ui)
+                                            .clicked()
+                                        {
+                                            selected = !selected;
+                                        }
                                         ui.with_layout(
                                             Layout::right_to_left(Align::Center),
                                             |ui| {
