@@ -2265,6 +2265,10 @@ pub(crate) fn resize_rgb8_bilinear(
 
 /// Curated built-in creative/asset vocabulary for zero-shot tag suggestions
 /// (used alongside existing library tags).
+///
+/// NOTE: Whenever entries in this list are added/modified OR a semantic model's weights/tokenizer/`model_id`
+/// changes, regenerate the bundled `f16` cache(s) under `crates/assetcraft-core/assets/vocab/` using:
+/// `cargo run --release --locked -p assetcraft-core --example export_tag_vocab -- <compact|max> <output.bin>`
 pub const BUILTIN_TAG_VOCABULARY: &[&str] = &[
     // UI / UX / Web / Product Design
     "ui",
