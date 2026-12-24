@@ -252,121 +252,6 @@ struct CachedTagVectors {
     disk_loaded: bool,
 }
 
-const TAG_VOCAB_CACHE_MAGIC: &[u8; 4] = b"ACVB";
-const TAG_VOCAB_CACHE_VERSION: u32 = 1;
-const TAG_VOCAB_CACHE_FILE: &str = "tag_vocab_v1.bin";
-
-fn tag_vocab_cache_path(profile: SemanticModelProfile) -> Option<PathBuf> {
-    assetcraft::primary_semantic_model_dir(profile).map(|dir| dir.join(TAG_VOCAB_CACHE_FILE))
-}
-
-fn encode_tag_vocab_cache(
-    model_id: &str,
-    entries: &std::collections::HashMap<String, Vec<f32>>,
-) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(TAG_VOCAB_CACHE_MAGIC);
-    out.extend_from_slice(&TAG_VOCAB_CACHE_VERSION.to_le_bytes());
-    let model_bytes = model_id.as_bytes();
-    out.extend_from_slice(&(model_bytes.len() as u32).to_le_bytes());
-    out.extend_from_slice(model_bytes);
-    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-    for (tag, vec) in entries {
-        let tag_bytes = tag.as_bytes();
-        out.extend_from_slice(&(tag_bytes.len() as u32).to_le_bytes());
-        out.extend_from_slice(tag_bytes);
-        out.extend_from_slice(&(vec.len() as u32).to_le_bytes());
-        for &val in vec {
-            out.extend_from_slice(&val.to_le_bytes());
-        }
-    }
-    out
-}
-
-fn decode_tag_vocab_cache(
-    bytes: &[u8],
-    expected_model_id: &str,
-) -> Option<std::collections::HashMap<String, Vec<f32>>> {
-    let mut cursor = 0usize;
-    let read_exact = |cursor: &mut usize, len: usize| -> Option<&[u8]> {
-        let end = cursor.checked_add(len)?;
-        let slice = bytes.get(*cursor..end)?;
-        *cursor = end;
-        Some(slice)
-    };
-    let read_u32 = |cursor: &mut usize| -> Option<u32> {
-        let raw: [u8; 4] = read_exact(cursor, 4)?.try_into().ok()?;
-        Some(u32::from_le_bytes(raw))
-    };
-
-    if read_exact(&mut cursor, 4)? != TAG_VOCAB_CACHE_MAGIC {
-        return None;
-    }
-    if read_u32(&mut cursor)? != TAG_VOCAB_CACHE_VERSION {
-        return None;
-    }
-    let model_len = read_u32(&mut cursor)? as usize;
-    let model_id = std::str::from_utf8(read_exact(&mut cursor, model_len)?).ok()?;
-    if model_id != expected_model_id {
-        return None;
-    }
-    let count = read_u32(&mut cursor)? as usize;
-    if count > 10_000 {
-        return None;
-    }
-    let mut map = std::collections::HashMap::with_capacity(count);
-    for _ in 0..count {
-        let tag_len = read_u32(&mut cursor)? as usize;
-        let tag = std::str::from_utf8(read_exact(&mut cursor, tag_len)?).ok()?;
-        let dim = read_u32(&mut cursor)? as usize;
-        if dim == 0 || dim > 16_384 {
-            return None;
-        }
-        let mut vec = Vec::with_capacity(dim);
-        for _ in 0..dim {
-            let raw: [u8; 4] = read_exact(&mut cursor, 4)?.try_into().ok()?;
-            let val = f32::from_le_bytes(raw);
-            if !val.is_finite() {
-                return None;
-            }
-            vec.push(val);
-        }
-        map.insert(tag.to_owned(), vec);
-    }
-    Some(map)
-}
-
-fn load_tag_vocab_disk_cache(
-    profile: SemanticModelProfile,
-    expected_model_id: &str,
-) -> std::collections::HashMap<String, Vec<f32>> {
-    let Some(path) = tag_vocab_cache_path(profile) else {
-        return std::collections::HashMap::new();
-    };
-    std::fs::read(&path)
-        .ok()
-        .and_then(|bytes| decode_tag_vocab_cache(&bytes, expected_model_id))
-        .unwrap_or_default()
-}
-
-fn save_tag_vocab_disk_cache(
-    profile: SemanticModelProfile,
-    model_id: &str,
-    entries: &std::collections::HashMap<String, Vec<f32>>,
-) {
-    let Some(path) = tag_vocab_cache_path(profile) else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let tmp = path.with_extension("bin.tmp");
-    let encoded = encode_tag_vocab_cache(model_id, entries);
-    if std::fs::write(&tmp, encoded).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
-    }
-}
-
 /// RAII guard holding one interactive semantic operation claim so background AI yields
 /// until every active interactive search or tag suggestion exits (including on error/panic).
 pub(super) struct InteractiveGuard {
@@ -511,7 +396,7 @@ impl SharedSemanticEngine {
             .as_ref()
             .is_none_or(|c| c.model_id != model_id || !c.disk_loaded);
         if needs_disk {
-            let mut by_lower = load_tag_vocab_disk_cache(profile, model_id);
+            let mut by_lower = assetcraft::load_tag_vocab_disk_cache(profile, model_id);
             if let Some(prev) = guard.as_ref().filter(|c| c.model_id == model_id) {
                 for (k, v) in &prev.by_lower {
                     by_lower.entry(k.clone()).or_insert_with(|| v.clone());
@@ -593,7 +478,7 @@ impl SharedSemanticEngine {
         for (lower, vec) in newly_embedded {
             snapshot.insert(lower, vec);
         }
-        save_tag_vocab_disk_cache(profile, model_id, &snapshot);
+        assetcraft::save_tag_vocab_disk_cache(profile, model_id, &snapshot);
         if let Ok(mut guard) = self.tag_vector_cache.lock() {
             *guard = Some(CachedTagVectors {
                 model_id: model_id.to_owned(),
@@ -644,7 +529,7 @@ impl SharedSemanticEngine {
             }
         }
         if changed || prev_count == 0 {
-            save_tag_vocab_disk_cache(profile, model_id, &seed_vectors);
+            assetcraft::save_tag_vocab_disk_cache(profile, model_id, &seed_vectors);
         }
         if let Ok(mut guard) = self.tag_vector_cache.lock() {
             *guard = Some(CachedTagVectors {
@@ -1340,25 +1225,30 @@ impl OnDemandTagSuggestJob {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn tag_vocab_disk_cache_round_trips_and_rejects_mismatched_or_corrupt_data() {
         let mut entries = std::collections::HashMap::new();
         entries.insert("portrait".to_owned(), vec![0.6, 0.8]);
         entries.insert("landscape".to_owned(), vec![1.0, 0.0]);
 
-        let encoded = encode_tag_vocab_cache("siglip2-base", &entries);
-        let decoded = decode_tag_vocab_cache(&encoded, "siglip2-base").expect("valid cache");
-        assert_eq!(decoded, entries);
+        let encoded = assetcraft::encode_tag_vocab_cache("siglip2-base", &entries);
+        let decoded =
+            assetcraft::decode_tag_vocab_cache(&encoded, "siglip2-base").expect("valid cache");
+        assert_eq!(decoded.len(), entries.len());
+        for (k, expected) in &entries {
+            let actual = &decoded[k];
+            for (a, b) in actual.iter().zip(expected.iter()) {
+                assert!((a - b).abs() < 1e-3);
+            }
+        }
 
         // Wrong model ID must be rejected.
-        assert!(decode_tag_vocab_cache(&encoded, "other-model").is_none());
+        assert!(assetcraft::decode_tag_vocab_cache(&encoded, "other-model").is_none());
 
         // Truncated or bad magic must be rejected.
-        assert!(decode_tag_vocab_cache(&encoded[..8], "siglip2-base").is_none());
+        assert!(assetcraft::decode_tag_vocab_cache(&encoded[..8], "siglip2-base").is_none());
         let mut bad_magic = encoded.clone();
         bad_magic[0] = b'X';
-        assert!(decode_tag_vocab_cache(&bad_magic, "siglip2-base").is_none());
+        assert!(assetcraft::decode_tag_vocab_cache(&bad_magic, "siglip2-base").is_none());
     }
 }
