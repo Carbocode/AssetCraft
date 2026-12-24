@@ -7570,10 +7570,7 @@ impl Desktop {
             let mut apply_tags: Vec<String> = Vec::new();
             ui.horizontal_wrapped(|ui| {
                 let label = if suggesting {
-                    self.tag_suggest_job.as_ref().map_or_else(
-                        || "Suggesting tags…".to_owned(),
-                        OnDemandTagSuggestJob::status_label,
-                    )
+                    "Suggesting tags…".to_owned()
                 } else if cached_for_selection.is_some() {
                     "Refresh".to_owned()
                 } else if ids.len() == 1 {
