@@ -246,6 +246,127 @@ struct CachedTagVocab {
     vectors: Vec<PrecomputedTagVector>,
 }
 
+struct CachedTagVectors {
+    model_id: String,
+    by_lower: std::collections::HashMap<String, Vec<f32>>,
+    disk_loaded: bool,
+}
+
+const TAG_VOCAB_CACHE_MAGIC: &[u8; 4] = b"ACVB";
+const TAG_VOCAB_CACHE_VERSION: u32 = 1;
+const TAG_VOCAB_CACHE_FILE: &str = "builtin_tag_vocab_v1.bin";
+
+fn tag_vocab_cache_path(profile: SemanticModelProfile) -> Option<PathBuf> {
+    assetcraft::primary_semantic_model_dir(profile).map(|dir| dir.join(TAG_VOCAB_CACHE_FILE))
+}
+
+fn encode_tag_vocab_cache(
+    model_id: &str,
+    entries: &std::collections::HashMap<String, Vec<f32>>,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(TAG_VOCAB_CACHE_MAGIC);
+    out.extend_from_slice(&TAG_VOCAB_CACHE_VERSION.to_le_bytes());
+    let model_bytes = model_id.as_bytes();
+    out.extend_from_slice(&(model_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(model_bytes);
+    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for (tag, vec) in entries {
+        let tag_bytes = tag.as_bytes();
+        out.extend_from_slice(&(tag_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(tag_bytes);
+        out.extend_from_slice(&(vec.len() as u32).to_le_bytes());
+        for &val in vec {
+            out.extend_from_slice(&val.to_le_bytes());
+        }
+    }
+    out
+}
+
+fn decode_tag_vocab_cache(
+    bytes: &[u8],
+    expected_model_id: &str,
+) -> Option<std::collections::HashMap<String, Vec<f32>>> {
+    let mut cursor = 0usize;
+    let read_exact = |cursor: &mut usize, len: usize| -> Option<&[u8]> {
+        let end = cursor.checked_add(len)?;
+        let slice = bytes.get(*cursor..end)?;
+        *cursor = end;
+        Some(slice)
+    };
+    let read_u32 = |cursor: &mut usize| -> Option<u32> {
+        let raw: [u8; 4] = read_exact(cursor, 4)?.try_into().ok()?;
+        Some(u32::from_le_bytes(raw))
+    };
+
+    if read_exact(&mut cursor, 4)? != TAG_VOCAB_CACHE_MAGIC {
+        return None;
+    }
+    if read_u32(&mut cursor)? != TAG_VOCAB_CACHE_VERSION {
+        return None;
+    }
+    let model_len = read_u32(&mut cursor)? as usize;
+    let model_id = std::str::from_utf8(read_exact(&mut cursor, model_len)?).ok()?;
+    if model_id != expected_model_id {
+        return None;
+    }
+    let count = read_u32(&mut cursor)? as usize;
+    if count > 10_000 {
+        return None;
+    }
+    let mut map = std::collections::HashMap::with_capacity(count);
+    for _ in 0..count {
+        let tag_len = read_u32(&mut cursor)? as usize;
+        let tag = std::str::from_utf8(read_exact(&mut cursor, tag_len)?).ok()?;
+        let dim = read_u32(&mut cursor)? as usize;
+        if dim == 0 || dim > 16_384 {
+            return None;
+        }
+        let mut vec = Vec::with_capacity(dim);
+        for _ in 0..dim {
+            let raw: [u8; 4] = read_exact(&mut cursor, 4)?.try_into().ok()?;
+            let val = f32::from_le_bytes(raw);
+            if !val.is_finite() {
+                return None;
+            }
+            vec.push(val);
+        }
+        map.insert(tag.to_owned(), vec);
+    }
+    Some(map)
+}
+
+fn load_tag_vocab_disk_cache(
+    profile: SemanticModelProfile,
+    expected_model_id: &str,
+) -> std::collections::HashMap<String, Vec<f32>> {
+    let Some(path) = tag_vocab_cache_path(profile) else {
+        return std::collections::HashMap::new();
+    };
+    std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| decode_tag_vocab_cache(&bytes, expected_model_id))
+        .unwrap_or_default()
+}
+
+fn save_tag_vocab_disk_cache(
+    profile: SemanticModelProfile,
+    model_id: &str,
+    entries: &std::collections::HashMap<String, Vec<f32>>,
+) {
+    let Some(path) = tag_vocab_cache_path(profile) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("bin.tmp");
+    let encoded = encode_tag_vocab_cache(model_id, entries);
+    if std::fs::write(&tmp, encoded).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
 /// RAII guard holding one interactive semantic operation claim so background AI yields
 /// until every active interactive search or tag suggestion exits (including on error/panic).
 pub(super) struct InteractiveGuard {
@@ -266,6 +387,7 @@ impl Drop for InteractiveGuard {
 pub(super) struct SharedSemanticEngine {
     slot: Arc<Mutex<Option<LoadedSemanticSlot>>>,
     vocab_cache: Arc<Mutex<Option<CachedTagVocab>>>,
+    tag_vector_cache: Arc<Mutex<Option<CachedTagVectors>>>,
     interactive_count: Arc<AtomicUsize>,
 }
 
@@ -380,6 +502,7 @@ impl SharedSemanticEngine {
         &self,
         catalog_path: &PathBuf,
         catalog: &mut Catalog,
+        profile: SemanticModelProfile,
         engine: &dyn SemanticEngine,
     ) -> Result<Vec<PrecomputedTagVector>, String> {
         let model_id = engine.model_id();
@@ -390,10 +513,69 @@ impl SharedSemanticEngine {
         {
             return Ok(cached.vectors.clone());
         }
+
+        // Load reusable per-tag vectors (from RAM, seeded once per model from disk cache) so
+        // built-in tags and unchanged library tags are never re-embedded across restarts or edits.
+        let mut seed_vectors = {
+            let mut guard = self
+                .tag_vector_cache
+                .lock()
+                .map_err(|_| "Tag vector cache lock poisoned".to_owned())?;
+            let needs_disk = guard
+                .as_ref()
+                .is_none_or(|c| c.model_id != model_id || !c.disk_loaded);
+            if needs_disk {
+                let mut by_lower = load_tag_vocab_disk_cache(profile, model_id);
+                if let Some(prev) = guard.as_ref().filter(|c| c.model_id == model_id) {
+                    for (k, v) in &prev.by_lower {
+                        by_lower.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                }
+                *guard = Some(CachedTagVectors {
+                    model_id: model_id.to_owned(),
+                    by_lower: by_lower.clone(),
+                    disk_loaded: true,
+                });
+                by_lower
+            } else {
+                guard
+                    .as_ref()
+                    .map(|c| c.by_lower.clone())
+                    .unwrap_or_default()
+            }
+        };
+
+        let prev_count = seed_vectors.len();
         let vectors = catalog
-            .precompute_tag_vocabulary(engine, true)
+            .precompute_tag_vocabulary_cached(engine, true, &seed_vectors)
             .await
             .map_err(|err| err.to_string())?;
+
+        // Persist newly computed built-in tag embeddings to disk (and keep all tag vectors in RAM).
+        let mut builtin_changed = false;
+        let mut builtin_map = std::collections::HashMap::new();
+        for item in &vectors {
+            let lower = item.tag.to_ascii_lowercase();
+            let inserted = seed_vectors
+                .insert(lower.clone(), item.vector_unit.clone())
+                .is_none();
+            if !item.is_library_tag {
+                if inserted {
+                    builtin_changed = true;
+                }
+                builtin_map.insert(lower, item.vector_unit.clone());
+            }
+        }
+        if builtin_changed || prev_count == 0 {
+            save_tag_vocab_disk_cache(profile, model_id, &builtin_map);
+        }
+        if let Ok(mut guard) = self.tag_vector_cache.lock() {
+            *guard = Some(CachedTagVectors {
+                model_id: model_id.to_owned(),
+                by_lower: seed_vectors,
+                disk_loaded: true,
+            });
+        }
         if let Ok(mut guard) = self.vocab_cache.lock() {
             *guard = Some(CachedTagVocab {
                 catalog_path: catalog_path.clone(),
@@ -925,7 +1107,7 @@ impl OnDemandTagSuggestJob {
                             let mut catalog =
                                 Catalog::open(&path).await.map_err(|e| e.to_string())?;
                             let vocab = engine_for_task
-                                .get_or_build_vocab(&path, &mut catalog, engine.as_ref())
+                                .get_or_build_vocab(&path, &mut catalog, profile, engine.as_ref())
                                 .await?;
                             if w_cancel.load(Ordering::Acquire) {
                                 let _ = catalog.close().await;
@@ -1076,5 +1258,30 @@ impl OnDemandTagSuggestJob {
             suggestions,
             cancelled: self.cancel.load(Ordering::Acquire),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tag_vocab_disk_cache_round_trips_and_rejects_mismatched_or_corrupt_data() {
+        let mut entries = std::collections::HashMap::new();
+        entries.insert("portrait".to_owned(), vec![0.6, 0.8]);
+        entries.insert("landscape".to_owned(), vec![1.0, 0.0]);
+
+        let encoded = encode_tag_vocab_cache("siglip2-base", &entries);
+        let decoded = decode_tag_vocab_cache(&encoded, "siglip2-base").expect("valid cache");
+        assert_eq!(decoded, entries);
+
+        // Wrong model ID must be rejected.
+        assert!(decode_tag_vocab_cache(&encoded, "other-model").is_none());
+
+        // Truncated or bad magic must be rejected.
+        assert!(decode_tag_vocab_cache(&encoded[..8], "siglip2-base").is_none());
+        let mut bad_magic = encoded.clone();
+        bad_magic[0] = b'X';
+        assert!(decode_tag_vocab_cache(&bad_magic, "siglip2-base").is_none());
     }
 }
