@@ -13,7 +13,7 @@ AssetCraft keeps the top search bar focused on plain-text or natural-language qu
 ## Full-Text & Hybrid Search
 
 - **Keyword mode (SQLite FTS5):** Searches across filenames, tags (expanding aliases and child tags), notes, source URLs, EXIF metadata, C2PA/AI provenance (generator, model, prompt), license/author attribution, native SVG/PDF text, and extracted OCR text using `unicode61 remove_diacritics 2`.
-- **Hybrid & Semantic modes:** When local semantic models are installed, switch the search mode in **Filters** between **Hybrid** (Reciprocal Rank Fusion combining FTS5 + visual + text + audio embeddings), **Keyword**, and **Semantic**.
+- **Hybrid & Semantic modes:** When local semantic models are installed (and **Disable all AI features** is off in **Preferences → General**), switch the search mode in **Filters** between **Hybrid** (Reciprocal Rank Fusion combining FTS5 + visual + text + audio embeddings), **Keyword**, and **Semantic**.
 
 ## The Filters Menu
 

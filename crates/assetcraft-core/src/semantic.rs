@@ -2265,124 +2265,919 @@ pub(crate) fn resize_rgb8_bilinear(
 
 /// Curated built-in creative/asset vocabulary for zero-shot tag suggestions
 /// (used alongside existing library tags).
+///
+/// NOTE: Whenever entries in this list are added/modified OR a semantic model's weights/tokenizer/`model_id`
+/// changes, regenerate the bundled `f16` cache(s) under `crates/assetcraft-core/assets/vocab/` using:
+/// `cargo run --release --locked -p assetcraft-core --example export_tag_vocab -- <compact|max> <output.bin>`
 pub const BUILTIN_TAG_VOCABULARY: &[&str] = &[
+    // UI / UX / Web / Product Design
     "ui",
+    "ux",
     "interface",
     "wireframe",
     "mockup",
-    "icon",
-    "logo",
-    "branding",
-    "illustration",
-    "vector",
-    "typography",
-    "font",
-    "poster",
-    "banner",
+    "prototype",
+    "design system",
+    "component",
+    "button",
+    "navbar",
+    "sidebar",
+    "modal",
+    "dialog",
+    "form",
+    "input",
     "card",
     "dashboard",
+    "analytics",
+    "landing page",
+    "homepage",
     "mobile",
+    "app",
+    "ios",
+    "android",
+    "desktop",
     "web",
+    "responsive",
+    "dark mode",
+    "light mode",
+    "glassmorphism",
+    "neumorphism",
+    "bento grid",
+    "onboarding",
+    "pricing",
+    "checkout",
+    "ecommerce",
+    "profile",
+    "settings",
+    "notification",
+    "calendar",
+    "kanban",
+    "chat",
+    "social media",
+    "feed",
+    "hero section",
+    // Branding / Graphic Design / Typography
+    "icon",
+    "icon set",
+    "logo",
+    "wordmark",
+    "monogram",
+    "emblem",
+    "badge",
+    "branding",
+    "brand identity",
+    "brand guidelines",
+    "stationery",
+    "business card",
+    "letterhead",
+    "poster",
+    "flyer",
+    "brochure",
+    "catalog",
+    "magazine",
+    "editorial",
+    "book cover",
+    "album cover",
+    "banner",
+    "billboard",
+    "ad",
+    "advertisement",
+    "infographic",
     "diagram",
+    "flowchart",
+    "mind map",
     "chart",
-    "blueprint",
-    "cad",
-    "architecture",
-    "interior",
-    "landscape",
-    "nature",
-    "forest",
-    "mountain",
-    "ocean",
-    "sky",
-    "sunset",
-    "night",
-    "city",
-    "street",
-    "portrait",
-    "people",
-    "animal",
-    "food",
-    "product",
+    "graph",
+    "timeline",
+    "presentation",
+    "slide",
+    "pitch deck",
+    "typography",
+    "font",
+    "typeface",
+    "serif",
+    "sans serif",
+    "monospace",
+    "display font",
+    "handwritten",
+    "script",
+    "calligraphy",
+    "lettering",
     "packaging",
-    "fashion",
-    "vehicle",
-    "technology",
-    "hardware",
-    "helmet",
-    "hat",
-    "goggles",
-    "mask",
-    "armor",
-    "protective gear",
-    "clothing",
-    "shoe",
-    "backpack",
-    "jewelry",
-    "chair",
-    "table",
-    "furniture",
-    "lamp",
-    "vase",
-    "bottle",
-    "cup",
-    "shelf",
-    "door",
-    "window",
-    "building",
-    "bridge",
-    "car",
-    "motorcycle",
-    "bicycle",
-    "airplane",
-    "boat",
-    "robot",
-    "machine",
-    "sculpture",
-    "statue",
-    "character",
-    "creature",
-    "tree",
-    "plant",
-    "rock",
-    "3d",
-    "render",
-    "mesh",
-    "texture",
-    "material",
-    "wood",
-    "metal",
-    "stone",
-    "fabric",
-    "glass",
+    "label",
+    "sticker",
+    "merch",
+    // Illustration / Art Styles / Concept Art
+    "illustration",
+    "vector",
+    "flat design",
+    "line art",
+    "ink",
+    "sketch",
+    "doodle",
+    "drawing",
+    "charcoal",
+    "pencil",
+    "pastel",
+    "painting",
+    "oil painting",
+    "acrylic",
+    "watercolor",
+    "gouache",
+    "digital painting",
+    "matte painting",
+    "concept art",
+    "character design",
+    "environment art",
+    "prop design",
+    "creature design",
+    "storyboard",
+    "comic",
+    "manga",
+    "anime",
+    "cartoon",
+    "chibi",
+    "pixel art",
+    "sprite",
+    "sprite sheet",
+    "tileset",
+    "isometric",
+    "low poly",
+    "voxel",
+    "cel shaded",
+    "stylized",
+    "photorealistic",
+    "hyperrealistic",
+    "surreal",
+    "psychedelic",
+    "pop art",
+    "art deco",
+    "art nouveau",
+    "bauhaus",
+    "brutalist",
+    "swiss style",
+    "minimal",
+    "minimalist",
+    "maximalist",
+    "collage",
+    "papercraft",
+    "origami",
+    "clay",
+    "engraving",
+    "woodcut",
+    "risograph",
+    "halftone",
+    "graffiti",
+    "street art",
+    "tattoo",
+    // Genres / Moods / Aesthetics / Colors
+    "cyberpunk",
+    "steampunk",
+    "sci-fi",
+    "futuristic",
+    "fantasy",
+    "medieval",
+    "mythology",
+    "horror",
+    "gothic",
+    "noir",
+    "retro",
+    "vintage",
+    "y2k",
+    "vaporwave",
+    "synthwave",
+    "lo-fi",
+    "cozy",
+    "whimsical",
+    "epic",
+    "dramatic",
+    "moody",
+    "calm",
+    "serene",
+    "energetic",
+    "playful",
+    "luxury",
+    "elegant",
+    "industrial",
+    "grunge",
+    "rustic",
+    "organic",
     "abstract",
     "geometric",
     "gradient",
     "pattern",
+    "seamless",
+    "wallpaper",
+    "background",
     "palette",
-    "minimal",
     "dark",
     "light",
     "colorful",
+    "vibrant",
+    "pastel colors",
     "monochrome",
-    "vintage",
-    "sketch",
-    "painting",
-    "watercolor",
+    "black and white",
+    "neon",
+    "warm",
+    "cool",
+    "earth tones",
+    "gold",
+    "silver",
+    "iridescent",
+    "holographic",
+    // 3D / VFX / Materials / PBR / CAD
+    "3d",
+    "render",
+    "mesh",
+    "wireframe 3d",
+    "sculpt",
+    "hard surface",
+    "rig",
+    "uv map",
+    "pbr",
+    "texture",
+    "material",
+    "albedo",
+    "normal map",
+    "roughness",
+    "metallic",
+    "displacement",
+    "ambient occlusion",
+    "hdri",
+    "environment map",
+    "shader",
+    "lighting",
+    "subsurface",
+    "caustics",
+    "volumetric",
+    "wood",
+    "planks",
+    "bark",
+    "metal",
+    "steel",
+    "chrome",
+    "iron",
+    "copper",
+    "bronze",
+    "brass",
+    "rust",
+    "stone",
+    "granite",
+    "marble",
+    "slate",
+    "concrete",
+    "asphalt",
+    "brick",
+    "tile",
+    "terracotta",
+    "ceramic",
+    "porcelain",
+    "plaster",
+    "fabric",
+    "cloth",
+    "cotton",
+    "linen",
+    "denim",
+    "silk",
+    "velvet",
+    "wool",
+    "leather",
+    "carbon fiber",
+    "plastic",
+    "rubber",
+    "glass",
+    "crystal",
+    "diamond",
+    "ice",
+    "snow",
+    "water",
+    "ocean waves",
+    "sand",
+    "soil",
+    "mud",
+    "grass",
+    "moss",
+    "foliage",
+    "leaves",
+    "lava",
+    "fire",
+    "flame",
+    "smoke",
+    "fog",
+    "mist",
+    "explosion",
+    "sparks",
+    "particles",
+    "lightning",
+    "laser",
+    "glow",
+    "blueprint",
+    "cad",
+    "technical drawing",
+    "schematic",
+    "floor plan",
+    "elevation",
+    "cross section",
+    // Photography / Lighting / Composition
     "photo",
+    "photography",
+    "portrait",
+    "headshot",
+    "selfie",
+    "fashion",
+    "editorial photo",
+    "street photography",
+    "documentary",
+    "candid",
+    "studio",
+    "product",
+    "product photography",
+    "flat lay",
+    "still life",
+    "food photography",
+    "macro",
+    "close-up",
+    "wide angle",
+    "panoramic",
+    "aerial",
+    "drone",
+    "top down",
+    "low angle",
+    "bokeh",
+    "shallow depth of field",
+    "long exposure",
+    "motion blur",
+    "silhouette",
+    "reflection",
+    "shadow",
+    "symmetry",
+    "golden hour",
+    "blue hour",
+    "sunrise",
+    "sunset",
+    "twilight",
+    "night",
+    "studio lighting",
+    "rim light",
+    "backlight",
+    "dramatic lighting",
+    "soft light",
+    "film",
+    "analog",
+    "film grain",
+    "cinematic",
     "screenshot",
-    "document",
-    "pdf",
-    "invoice",
-    "note",
-    "code",
+    // Nature / Weather / Space
+    "landscape",
+    "nature",
+    "forest",
+    "jungle",
+    "woods",
+    "mountain",
+    "valley",
+    "canyon",
+    "cliff",
+    "volcano",
+    "desert",
+    "dunes",
+    "beach",
+    "coast",
+    "island",
+    "ocean",
+    "sea",
+    "lake",
+    "river",
+    "waterfall",
+    "cave",
+    "glacier",
+    "meadow",
+    "field",
+    "garden",
+    "park",
+    "sky",
+    "clouds",
+    "storm",
+    "rain",
+    "rainbow",
+    "aurora",
+    "stars",
+    "moon",
+    "sun",
+    "space",
+    "planet",
+    "galaxy",
+    "nebula",
+    "tree",
+    "plant",
+    "flower",
+    "cactus",
+    "mushroom",
+    "rock",
+    "boulder",
+    "pebble",
+    // Architecture / Places / Interiors
+    "architecture",
+    "building",
+    "skyscraper",
+    "house",
+    "cabin",
+    "villa",
+    "apartment",
+    "castle",
+    "fortress",
+    "cathedral",
+    "church",
+    "temple",
+    "shrine",
+    "mosque",
+    "ruins",
+    "monument",
+    "tower",
+    "lighthouse",
+    "bridge",
+    "tunnel",
+    "station",
+    "airport",
+    "harbor",
+    "stadium",
+    "museum",
+    "library",
+    "city",
+    "skyline",
+    "downtown",
+    "alley",
+    "street",
+    "plaza",
+    "village",
+    "farm",
+    "interior",
+    "living room",
+    "bedroom",
+    "kitchen",
+    "bathroom",
+    "office",
+    "workspace",
+    "desk",
+    "studio room",
+    "cafe",
+    "restaurant",
+    "bar",
+    "shop",
+    "storefront",
+    "warehouse",
+    "laboratory",
+    "workshop",
+    "door",
+    "window",
+    "stairs",
+    "balcony",
+    "corridor",
+    // Characters / People / Animals
+    "people",
+    "person",
+    "man",
+    "woman",
+    "child",
+    "crowd",
+    "athlete",
+    "dancer",
+    "musician",
+    "artist",
+    "character",
+    "hero",
+    "villain",
+    "warrior",
+    "knight",
+    "samurai",
+    "ninja",
+    "wizard",
+    "mage",
+    "elf",
+    "astronaut",
+    "pilot",
+    "soldier",
+    "cyborg",
+    "robot",
+    "mech",
+    "alien",
+    "monster",
+    "creature",
+    "dragon",
+    "ghost",
+    "skeleton",
+    "animal",
+    "wildlife",
+    "dog",
+    "cat",
+    "bird",
+    "eagle",
+    "owl",
+    "horse",
+    "wolf",
+    "lion",
+    "tiger",
+    "bear",
+    "deer",
+    "fox",
+    "fish",
+    "whale",
+    "shark",
+    "butterfly",
+    "insect",
+    "reptile",
+    // Objects / Props / Clothing / Furniture / Vehicles / Food
+    "furniture",
+    "chair",
+    "sofa",
+    "table",
+    "shelf",
+    "bed",
+    "cabinet",
+    "lamp",
+    "chandelier",
+    "mirror",
+    "clock",
+    "vase",
+    "pottery",
+    "bottle",
+    "cup",
+    "mug",
+    "glassware",
+    "plate",
+    "cutlery",
+    "book",
+    "notebook",
+    "pen",
+    "brush",
+    "tool",
+    "key",
+    "lock",
+    "chest",
+    "crate",
+    "barrel",
+    "lantern",
+    "candle",
+    "potion",
+    "gem",
+    "coin",
+    "crown",
+    "sculpture",
+    "statue",
+    "bust",
+    "clothing",
+    "jacket",
+    "coat",
+    "dress",
+    "shirt",
+    "hoodie",
+    "pants",
+    "shoe",
+    "sneaker",
+    "boot",
+    "hat",
+    "helmet",
+    "goggles",
+    "glasses",
+    "sunglasses",
+    "mask",
+    "armor",
+    "protective gear",
+    "shield",
+    "sword",
+    "weapon",
+    "bow",
+    "backpack",
+    "bag",
+    "handbag",
+    "watch",
+    "jewelry",
+    "ring",
+    "necklace",
+    "technology",
+    "hardware",
+    "computer",
+    "laptop",
+    "monitor",
+    "keyboard",
+    "mouse",
+    "smartphone",
+    "tablet",
+    "camera",
+    "lens",
+    "headphones",
+    "microphone",
+    "speaker",
+    "circuit",
+    "microchip",
+    "server",
+    "machine",
+    "gear",
+    "engine",
+    "vehicle",
+    "car",
+    "sports car",
+    "truck",
+    "van",
+    "bus",
+    "motorcycle",
+    "bicycle",
+    "scooter",
+    "train",
+    "tram",
+    "airplane",
+    "jet",
+    "helicopter",
+    "spaceship",
+    "rocket",
+    "satellite",
+    "boat",
+    "ship",
+    "yacht",
+    "submarine",
+    "food",
+    "meal",
+    "dish",
+    "dessert",
+    "cake",
+    "pastry",
+    "bread",
+    "pizza",
+    "burger",
+    "sushi",
+    "pasta",
+    "salad",
+    "fruit",
+    "vegetable",
+    "drink",
+    "coffee",
+    "tea",
+    "cocktail",
+    "wine",
+    "beer",
+    // Audio / Music / SFX
     "audio",
+    "sound",
     "waveform",
     "music",
+    "song",
+    "melody",
+    "beat",
+    "loop",
+    "ambient",
+    "soundscape",
+    "electronic",
+    "synth",
+    "orchestral",
+    "cinematic score",
+    "acoustic",
+    "guitar",
+    "piano",
+    "violin",
+    "drums",
+    "percussion",
+    "bass",
+    "vocals",
+    "voiceover",
+    "podcast",
+    "sound effect",
+    "sfx",
+    "foley",
+    "whoosh",
+    "impact",
+    "ui sound",
+    "footstep",
+    "nature sound",
+    "rain sound",
+    "wind",
+    // Video / Motion / Animation
     "video",
+    "footage",
+    "clip",
+    "b-roll",
     "animation",
+    "motion graphics",
+    "2d animation",
+    "3d animation",
+    "lottie",
+    "gif",
+    "transition",
+    "overlay",
+    "lower third",
+    "title card",
+    "intro",
+    "outro",
+    "vfx",
+    "green screen",
+    "timelapse",
+    "slow motion",
+    "glitch",
+    "kinetic typography",
+    "lut",
+    "color grading",
+    // Documents / Dev / Maps / Presets
+    "document",
+    "pdf",
+    "report",
+    "manual",
+    "ebook",
+    "datasheet",
+    "resume",
+    "contract",
+    "invoice",
+    "receipt",
+    "spreadsheet",
+    "note",
+    "checklist",
+    "code",
+    "code snippet",
+    "terminal",
+    "json",
+    "markdown",
     "map",
+    "world map",
+    "topographic",
+    "brush set",
+    "preset",
+    "template",
+    "mockup template",
 ];
+
+const TAG_VOCAB_CACHE_MAGIC: &[u8; 4] = b"ACVB";
+const TAG_VOCAB_CACHE_VERSION_F32: u32 = 1;
+const TAG_VOCAB_CACHE_VERSION_F16: u32 = 2;
+const TAG_VOCAB_CACHE_FILE: &str = "tag_vocab_v1.bin";
+
+/// Encode tag embeddings into a compact binary format (`ACVB` v2, IEEE-754 `f16` per weight,
+/// ~50% smaller than `f32` with negligible cosine similarity loss).
+pub fn encode_tag_vocab_cache(
+    model_id: &str,
+    entries: &std::collections::HashMap<String, Vec<f32>>,
+) -> Vec<u8> {
+    let mut keys: Vec<&String> = entries.keys().collect();
+    keys.sort();
+    let mut out = Vec::new();
+    out.extend_from_slice(TAG_VOCAB_CACHE_MAGIC);
+    out.extend_from_slice(&TAG_VOCAB_CACHE_VERSION_F16.to_le_bytes());
+    let model_bytes = model_id.as_bytes();
+    out.extend_from_slice(&(model_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(model_bytes);
+    out.extend_from_slice(&(keys.len() as u32).to_le_bytes());
+    for tag in keys {
+        let vec = &entries[tag];
+        let tag_bytes = tag.as_bytes();
+        out.extend_from_slice(&(tag_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(tag_bytes);
+        out.extend_from_slice(&(vec.len() as u32).to_le_bytes());
+        for &val in vec {
+            out.extend_from_slice(&half::f16::from_f32(val).to_le_bytes());
+        }
+    }
+    out
+}
+
+/// Decode a tag vocabulary cache (`ACVB` v1 `f32` or v2 `f16`), validating `expected_model_id`
+/// and finite vector values.
+pub fn decode_tag_vocab_cache(
+    bytes: &[u8],
+    expected_model_id: &str,
+) -> Option<std::collections::HashMap<String, Vec<f32>>> {
+    let mut cursor = 0usize;
+    let read_exact = |cursor: &mut usize, len: usize| -> Option<&[u8]> {
+        let end = cursor.checked_add(len)?;
+        let slice = bytes.get(*cursor..end)?;
+        *cursor = end;
+        Some(slice)
+    };
+    let read_u32 = |cursor: &mut usize| -> Option<u32> {
+        let raw: [u8; 4] = read_exact(cursor, 4)?.try_into().ok()?;
+        Some(u32::from_le_bytes(raw))
+    };
+
+    if read_exact(&mut cursor, 4)? != TAG_VOCAB_CACHE_MAGIC {
+        return None;
+    }
+    let version = read_u32(&mut cursor)?;
+    if version != TAG_VOCAB_CACHE_VERSION_F32 && version != TAG_VOCAB_CACHE_VERSION_F16 {
+        return None;
+    }
+    let model_len = read_u32(&mut cursor)? as usize;
+    let model_id = std::str::from_utf8(read_exact(&mut cursor, model_len)?).ok()?;
+    if model_id != expected_model_id {
+        return None;
+    }
+    let count = read_u32(&mut cursor)? as usize;
+    if count > 20_000 {
+        return None;
+    }
+    let mut map = std::collections::HashMap::with_capacity(count);
+    for _ in 0..count {
+        let tag_len = read_u32(&mut cursor)? as usize;
+        let tag = std::str::from_utf8(read_exact(&mut cursor, tag_len)?).ok()?;
+        let dim = read_u32(&mut cursor)? as usize;
+        if dim == 0 || dim > 16_384 {
+            return None;
+        }
+        let mut vec = Vec::with_capacity(dim);
+        if version == TAG_VOCAB_CACHE_VERSION_F16 {
+            for _ in 0..dim {
+                let raw: [u8; 2] = read_exact(&mut cursor, 2)?.try_into().ok()?;
+                let val = half::f16::from_le_bytes(raw).to_f32();
+                if !val.is_finite() {
+                    return None;
+                }
+                vec.push(val);
+            }
+        } else {
+            for _ in 0..dim {
+                let raw: [u8; 4] = read_exact(&mut cursor, 4)?.try_into().ok()?;
+                let val = f32::from_le_bytes(raw);
+                if !val.is_finite() {
+                    return None;
+                }
+                vec.push(val);
+            }
+        }
+        map.insert(tag.to_owned(), vec);
+    }
+    Some(map)
+}
+
+/// Path to the user's on-disk tag vocabulary cache for `profile`.
+pub fn tag_vocab_cache_path(profile: SemanticModelProfile) -> Option<PathBuf> {
+    primary_semantic_model_dir(profile).map(|dir| dir.join(TAG_VOCAB_CACHE_FILE))
+}
+
+/// Return any precomputed built-in tag vocabulary bundled directly with AssetCraft for `profile`.
+pub fn bundled_tag_vocab_cache(
+    profile: SemanticModelProfile,
+) -> std::collections::HashMap<String, Vec<f32>> {
+    let bytes: Option<&[u8]> = match profile {
+        SemanticModelProfile::CompactSiglip2 => None,
+        SemanticModelProfile::MaxEmbeddingGemma2 => {
+            Some(include_bytes!("../assets/vocab/embeddinggemma2-fp16.bin"))
+        }
+    };
+    bytes
+        .and_then(|raw| decode_tag_vocab_cache(raw, profile.model_id()))
+        .unwrap_or_default()
+}
+
+/// Load the user's on-disk tag vocabulary cache for `profile` (merged on top of any bundled
+/// precomputed built-in vocabulary).
+pub fn load_tag_vocab_disk_cache(
+    profile: SemanticModelProfile,
+    expected_model_id: &str,
+) -> std::collections::HashMap<String, Vec<f32>> {
+    let mut map = if expected_model_id == profile.model_id() {
+        bundled_tag_vocab_cache(profile)
+    } else {
+        std::collections::HashMap::new()
+    };
+    if let Some(path) = tag_vocab_cache_path(profile)
+        && let Ok(bytes) = fs::read(&path)
+        && let Some(disk) = decode_tag_vocab_cache(&bytes, expected_model_id)
+    {
+        map.extend(disk);
+    }
+    map
+}
+
+/// Atomically persist tag vocabulary vectors to disk for `profile`.
+pub fn save_tag_vocab_disk_cache(
+    profile: SemanticModelProfile,
+    model_id: &str,
+    entries: &std::collections::HashMap<String, Vec<f32>>,
+) {
+    let Some(path) = tag_vocab_cache_path(profile) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("bin.tmp");
+    let encoded = encode_tag_vocab_cache(model_id, entries);
+    if fs::write(&tmp, encoded).is_ok() {
+        let _ = fs::rename(&tmp, &path);
+    }
+}
+
+/// Compute L2-normalized embeddings for every entry in [`BUILTIN_TAG_VOCABULARY`].
+pub fn precompute_builtin_tag_vocabulary(
+    engine: &dyn SemanticEngine,
+) -> Result<std::collections::HashMap<String, Vec<f32>>, SemanticError> {
+    let mut out = std::collections::HashMap::with_capacity(BUILTIN_TAG_VOCABULARY.len());
+    for &tag in BUILTIN_TAG_VOCABULARY {
+        let mut v = engine.embed_text_query(tag)?;
+        let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        if norm > 1e-12 {
+            for x in &mut v {
+                *x /= norm;
+            }
+        }
+        out.insert(tag.to_ascii_lowercase(), v);
+    }
+    Ok(out)
+}
 
 #[cfg(test)]
 mod tests {
@@ -2412,5 +3207,55 @@ mod tests {
             assert_eq!(while_busy.unwrap(), None);
             assert_eq!(engine.try_is_loaded(), Some(false));
         });
+    }
+
+    #[test]
+    fn builtin_tag_vocabulary_is_broad_trimmed_and_deduplicated() {
+        assert!(
+            BUILTIN_TAG_VOCABULARY.len() >= 450,
+            "expected rich vocabulary, got {}",
+            BUILTIN_TAG_VOCABULARY.len()
+        );
+        let mut seen = std::collections::HashSet::new();
+        for &tag in BUILTIN_TAG_VOCABULARY {
+            assert!(!tag.is_empty() && tag == tag.trim(), "bad tag: {tag:?}");
+            assert!(
+                seen.insert(tag.to_ascii_lowercase()),
+                "duplicate tag in BUILTIN_TAG_VOCABULARY: {tag:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tag_vocab_f16_cache_round_trips_and_validates_model_id() {
+        let mut entries = std::collections::HashMap::new();
+        entries.insert("portrait".to_owned(), vec![0.6, 0.8]);
+        entries.insert("landscape".to_owned(), vec![1.0, 0.0]);
+
+        let encoded = encode_tag_vocab_cache("embeddinggemma2-fp16", &entries);
+        let decoded =
+            decode_tag_vocab_cache(&encoded, "embeddinggemma2-fp16").expect("valid f16 cache");
+        assert_eq!(decoded.len(), 2);
+        for (k, expected) in &entries {
+            let actual = &decoded[k];
+            assert_eq!(actual.len(), expected.len());
+            for (a, b) in actual.iter().zip(expected.iter()) {
+                assert!((a - b).abs() < 1e-3, "{k}: {a} vs {b}");
+            }
+        }
+        assert!(decode_tag_vocab_cache(&encoded, "other-model").is_none());
+        assert!(decode_tag_vocab_cache(&encoded[..8], "embeddinggemma2-fp16").is_none());
+    }
+
+    #[test]
+    fn bundled_eg2_tag_vocab_covers_every_builtin_tag() {
+        let bundled = bundled_tag_vocab_cache(SemanticModelProfile::MaxEmbeddingGemma2);
+        assert_eq!(bundled.len(), BUILTIN_TAG_VOCABULARY.len());
+        for &tag in BUILTIN_TAG_VOCABULARY {
+            let vec = bundled
+                .get(&tag.to_ascii_lowercase())
+                .unwrap_or_else(|| panic!("missing bundled tag {tag:?}"));
+            assert!(!vec.is_empty());
+        }
     }
 }

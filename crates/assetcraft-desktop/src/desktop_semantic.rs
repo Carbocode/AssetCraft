@@ -246,6 +246,12 @@ struct CachedTagVocab {
     vectors: Vec<PrecomputedTagVector>,
 }
 
+struct CachedTagVectors {
+    model_id: String,
+    by_lower: std::collections::HashMap<String, Vec<f32>>,
+    disk_loaded: bool,
+}
+
 /// RAII guard holding one interactive semantic operation claim so background AI yields
 /// until every active interactive search or tag suggestion exits (including on error/panic).
 pub(super) struct InteractiveGuard {
@@ -266,6 +272,7 @@ impl Drop for InteractiveGuard {
 pub(super) struct SharedSemanticEngine {
     slot: Arc<Mutex<Option<LoadedSemanticSlot>>>,
     vocab_cache: Arc<Mutex<Option<CachedTagVocab>>>,
+    tag_vector_cache: Arc<Mutex<Option<CachedTagVectors>>>,
     interactive_count: Arc<AtomicUsize>,
 }
 
@@ -376,10 +383,119 @@ impl SharedSemanticEngine {
         self.interactive_count.load(Ordering::Acquire) > 0
     }
 
+    fn load_cached_tag_vectors(
+        &self,
+        profile: SemanticModelProfile,
+        model_id: &str,
+    ) -> Result<std::collections::HashMap<String, Vec<f32>>, String> {
+        let mut guard = self
+            .tag_vector_cache
+            .lock()
+            .map_err(|_| "Tag vector cache lock poisoned".to_owned())?;
+        let needs_disk = guard
+            .as_ref()
+            .is_none_or(|c| c.model_id != model_id || !c.disk_loaded);
+        if needs_disk {
+            let mut by_lower = assetcraft::load_tag_vocab_disk_cache(profile, model_id);
+            if let Some(prev) = guard.as_ref().filter(|c| c.model_id == model_id) {
+                for (k, v) in &prev.by_lower {
+                    by_lower.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            }
+            *guard = Some(CachedTagVectors {
+                model_id: model_id.to_owned(),
+                by_lower: by_lower.clone(),
+                disk_loaded: true,
+            });
+            Ok(by_lower)
+        } else {
+            Ok(guard
+                .as_ref()
+                .map(|c| c.by_lower.clone())
+                .unwrap_or_default())
+        }
+    }
+
+    /// Return deduplicated tag names (library tags + built-in creative vocabulary) not yet in
+    /// the RAM/disk cache for `profile`. Never loads the semantic model.
+    pub(super) fn missing_vocab_tags(
+        &self,
+        profile: SemanticModelProfile,
+        library_tags: &[String],
+    ) -> Vec<String> {
+        let model_id = profile.model_id();
+        let cached = self
+            .load_cached_tag_vectors(profile, model_id)
+            .unwrap_or_default();
+        let mut seen = std::collections::HashSet::new();
+        let mut missing = Vec::new();
+        for tag in library_tags
+            .iter()
+            .map(String::as_str)
+            .chain(assetcraft::BUILTIN_TAG_VOCABULARY.iter().copied())
+        {
+            let trimmed = tag.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if seen.insert(lower.clone()) && !cached.contains_key(&lower) {
+                missing.push(trimmed.to_owned());
+            }
+        }
+        missing
+    }
+
+    /// Embed a batch of uncached tag names, merge them into the RAM and disk caches for
+    /// `profile`, and return how many tags were embedded.
+    pub(super) fn embed_vocab_batch(
+        &self,
+        profile: SemanticModelProfile,
+        eg2_soft_tokens: usize,
+        compute: ComputeDevicePreference,
+        tags: &[String],
+    ) -> Result<usize, String> {
+        if tags.is_empty() {
+            return Ok(0);
+        }
+        let engine = self.get_or_load(profile, eg2_soft_tokens, compute)?;
+        let model_id = engine.model_id();
+        let mut newly_embedded = Vec::with_capacity(tags.len());
+        for tag in tags {
+            let mut v = engine
+                .embed_text_query(tag)
+                .map_err(|err| err.to_string())?;
+            let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            if norm > 1e-12 {
+                for x in &mut v {
+                    *x /= norm;
+                }
+            }
+            newly_embedded.push((tag.to_ascii_lowercase(), v));
+        }
+        let count = newly_embedded.len();
+        let mut snapshot = self.load_cached_tag_vectors(profile, model_id)?;
+        for (lower, vec) in newly_embedded {
+            snapshot.insert(lower, vec);
+        }
+        assetcraft::save_tag_vocab_disk_cache(profile, model_id, &snapshot);
+        if let Ok(mut guard) = self.tag_vector_cache.lock() {
+            *guard = Some(CachedTagVectors {
+                model_id: model_id.to_owned(),
+                by_lower: snapshot,
+                disk_loaded: true,
+            });
+        }
+        self.invalidate_vocab_cache();
+        self.touch();
+        Ok(count)
+    }
+
     pub(super) async fn get_or_build_vocab(
         &self,
         catalog_path: &PathBuf,
         catalog: &mut Catalog,
+        profile: SemanticModelProfile,
         engine: &dyn SemanticEngine,
     ) -> Result<Vec<PrecomputedTagVector>, String> {
         let model_id = engine.model_id();
@@ -390,10 +506,38 @@ impl SharedSemanticEngine {
         {
             return Ok(cached.vectors.clone());
         }
+
+        // Load reusable per-tag vectors (from RAM, seeded once per model from disk cache) so
+        // built-in tags and unchanged library tags are never re-embedded across restarts or edits.
+        let mut seed_vectors = self.load_cached_tag_vectors(profile, model_id)?;
+        let prev_count = seed_vectors.len();
         let vectors = catalog
-            .precompute_tag_vocabulary(engine, true)
+            .precompute_tag_vocabulary_cached(engine, true, &seed_vectors)
             .await
             .map_err(|err| err.to_string())?;
+
+        // Persist all newly computed tag embeddings (both built-in and custom library tags) to
+        // disk so future sessions and tag edits reuse them in < 1 ms.
+        let mut changed = false;
+        for item in &vectors {
+            let lower = item.tag.to_ascii_lowercase();
+            if seed_vectors
+                .insert(lower, item.vector_unit.clone())
+                .is_none()
+            {
+                changed = true;
+            }
+        }
+        if changed || prev_count == 0 {
+            assetcraft::save_tag_vocab_disk_cache(profile, model_id, &seed_vectors);
+        }
+        if let Ok(mut guard) = self.tag_vector_cache.lock() {
+            *guard = Some(CachedTagVectors {
+                model_id: model_id.to_owned(),
+                by_lower: seed_vectors,
+                disk_loaded: true,
+            });
+        }
         if let Ok(mut guard) = self.vocab_cache.lock() {
             *guard = Some(CachedTagVocab {
                 catalog_path: catalog_path.clone(),
@@ -833,11 +977,14 @@ pub(super) struct TagSuggestionResult {
     pub(super) catalog_path: PathBuf,
     pub(super) asset_ids: Vec<Uuid>,
     pub(super) suggestions: TagSuggestOutcome,
+    pub(super) cancelled: bool,
 }
 
 pub(super) struct OnDemandTagSuggestJob {
     pub(super) catalog_path: PathBuf,
     pub(super) asset_ids: Vec<Uuid>,
+    stage: Arc<Mutex<String>>,
+    cancel: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
     result: Arc<Mutex<Option<TagSuggestOutcome>>>,
 }
@@ -845,6 +992,34 @@ pub(super) struct OnDemandTagSuggestJob {
 const MAX_BATCH_SUGGEST_ASSETS: usize = 24;
 
 impl OnDemandTagSuggestJob {
+    pub(super) fn title(&self) -> String {
+        if self.asset_ids.len() <= 1 {
+            "Suggest tags (AI)".to_owned()
+        } else {
+            format!("Suggest tags ({} assets)", self.asset_ids.len())
+        }
+    }
+
+    pub(super) fn status_label(&self) -> String {
+        if self.cancel.load(Ordering::Acquire) {
+            "Cancelling…".to_owned()
+        } else {
+            self.stage
+                .lock()
+                .ok()
+                .map(|s| s.clone())
+                .unwrap_or_else(|| "Running".to_owned())
+        }
+    }
+
+    pub(super) fn cancel(&self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+
+    pub(super) fn is_cancelling(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+
     pub(super) fn start(
         path: PathBuf,
         asset_ids: Vec<Uuid>,
@@ -853,12 +1028,22 @@ impl OnDemandTagSuggestJob {
         compute: ComputeDevicePreference,
         shared_engine: SharedSemanticEngine,
     ) -> Self {
+        let stage = Arc::new(Mutex::new("Loading semantic model…".to_owned()));
+        let cancel = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
         let result = Arc::new(Mutex::new(None));
+        let w_stage = Arc::clone(&stage);
+        let w_cancel = Arc::clone(&cancel);
         let w_done = Arc::clone(&done);
-        let w_result = Arc::clone(&result);
+        let result_ref = Arc::clone(&result);
         let targets = asset_ids.clone();
         let catalog_path = path.clone();
+
+        let set_stage = move |stage: &Arc<Mutex<String>>, text: String| {
+            if let Ok(mut guard) = stage.lock() {
+                *guard = text;
+            }
+        };
 
         if let Err(err) = std::thread::Builder::new()
             .name("assetcraft-suggest-tags".to_owned())
@@ -872,110 +1057,132 @@ impl OnDemandTagSuggestJob {
                 let _finish_guard = FinishGuard(w_done);
                 let _interactive_guard = shared_engine.acquire_interactive();
                 let engine_for_task = shared_engine.clone();
-                let outcome = match shared_engine.get_or_load(profile, eg2_soft_tokens, compute) {
-                    Ok(engine) => block_on(async move {
-                        let mut catalog = Catalog::open(&path).await.map_err(|e| e.to_string())?;
-                        let vocab = engine_for_task
-                            .get_or_build_vocab(&path, &mut catalog, engine.as_ref())
-                            .await?;
-                        let sample: Vec<Uuid> = targets
-                            .iter()
-                            .copied()
-                            .take(MAX_BATCH_SUGGEST_ASSETS)
-                            .collect();
-                        let res = if sample.len() == 1 {
-                            let id = sample[0];
-                            let _ = catalog
-                                .embed_asset_with_providers(
-                                    id,
-                                    engine.as_ref(),
-                                    &DesktopMediaProvider,
-                                    &DesktopMediaProvider,
-                                )
-                                .await
-                                .map_err(|e| e.to_string())?;
-                            catalog
-                                .suggest_tags_with_vocab(
-                                    id,
-                                    engine.model_id(),
-                                    &vocab,
-                                    engine.min_similarity_threshold(),
-                                    8,
-                                )
-                                .await
-                                .map_err(|e| e.to_string())
-                        } else {
-                            use std::collections::HashMap;
-                            let mut accum: HashMap<String, (String, f32, usize, bool)> =
-                                HashMap::new();
-                            let threshold = engine.min_similarity_threshold();
-                            for id in &sample {
+                let outcome = if w_cancel.load(Ordering::Acquire) {
+                    Ok(Vec::new())
+                } else {
+                    match shared_engine.get_or_load(profile, eg2_soft_tokens, compute) {
+                        Ok(engine) => block_on(async move {
+                            if w_cancel.load(Ordering::Acquire) {
+                                return Ok(Vec::new());
+                            }
+                            set_stage(&w_stage, "Building tag vocabulary…".to_owned());
+                            let mut catalog =
+                                Catalog::open(&path).await.map_err(|e| e.to_string())?;
+                            let vocab = engine_for_task
+                                .get_or_build_vocab(&path, &mut catalog, profile, engine.as_ref())
+                                .await?;
+                            if w_cancel.load(Ordering::Acquire) {
+                                let _ = catalog.close().await;
+                                return Ok(Vec::new());
+                            }
+                            let sample: Vec<Uuid> = targets
+                                .iter()
+                                .copied()
+                                .take(MAX_BATCH_SUGGEST_ASSETS)
+                                .collect();
+                            let res = if sample.len() == 1 {
+                                set_stage(&w_stage, "Analyzing asset & matching tags…".to_owned());
+                                let id = sample[0];
                                 let _ = catalog
                                     .embed_asset_with_providers(
-                                        *id,
+                                        id,
                                         engine.as_ref(),
                                         &DesktopMediaProvider,
                                         &DesktopMediaProvider,
                                     )
-                                    .await;
-                                if let Ok(list) = catalog
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                                catalog
                                     .suggest_tags_with_vocab(
-                                        *id,
+                                        id,
                                         engine.model_id(),
                                         &vocab,
-                                        threshold,
-                                        12,
+                                        engine.min_similarity_threshold(),
+                                        8,
                                     )
                                     .await
-                                {
-                                    for item in list {
-                                        let key = item.tag.to_ascii_lowercase();
-                                        accum
-                                            .entry(key)
-                                            .and_modify(|e| {
-                                                e.1 += item.score;
-                                                e.2 += 1;
-                                                e.3 |= item.is_library_tag;
-                                            })
-                                            .or_insert((
-                                                item.tag,
-                                                item.score,
-                                                1,
-                                                item.is_library_tag,
-                                            ));
+                                    .map_err(|e| e.to_string())
+                            } else {
+                                use std::collections::HashMap;
+                                let mut accum: HashMap<String, (String, f32, usize, bool)> =
+                                    HashMap::new();
+                                let threshold = engine.min_similarity_threshold();
+                                let total = sample.len();
+                                for (idx, id) in sample.iter().enumerate() {
+                                    if w_cancel.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                    set_stage(
+                                        &w_stage,
+                                        format!("Analyzing asset {}/{total}…", idx + 1),
+                                    );
+                                    let _ = catalog
+                                        .embed_asset_with_providers(
+                                            *id,
+                                            engine.as_ref(),
+                                            &DesktopMediaProvider,
+                                            &DesktopMediaProvider,
+                                        )
+                                        .await;
+                                    if let Ok(list) = catalog
+                                        .suggest_tags_with_vocab(
+                                            *id,
+                                            engine.model_id(),
+                                            &vocab,
+                                            threshold,
+                                            12,
+                                        )
+                                        .await
+                                    {
+                                        for item in list {
+                                            let key = item.tag.to_ascii_lowercase();
+                                            accum
+                                                .entry(key)
+                                                .and_modify(|e| {
+                                                    e.1 += item.score;
+                                                    e.2 += 1;
+                                                    e.3 |= item.is_library_tag;
+                                                })
+                                                .or_insert((
+                                                    item.tag,
+                                                    item.score,
+                                                    1,
+                                                    item.is_library_tag,
+                                                ));
+                                        }
                                     }
                                 }
-                            }
-                            let denom = sample.len().max(1) as f32;
-                            let mut merged: Vec<TagSuggestion> = accum
-                                .into_values()
-                                .map(|(tag, sum, count, is_library_tag)| {
-                                    // Weight both average confidence and coverage across selection.
-                                    let avg = sum / (count as f32);
-                                    let coverage = (count as f32) / denom;
-                                    TagSuggestion {
-                                        tag,
-                                        score: avg * (0.65 + 0.35 * coverage),
-                                        is_library_tag,
-                                    }
-                                })
-                                .collect();
-                            merged.sort_by(|a, b| {
-                                b.score
-                                    .total_cmp(&a.score)
-                                    .then_with(|| b.is_library_tag.cmp(&a.is_library_tag))
-                                    .then_with(|| a.tag.cmp(&b.tag))
-                            });
-                            merged.truncate(8);
-                            Ok(merged)
-                        };
-                        let _ = catalog.close().await;
-                        engine_for_task.touch();
-                        res
-                    }),
-                    Err(err) => Err(err),
+                                let denom = sample.len().max(1) as f32;
+                                let mut merged: Vec<TagSuggestion> = accum
+                                    .into_values()
+                                    .map(|(tag, sum, count, is_library_tag)| {
+                                        // Weight both average confidence and coverage across selection.
+                                        let avg = sum / (count as f32);
+                                        let coverage = (count as f32) / denom;
+                                        TagSuggestion {
+                                            tag,
+                                            score: avg * (0.65 + 0.35 * coverage),
+                                            is_library_tag,
+                                        }
+                                    })
+                                    .collect();
+                                merged.sort_by(|a, b| {
+                                    b.score
+                                        .total_cmp(&a.score)
+                                        .then_with(|| b.is_library_tag.cmp(&a.is_library_tag))
+                                        .then_with(|| a.tag.cmp(&b.tag))
+                                });
+                                merged.truncate(8);
+                                Ok(merged)
+                            };
+                            let _ = catalog.close().await;
+                            engine_for_task.touch();
+                            res
+                        }),
+                        Err(err) => Err(err),
+                    }
                 };
-                if let Ok(mut guard) = w_result.lock() {
+                if let Ok(mut guard) = result_ref.lock() {
                     *guard = Some(outcome);
                 }
             })
@@ -989,6 +1196,8 @@ impl OnDemandTagSuggestJob {
         Self {
             catalog_path,
             asset_ids,
+            stage,
+            cancel,
             done,
             result,
         }
@@ -1009,6 +1218,37 @@ impl OnDemandTagSuggestJob {
             catalog_path: self.catalog_path.clone(),
             asset_ids: self.asset_ids.clone(),
             suggestions,
+            cancelled: self.cancel.load(Ordering::Acquire),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tag_vocab_disk_cache_round_trips_and_rejects_mismatched_or_corrupt_data() {
+        let mut entries = std::collections::HashMap::new();
+        entries.insert("portrait".to_owned(), vec![0.6, 0.8]);
+        entries.insert("landscape".to_owned(), vec![1.0, 0.0]);
+
+        let encoded = assetcraft::encode_tag_vocab_cache("siglip2-base", &entries);
+        let decoded =
+            assetcraft::decode_tag_vocab_cache(&encoded, "siglip2-base").expect("valid cache");
+        assert_eq!(decoded.len(), entries.len());
+        for (k, expected) in &entries {
+            let actual = &decoded[k];
+            for (a, b) in actual.iter().zip(expected.iter()) {
+                assert!((a - b).abs() < 1e-3);
+            }
+        }
+
+        // Wrong model ID must be rejected.
+        assert!(assetcraft::decode_tag_vocab_cache(&encoded, "other-model").is_none());
+
+        // Truncated or bad magic must be rejected.
+        assert!(assetcraft::decode_tag_vocab_cache(&encoded[..8], "siglip2-base").is_none());
+        let mut bad_magic = encoded.clone();
+        bad_magic[0] = b'X';
+        assert!(assetcraft::decode_tag_vocab_cache(&bad_magic, "siglip2-base").is_none());
     }
 }

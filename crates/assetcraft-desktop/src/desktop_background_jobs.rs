@@ -41,6 +41,7 @@ pub(super) enum IncrementalTask {
     IndexMetadata,
     Ocr,
     SemanticEmbeddings,
+    TagVocabulary,
 }
 
 impl IncrementalTask {
@@ -50,6 +51,7 @@ impl IncrementalTask {
             Self::IndexMetadata => format!("Indexing {library_name}"),
             Self::Ocr => format!("OCR {library_name}"),
             Self::SemanticEmbeddings => format!("Semantic AI {library_name}"),
+            Self::TagVocabulary => format!("Tag vocabulary {library_name}"),
         }
     }
 
@@ -59,11 +61,26 @@ impl IncrementalTask {
             Self::IndexMetadata => format!("Index {library_name}"),
             Self::Ocr => format!("OCR {library_name}"),
             Self::SemanticEmbeddings => format!("Semantic AI {library_name}"),
+            Self::TagVocabulary => format!("Tag vocabulary {library_name}"),
+        }
+    }
+
+    fn unit_label(self) -> &'static str {
+        match self {
+            Self::TagVocabulary => "tags",
+            _ => "assets",
         }
     }
 
     fn is_ai_task(self) -> bool {
-        matches!(self, Self::Ocr | Self::SemanticEmbeddings)
+        matches!(
+            self,
+            Self::Ocr | Self::SemanticEmbeddings | Self::TagVocabulary
+        )
+    }
+
+    fn is_semantic_task(self) -> bool {
+        matches!(self, Self::SemanticEmbeddings | Self::TagVocabulary)
     }
 
     fn batch_size(self) -> usize {
@@ -72,6 +89,7 @@ impl IncrementalTask {
             Self::IndexMetadata => 8,
             // Process 1 asset per batch with gentle pacing so background AI stays responsive.
             Self::Ocr | Self::SemanticEmbeddings => 1,
+            Self::TagVocabulary => 16,
         }
     }
 
@@ -80,7 +98,7 @@ impl IncrementalTask {
             Self::Reconcile => Duration::ZERO,
             Self::IndexMetadata => Duration::from_millis(20),
             Self::Ocr => Duration::from_millis(250),
-            Self::SemanticEmbeddings => semantic_perf.inter_batch_pause(),
+            Self::SemanticEmbeddings | Self::TagVocabulary => semantic_perf.inter_batch_pause(),
         }
     }
 
@@ -90,7 +108,7 @@ impl IncrementalTask {
         semantic_profile: SemanticModelProfile,
     ) -> Result<(), assetcraft::Error> {
         match self {
-            Self::Reconcile => Ok(()),
+            Self::Reconcile | Self::TagVocabulary => Ok(()),
             Self::IndexMetadata => catalog.reset_index().await,
             Self::Ocr => catalog.reset_ocr().await,
             Self::SemanticEmbeddings => {
@@ -107,7 +125,7 @@ impl IncrementalTask {
         semantic_profile: SemanticModelProfile,
     ) -> Result<u64, assetcraft::Error> {
         match self {
-            Self::Reconcile => Ok(0),
+            Self::Reconcile | Self::TagVocabulary => Ok(0),
             Self::IndexMetadata => catalog.unindexed_count().await,
             Self::Ocr => catalog.ocr_pending_count().await,
             Self::SemanticEmbeddings => {
@@ -134,7 +152,7 @@ impl IncrementalTask {
         skip_ids: &mut HashSet<Uuid>,
     ) -> Result<BatchProgress, assetcraft::Error> {
         match self {
-            Self::Reconcile => Ok(BatchProgress::Assets(0)),
+            Self::Reconcile | Self::TagVocabulary => Ok(BatchProgress::Assets(0)),
             Self::IndexMetadata => catalog
                 .index_unindexed_skipping(limit, skip_ids)
                 .await
@@ -205,8 +223,10 @@ impl PausedBackgroundJob {
 
     pub(super) fn status_label(&self) -> String {
         format!(
-            "Paused after {} assets ({} remaining)",
-            self.processed, self.remaining
+            "Paused after {} {} ({} remaining)",
+            self.processed,
+            self.task.unit_label(),
+            self.remaining
         )
     }
 }
@@ -296,7 +316,7 @@ impl RunningBackgroundJob {
                         return;
                     }
                     let initial_runtime = read_runtime();
-                    if task == IncrementalTask::SemanticEmbeddings
+                    if task.is_semantic_task()
                         && (initial_runtime.perf == SemanticPerfProfile::Off
                             || !semantic_model_status(effective_profile).installed)
                     {
@@ -311,6 +331,69 @@ impl RunningBackgroundJob {
                             return;
                         }
                     };
+                    if task == IncrementalTask::TagVocabulary {
+                        let library_tags = match catalog.library_tag_names().await {
+                            Ok(tags) => tags,
+                            Err(err) => {
+                                if let Ok(mut guard) = w_error.lock() {
+                                    *guard = Some(err.to_string());
+                                }
+                                let _ = catalog.close().await;
+                                return;
+                            }
+                        };
+                        let _ = catalog.close().await;
+                        let missing =
+                            semantic_engine.missing_vocab_tags(effective_profile, &library_tags);
+                        let initial = missing.len() as u64;
+                        w_total.store(initial, Ordering::Relaxed);
+                        w_remaining.store(initial, Ordering::Relaxed);
+                        if initial == 0 {
+                            return;
+                        }
+                        let batch = task.batch_size();
+                        for chunk in missing.chunks(batch) {
+                            while semantic_engine.is_interactive_active()
+                                && !w_cancel.load(Ordering::Relaxed)
+                            {
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
+                            if w_cancel.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let runtime = read_runtime();
+                            if runtime.perf == SemanticPerfProfile::Off {
+                                break;
+                            }
+                            match semantic_engine.embed_vocab_batch(
+                                effective_profile,
+                                runtime.perf.eg2_soft_tokens(),
+                                runtime.compute,
+                                chunk,
+                            ) {
+                                Ok(done) => {
+                                    let done = done as u64;
+                                    let prev_done =
+                                        w_processed.fetch_add(done, Ordering::Relaxed) + done;
+                                    w_remaining.store(
+                                        initial.saturating_sub(prev_done),
+                                        Ordering::Relaxed,
+                                    );
+                                }
+                                Err(err) => {
+                                    if let Ok(mut guard) = w_error.lock() {
+                                        *guard = Some(err);
+                                    }
+                                    break;
+                                }
+                            }
+                            let pause = task.inter_batch_pause(runtime.perf);
+                            if !pause.is_zero() && !w_cancel.load(Ordering::Relaxed) {
+                                std::thread::sleep(pause);
+                            }
+                        }
+                        return;
+                    }
                     if task == IncrementalTask::Reconcile {
                         match catalog.reconcile_library().await {
                             Ok(report) => {
@@ -445,8 +528,7 @@ impl RunningBackgroundJob {
             path: job.path,
             library_name: job.library_name,
             task: job.task,
-            semantic_profile: (job.task == IncrementalTask::SemanticEmbeddings)
-                .then_some(effective_profile),
+            semantic_profile: job.task.is_semantic_task().then_some(effective_profile),
             suppressed: false,
             cancel,
             done,
@@ -488,7 +570,10 @@ impl RunningBackgroundJob {
         if self.is_pausing() {
             format!("Pausing… ({processed} / {total})")
         } else {
-            format!("{processed} / {total} assets ({remaining} remaining)")
+            format!(
+                "{processed} / {total} {} ({remaining} remaining)",
+                self.task.unit_label()
+            )
         }
     }
 }
@@ -517,6 +602,7 @@ pub(super) struct BackgroundJobManager {
     semantic_profile: SemanticModelProfile,
     semantic_perf: SemanticPerfProfile,
     semantic_compute: ComputeDevicePreference,
+    ai_disabled: bool,
     live_semantic_runtime: Arc<Mutex<LiveSemanticRuntime>>,
 }
 
@@ -532,6 +618,7 @@ impl Default for BackgroundJobManager {
             semantic_profile: SemanticModelProfile::CompactSiglip2,
             semantic_perf: SemanticPerfProfile::Balanced,
             semantic_compute: ComputeDevicePreference::Auto,
+            ai_disabled: false,
             live_semantic_runtime: Arc::new(Mutex::new(LiveSemanticRuntime {
                 perf: SemanticPerfProfile::Balanced,
                 compute: ComputeDevicePreference::Auto,
@@ -547,6 +634,22 @@ impl BackgroundJobManager {
 
     pub(super) fn shared_semantic_engine(&self) -> SharedSemanticEngine {
         self.semantic_engine.clone()
+    }
+
+    pub(super) fn set_ai_disabled(&mut self, disabled: bool) {
+        self.ai_disabled = disabled;
+        if disabled {
+            for job in &mut self.active {
+                if job.task.is_ai_task() {
+                    job.suppressed = true;
+                    job.pause();
+                }
+            }
+            self.queued.retain(|job| !job.task.is_ai_task());
+            self.paused.retain(|job| !job.task.is_ai_task());
+            self.semantic_engine.unload();
+            self.ocr_engine.clear();
+        }
     }
 
     pub(super) fn set_semantic_config(
@@ -567,12 +670,11 @@ impl BackgroundJobManager {
         }
         if perf == SemanticPerfProfile::Off {
             for job in &self.active {
-                if job.task == IncrementalTask::SemanticEmbeddings {
+                if job.task.is_semantic_task() {
                     job.pause();
                 }
             }
-            self.queued
-                .retain(|job| job.task != IncrementalTask::SemanticEmbeddings);
+            self.queued.retain(|job| !job.task.is_semantic_task());
             self.semantic_engine.unload();
         } else if changed {
             self.semantic_engine.unload();
@@ -590,7 +692,7 @@ impl BackgroundJobManager {
     fn semantic_running(&self) -> bool {
         self.active
             .iter()
-            .any(|job| job.task == IncrementalTask::SemanticEmbeddings && !job.is_done())
+            .any(|job| job.task.is_semantic_task() && !job.is_done())
     }
 
     fn can_start(
@@ -625,9 +727,17 @@ impl BackgroundJobManager {
         task: IncrementalTask,
         force_reset: bool,
     ) {
-        let pinned_profile =
-            (task == IncrementalTask::SemanticEmbeddings).then_some(self.semantic_profile);
+        let pinned_profile = task.is_semantic_task().then_some(self.semantic_profile);
         self.enqueue_with_profile(path, library_name, task, force_reset, pinned_profile);
+    }
+
+    pub(super) fn enqueue_tag_vocabulary(&mut self, path: PathBuf, library_name: String) {
+        if !self.ai_disabled
+            && self.semantic_perf != SemanticPerfProfile::Off
+            && semantic_model_status(self.semantic_profile).installed
+        {
+            self.enqueue_auto(path, library_name, IncrementalTask::TagVocabulary);
+        }
     }
 
     fn enqueue_auto(&mut self, path: PathBuf, library_name: String, task: IncrementalTask) {
@@ -644,7 +754,10 @@ impl BackgroundJobManager {
         force_reset: bool,
         pinned_profile: Option<SemanticModelProfile>,
     ) {
-        let effective_profile = if task == IncrementalTask::SemanticEmbeddings {
+        if self.ai_disabled && task.is_ai_task() {
+            return;
+        }
+        let effective_profile = if task.is_semantic_task() {
             Some(pinned_profile.unwrap_or(self.semantic_profile))
         } else {
             None
@@ -663,7 +776,7 @@ impl BackgroundJobManager {
                     && !job.is_done()
                     && job.semantic_profile == effective_profile
             }) || self.queued.iter().any(|job| {
-                let queued_profile = if job.task == IncrementalTask::SemanticEmbeddings {
+                let queued_profile = if job.task.is_semantic_task() {
                     Some(job.semantic_profile.unwrap_or(self.semantic_profile))
                 } else {
                     None
@@ -681,13 +794,11 @@ impl BackgroundJobManager {
             }
             self.queued
                 .retain(|job| !(job.path == path && job.task == task));
-        } else if task == IncrementalTask::SemanticEmbeddings {
+        } else if task.is_semantic_task() {
             // A request for a different semantic profile supersedes any in-flight/queued job
             // for the previous profile on the same library.
             for job in &mut self.active {
-                if job.path == path
-                    && job.task == IncrementalTask::SemanticEmbeddings
-                    && job.semantic_profile != effective_profile
+                if job.path == path && job.task == task && job.semantic_profile != effective_profile
                 {
                     job.suppressed = true;
                     job.pause();
@@ -695,9 +806,7 @@ impl BackgroundJobManager {
             }
             self.queued.retain(|job| {
                 let queued_profile = job.semantic_profile.unwrap_or(self.semantic_profile);
-                !(job.path == path
-                    && job.task == IncrementalTask::SemanticEmbeddings
-                    && Some(queued_profile) != effective_profile)
+                !(job.path == path && job.task == task && Some(queued_profile) != effective_profile)
             });
         }
 
@@ -731,13 +840,19 @@ impl BackgroundJobManager {
             library_name.clone(),
             IncrementalTask::IndexMetadata,
         );
-        if auto_ocr && ocrs_model_status().installed {
+        if !self.ai_disabled && auto_ocr && ocrs_model_status().installed {
             self.enqueue_auto(path.clone(), library_name.clone(), IncrementalTask::Ocr);
         }
-        if self.semantic_perf != SemanticPerfProfile::Off
+        if !self.ai_disabled
+            && self.semantic_perf != SemanticPerfProfile::Off
             && semantic_model_status(self.semantic_profile).installed
         {
-            self.enqueue_auto(path, library_name, IncrementalTask::SemanticEmbeddings);
+            self.enqueue_auto(
+                path.clone(),
+                library_name.clone(),
+                IncrementalTask::SemanticEmbeddings,
+            );
+            self.enqueue_auto(path, library_name, IncrementalTask::TagVocabulary);
         }
     }
 
@@ -834,7 +949,7 @@ impl BackgroundJobManager {
                     completions.push(BackgroundJobCompletion {
                         title: job.task.report_title(&job.library_name),
                         tone: Tone::Bad,
-                        summary: format!("Failed after {processed} assets"),
+                        summary: format!("Failed after {processed} {}", job.task.unit_label()),
                         details: vec![err],
                     });
                 } else if total > 0 {
@@ -861,7 +976,7 @@ impl BackgroundJobManager {
                         completions.push(BackgroundJobCompletion {
                             title: job.task.report_title(&job.library_name),
                             tone: Tone::Good,
-                            summary: format!("Completed ({processed} assets)"),
+                            summary: format!("Completed ({processed} {})", job.task.unit_label()),
                             details: Vec::new(),
                         });
                     } else {
@@ -887,10 +1002,11 @@ impl BackgroundJobManager {
                 library_name.clone(),
                 IncrementalTask::IndexMetadata,
             );
-            if auto_ocr && ocrs_model_status().installed {
+            if !self.ai_disabled && auto_ocr && ocrs_model_status().installed {
                 self.enqueue_auto(path.clone(), library_name.clone(), IncrementalTask::Ocr);
             }
-            if self.semantic_perf != SemanticPerfProfile::Off
+            if !self.ai_disabled
+                && self.semantic_perf != SemanticPerfProfile::Off
                 && semantic_model_status(self.semantic_profile).installed
             {
                 self.enqueue_auto(path, library_name, IncrementalTask::SemanticEmbeddings);

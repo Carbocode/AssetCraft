@@ -92,6 +92,7 @@ impl AssetCraftTools {
                         "name": c.name,
                         "icon": c.appearance.icon,
                         "color": c.appearance.color,
+                        "sort_order": c.sort_order,
                         "asset_count": count,
                     })
                 })

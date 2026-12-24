@@ -102,6 +102,11 @@ pub(crate) enum LibraryCatalogStep {
         assets: Vec<Uuid>,
         edit: MetadataEdit,
     },
+    MoveCategory {
+        id: Uuid,
+        parent: Option<Uuid>,
+        position: usize,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,6 +136,13 @@ pub(crate) async fn apply_library_steps(
                 if !assets.is_empty() {
                     catalog.edit_metadata(assets, edit).await?;
                 }
+            }
+            LibraryCatalogStep::MoveCategory {
+                id,
+                parent,
+                position,
+            } => {
+                catalog.move_category(*id, *parent, Some(*position)).await?;
             }
         }
     }

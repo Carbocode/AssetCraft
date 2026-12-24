@@ -93,6 +93,15 @@ The repository is organized as a standard Rust Cargo Workspace (`Cargo.toml` roo
   - Guard all floating-point divisions (`width > 0.0 && height > 0.0 && is_finite()`, `pixels_per_point > 0.0`).
   - Never clone large CPU meshes (e.g., 400k-vertex font specimens) on every egui repaint frame; cache an `Arc<Mesh>`.
 
+### Semantic Models & Bundled Tag Vocabulary
+- **Regenerate bundled tag vocabulary caches on vocabulary or model changes**: `crates/assetcraft-core/assets/vocab/*.bin` stores precomputed `f16` (`ACVB` v2) L2-normalized embeddings for `BUILTIN_TAG_VOCABULARY` keyed by exact `model_id`. Whenever you add/edit entries in `BUILTIN_TAG_VOCABULARY` **or** upgrade/change a semantic model (new `model_id`, weights, or tokenizer), regenerate the affected bundled cache(s) with:
+  ```bash
+  cargo run --release --locked -p assetcraft-core --example export_tag_vocab -- max crates/assetcraft-core/assets/vocab/embeddinggemma2-fp16.bin
+  # and for CompactSiglip2 if bundled:
+  cargo run --release --locked -p assetcraft-core --example export_tag_vocab -- compact crates/assetcraft-core/assets/vocab/siglip2-base-patch16-224.bin
+  ```
+- User-side disk caches (`tag_vocab_v1.bin` inside each model directory) store `model_id` in the header and are automatically discarded and rebuilt if `model_id` changes. `semantic::tests::bundled_eg2_tag_vocab_covers_every_builtin_tag` enforces parity in CI.
+
 ---
 
 ## 4. Verification Checklist Before Finishing Any Change

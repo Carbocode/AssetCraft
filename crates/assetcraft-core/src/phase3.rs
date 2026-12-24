@@ -1593,12 +1593,33 @@ impl Catalog {
         Ok(out)
     }
 
+    /// Return all tag names defined in the library, sorted case-insensitively.
+    pub async fn library_tag_names(&mut self) -> Result<Vec<String>, Error> {
+        sqlx::query_scalar("SELECT name FROM library_tag ORDER BY name COLLATE NOCASE")
+            .fetch_all(&mut self.db)
+            .await
+            .map_err(Error::from)
+    }
+
     /// Build precomputed unit vectors for the library's existing tags (plus optionally the
     /// built-in creative vocabulary) so zero-shot tag suggestions run in < 0.1 ms per asset.
     pub async fn precompute_tag_vocabulary(
         &mut self,
         engine: &dyn SemanticEngine,
         include_builtin_vocab: bool,
+    ) -> Result<Vec<PrecomputedTagVector>, SemanticError> {
+        self.precompute_tag_vocabulary_cached(engine, include_builtin_vocab, &HashMap::new())
+            .await
+    }
+
+    /// Like [`Self::precompute_tag_vocabulary`], but reuses any unit vectors already present in
+    /// `cached_by_lower` (keyed by lowercase tag name) so previously embedded built-in or library
+    /// tags are never recomputed.
+    pub async fn precompute_tag_vocabulary_cached(
+        &mut self,
+        engine: &dyn SemanticEngine,
+        include_builtin_vocab: bool,
+        cached_by_lower: &HashMap<String, Vec<f32>>,
     ) -> Result<Vec<PrecomputedTagVector>, SemanticError> {
         let library_tags: Vec<String> =
             sqlx::query_scalar("SELECT name FROM library_tag ORDER BY name COLLATE NOCASE")
@@ -1607,32 +1628,40 @@ impl Catalog {
                 .map_err(|err| SemanticError::Engine(err.to_string()))?;
 
         let mut seen_lower: HashSet<String> = HashSet::new();
-        let mut candidates: Vec<(String, bool)> = Vec::new();
+        let mut candidates: Vec<(String, String, bool)> = Vec::new();
         for tag in library_tags {
             let trimmed = tag.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            if seen_lower.insert(trimmed.to_ascii_lowercase()) {
-                candidates.push((trimmed.to_owned(), true));
+            let lower = trimmed.to_ascii_lowercase();
+            if seen_lower.insert(lower.clone()) {
+                candidates.push((trimmed.to_owned(), lower, true));
             }
         }
         if include_builtin_vocab {
             for &tag in BUILTIN_TAG_VOCABULARY {
-                if seen_lower.insert(tag.to_ascii_lowercase()) {
-                    candidates.push((tag.to_owned(), false));
+                let lower = tag.to_ascii_lowercase();
+                if seen_lower.insert(lower.clone()) {
+                    candidates.push((tag.to_owned(), lower, false));
                 }
             }
         }
 
         let mut vectors = Vec::with_capacity(candidates.len());
-        for (tag, is_library_tag) in candidates {
-            let mut v = engine.embed_text_query(&tag)?;
-            l2_normalize(&mut v);
+        for (tag, lower, is_library_tag) in candidates {
+            let vector_unit =
+                if let Some(cached) = cached_by_lower.get(&lower).filter(|v| !v.is_empty()) {
+                    cached.clone()
+                } else {
+                    let mut v = engine.embed_text_query(&tag)?;
+                    l2_normalize(&mut v);
+                    v
+                };
             vectors.push(PrecomputedTagVector {
                 tag,
                 is_library_tag,
-                vector_unit: v,
+                vector_unit,
             });
         }
         Ok(vectors)

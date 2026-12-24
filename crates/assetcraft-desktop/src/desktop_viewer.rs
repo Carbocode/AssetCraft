@@ -110,6 +110,9 @@ pub enum ViewerAction {
     AddTimedComment,
     EditComment(CommentEdit),
     OpenExternal,
+    PickSubtitle,
+    OpenSubtitleSettings,
+    UpdateSubtitlePreferences(crate::desktop_subtitles::SubtitlePreferences),
 }
 
 struct ViewerPan {
@@ -435,8 +438,59 @@ impl Viewer {
         self.open.as_ref()?.catalog.as_ref().map(|(id, _)| *id)
     }
 
+    pub fn uses_space_for_playback(&self) -> bool {
+        let Some(open) = self.open.as_ref() else {
+            return false;
+        };
+        open.format
+            .is_some_and(|format| format.is_audio() || format.is_video())
+            || self.player.has_clip()
+    }
+
+    pub fn accepts_quick_preview_close(
+        &self,
+        ctx: &craft::egui::Context,
+        is_plain_space: bool,
+    ) -> bool {
+        let Some(open) = self.open.as_ref() else {
+            return false;
+        };
+        if any_open(ctx, OpenFilter::Keys) {
+            return false;
+        }
+        if is_plain_space && self.uses_space_for_playback() {
+            return false;
+        }
+        let slider_focused = [open.slider_id, open.transport_slider]
+            .into_iter()
+            .flatten()
+            .any(|id| focus::has(ctx, id));
+        !(slider_focused
+            || open.comments.editing()
+            || open.comments.saving
+            || (open.format.is_some_and(Format::is_font) && self.font.control_focused(ctx))
+            || (open.format == Some(Format::Text) && self.text.focused(ctx))
+            || (open
+                .format
+                .is_some_and(|format| format.is_audio() || format.is_video())
+                && self.player.control_focused(ctx))
+            || (open.format.is_some_and(Format::is_model) && self.scene.projection_focused(ctx))
+            || focus::focused_rec(ctx).is_some_and(|focused| focused.stop.text))
+    }
+
     pub fn path(&self) -> Option<&std::path::Path> {
         self.open.as_ref().map(|open| open.path.as_path())
+    }
+
+    pub fn load_subtitle(&mut self, path: PathBuf) -> Result<String, String> {
+        self.player.load_subtitle(path)
+    }
+
+    pub fn set_subtitle_preferences(
+        &mut self,
+        prefs: crate::desktop_subtitles::SubtitlePreferences,
+    ) {
+        self.player.set_subtitle_preferences(prefs);
     }
 
     pub fn open(
@@ -479,7 +533,7 @@ impl Viewer {
             return;
         }
         if format.is_video() || format.is_audio() {
-            self.player.open(path, format);
+            self.player.open(path, display_name.to_owned(), format);
             if let Some(open) = self.open.as_ref() {
                 Self::load_comments(&self.comment_queue, generation, open);
             }
@@ -997,9 +1051,18 @@ impl Viewer {
                         Self::load_comments(&self.comment_queue, self.generation, open);
                     }
                 }
-                let (slider, edit) = self.player.show(ui, name, &mut open.comments, writable);
-                open.transport_slider = slider;
-                return edit.map(ViewerAction::EditComment);
+                let output = self.player.show(ui, name, &mut open.comments, writable);
+                open.transport_slider = output.slider;
+                if output.pick_subtitle {
+                    return Some(ViewerAction::PickSubtitle);
+                }
+                if output.open_subtitle_settings {
+                    return Some(ViewerAction::OpenSubtitleSettings);
+                }
+                if let Some(prefs) = output.updated_subtitle_prefs {
+                    return Some(ViewerAction::UpdateSubtitlePreferences(prefs));
+                }
+                return output.comment_edit.map(ViewerAction::EditComment);
             }
             if format.is_font() {
                 self.font.show(ui);

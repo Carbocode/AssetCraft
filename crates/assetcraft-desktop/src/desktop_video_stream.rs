@@ -6,6 +6,9 @@ use super::{
     ReadSeekSource, ThumbError, VideoFrame, avi, decode_keyframe, failed, isobmff, matroska,
     mpegts, mxf, open_movie, playback_decoder, playback_packet_safe, supported,
 };
+use crate::desktop_movie_audio::{
+    AudioTrackInfo, is_supported_audio_codec, normalize_language, normalize_mp4_handler_name,
+};
 use assetcraft::local_file;
 use assetcraft_hwvideo::PlaybackFrame;
 
@@ -83,7 +86,7 @@ pub struct Video {
     timeline: Arc<[i64]>,
     sorted_keys: Vec<(i64, usize)>,
     duration: i64,
-    audio_offset: Option<i64>,
+    audio_tracks: Vec<AudioTrackInfo>,
     cursor: usize,
     decoder: Option<HybridVideoDecoder>,
     entry: u32,
@@ -246,7 +249,7 @@ impl Video {
         let duration = duration
             .unwrap_or(sample_end.max(last.saturating_add(DEFAULT_FRAME_NS)))
             .max(last.saturating_add(1));
-        let audio_offset = container.audio_offset(src.len());
+        let audio_tracks = container.audio_tracks();
         let params = container.params(track, samples[sorted_keys[0].1].entry);
         let large = params.width.unwrap_or(0).max(params.height.unwrap_or(0)) > STILL_EDGE;
         Ok(Self {
@@ -258,7 +261,7 @@ impl Video {
             timeline: timeline.into(),
             sorted_keys,
             duration,
-            audio_offset,
+            audio_tracks,
             cursor: 0,
             decoder: None,
             entry: 0,
@@ -288,8 +291,17 @@ impl Video {
     pub fn duration(&self) -> i64 {
         self.duration
     }
-    pub fn audio_offset(&self) -> Option<i64> {
-        self.audio_offset
+    pub fn audio_tracks(&self) -> &[AudioTrackInfo] {
+        &self.audio_tracks
+    }
+    pub fn default_audio_track(&self) -> Option<usize> {
+        if self.audio_tracks.is_empty() {
+            return None;
+        }
+        self.audio_tracks
+            .iter()
+            .position(|track| track.is_default)
+            .or(Some(0))
     }
 
     /// Decode the frame shown at `target`, reusing the reference pictures when possible.
@@ -587,55 +599,137 @@ impl Container {
         }
     }
 
-    fn audio_offset(&self, _bytes: u64) -> Option<i64> {
-        let (codec, offset) = match self {
+    fn audio_tracks(&self) -> Vec<AudioTrackInfo> {
+        let mut tracks = Vec::new();
+        match self {
             Self::Mp4(file) => {
-                let track = &file.tracks[file.track_of_kind(isobmff::TrackKind::Audio)?];
-                let offset = track
-                    .edits
-                    .iter()
-                    .take_while(|edit| edit.media_time < 0)
-                    .fold(0i64, |total, edit| {
-                        total.saturating_add(
-                            i64::try_from(edit.segment_duration).unwrap_or(i64::MAX),
-                        )
+                for (index, track) in file.tracks.iter().enumerate() {
+                    if track.kind != isobmff::TrackKind::Audio
+                        || track.samples.is_empty()
+                        || track.timescale == 0
+                    {
+                        continue;
+                    }
+                    let params = track.codec_params();
+                    if !is_supported_audio_codec(params.codec) {
+                        continue;
+                    }
+                    let offset = track
+                        .edits
+                        .iter()
+                        .take_while(|edit| edit.media_time < 0)
+                        .fold(0i64, |total, edit| {
+                            total.saturating_add(
+                                i64::try_from(edit.segment_duration).unwrap_or(i64::MAX),
+                            )
+                        });
+                    let ordinal = tracks.len() + 1;
+                    tracks.push(AudioTrackInfo {
+                        container_index: index,
+                        ordinal,
+                        title: normalize_mp4_handler_name(&track.handler_name),
+                        language: normalize_language(&track.language),
+                        codec: params.codec.name(),
+                        channels: params.channels.filter(|&c| c > 0),
+                        offset_ns: ticks_ns(offset, file.timescale),
+                        is_default: track.enabled,
                     });
-                (track.codec_params().codec, ticks_ns(offset, file.timescale))
+                }
             }
             Self::Mkv(file) => {
-                let track = &file.tracks[file.track_of_kind(matroska::TrackKind::Audio)?];
-                if !track.frames_readable() {
-                    return None;
+                for (index, track) in file.tracks.iter().enumerate() {
+                    if track.kind != matroska::TrackKind::Audio
+                        || !track.frames_readable()
+                        || track.samples.is_empty()
+                    {
+                        continue;
+                    }
+                    let params = track.codec_params();
+                    if !is_supported_audio_codec(params.codec) {
+                        continue;
+                    }
+                    let Some(first) = track.samples.first() else {
+                        continue;
+                    };
+                    let language = track
+                        .language_bcp47
+                        .as_deref()
+                        .and_then(normalize_language)
+                        .or_else(|| normalize_language(&track.language));
+                    let title =
+                        (!track.name.trim().is_empty()).then(|| track.name.trim().to_owned());
+                    let ordinal = tracks.len() + 1;
+                    tracks.push(AudioTrackInfo {
+                        container_index: index,
+                        ordinal,
+                        title,
+                        language,
+                        codec: params.codec.name(),
+                        channels: params.channels.filter(|&c| c > 0),
+                        offset_ns: track.ticks_to_ns(first.pts),
+                        is_default: track.default,
+                    });
                 }
-                (
-                    track.codec_params().codec,
-                    track.ticks_to_ns(track.samples.first()?.pts),
-                )
             }
             Self::Avi(file) => {
-                let index = file
-                    .streams
-                    .iter()
-                    .position(|stream| stream.kind == avi::StreamKind::Audio)?;
-                (file.streams[index].codec_params().codec, 0)
+                for (index, stream) in file.streams.iter().enumerate() {
+                    if stream.kind != avi::StreamKind::Audio || stream.chunks.is_empty() {
+                        continue;
+                    }
+                    let params = stream.codec_params();
+                    if !is_supported_audio_codec(params.codec) {
+                        continue;
+                    }
+                    let title = stream
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let ordinal = tracks.len() + 1;
+                    tracks.push(AudioTrackInfo {
+                        container_index: index,
+                        ordinal,
+                        title,
+                        language: None,
+                        codec: params.codec.name(),
+                        channels: params.channels.filter(|&c| c > 0),
+                        offset_ns: 0,
+                        is_default: ordinal == 1,
+                    });
+                }
             }
             Self::Mxf(file) => {
-                let track = &file.tracks[file.track_of_kind(mxf::TrackKind::Sound)?];
-                (track.codec_params().codec, 0)
+                for (index, track) in file.tracks.iter().enumerate() {
+                    if track.kind != mxf::TrackKind::Sound || track.samples.is_empty() {
+                        continue;
+                    }
+                    let params = track.codec_params();
+                    if !is_supported_audio_codec(params.codec) {
+                        continue;
+                    }
+                    let title = track
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let ordinal = tracks.len() + 1;
+                    tracks.push(AudioTrackInfo {
+                        container_index: index,
+                        ordinal,
+                        title,
+                        language: None,
+                        codec: params.codec.name(),
+                        channels: params.channels.filter(|&c| c > 0),
+                        offset_ns: 0,
+                        is_default: ordinal == 1,
+                    });
+                }
             }
-            Self::Ts(..) => return None,
-        };
-        matches!(
-            codec,
-            CodecId::Aac
-                | CodecId::Opus
-                | CodecId::Alac
-                | CodecId::Mp3
-                | CodecId::Pcm
-                | CodecId::Flac
-                | CodecId::Vorbis
-        )
-        .then_some(offset)
+            Self::Ts(..) => {}
+        }
+        tracks
     }
 
     fn describe(&self, track: usize) -> Result<(Vec<Sample>, u8, Option<i64>), ThumbError> {

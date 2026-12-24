@@ -133,6 +133,7 @@ struct Original {
     dimensions: Option<PixelSize>,
     properties: Vec<(&'static str, String)>,
     text_page: Option<Arc<TextPage>>,
+    drag_thumb: Option<Arc<(u32, u32, Vec<u8>)>>,
     unsupported: bool,
     animated: Option<bool>,
 }
@@ -258,6 +259,12 @@ impl ThumbDecoder for ImageDecoder {
         }
         let (thumb_width, thumb_height, rgba) =
             downscale_rgba(&image, request.side.min(width.max(height)));
+        let drag_thumb = downscale_rgba(&image, 96.min(width.max(height)));
+        if let Ok(mut originals) = self.originals.lock()
+            && let Some(original) = originals.get_mut(path)
+        {
+            original.drag_thumb = Some(Arc::new(drag_thumb));
+        }
         Ok(DecodedThumb {
             width: thumb_width,
             height: thumb_height,
@@ -453,6 +460,275 @@ pub fn decode_poster(path: &Path, format: Format, cancel: &Cancel) -> Result<Ima
         read_asset_source(path, Some(format), cancel)?.0,
         cancel,
     )
+}
+
+/// Active theme colors extracted from `ColorTokens` so native OS drag previews
+/// match AssetCraft's in-app selection preview (dark/light mode, accent, syntax colors).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DragPreviewPalette {
+    pub(crate) paper: [u8; 4],
+    pub(crate) raised: [u8; 4],
+    pub(crate) border: [u8; 4],
+    pub(crate) frame: [u8; 4],
+    pub(crate) text_normal: [u8; 4],
+    pub(crate) text_muted: [u8; 4],
+    pub(crate) accent_fill: [u8; 4],
+    pub(crate) accent_text: [u8; 4],
+    pub(crate) syntax: [[u8; 4]; crate::desktop_text_syntax::TONES],
+}
+
+impl DragPreviewPalette {
+    pub(crate) fn from_colors(colors: &craft::theme::ColorTokens) -> Self {
+        let to_rgba = |c: Color32| [c.r(), c.g(), c.b(), 255];
+        let token = |value| to_rgba(Color32::from(Srgba::from(value)));
+        let syntax_c32 = crate::desktop_text_syntax::palette(colors);
+        let syntax = syntax_c32.map(to_rgba);
+        Self {
+            paper: token(colors.surface.panel),
+            raised: token(colors.surface.raised),
+            border: token(colors.line.border),
+            frame: token(colors.line.frame),
+            text_normal: token(colors.text.normal),
+            text_muted: token(colors.text.muted),
+            accent_fill: token(colors.accent.solid),
+            accent_text: token(craft::theme::ensure_contrast(
+                colors.text.normal,
+                colors.accent.solid,
+                4.5,
+            )),
+            syntax,
+        }
+    }
+}
+
+impl Default for DragPreviewPalette {
+    fn default() -> Self {
+        Self {
+            paper: [32, 35, 42, 255],
+            raised: [40, 44, 52, 255],
+            border: [74, 80, 94, 255],
+            frame: [84, 92, 108, 255],
+            text_normal: [224, 228, 236, 255],
+            text_muted: [148, 156, 170, 255],
+            accent_fill: [59, 130, 246, 255],
+            accent_text: [255, 255, 255, 255],
+            syntax: [
+                [224, 228, 236, 255],
+                [148, 156, 170, 255],
+                [112, 208, 146, 255],
+                [238, 118, 118, 255],
+                [206, 142, 236, 255],
+                [118, 174, 248, 255],
+                [242, 184, 102, 255],
+            ],
+        }
+    }
+}
+
+/// Decode a small aspect-preserving RGBA preview (up to `max_edge` px on the longest side)
+/// for native OS outbound drag-and-drop icons using AssetCraft's full codec pipeline,
+/// including themed A4 text-page thumbnails, folders, and a clean document fallback.
+pub(crate) fn decode_drag_icon_rgba(
+    path: &Path,
+    max_edge: u32,
+    palette: &DragPreviewPalette,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let edge = max_edge.clamp(24, 256);
+    if path.is_dir() {
+        return Some(rasterize_folder_icon_rgba(edge, palette));
+    }
+    let cancel = Cancel::new();
+    if let Ok((source, _)) = read_asset_source(path, None, &cancel) {
+        match source {
+            AssetSource::Text => {
+                if let Ok(preview) = TextPreview::open(path) {
+                    let page = TextPage::first(&preview.text, path);
+                    return Some(page.rasterize_rgba(
+                        edge,
+                        palette.paper,
+                        palette.border,
+                        &palette.syntax,
+                    ));
+                }
+            }
+            AssetSource::Media(file, format) => {
+                if let Ok(image) = decode_media(file, format, edge, &cancel).image {
+                    let (width, height) = image.dimensions();
+                    if width > 0 && height > 0 {
+                        return Some(downscale_rgba(&image, edge.min(width.max(height))));
+                    }
+                }
+            }
+            AssetSource::Blender(file) => {
+                if let Ok(image) = decode_blender(file).image {
+                    let (width, height) = image.dimensions();
+                    if width > 0 && height > 0 {
+                        return Some(downscale_rgba(&image, edge.min(width.max(height))));
+                    }
+                }
+            }
+            AssetSource::Image(bytes, format) => {
+                if let Ok(image) = decode_still(path, bytes, format, edge, &cancel).image {
+                    let (width, height) = image.dimensions();
+                    if width > 0 && height > 0 {
+                        return Some(downscale_rgba(&image, edge.min(width.max(height))));
+                    }
+                }
+            }
+        }
+    }
+    Some(rasterize_document_icon_rgba(edge, palette))
+}
+
+fn lerp_rgba(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
+    let t = t.clamp(0.0, 1.0);
+    [
+        (a[0] as f32 * (1.0 - t) + b[0] as f32 * t).round() as u8,
+        (a[1] as f32 * (1.0 - t) + b[1] as f32 * t).round() as u8,
+        (a[2] as f32 * (1.0 - t) + b[2] as f32 * t).round() as u8,
+        255,
+    ]
+}
+
+fn rasterize_folder_icon_rgba(max_edge: u32, palette: &DragPreviewPalette) -> (u32, u32, Vec<u8>) {
+    let width = max_edge.clamp(24, 256);
+    let height = ((width as f32 * 0.80).round() as u32).clamp(20, width);
+    let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
+    let w = width as f32;
+    let h = height as f32;
+
+    let tab_right = w * 0.44;
+    let tab_bottom = h * 0.24;
+    let body_top = h * 0.18;
+    let flap_top = h * 0.30;
+    let radius = (w * 0.08).max(2.0);
+
+    let back_fill = lerp_rgba(palette.paper, palette.text_muted, 0.28);
+    let front_top = lerp_rgba(palette.raised, palette.text_normal, 0.14);
+    let front_bot = palette.raised;
+    let border = palette.frame;
+    let highlight = lerp_rgba(palette.raised, palette.text_normal, 0.26);
+
+    let in_rounded_rect = |px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32| -> bool {
+        if px < x0 || px > x1 || py < y0 || py > y1 {
+            return false;
+        }
+        let cx = px.clamp(x0 + r, x1 - r);
+        let cy = py.clamp(y0 + r, y1 - r);
+        let dx = px - cx;
+        let dy = py - cy;
+        dx * dx + dy * dy <= r * r
+    };
+
+    for y in 0..height {
+        for x in 0..width {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+            let in_tab = in_rounded_rect(px, py, 1.0, 1.0, tab_right, tab_bottom + radius, radius);
+            let in_back = in_rounded_rect(px, py, 1.0, body_top, w - 1.0, h - 1.0, radius);
+            let in_front = in_rounded_rect(px, py, 1.0, flap_top, w - 1.0, h - 1.0, radius);
+            if !(in_tab || in_back || in_front) {
+                continue;
+            }
+            let inner_tab = in_rounded_rect(
+                px,
+                py,
+                2.2,
+                2.2,
+                tab_right - 1.2,
+                tab_bottom + radius,
+                (radius - 1.0).max(1.0),
+            );
+            let inner_back = in_rounded_rect(
+                px,
+                py,
+                2.2,
+                body_top + 1.2,
+                w - 2.2,
+                h - 2.2,
+                (radius - 1.0).max(1.0),
+            );
+            let color = if !(inner_tab || inner_back) {
+                border
+            } else if in_front {
+                if (py - flap_top).abs() < 1.3 {
+                    highlight
+                } else {
+                    let t = ((py - flap_top) / (h - flap_top).max(1.0)).clamp(0.0, 1.0);
+                    lerp_rgba(front_top, front_bot, t)
+                }
+            } else {
+                back_fill
+            };
+            let off = ((y * width + x) as usize) * 4;
+            rgba[off..off + 4].copy_from_slice(&color);
+        }
+    }
+    (width, height, rgba)
+}
+
+fn rasterize_document_icon_rgba(
+    max_edge: u32,
+    palette: &DragPreviewPalette,
+) -> (u32, u32, Vec<u8>) {
+    let height = max_edge.clamp(24, 256);
+    let width = ((height as f32 * 0.76).round() as u32).clamp(18, height);
+    let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
+    let fold = (width / 4).max(6);
+    let paper = palette.paper;
+    let fold_fill = palette.raised;
+    let border = palette.border;
+    let line_ink = palette.text_muted;
+
+    for y in 0..height {
+        for x in 0..width {
+            let from_right = width - 1 - x;
+            // Cut off top-right diagonal outside folded dog-ear.
+            if y < fold && from_right < fold && x + y > width - 1 {
+                continue;
+            }
+            let is_border = x == 0
+                || y == 0
+                || x + 1 == width
+                || y + 1 == height
+                || (y < fold
+                    && from_right < fold
+                    && (x + y == width - 1 || x + y + 1 == width - 1))
+                || (y == fold && x >= width - fold)
+                || (x == width - fold && y <= fold);
+            let is_fold = y < fold && x >= width - fold && x + y < width;
+            let color = if is_border {
+                border
+            } else if is_fold {
+                fold_fill
+            } else {
+                paper
+            };
+            let off = ((y * width + x) as usize) * 4;
+            rgba[off..off + 4].copy_from_slice(&color);
+        }
+    }
+
+    // Subtle placeholder document lines inside the sheet.
+    let left = (width / 6).max(4);
+    let right = width.saturating_sub(left);
+    for row in 0..4u32 {
+        let y = fold + 8 + row * ((height.saturating_sub(fold + 14)) / 4).max(4);
+        if y + 2 >= height {
+            break;
+        }
+        let row_right = if row == 3 {
+            left + (right.saturating_sub(left)) * 2 / 3
+        } else {
+            right
+        };
+        for x in left..row_right {
+            let off = ((y * width + x) as usize) * 4;
+            rgba[off..off + 4].copy_from_slice(&line_ink);
+        }
+    }
+
+    (width, height, rgba)
 }
 
 pub(crate) fn decode_detail(
@@ -1028,6 +1304,7 @@ impl Previews {
             dimensions: None,
             properties: Vec::new(),
             text_page: None,
+            drag_thumb: None,
             unsupported: false,
             animated: None,
         });
@@ -1060,6 +1337,7 @@ impl Previews {
                 dimensions: None,
                 properties: Vec::new(),
                 text_page: None,
+                drag_thumb: None,
                 unsupported: false,
                 animated: None,
             };
@@ -1101,6 +1379,33 @@ impl Previews {
             resize.hold_until = None;
         }
         self.textures.hold(false);
+    }
+
+    /// Return a drag preview RGBA8 buffer for `path` without ever blocking the UI thread on
+    /// heavy codecs (e.g. video/VA-API/4K images): reuses the already-decoded thumbnail or
+    /// `TextPage` cached in memory by the background thumbnail worker, and renders folders
+    /// and documents directly.
+    pub(crate) fn cached_drag_icon_rgba(
+        &self,
+        path: &Path,
+        max_edge: u32,
+        palette: &DragPreviewPalette,
+    ) -> (u32, u32, Vec<u8>) {
+        let edge = max_edge.clamp(24, 256);
+        if path.is_dir() {
+            return rasterize_folder_icon_rgba(edge, palette);
+        }
+        if let Ok(originals) = self.decoder.originals.lock()
+            && let Some(original) = originals.get(path)
+        {
+            if let Some(thumb) = &original.drag_thumb {
+                return (thumb.0, thumb.1, thumb.2.clone());
+            }
+            if let Some(page) = &original.text_page {
+                return page.rasterize_rgba(edge, palette.paper, palette.border, &palette.syntax);
+            }
+        }
+        rasterize_document_icon_rgba(edge, palette)
     }
 
     pub fn paint(
@@ -2065,6 +2370,7 @@ fn compound_thumbnail_reads_materialized_dependencies_without_an_originals_folde
             dimensions: None,
             properties: Vec::new(),
             text_page: None,
+            drag_thumb: None,
             unsupported: false,
             animated: None,
         },
@@ -2230,6 +2536,7 @@ fn static_png_and_webp_hover_probe_records_non_animated_without_full_decode() {
             dimensions: None,
             properties: Vec::new(),
             text_page: None,
+            drag_thumb: None,
             unsupported: false,
             animated: None,
         },
@@ -2282,6 +2589,7 @@ fn original_metadata_and_unsupported_cache_when_stat_is_none() {
             dimensions: None,
             properties: Vec::new(),
             text_page: None,
+            drag_thumb: None,
             unsupported: false,
             animated: None,
         },

@@ -15,6 +15,11 @@ mod desktop_dialogs;
 mod desktop_directory_watch;
 mod desktop_documents;
 mod desktop_drag_out;
+#[cfg(any(target_os = "linux", test))]
+mod desktop_drag_out_linux;
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+mod desktop_drag_out_wayland;
 mod desktop_extensions;
 mod desktop_extra;
 mod desktop_file_browser;
@@ -41,7 +46,9 @@ mod desktop_scene_render;
 mod desktop_scene_viewer;
 mod desktop_semantic;
 mod desktop_shell;
+mod desktop_shortcuts;
 mod desktop_sound;
+mod desktop_subtitles;
 mod desktop_text_page;
 mod desktop_text_syntax;
 mod desktop_texture_gpu;
@@ -92,7 +99,6 @@ use craft::ui::list::{
     List, ListRow, ListWords, OpenSet, ThumbAspect, ThumbSize, TreeLeaves, label_color_label,
 };
 use craft::ui::menu::{Menu, MenuItem};
-use craft::ui::notices::Notice;
 use craft::ui::popover::{DropVeil, Popover};
 use craft::ui::primitives::{ContentPainterCx, IconSpec, TextRun};
 use craft::ui::runtime::access::{Politeness, PopupKind, announce};
@@ -134,6 +140,7 @@ use desktop_semantic::{
     OnDemandTagSuggestJob, PendingSemanticAction, SemanticModelDialog, SemanticPerfProfile,
     SharedSemanticEngine,
 };
+use desktop_shortcuts::{QuickPreviewMode, ShortcutAction, ShortcutMap};
 use desktop_thumbnails::{
     ManagedPreview, PreviewSurface, Previews, SelectionPreview, paint_file_icon,
     paint_selection_ring,
@@ -168,6 +175,7 @@ enum Pick {
     ImportSemanticModels,
     WatchFolder,
     ExtensionSourceDest,
+    SubtitleFile,
     ExportPalette {
         content: String,
         format_label: &'static str,
@@ -255,6 +263,14 @@ enum Operation {
     ),
     CreateCategory(PathBuf, Category),
     SetCategoryAppearance(PathBuf, Uuid, Appearance),
+    MoveCategory(
+        PathBuf,
+        Uuid,
+        Option<Uuid>,
+        usize,
+        Browse,
+        Option<SemanticSearchCtx>,
+    ),
     SetLibraryAppearance(PathBuf, Appearance),
     ForgetLibrary(PathBuf),
     ForgetMissingLibraries(Vec<PathBuf>),
@@ -515,6 +531,7 @@ enum AssetOrder {
     NameDescending,
     Newest,
     Oldest,
+    Random,
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -665,6 +682,7 @@ fn library_dropdown(
     idle: bool,
     catalog_idle: bool,
     reveal_folder: Option<&std::path::Path>,
+    ai_enabled: bool,
     auto_ocr: bool,
     hover_preview: bool,
     semantic_perf: SemanticPerfProfile,
@@ -770,61 +788,63 @@ fn library_dropdown(
                 {
                     action = Some(LibraryMenuAction::Reindex);
                 }
-                if MenuItem::new(Word::plain("Run OCR on library"))
-                    .icon(IconSpec::svg(IconId::new("search")))
-                    .show(ui)
-                    .ran
-                {
-                    action = Some(LibraryMenuAction::RunOcr);
-                }
-                if MenuItem::new(Word::plain("Auto-OCR in background"))
-                    .check(auto_ocr)
-                    .show(ui)
-                    .ran
-                {
-                    action = Some(LibraryMenuAction::ToggleAutoOcr);
-                }
-                Menu::submenu_row(ui, Word::plain("Semantic AI"), |ui, _| {
-                    if MenuItem::new(Word::plain("Run semantic indexing"))
+                if ai_enabled {
+                    if MenuItem::new(Word::plain("Run OCR on library"))
                         .icon(IconSpec::svg(IconId::new("search")))
                         .show(ui)
                         .ran
                     {
-                        action = Some(LibraryMenuAction::RunSemantic);
+                        action = Some(LibraryMenuAction::RunOcr);
                     }
-                    if MenuItem::new(Word::plain("Re-index semantic embeddings"))
-                        .icon(IconSpec::svg(IconId::new("refresh")))
+                    if MenuItem::new(Word::plain("Auto-OCR in background"))
+                        .check(auto_ocr)
                         .show(ui)
                         .ran
                     {
-                        action = Some(LibraryMenuAction::ReindexSemantic);
+                        action = Some(LibraryMenuAction::ToggleAutoOcr);
                     }
-                    if MenuItem::new(Word::plain("Manage semantic models…"))
-                        .show(ui)
-                        .ran
-                    {
-                        action = Some(LibraryMenuAction::ManageSemanticModels);
-                    }
-                    Divider::horizontal().show(ui);
-                    Menu::submenu_row(ui, Word::plain("Background profile"), |ui, _| {
-                        for perf in SemanticPerfProfile::ALL {
-                            if MenuItem::new(Word::plain(perf.label()))
-                                .check(semantic_perf == perf)
-                                .show(ui)
-                                .ran
-                            {
-                                action = Some(LibraryMenuAction::SetSemanticPerf(perf));
-                            }
-                        }
-                    });
-                    if semantic_loaded
-                        && MenuItem::new(Word::plain("Unload AI models from RAM"))
+                    Menu::submenu_row(ui, Word::plain("Semantic AI"), |ui, _| {
+                        if MenuItem::new(Word::plain("Run semantic indexing"))
+                            .icon(IconSpec::svg(IconId::new("search")))
                             .show(ui)
                             .ran
-                    {
-                        action = Some(LibraryMenuAction::UnloadSemanticModels);
-                    }
-                });
+                        {
+                            action = Some(LibraryMenuAction::RunSemantic);
+                        }
+                        if MenuItem::new(Word::plain("Re-index semantic embeddings"))
+                            .icon(IconSpec::svg(IconId::new("refresh")))
+                            .show(ui)
+                            .ran
+                        {
+                            action = Some(LibraryMenuAction::ReindexSemantic);
+                        }
+                        if MenuItem::new(Word::plain("Manage semantic models…"))
+                            .show(ui)
+                            .ran
+                        {
+                            action = Some(LibraryMenuAction::ManageSemanticModels);
+                        }
+                        Divider::horizontal().show(ui);
+                        Menu::submenu_row(ui, Word::plain("Background profile"), |ui, _| {
+                            for perf in SemanticPerfProfile::ALL {
+                                if MenuItem::new(Word::plain(perf.label()))
+                                    .check(semantic_perf == perf)
+                                    .show(ui)
+                                    .ran
+                                {
+                                    action = Some(LibraryMenuAction::SetSemanticPerf(perf));
+                                }
+                            }
+                        });
+                        if semantic_loaded
+                            && MenuItem::new(Word::plain("Unload AI models from RAM"))
+                                .show(ui)
+                                .ran
+                        {
+                            action = Some(LibraryMenuAction::UnloadSemanticModels);
+                        }
+                    });
+                }
                 if MenuItem::new(Word::plain("Find duplicates…"))
                     .icon(IconSpec::svg(IconId::new("search")))
                     .show(ui)
@@ -859,10 +879,93 @@ const NAVIGATION_ITEMS: [(Option<AssetView>, &str, &str); 7] = [
     (Some(AssetView::Trash), "Trash", "trash"),
 ];
 
+fn category_is_descendant(categories: &[Category], candidate: Uuid, ancestor: Uuid) -> bool {
+    let mut cursor = Some(candidate);
+    let mut visited = HashSet::new();
+    while let Some(id) = cursor {
+        if id == ancestor {
+            return true;
+        }
+        if !visited.insert(id) {
+            break;
+        }
+        cursor = categories
+            .iter()
+            .find(|c| c.id == id)
+            .and_then(|c| c.parent);
+    }
+    false
+}
+
+fn category_sibling_position(categories: &[Category], id: Uuid) -> Option<(Option<Uuid>, usize)> {
+    let parent = categories.iter().find(|c| c.id == id)?.parent;
+    let index = categories
+        .iter()
+        .filter(|c| c.parent == parent)
+        .position(|c| c.id == id)?;
+    Some((parent, index))
+}
+
+fn resolve_category_reorder(
+    categories: &[Category],
+    tree_rows: &[(Uuid, Option<Uuid>)],
+    open: &OpenSet<Uuid>,
+    dragged: Uuid,
+    new_parent: Option<Uuid>,
+    to_display_index: usize,
+) -> Option<(Option<Uuid>, usize)> {
+    if dragged == DRAFT_CATEGORY {
+        return None;
+    }
+    if new_parent == Some(DRAFT_CATEGORY)
+        || new_parent == Some(dragged)
+        || new_parent.is_some_and(|p| category_is_descendant(categories, p, dragged))
+    {
+        return None;
+    }
+    let (old_parent, old_index) = category_sibling_position(categories, dragged)?;
+
+    // Build the display order with `dragged` (and its subtree) removed, matching `ReorderMove::to`.
+    let remaining: Vec<(Uuid, Option<Uuid>)> = tree_rows
+        .iter()
+        .copied()
+        .filter(|&(id, _)| {
+            id != DRAFT_CATEGORY
+                && id != dragged
+                && !category_is_descendant(categories, id, dragged)
+        })
+        .collect();
+    let clamped = to_display_index.min(remaining.len());
+
+    // If dropping into a collapsed parent category, append at the end of its existing children;
+    // otherwise place at the exact sibling position corresponding to the display drop index.
+    let new_index = if let Some(parent) = new_parent
+        && !open.is_open(&parent)
+    {
+        categories
+            .iter()
+            .filter(|c| c.parent == Some(parent) && c.id != dragged)
+            .count()
+    } else {
+        remaining[..clamped]
+            .iter()
+            .filter(|&&(_, parent)| parent == new_parent)
+            .count()
+    };
+
+    if new_parent == old_parent && new_index == old_index {
+        return None;
+    }
+    Some((new_parent, new_index))
+}
+
 struct CategoryTree<'a> {
     rows: Vec<(&'a Category, usize)>,
     children: HashMap<Option<Uuid>, Vec<&'a Category>>,
     open: &'a OpenSet<Uuid>,
+    /// While dragging a category, report every non-draft category as a valid group container
+    /// so `craft`'s native `ReorderRule::into_groups()` allows dropping onto leaf subcategories too.
+    allow_drop_into_leaves: bool,
 }
 
 impl<'a> CategoryTree<'a> {
@@ -870,6 +973,7 @@ impl<'a> CategoryTree<'a> {
         categories: &'a [Category],
         draft: Option<&'a Category>,
         open: &'a OpenSet<Uuid>,
+        allow_drop_into_leaves: bool,
     ) -> Self {
         let mut children: HashMap<_, Vec<_>> = HashMap::new();
         for category in categories.iter().chain(draft) {
@@ -892,7 +996,12 @@ impl<'a> CategoryTree<'a> {
             rows,
             children,
             open,
+            allow_drop_into_leaves,
         }
+    }
+
+    fn has_real_children(&self, at: usize) -> bool {
+        self.children.contains_key(&Some(self.key(at)))
     }
 }
 
@@ -915,7 +1024,11 @@ impl DisplayOrder<Uuid> for CategoryTree<'_> {
         self.rows[at].1
     }
     fn has_children(&self, at: usize) -> bool {
-        self.children.contains_key(&Some(self.key(at)))
+        if self.allow_drop_into_leaves {
+            self.key(at) != DRAFT_CATEGORY
+        } else {
+            self.has_real_children(at)
+        }
     }
     fn open(&self, at: usize) -> bool {
         self.open.is_open(&self.key(at))
@@ -1249,11 +1362,76 @@ fn category_sections<'a>(
     sections
 }
 
+const MIN_JUSTIFIED_ASPECT: f32 = 0.45;
+const MAX_JUSTIFIED_ASPECT: f32 = 3.0;
+
+pub(crate) fn justified_max_aspect(content_width: f32, row_height: f32, around_width: f32) -> f32 {
+    if !content_width.is_finite() || !row_height.is_finite() || !around_width.is_finite() {
+        return MAX_JUSTIFIED_ASPECT;
+    }
+    ((content_width - around_width).max(1.0) / row_height.max(1.0))
+        .clamp(MIN_JUSTIFIED_ASPECT, MAX_JUSTIFIED_ASPECT)
+}
+
+pub(crate) fn clamped_justified_aspect(width: u32, height: u32, max_aspect: f32) -> f32 {
+    if width == 0 || height == 0 {
+        return 1.0;
+    }
+    let ratio = width as f32 / height as f32;
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return 1.0;
+    }
+    let upper = if max_aspect.is_finite() {
+        max_aspect.max(MIN_JUSTIFIED_ASPECT)
+    } else {
+        MAX_JUSTIFIED_ASPECT
+    };
+    ratio.clamp(MIN_JUSTIFIED_ASPECT, upper)
+}
+
+pub(crate) fn thumb_aspect_from_size(width: u32, height: u32) -> ThumbAspect {
+    if width == 0 || height == 0 {
+        return ThumbAspect::SQUARE;
+    }
+    let max_dim = width.max(height);
+    let (w, h) = if max_dim <= 4096 {
+        (width as u16, height as u16)
+    } else {
+        let scale = 4096.0 / max_dim as f64;
+        (
+            ((width as f64 * scale).round() as u32).clamp(1, 4096) as u16,
+            ((height as f64 * scale).round() as u32).clamp(1, 4096) as u16,
+        )
+    };
+    ThumbAspect::new(w.max(1), h.max(1))
+}
+
+fn asset_dimensions(
+    previews: &Previews,
+    organization: &Organization,
+    row: &Row,
+) -> Option<(u32, u32)> {
+    if let Some(size) = previews.dimensions(&row.preview_path)
+        && size.width > 0
+        && size.height > 0
+    {
+        return Some((size.width, size.height));
+    }
+    organization
+        .assets
+        .get(&row.asset.id)
+        .and_then(|details| details.meta.as_ref())
+        .and_then(|meta| Some((meta.width?, meta.height?)))
+        .filter(|&(w, h)| w > 0 && h > 0)
+}
+
 struct Assets<'a> {
     rows: &'a [Row],
     positions: &'a HashMap<Uuid, usize>,
     grid: &'a AssetGrid,
     previews: &'a Previews,
+    organization: &'a Organization,
+    max_justified_aspect: f32,
 }
 
 impl Assets<'_> {
@@ -1285,9 +1463,9 @@ impl DisplayOrder<GridEntry> for Assets<'_> {
 impl ItemSource<GridEntry> for Assets<'_> {
     fn size_hint(&self, at: usize) -> SizeHint {
         self.row(&self.key(at))
-            .and_then(|row| self.previews.dimensions(&row.preview_path))
-            .map_or(SizeHint::Auto, |size| {
-                SizeHint::Aspect(size.width as f32 / size.height.max(1) as f32)
+            .and_then(|row| asset_dimensions(self.previews, self.organization, row))
+            .map_or(SizeHint::Auto, |(w, h)| {
+                SizeHint::Aspect(clamped_justified_aspect(w, h, self.max_justified_aspect))
             })
     }
 }
@@ -1482,6 +1660,10 @@ enum Update {
         organization: Organization,
     },
     CategoryCreated(Uuid, Option<Uuid>, Vec<Category>),
+    CategoryMoved(
+        Vec<Category>,
+        Result<(Vec<Row>, Organization, assetcraft::SearchMode), Error>,
+    ),
     CategoryAppearanceChanged(Uuid, Appearance),
     LibraryAppearanceChanged(
         PathBuf,
@@ -1611,6 +1793,7 @@ fn filter_menu(
     open_custom_color: &mut bool,
     can_save_smart_folder: bool,
     save_smart_folder: &mut bool,
+    ai_enabled: bool,
     search_mode: &mut assetcraft::SearchMode,
     search_by_image: &mut bool,
 ) {
@@ -1838,28 +2021,30 @@ fn filter_menu(
             }
         }
     });
-    Divider::horizontal().show(ui);
-    Menu::submenu_row(ui, Word::plain("Search mode"), |ui, _| {
-        for (mode, label) in [
-            (assetcraft::SearchMode::Hybrid, "Hybrid (Keyword + AI)"),
-            (assetcraft::SearchMode::Keyword, "Keyword only"),
-            (assetcraft::SearchMode::Semantic, "Semantic AI only"),
-        ] {
-            if MenuItem::new(Word::plain(label))
-                .check(*search_mode == mode)
-                .show(ui)
-                .ran
-            {
-                *search_mode = mode;
+    if ai_enabled {
+        Divider::horizontal().show(ui);
+        Menu::submenu_row(ui, Word::plain("Search mode"), |ui, _| {
+            for (mode, label) in [
+                (assetcraft::SearchMode::Hybrid, "Hybrid (Keyword + AI)"),
+                (assetcraft::SearchMode::Keyword, "Keyword only"),
+                (assetcraft::SearchMode::Semantic, "Semantic AI only"),
+            ] {
+                if MenuItem::new(Word::plain(label))
+                    .check(*search_mode == mode)
+                    .show(ui)
+                    .ran
+                {
+                    *search_mode = mode;
+                }
             }
+        });
+        if MenuItem::new(Word::plain("Search by image…"))
+            .icon(IconSpec::svg(IconId::new("search")))
+            .show(ui)
+            .ran
+        {
+            *search_by_image = true;
         }
-    });
-    if MenuItem::new(Word::plain("Search by image…"))
-        .icon(IconSpec::svg(IconId::new("search")))
-        .show(ui)
-        .ran
-    {
-        *search_by_image = true;
     }
     if *filters != Filters::default() || can_save_smart_folder {
         Divider::horizontal().show(ui);
@@ -1879,24 +2064,39 @@ fn filter_menu(
     }
 }
 
-fn order_menu(ui: &mut Ui, order: &mut AssetOrder) {
+fn order_menu(ui: &mut Ui, order: &mut AssetOrder, reshuffle: &mut bool) {
     for (value, name) in [
         (AssetOrder::ViewDefault, "Default order"),
         (AssetOrder::Name, "Name A–Z"),
         (AssetOrder::NameDescending, "Name Z–A"),
         (AssetOrder::Newest, "Newest added"),
         (AssetOrder::Oldest, "Oldest added"),
+        (AssetOrder::Random, "Random / Shuffle"),
     ] {
         if MenuItem::new(Word::plain(name))
             .check(*order == value)
             .show(ui)
             .ran
         {
+            if value == AssetOrder::Random {
+                *reshuffle = true;
+            }
             *order = value;
+        }
+    }
+    if *order == AssetOrder::Random {
+        Divider::horizontal().show(ui);
+        if MenuItem::new(Word::plain("Reshuffle"))
+            .icon(IconSpec::svg(IconId::new("refresh")))
+            .show(ui)
+            .ran
+        {
+            *reshuffle = true;
         }
     }
 }
 
+#[derive(Clone)]
 struct Status {
     tone: Tone,
     summary: String,
@@ -1920,6 +2120,8 @@ struct AddTagsDraft {
     assets: Vec<Uuid>,
     available: Vec<String>,
     selected: BTreeSet<String>,
+    input: String,
+    focus_input: bool,
 }
 
 #[derive(Default)]
@@ -2273,6 +2475,8 @@ struct Desktop {
     ipc: Option<assetcraft::AssetCraftIpcServer>,
     auto_ocr: bool,
     hover_preview: bool,
+    disable_all_ai: bool,
+    subtitles: desktop_subtitles::SubtitlePreferences,
     ocr_download_dialog: Option<OcrModelDownloadDialog>,
     on_demand_ocr: Option<OnDemandOcrJob>,
     asset_text_cache: Option<(PathBuf, Uuid, assetcraft::AssetText)>,
@@ -2282,6 +2486,9 @@ struct Desktop {
     semantic_compute: assetcraft::ComputeDevicePreference,
     semantic_search_mode: assetcraft::SearchMode,
     displayed_search_mode: assetcraft::SearchMode,
+    shortcuts: ShortcutMap,
+    quick_preview_mode: QuickPreviewMode,
+    focus_library_search: bool,
     semantic_download_dialog: Option<SemanticModelDialog>,
     similar_label: Option<String>,
     similar_scores: HashMap<Uuid, f32>,
@@ -2308,6 +2515,8 @@ struct Desktop {
     extension_action_dialog: Option<desktop_extensions::ExtensionActionDialog>,
     extension_sources_dialog: Option<desktop_extensions::ExtensionSourcesDialog>,
     drag_out_staging: desktop_drag_out::OutboundDragStaging,
+    outbound_drag_triggered: bool,
+    pending_toasts: Vec<Status>,
     refreshing_directory: bool,
     library_lifecycle: Option<PathBuf>,
     library: Option<OpenLibrary>,
@@ -2362,6 +2571,8 @@ struct Desktop {
     revealed_bundle: Option<tempfile::TempDir>,
     opened_bundles: Vec<tempfile::TempDir>,
     restore_grid_focus: bool,
+    pending_quick_preview_close: bool,
+    quick_preview_hold_started: Option<std::time::Instant>,
     library_view_revision: u64,
     selection: Selection<GridEntry>,
     display: DisplayMode,
@@ -2437,7 +2648,7 @@ impl Desktop {
         let startup_recents_check =
             JobQueue::new(host.jobs_shared().clone(), wake.clone(), options.clone());
         let catalog_queue = JobQueue::new(host.jobs_shared().clone(), wake.clone(), options);
-        let viewer = Viewer::new(&host, wake);
+        let mut viewer = Viewer::new(&host, wake);
         let recents = desktop_recents::load();
         if !recents.is_empty() {
             let paths: Vec<_> = recents
@@ -2453,6 +2664,9 @@ impl Desktop {
         let semantic_compute = desktop_recents::semantic_compute();
         let semantic_search_mode = desktop_recents::semantic_search_mode();
         let auto_ocr = desktop_recents::auto_ocr_enabled();
+        let disable_all_ai = desktop_recents::disable_all_ai();
+        let subtitles = desktop_recents::subtitle_preferences();
+        viewer.set_subtitle_preferences(subtitles);
         let startup_behavior = desktop_recents::startup_behavior();
         let startup_auto_open_pending = (startup_behavior == StartupBehavior::LastLibrary)
             .then(desktop_recents::last_opened_library)
@@ -2465,8 +2679,15 @@ impl Desktop {
         suite_theme.sync_into_env(ctx, &mut environment);
         let mut background_jobs = BackgroundJobManager::default();
         background_jobs.set_semantic_config(semantic_profile, semantic_perf, semantic_compute);
+        background_jobs.set_ai_disabled(disable_all_ai);
         let onboarding_dialog = (!desktop_recents::onboarding_seen()).then(|| {
-            OnboardingDialog::new(auto_ocr, semantic_profile, semantic_perf, semantic_compute)
+            OnboardingDialog::new(
+                disable_all_ai,
+                auto_ocr,
+                semantic_profile,
+                semantic_perf,
+                semantic_compute,
+            )
         });
         Self {
             app_icon,
@@ -2492,6 +2713,8 @@ impl Desktop {
             ipc: None,
             auto_ocr,
             hover_preview,
+            disable_all_ai,
+            subtitles,
             ocr_download_dialog: None,
             on_demand_ocr: None,
             asset_text_cache: None,
@@ -2500,7 +2723,14 @@ impl Desktop {
             semantic_perf,
             semantic_compute,
             semantic_search_mode,
-            displayed_search_mode: semantic_search_mode,
+            displayed_search_mode: if disable_all_ai {
+                assetcraft::SearchMode::Keyword
+            } else {
+                semantic_search_mode
+            },
+            shortcuts: desktop_recents::shortcuts(),
+            quick_preview_mode: desktop_recents::quick_preview_mode(),
+            focus_library_search: false,
             semantic_download_dialog: None,
             similar_label: None,
             similar_scores: HashMap::new(),
@@ -2530,6 +2760,8 @@ impl Desktop {
             extension_action_dialog: None,
             extension_sources_dialog: None,
             drag_out_staging: desktop_drag_out::OutboundDragStaging::default(),
+            outbound_drag_triggered: false,
+            pending_toasts: Vec::new(),
             refreshing_directory: false,
             library_lifecycle: None,
             library: None,
@@ -2588,6 +2820,8 @@ impl Desktop {
             revealed_bundle: None,
             opened_bundles: Vec::new(),
             restore_grid_focus: false,
+            pending_quick_preview_close: false,
+            quick_preview_hold_started: None,
             library_view_revision: 0,
             selection: Selection::default(),
             display: DisplayMode::default(),
@@ -2671,33 +2905,64 @@ impl Desktop {
         if let Some(job) = self.on_demand_ocr.as_ref()
             && let Some(done) = job.poll(ctx)
         {
+            let title = job.title();
             self.on_demand_ocr = None;
             let matches_open = self
                 .library
                 .as_ref()
                 .is_some_and(|open| open.path == done.catalog_path);
-            match done.text {
-                Ok(text) => {
-                    if matches_open {
-                        if let Some((path, id, cached)) = self.asset_text_cache.as_mut()
-                            && *path == done.catalog_path
-                            && *id == done.asset_id
-                        {
-                            cached.ocr_text = text.clone();
-                        } else {
-                            self.asset_text_cache = None;
-                        }
+            if done.cancelled {
+                self.record_job(
+                    title,
+                    Status {
+                        tone: Tone::Warn,
+                        summary: "Cancelled".to_owned(),
+                        details: Vec::new(),
+                    },
+                );
+                if matches_open {
+                    self.set_status(Tone::Warn, "OCR cancelled".to_owned(), Vec::new());
+                }
+            } else {
+                match done.text {
+                    Ok(text) => {
                         let summary = if text.is_empty() {
                             "OCR complete (no text detected)".to_owned()
                         } else {
                             "OCR text extracted".to_owned()
                         };
-                        notify_model_result(ctx, Tone::Good, summary, Vec::new());
+                        self.record_job(
+                            title,
+                            Status {
+                                tone: Tone::Good,
+                                summary: summary.clone(),
+                                details: Vec::new(),
+                            },
+                        );
+                        if matches_open {
+                            if let Some((path, id, cached)) = self.asset_text_cache.as_mut()
+                                && *path == done.catalog_path
+                                && *id == done.asset_id
+                            {
+                                cached.ocr_text = text;
+                            } else {
+                                self.asset_text_cache = None;
+                            }
+                            notify_model_result(ctx, Tone::Good, summary, Vec::new());
+                        }
                     }
-                }
-                Err(err) => {
-                    if matches_open {
-                        notify_model_result(ctx, Tone::Bad, "OCR failed", vec![err]);
+                    Err(err) => {
+                        self.record_job(
+                            title,
+                            Status {
+                                tone: Tone::Bad,
+                                summary: "OCR failed".to_owned(),
+                                details: vec![err.clone()],
+                            },
+                        );
+                        if matches_open {
+                            notify_model_result(ctx, Tone::Bad, "OCR failed", vec![err]);
+                        }
                     }
                 }
             }
@@ -2826,25 +3091,70 @@ impl Desktop {
         if let Some(job) = self.tag_suggest_job.as_ref()
             && let Some(done) = job.poll(ctx)
         {
+            let title = job.title();
             self.tag_suggest_job = None;
-            if self
+            let matches_open = self
                 .library
                 .as_ref()
-                .is_some_and(|open| open.path == done.catalog_path)
-            {
+                .is_some_and(|open| open.path == done.catalog_path);
+            if done.cancelled {
+                self.record_job(
+                    title,
+                    Status {
+                        tone: Tone::Warn,
+                        summary: "Cancelled".to_owned(),
+                        details: Vec::new(),
+                    },
+                );
+                if matches_open {
+                    self.set_status(
+                        Tone::Warn,
+                        "Tag suggestion cancelled".to_owned(),
+                        Vec::new(),
+                    );
+                }
+            } else {
                 match done.suggestions {
                     Ok(tags) => {
-                        if tags.is_empty() {
-                            self.set_status(
-                                Tone::Warn,
-                                "No matching tag suggestions found".to_owned(),
-                                Vec::new(),
-                            );
+                        let count = tags.len();
+                        let (tone, summary) = if count == 0 {
+                            (Tone::Warn, "No matching tag suggestions found".to_owned())
+                        } else if count == 1 {
+                            (Tone::Good, "Found 1 tag suggestion".to_owned())
+                        } else {
+                            (Tone::Good, format!("Found {count} tag suggestions"))
+                        };
+                        self.record_job(
+                            title,
+                            Status {
+                                tone,
+                                summary: summary.clone(),
+                                details: Vec::new(),
+                            },
+                        );
+                        if matches_open {
+                            if count == 0 {
+                                self.set_status(tone, summary, Vec::new());
+                            }
+                            self.suggested_tags = Some((done.asset_ids, tags));
                         }
-                        self.suggested_tags = Some((done.asset_ids, tags));
                     }
                     Err(err) => {
-                        self.set_status(Tone::Bad, "Tag suggestion failed".to_owned(), vec![err]);
+                        self.record_job(
+                            title,
+                            Status {
+                                tone: Tone::Bad,
+                                summary: "Tag suggestion failed".to_owned(),
+                                details: vec![err.clone()],
+                            },
+                        );
+                        if matches_open {
+                            self.set_status(
+                                Tone::Bad,
+                                "Tag suggestion failed".to_owned(),
+                                vec![err],
+                            );
+                        }
                     }
                 }
             }
@@ -2895,7 +3205,7 @@ impl Desktop {
     }
 
     fn semantic_search_ctx(&self) -> Option<SemanticSearchCtx> {
-        if self.semantic_perf == SemanticPerfProfile::Off {
+        if self.disable_all_ai || self.semantic_perf == SemanticPerfProfile::Off {
             return None;
         }
         Some(SemanticSearchCtx {
@@ -2953,11 +3263,15 @@ impl Desktop {
         GlobalPreferences {
             startup_behavior: self.startup_behavior,
             hover_preview: self.hover_preview,
+            disable_all_ai: self.disable_all_ai,
             auto_ocr: self.auto_ocr,
             semantic_profile: self.semantic_profile,
             semantic_perf: self.semantic_perf,
             semantic_compute: self.semantic_compute,
             semantic_search_mode: self.semantic_search_mode,
+            shortcuts: self.shortcuts.clone(),
+            quick_preview_mode: self.quick_preview_mode,
+            subtitles: self.subtitles,
         }
     }
 
@@ -2986,11 +3300,80 @@ impl Desktop {
             desktop_recents::set_hover_preview_enabled(prefs.hover_preview);
             self.previews.set_hover_preview_enabled(prefs.hover_preview);
         }
+        if baseline.is_none_or(|b| prefs.subtitles != b.subtitles)
+            && prefs.subtitles != self.subtitles
+        {
+            self.subtitles = prefs.subtitles;
+            desktop_recents::set_subtitle_preferences(prefs.subtitles);
+            self.viewer.set_subtitle_preferences(prefs.subtitles);
+        }
+        if baseline.is_none_or(|b| prefs.disable_all_ai != b.disable_all_ai)
+            && prefs.disable_all_ai != self.disable_all_ai
+        {
+            self.disable_all_ai = prefs.disable_all_ai;
+            desktop_recents::set_disable_all_ai(prefs.disable_all_ai);
+            self.background_jobs.set_ai_disabled(prefs.disable_all_ai);
+            if prefs.disable_all_ai {
+                if let Some(dialog) = self.ocr_download_dialog.take() {
+                    dialog.cancel();
+                }
+                if let Some(dialog) = self.semantic_download_dialog.take() {
+                    dialog.cancel();
+                }
+                self.on_demand_ocr = None;
+                self.tag_suggest_job = None;
+                self.suggested_tags = None;
+                self.displayed_search_mode = assetcraft::SearchMode::Keyword;
+                let cleared_similar = self.similar_label.take().is_some();
+                self.similar_scores.clear();
+                self.similar_thumb_raw = None;
+                self.similar_thumb = None;
+                if (cleared_similar || !self.browse.query.trim().is_empty())
+                    && self.idle()
+                    && let Some(library) = &self.library
+                {
+                    self.submit(
+                        Operation::Find(library.path.clone(), self.browse.clone(), None, false),
+                        Word::plain("Refreshing library…"),
+                    );
+                }
+            } else {
+                self.displayed_search_mode = self.semantic_search_mode;
+                if let Some(library) = &self.library {
+                    if self.auto_ocr && assetcraft::ocrs_model_status().installed {
+                        self.background_jobs.enqueue(
+                            library.path.clone(),
+                            library.library.name.clone(),
+                            IncrementalTask::Ocr,
+                            false,
+                        );
+                    }
+                    if self.semantic_perf != SemanticPerfProfile::Off
+                        && assetcraft::semantic_model_status(self.semantic_profile).installed
+                    {
+                        self.background_jobs.enqueue(
+                            library.path.clone(),
+                            library.library.name.clone(),
+                            IncrementalTask::SemanticEmbeddings,
+                            false,
+                        );
+                    }
+                    if !self.browse.query.trim().is_empty() && self.idle() {
+                        let ctx = self.semantic_search_ctx();
+                        self.submit(
+                            Operation::Find(library.path.clone(), self.browse.clone(), ctx, false),
+                            Word::plain("Searching…"),
+                        );
+                    }
+                }
+            }
+        }
         if baseline.is_none_or(|b| prefs.auto_ocr != b.auto_ocr) && prefs.auto_ocr != self.auto_ocr
         {
             self.auto_ocr = prefs.auto_ocr;
             desktop_recents::set_auto_ocr_enabled(prefs.auto_ocr);
-            if self.auto_ocr
+            if !self.disable_all_ai
+                && self.auto_ocr
                 && assetcraft::ocrs_model_status().installed
                 && let Some(library) = &self.library
             {
@@ -3023,10 +3406,25 @@ impl Desktop {
             && prefs.semantic_search_mode != self.semantic_search_mode
         {
             self.semantic_search_mode = prefs.semantic_search_mode;
-            self.displayed_search_mode = prefs.semantic_search_mode;
+            if !self.disable_all_ai {
+                self.displayed_search_mode = prefs.semantic_search_mode;
+            }
             desktop_recents::set_semantic_search_mode(prefs.semantic_search_mode);
         }
-        if profile_changed
+        if baseline.is_none_or(|b| prefs.shortcuts != b.shortcuts)
+            && prefs.shortcuts != self.shortcuts
+        {
+            self.shortcuts = prefs.shortcuts;
+            desktop_recents::set_shortcuts(&self.shortcuts);
+        }
+        if baseline.is_none_or(|b| prefs.quick_preview_mode != b.quick_preview_mode)
+            && prefs.quick_preview_mode != self.quick_preview_mode
+        {
+            self.quick_preview_mode = prefs.quick_preview_mode;
+            desktop_recents::set_quick_preview_mode(prefs.quick_preview_mode);
+        }
+        if !self.disable_all_ai
+            && profile_changed
             && assetcraft::semantic_model_status(self.semantic_profile).installed
             && self
                 .semantic_download_dialog
@@ -3052,6 +3450,9 @@ impl Desktop {
         pending: Option<PendingSemanticAction>,
         lib_info: Option<(PathBuf, String)>,
     ) {
+        if self.disable_all_ai {
+            return;
+        }
         if let Some(worker) = self.semantic_download_dialog.as_mut()
             && worker.is_downloading()
         {
@@ -3138,6 +3539,7 @@ impl Desktop {
                     }
                     keep_open = false;
                     self.onboarding_dialog = Some(OnboardingDialog::new(
+                        self.disable_all_ai,
                         self.auto_ocr,
                         self.semantic_profile,
                         self.semantic_perf,
@@ -3304,6 +3706,9 @@ impl Desktop {
     }
 
     fn run_pending_semantic_action(&mut self, action: Option<PendingSemanticAction>) {
+        if self.disable_all_ai {
+            return;
+        }
         if let Some(action) = action {
             match action {
                 PendingSemanticAction::RunLibrary {
@@ -3388,6 +3793,9 @@ impl Desktop {
     }
 
     fn request_library_semantic(&mut self, path: PathBuf, library_name: String, force_reset: bool) {
+        if self.disable_all_ai {
+            return;
+        }
         if assetcraft::semantic_model_status(self.semantic_profile).installed {
             if self.semantic_perf == SemanticPerfProfile::Off {
                 self.set_semantic_perf(SemanticPerfProfile::Balanced);
@@ -3411,6 +3819,9 @@ impl Desktop {
     }
 
     fn request_find_similar_asset(&mut self, asset_id: Uuid, label: String) {
+        if self.disable_all_ai {
+            return;
+        }
         let Some(library) = &self.library else {
             return;
         };
@@ -3435,6 +3846,9 @@ impl Desktop {
     }
 
     fn request_search_by_image(&mut self, image_path: PathBuf) {
+        if self.disable_all_ai {
+            return;
+        }
         let Some(library) = &self.library else {
             return;
         };
@@ -3454,7 +3868,7 @@ impl Desktop {
     }
 
     fn request_suggest_tags(&mut self, asset_ids: Vec<Uuid>) {
-        if asset_ids.is_empty() {
+        if self.disable_all_ai || asset_ids.is_empty() {
             return;
         }
         let Some(library) = &self.library else {
@@ -3476,6 +3890,9 @@ impl Desktop {
     }
 
     fn request_library_ocr(&mut self, path: PathBuf, library_name: String, force_reset: bool) {
+        if self.disable_all_ai {
+            return;
+        }
         if assetcraft::ocrs_model_status().installed {
             self.background_jobs
                 .enqueue(path, library_name, IncrementalTask::Ocr, force_reset);
@@ -3491,6 +3908,9 @@ impl Desktop {
     }
 
     fn request_asset_ocr(&mut self, asset_id: Uuid, force_pdf: bool) {
+        if self.disable_all_ai {
+            return;
+        }
         let Some(library) = &self.library else {
             return;
         };
@@ -3555,12 +3975,29 @@ impl Desktop {
         self.tag_suggest_job = None;
         self.suggested_tags = None;
         self.pending_background_refresh = false;
-        self.displayed_search_mode = self.semantic_search_mode;
+        self.displayed_search_mode = if self.disable_all_ai {
+            assetcraft::SearchMode::Keyword
+        } else {
+            self.semantic_search_mode
+        };
         self.library_undo.clear();
     }
 
     fn workspace_shortcuts_enabled(&self, ctx: &Context) -> bool {
-        !self.any_modal_open() && !ctx.egui_wants_keyboard_input()
+        if self.any_modal_open() {
+            return false;
+        }
+        if craft::ui::runtime::overlay::any_open(ctx, craft::ui::runtime::overlay::OpenFilter::Keys)
+        {
+            return false;
+        }
+        if craft::ui::runtime::focus::focused_rec(ctx).is_some_and(|focused| focused.stop.text) {
+            return false;
+        }
+        let focused = ctx.memory(|memory| memory.focused());
+        let raw_text_focused =
+            focused.is_some_and(|id| craft::egui::TextEdit::load_state(ctx, id).is_some());
+        !raw_text_focused
     }
 
     fn any_modal_open(&self) -> bool {
@@ -3610,9 +4047,28 @@ impl Desktop {
     }
 
     fn pick(&mut self, kind: Pick, request: PickRequest) {
-        if self.idle() || (matches!(kind, Pick::ConversionLocation) && self.file_manager_idle()) {
+        if self.idle()
+            || (matches!(kind, Pick::ConversionLocation | Pick::SubtitleFile)
+                && self.file_manager_idle())
+        {
             self.pending_pick = Some((self.host.files().pick(request), kind));
         }
+    }
+
+    fn cancel_pending_pick(&mut self) {
+        if let Some((id, _)) = self.pending_pick.take() {
+            self.host.files().forget(id);
+        }
+    }
+
+    fn open_subtitle_picker(&mut self) {
+        let mut request = PickRequest::open("load-subtitle")
+            .title("Choose a subtitle file")
+            .filter("Subtitles", &["srt", "vtt"]);
+        if let Some(dir) = self.viewer.path().and_then(|path| path.parent()) {
+            request.directory = Some(dir.to_path_buf());
+        }
+        self.pick(Pick::SubtitleFile, request);
     }
 
     fn submit(&mut self, operation: Operation, text: Word) {
@@ -3921,14 +4377,32 @@ impl Desktop {
                         dialog.linked_dest_dir = Some(dir);
                     }
                 }
+                Pick::SubtitleFile => {
+                    if let Some(path) = picked.first_path() {
+                        match self.viewer.load_subtitle(path) {
+                            Ok(label) => {
+                                self.announcement = Some(format!("Loaded subtitles: {label}"));
+                            }
+                            Err(error) => {
+                                self.failure(format!("Could not load subtitles: {error}"));
+                            }
+                        }
+                    }
+                }
             },
         }
     }
 
     fn receive_work(&mut self) {
-        let Some(finished) = self.queue.try_recv() else {
-            return;
-        };
+        while let Some(finished) = self.queue.try_recv() {
+            self.receive_single_work(finished);
+        }
+    }
+
+    fn receive_single_work(
+        &mut self,
+        finished: craft::host::queue::Finished<Option<&'static str>, Result<Update, Error>>,
+    ) {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let transfer_completed = !matches!(&finished.result, Ok(Update::DirectoryRefreshed(_)));
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -4012,23 +4486,22 @@ impl Desktop {
     }
 
     fn receive_catalog_work(&mut self) {
-        let Some(finished) = self.catalog_queue.try_recv() else {
-            return;
-        };
-        let Some(job) = self.catalog_job.take() else {
-            return;
-        };
-        let previous = self.status.take();
-        match finished.result {
-            Ok(update) => self.apply_work(Ok(update), None, Some(&job.catalog)),
-            Err(error) => {
-                self.set_status(Tone::Bad, "Job failed".to_owned(), vec![error.to_string()])
+        while let Some(finished) = self.catalog_queue.try_recv() {
+            let Some(job) = self.catalog_job.take() else {
+                return;
+            };
+            let previous = self.status.take();
+            match finished.result {
+                Ok(update) => self.apply_work(Ok(update), None, Some(&job.catalog)),
+                Err(error) => {
+                    self.set_status(Tone::Bad, "Job failed".to_owned(), vec![error.to_string()])
+                }
             }
+            let status = self.status.take().unwrap_or_else(Self::completed_job);
+            self.status = previous;
+            self.record_job(job.label(), status);
+            self.start_next_catalog_job();
         }
-        let status = self.status.take().unwrap_or_else(Self::completed_job);
-        self.status = previous;
-        self.record_job(job.label(), status);
-        self.start_next_catalog_job();
     }
 
     fn apply_work(
@@ -4607,6 +5080,27 @@ impl Desktop {
                 self.replace_rows(Vec::new());
                 self.announcement = Some("Category created".to_owned());
             }
+            Ok(Update::CategoryMoved(categories, rows)) => {
+                self.categories = categories;
+                self.library_view_revision += 1;
+                match rows {
+                    Ok((rows, organization, search_mode)) => {
+                        self.similar_label = None;
+                        self.similar_scores.clear();
+                        self.similar_thumb_raw = None;
+                        self.similar_thumb = None;
+                        self.displayed_search_mode = search_mode;
+                        self.organization = organization;
+                        self.replace_rows(rows);
+                        self.announcement = Some("Category moved".to_owned());
+                    }
+                    Err(error) => self.set_status(
+                        Tone::Warn,
+                        "Category moved".to_owned(),
+                        vec![error.to_string()],
+                    ),
+                }
+            }
             Ok(Update::CategoryAppearanceChanged(id, appearance)) => {
                 if let Some(category) = self
                     .categories
@@ -5092,6 +5586,10 @@ impl Desktop {
             }
             Ok(Update::Edited(message, rows)) => match rows {
                 Ok((rows, organization, search_mode)) => {
+                    let has_new_tags = organization
+                        .tags
+                        .keys()
+                        .any(|tag| !self.organization.tags.contains_key(tag));
                     self.similar_label = None;
                     self.similar_scores.clear();
                     self.similar_thumb_raw = None;
@@ -5100,6 +5598,15 @@ impl Desktop {
                     self.organization = organization;
                     self.replace_rows(rows);
                     self.announcement = Some(message.to_owned());
+                    if has_new_tags && let Some(library) = &self.library {
+                        self.background_jobs
+                            .shared_semantic_engine()
+                            .invalidate_vocab_cache();
+                        self.background_jobs.enqueue_tag_vocabulary(
+                            library.path.clone(),
+                            library.library.name.clone(),
+                        );
+                    }
                 }
                 Err(error) => {
                     self.set_status(Tone::Warn, message.to_owned(), vec![error.to_string()])
@@ -5193,11 +5700,13 @@ impl Desktop {
 
     fn set_status(&mut self, tone: Tone, summary: String, details: Vec<String>) {
         self.announcement = Some(summary.clone());
-        self.status = Some(Status {
+        let status = Status {
             tone,
             summary,
             details,
-        });
+        };
+        self.pending_toasts.push(status.clone());
+        self.status = Some(status);
     }
 
     fn failure(&mut self, message: String) {
@@ -5658,6 +6167,7 @@ impl Desktop {
                 parent,
                 name: String::new(),
                 appearance: Appearance::default(),
+                sort_order: 0,
             },
             focus: true,
         });
@@ -5678,16 +6188,25 @@ impl Desktop {
                 _ => Selection::default(),
             }
         };
+        let dragging_category = drag::active::<craft::ui::contract::ListDrag<Uuid>>(ui.ctx())
+            .is_some_and(|active| active.grabbed != DRAFT_CATEGORY);
         let tree = CategoryTree::new(
             &self.categories,
             draft.map(|draft| &draft.category),
             &self.open_categories,
+            dragging_category,
         );
         let edited = RefCell::new(None);
         let create = Cell::new(false);
         let cancel = Cell::new(false);
         let draft_icon = Cell::new(None);
         let can_drop = idle && self.browse.view != AssetView::Trash;
+        let can_reorder = idle && draft.is_none();
+        let rows_snapshot: Vec<(Uuid, Option<Uuid>)> = tree
+            .rows
+            .iter()
+            .map(|(cat, _)| (cat.id, cat.parent))
+            .collect();
         let mut list = List::new(Word::plain("Categories"))
             .select(SelectMode::Single)
             .tree(true)
@@ -5706,6 +6225,9 @@ impl Desktop {
                 "",
                 ColumnWidth::fill(1.0),
             )]);
+        if can_reorder {
+            list = list.reorder(craft::ui::contract::ReorderRule::new().into_groups());
+        }
         if focus {
             list = list.reveal(DRAFT_CATEGORY);
         }
@@ -5757,7 +6279,7 @@ impl Desktop {
                 let row = row
                     .icon(appearance_icon(&category.appearance))
                     .trailing(self.count(&AssetView::Category(*id)).to_string());
-                if tree.has_children(cx.at) {
+                if tree.has_real_children(cx.at) {
                     row.group(tree.open(cx.at))
                 } else {
                     row
@@ -5785,15 +6307,28 @@ impl Desktop {
                     }
                 });
         }
+        let mut move_to_root = None;
         if let Some(id) = out.menu.as_ref().map(|request| request.key)
             && id != DRAFT_CATEGORY
             && let Some(at) = tree.index_of(&id)
         {
-            let appearance = &tree.rows[at].0.appearance;
+            let category = tree.rows[at].0;
+            let appearance = &category.appearance;
+            let is_nested = category.parent.is_some();
             let _ = Menu::context(Word::plain("Category appearance"), &out.response).show(
                 ui,
                 |ui, _| {
                     change = appearance_menu(ui, appearance).map(|look| (id, look));
+                    if is_nested {
+                        Divider::horizontal().show(ui);
+                        if MenuItem::new(Word::plain("Move to top level"))
+                            .enabled(idle)
+                            .show(ui)
+                            .ran
+                        {
+                            move_to_root = Some(id);
+                        }
+                    }
                     Divider::horizontal().show(ui);
                     if MenuItem::new(Word::plain("Delete category…"))
                         .enabled(idle)
@@ -5840,18 +6375,43 @@ impl Desktop {
                 );
             }
         }
+        let mut pending_category_move = move_to_root.map(|id| {
+            let root_count = self
+                .categories
+                .iter()
+                .filter(|c| c.parent.is_none() && c.id != id)
+                .count();
+            (id, None, root_count)
+        });
         for event in out.events {
             match event {
-                CollectionEvent::Dropped {
-                    at: DropAt::Onto(id),
-                    payload,
-                    ..
-                } if can_drop && id != DRAFT_CATEGORY => {
-                    if let Some(assets) = payload.get::<DraggedAssets>() {
+                CollectionEvent::Dropped { at, payload, .. } => {
+                    if let (DropAt::Onto(id), Some(assets)) = (&at, payload.get::<DraggedAssets>())
+                        && can_drop
+                        && *id != DRAFT_CATEGORY
+                    {
                         self.edit_metadata(
                             assets.0.clone(),
-                            MetadataEdit::Category { id, linked: true },
+                            MetadataEdit::Category {
+                                id: *id,
+                                linked: true,
+                            },
                         );
+                    }
+                }
+                CollectionEvent::Reorder(edit) => {
+                    if can_reorder
+                        && let Some(mv) = edit.value()
+                        && let Some((new_parent, new_index)) = resolve_category_reorder(
+                            &self.categories,
+                            &rows_snapshot,
+                            &self.open_categories,
+                            mv.key,
+                            mv.parent,
+                            mv.to,
+                        )
+                    {
+                        pending_category_move = Some((mv.key, new_parent, new_index));
                     }
                 }
                 CollectionEvent::Activate(id) if id != DRAFT_CATEGORY => {
@@ -5874,6 +6434,110 @@ impl Desktop {
                 _ => {}
             }
         }
+        if let Some((id, new_parent, new_index)) = pending_category_move {
+            self.move_category(id, new_parent, new_index);
+        }
+        // While dragging a subcategory, show a dedicated drop strip right below the tree so
+        // promoting it to a top-level (root) category is always one easy drop away.
+        if can_reorder
+            && let Some(dragged) = drag::active::<craft::ui::contract::ListDrag<Uuid>>(ui.ctx())
+            && self
+                .categories
+                .iter()
+                .any(|c| c.id == dragged.grabbed && c.parent.is_some())
+        {
+            let dragged_id = dragged.grabbed;
+            let env = Env::of(ui);
+            let width = ui.available_width().max(60.0);
+            let (rect, resp) =
+                ui.allocate_exact_size(craft::egui::vec2(width, 26.0), craft::egui::Sense::hover());
+            let hovered = ui.ctx().input(|input| {
+                input
+                    .pointer
+                    .latest_pos()
+                    .is_some_and(|pos| rect.contains(pos))
+            });
+            let bg = if hovered {
+                craft::egui::Color32::from(craft::theme::Srgba::from(env.tokens.color.accent.soft))
+            } else {
+                craft::egui::Color32::from(craft::theme::Srgba::from(
+                    env.tokens.color.surface.raised,
+                ))
+            };
+            let border = if hovered {
+                craft::egui::Color32::from(craft::theme::Srgba::from(
+                    env.tokens.color.accent.strong,
+                ))
+            } else {
+                craft::egui::Color32::from(craft::theme::Srgba::from(env.tokens.color.line.border))
+            };
+            let text_color =
+                craft::egui::Color32::from(craft::theme::Srgba::from(env.tokens.color.text.muted));
+            ui.painter().rect(
+                rect,
+                craft::egui::CornerRadius::same(4),
+                bg,
+                craft::egui::Stroke::new(1.0, border),
+                craft::egui::StrokeKind::Inside,
+            );
+            ui.painter().text(
+                rect.center(),
+                craft::egui::Align2::CENTER_CENTER,
+                "Drop here for top-level",
+                craft::egui::FontId::proportional(11.5),
+                text_color,
+            );
+            let released = ui.ctx().input(|input| input.pointer.any_released());
+            if hovered && released {
+                let root_count = self
+                    .categories
+                    .iter()
+                    .filter(|c| c.parent.is_none() && c.id != dragged_id)
+                    .count();
+                self.move_category(dragged_id, None, root_count);
+            }
+            let _ = resp;
+        }
+    }
+
+    fn move_category(&mut self, id: Uuid, new_parent: Option<Uuid>, new_index: usize) {
+        if let Some(parent) = new_parent {
+            self.open_categories.set(&parent, true);
+            self.open_category_ancestors(parent);
+        }
+        if !self.idle() {
+            return;
+        }
+        let Some(library) = &self.library else {
+            return;
+        };
+        if let Some((old_parent, old_index)) = category_sibling_position(&self.categories, id)
+            && (old_parent != new_parent || old_index != new_index)
+        {
+            self.library_undo.push(desktop_undo::LibraryUndoEntry {
+                label: "Move category".to_owned(),
+                undo: vec![desktop_undo::LibraryCatalogStep::MoveCategory {
+                    id,
+                    parent: old_parent,
+                    position: old_index,
+                }],
+                redo: vec![desktop_undo::LibraryCatalogStep::MoveCategory {
+                    id,
+                    parent: new_parent,
+                    position: new_index,
+                }],
+            });
+        }
+        if let Some(parent_id) = new_parent {
+            self.open_categories.set(&parent_id, true);
+        }
+        let path = library.path.clone();
+        let browse = self.browse.clone();
+        let ctx = self.semantic_search_ctx();
+        self.submit(
+            Operation::MoveCategory(path, id, new_parent, new_index, browse, ctx),
+            Word::plain("Moving category…"),
+        );
     }
 
     fn build_metadata_undo_entry(
@@ -6087,7 +6751,167 @@ impl Desktop {
         .show_at(ui, rect);
     }
 
+    fn drive_outbound_drag(&mut self, ui: &Ui, frame: Option<&eframe::Frame>) {
+        let ctx = ui.ctx();
+        let active_files = drag::active::<DraggedFiles>(ctx);
+        let active_assets = drag::active::<DraggedAssets>(ctx);
+        if active_files.is_none() && active_assets.is_none() {
+            self.outbound_drag_triggered = false;
+            return;
+        }
+        if self.outbound_drag_triggered {
+            return;
+        }
+        let native_wayland = self.drag_out_staging.is_native_wayland(frame);
+        let initial_pos = ctx.input(|input| input.pointer.latest_pos());
+        if !native_wayland {
+            // On X11/macOS/Windows, hand off to the OS when the pointer leaves the inner window
+            // bounds while primary button is held and no in-app drop target is highlighted.
+            if drag::mark(ctx).is_some() {
+                return;
+            }
+            let window = ctx.content_rect();
+            let inner = window.shrink(6.0);
+            let crossed_edge = ctx.input(|input| {
+                if !input.pointer.primary_down() {
+                    return false;
+                }
+                match input.pointer.hover_pos() {
+                    None => true,
+                    Some(pos) => !inner.contains(pos),
+                }
+            });
+            if !crossed_edge {
+                return;
+            }
+        }
+
+        let palette =
+            desktop_thumbnails::DragPreviewPalette::from_colors(&Env::of(ui).tokens.color);
+
+        // On native Wayland with a Managed library, start `wl_data_device.start_drag` immediately
+        // without materializing files on the UI thread; files are materialized lazily off-thread
+        // only if an external app actually requests `wl_data_source::Event::Send`.
+        #[cfg(target_os = "linux")]
+        if native_wayland
+            && let Some(assets) = &active_assets
+            && let Some(library) = &self.library
+            && library.library.kind == LibraryKind::Managed
+        {
+            let preview_paths: Vec<PathBuf> = assets
+                .0
+                .iter()
+                .filter_map(|id| self.positions.get(id).and_then(|&at| self.rows.get(at)))
+                .filter(|row| row.available)
+                .take(3)
+                .map(|row| row.preview_path.clone())
+                .collect();
+            self.outbound_drag_triggered = true;
+            if let desktop_drag_out::OutboundDragOutcome::Unavailable(err) =
+                self.drag_out_staging.begin_outbound_wayland_managed_drag(
+                    frame,
+                    Some(ctx),
+                    &library.path,
+                    &assets.0,
+                    &preview_paths,
+                    Some(&self.previews),
+                    &palette,
+                    initial_pos,
+                )
+                && frame.is_some()
+            {
+                self.set_status(
+                    Tone::Warn,
+                    "Could not start external drag-and-drop".to_owned(),
+                    vec![err],
+                );
+            }
+            return;
+        }
+
+        let (paths, preview_paths) = if let Some(files) = active_files {
+            let preview_paths: Vec<PathBuf> = files.paths.iter().take(3).cloned().collect();
+            (files.paths.clone(), preview_paths)
+        } else if let Some(assets) = active_assets {
+            let Some(library) = &self.library else {
+                return;
+            };
+            let preview_paths: Vec<PathBuf> = assets
+                .0
+                .iter()
+                .filter_map(|id| self.positions.get(id).and_then(|&at| self.rows.get(at)))
+                .filter(|row| row.available)
+                .take(3)
+                .map(|row| row.preview_path.clone())
+                .collect();
+            let paths = if library.library.kind == LibraryKind::Linked {
+                assets
+                    .0
+                    .iter()
+                    .filter_map(|id| self.positions.get(id).and_then(|&at| self.rows.get(at)))
+                    .filter(|row| row.available)
+                    .map(|row| row.asset.path.clone())
+                    .collect()
+            } else {
+                match self.drag_out_staging.prepare_library_paths(
+                    &library.path,
+                    library.library.kind,
+                    &assets.0,
+                ) {
+                    Ok(paths) => paths,
+                    Err(err) => {
+                        self.outbound_drag_triggered = true;
+                        self.set_status(
+                            Tone::Warn,
+                            "Could not prepare assets for external drag-and-drop".to_owned(),
+                            vec![err],
+                        );
+                        return;
+                    }
+                }
+            };
+            (paths, preview_paths)
+        } else {
+            return;
+        };
+
+        if paths.is_empty() {
+            return;
+        }
+
+        self.outbound_drag_triggered = true;
+        match self.drag_out_staging.begin_outbound_os_drag(
+            frame,
+            Some(ctx),
+            &paths,
+            &preview_paths,
+            Some(&self.previews),
+            &palette,
+            initial_pos,
+        ) {
+            desktop_drag_out::OutboundDragOutcome::Started { .. } => {
+                // On native Wayland, keep the in-app drag active so `wl_data_device` Enter/Motion/Drop
+                // events seamlessly drive in-app drop targets both before leaving and after re-entering.
+                if !native_wayland {
+                    drag::cancel(ctx, craft::behavior::CancelReason::HostChanged);
+                }
+            }
+            desktop_drag_out::OutboundDragOutcome::Unavailable(err) => {
+                if frame.is_some() {
+                    self.set_status(
+                        Tone::Warn,
+                        "Could not start external drag-and-drop".to_owned(),
+                        vec![err],
+                    );
+                }
+            }
+        }
+    }
+
     fn paint_drag_preview(&self, ui: &Ui) {
+        if self.drag_out_staging.is_wayland_self_drag_active() {
+            return;
+        }
         let ctx = ui.ctx();
         let files = drag::active::<DraggedFiles>(ctx);
         let (paths, count) = if let Some(files) = &files {
@@ -6293,7 +7117,8 @@ impl Desktop {
             self.reveal_library_asset(at);
             return;
         }
-        if !row.state.trashed
+        if !self.disable_all_ai
+            && !row.state.trashed
             && Button::new(Word::plain("Find visually similar"))
                 .size(ControlSize::Sm)
                 .icon(IconSpec::svg(IconId::new("search")))
@@ -6595,7 +7420,8 @@ impl Desktop {
             (false, false) => format!("{}\n\n{}", text.ocr_text.trim(), text.native_text.trim()),
             (true, true) => String::new(),
         };
-        if !ocr_eligible && combined.is_empty() {
+        let show_ocr_action = !self.disable_all_ai && ocr_eligible;
+        if !show_ocr_action && combined.is_empty() {
             return;
         }
         let gap = Env::of(ui).tokens.space.gap.section;
@@ -6618,7 +7444,7 @@ impl Desktop {
                     Vec::new(),
                 );
             }
-            if ocr_eligible {
+            if show_ocr_action {
                 let running = self
                     .on_demand_ocr
                     .as_ref()
@@ -6714,7 +7540,7 @@ impl Desktop {
             .filter(|tag| tag_counts.get(*tag) != Some(&ids.len()));
         if Button::new(Word::plain("Add tag"))
             .size(ControlSize::Sm)
-            .enabled(enabled && available.clone().next().is_some())
+            .enabled(enabled)
             .show(ui)
             .clicked()
         {
@@ -6722,11 +7548,13 @@ impl Desktop {
                 assets: ids.to_vec(),
                 available: available.cloned().collect(),
                 selected: BTreeSet::new(),
+                input: String::new(),
+                focus_input: true,
             });
         }
 
         // Non-invasive zero-shot tag suggestions for single or multi-selected non-trashed assets.
-        if !ids.is_empty() && self.browse.view != AssetView::Trash {
+        if !self.disable_all_ai && !ids.is_empty() && self.browse.view != AssetView::Trash {
             let suggesting = self
                 .tag_suggest_job
                 .as_ref()
@@ -8008,6 +8836,20 @@ impl Desktop {
                 }
                 return;
             }
+            ViewerAction::PickSubtitle => {
+                self.open_subtitle_picker();
+                return;
+            }
+            ViewerAction::OpenSubtitleSettings => {
+                self.open_preferences(Some("general"));
+                return;
+            }
+            ViewerAction::UpdateSubtitlePreferences(prefs) => {
+                self.subtitles = prefs;
+                desktop_recents::set_subtitle_preferences(prefs);
+                self.viewer.set_subtitle_preferences(prefs);
+                return;
+            }
             ViewerAction::Previous => position.checked_sub(1),
             ViewerAction::Next => Some(position + 1),
         };
@@ -8050,6 +8892,7 @@ impl Desktop {
         let file_manager_idle = self.file_manager_idle();
         let mut action = None;
         let mut show_list = false;
+        let ai_enabled = !self.disable_all_ai;
         let auto_ocr = self.auto_ocr;
         let hover_preview = self.hover_preview;
         let semantic_perf = self.semantic_perf;
@@ -8066,6 +8909,7 @@ impl Desktop {
                             file_manager_idle,
                             idle,
                             reveal_folder.as_deref(),
+                            ai_enabled,
                             auto_ocr,
                             hover_preview,
                             semantic_perf,
@@ -8377,10 +9221,11 @@ impl Desktop {
                         .map_or_else(|| "Library".to_owned(), |entry| entry.name.clone());
                     reindex = Some((path.clone(), name));
                 }
-                if MenuItem::new(Word::plain("Run OCR on library"))
-                    .icon(IconSpec::svg(IconId::new("search")))
-                    .show(ui)
-                    .ran
+                if !self.disable_all_ai
+                    && MenuItem::new(Word::plain("Run OCR on library"))
+                        .icon(IconSpec::svg(IconId::new("search")))
+                        .show(ui)
+                        .ran
                 {
                     let name = self
                         .recents
@@ -8645,7 +9490,13 @@ impl Desktop {
         let mut open_custom_color = false;
         let mut save_smart_folder = false;
         let prev_search_mode = self.semantic_search_mode;
-        let inline_search = center.width() >= 96.0 + control * 2.5 + tight * 2.0;
+        let ai_enabled = !self.disable_all_ai;
+        let search_buttons_w = if ai_enabled {
+            control * 2.5 + tight * 2.0
+        } else {
+            control * 1.5 + tight
+        };
+        let inline_search = center.width() >= 96.0 + search_buttons_w;
 
         ui.scope_builder(
             UiBuilder::new()
@@ -8656,13 +9507,14 @@ impl Desktop {
                 ui.set_clip_rect(ui.clip_rect().intersect(center));
                 ui.spacing_mut().item_spacing.x = tight;
                 if inline_search {
-                    let search_w = (center.width() - control * 2.5 - tight * 2.0).max(0.0);
+                    let search_w = (center.width() - search_buttons_w).max(0.0);
                     submitted = self.search_field(ui, search_w, idle);
-                    if chrome_icon("image", "Search by image…")
-                        .selected(self.similar_label.is_some())
-                        .enabled(idle)
-                        .show(ui)
-                        .clicked()
+                    if ai_enabled
+                        && chrome_icon("image", "Search by image…")
+                            .selected(self.similar_label.is_some())
+                            .enabled(idle)
+                            .show(ui)
+                            .clicked()
                     {
                         search_by_image = true;
                     }
@@ -8692,6 +9544,7 @@ impl Desktop {
                             &mut open_custom_color,
                             can_save_smart_folder,
                             &mut save_smart_folder,
+                            ai_enabled,
                             &mut self.semantic_search_mode,
                             &mut search_by_image,
                         );
@@ -8737,6 +9590,7 @@ impl Desktop {
             },
         );
 
+        let mut reshuffle = false;
         ui.scope_builder(
             UiBuilder::new()
                 .id_salt("search")
@@ -8753,10 +9607,15 @@ impl Desktop {
                     .show(ui);
                 let _ = Menu::new(Word::plain("Sort"))
                     .opened_by(&sort, Trigger::Click)
-                    .show(ui, |ui, _| order_menu(ui, &mut next.order));
+                    .show(ui, |ui, _| {
+                        order_menu(ui, &mut next.order, &mut reshuffle);
+                    });
                 self.display_control(ui);
             },
         );
+        if reshuffle {
+            next.shuffle = Uuid::new_v4();
+        }
 
         let search_mode_changed = self.semantic_search_mode != prev_search_mode;
         if search_mode_changed {
@@ -8805,7 +9664,8 @@ impl Desktop {
         let rail = sizes.rail.width;
         let width = width.min(rail * 8.0);
         let compact = width < rail * 2.0;
-        let ai_ready = self.semantic_perf != SemanticPerfProfile::Off
+        let ai_ready = !self.disable_all_ai
+            && self.semantic_perf != SemanticPerfProfile::Off
             && assetcraft::semantic_model_status(self.semantic_profile).installed;
         let placeholder = if compact {
             ""
@@ -8820,15 +9680,18 @@ impl Desktop {
             craft::egui::vec2(width, sizes.control.md),
             Layout::left_to_right(Align::Center),
             |ui| {
-                TextField::search(Word::plain("Search assets"), Bind::bound(&mut self.query))
-                    .placeholder(Word::plain(placeholder))
-                    .sizing(Sizing::FillWidth)
-                    .clear_button(!compact)
-                    .size(ControlSize::Md)
-                    .submits()
-                    .enabled(enabled)
-                    .show(ui)
-                    .submitted
+                let mut search_field =
+                    TextField::search(Word::plain("Search assets"), Bind::bound(&mut self.query))
+                        .placeholder(Word::plain(placeholder))
+                        .sizing(Sizing::FillWidth)
+                        .clear_button(!compact)
+                        .size(ControlSize::Md)
+                        .submits()
+                        .enabled(enabled);
+                if std::mem::take(&mut self.focus_library_search) {
+                    search_field = search_field.request_focus(FocusRequest::Take);
+                }
+                search_field.show(ui).submitted
             },
         )
         .inner
@@ -9053,7 +9916,6 @@ impl Desktop {
             |ui| {
                 ui.set_clip_rect(ui.clip_rect().intersect(at(left, right)));
                 if files {
-                    self.operation_status(ui);
                     if self.sidebar_selection == SidebarSelection::Trash {
                         Frame::new()
                             .inner_margin(Margin::same(panel_padding(ui)))
@@ -9069,8 +9931,9 @@ impl Desktop {
                     }
                     return;
                 }
-                self.operation_status(ui);
-                if let Some(similar) = self.similar_label.clone() {
+                if !self.disable_all_ai
+                    && let Some(similar) = self.similar_label.clone()
+                {
                     if self.similar_thumb.is_none()
                         && let Some((ref rgb, w, h)) = self.similar_thumb_raw
                         && w > 0
@@ -9177,6 +10040,8 @@ impl Desktop {
         self.poll_background_jobs(ui.ctx());
         let active = usize::from(self.catalog_job.is_some())
             + usize::from(self.work.is_some())
+            + usize::from(self.tag_suggest_job.is_some())
+            + usize::from(self.on_demand_ocr.is_some())
             + self.background_jobs.active_count();
         let queued = self.queued_catalog_jobs.len() + self.background_jobs.queued().len();
         if Button::new(Word::plain("Jobs"))
@@ -9217,7 +10082,8 @@ impl Desktop {
             return;
         }
         let idle = self.idle();
-        let ai_ready = self.semantic_perf != SemanticPerfProfile::Off
+        let ai_ready = !self.disable_all_ai
+            && self.semantic_perf != SemanticPerfProfile::Off
             && assetcraft::semantic_model_status(self.semantic_profile).installed;
         let result_count = self.rows.len();
         let pad = panel_padding(ui);
@@ -9237,10 +10103,14 @@ impl Desktop {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             if has_query {
-                                let mode_title = match self.displayed_search_mode {
-                                    assetcraft::SearchMode::Hybrid => "Hybrid search",
-                                    assetcraft::SearchMode::Keyword => "Keyword search",
-                                    assetcraft::SearchMode::Semantic => "Semantic search",
+                                let mode_title = if self.disable_all_ai {
+                                    "Search"
+                                } else {
+                                    match self.displayed_search_mode {
+                                        assetcraft::SearchMode::Hybrid => "Hybrid search",
+                                        assetcraft::SearchMode::Keyword => "Keyword search",
+                                        assetcraft::SearchMode::Semantic => "Semantic search",
+                                    }
                                 };
                                 Text::new(format!("{mode_title} for \"{query}\""))
                                     .role(TypeRole::BodyStrong)
@@ -9610,8 +10480,25 @@ impl Desktop {
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     self.jobs_status(ui);
-                    ui.separator();
-                    self.ai_status_pill(ui);
+                    if self.pending_pick.is_some() {
+                        ui.separator();
+                        Text::new(Word::plain("Waiting for system dialog…"))
+                            .role(TypeRole::Caption)
+                            .shade(Shade::Muted)
+                            .show(ui);
+                        if Button::new(Word::plain("Cancel"))
+                            .size(ControlSize::Sm)
+                            .show(ui)
+                            .clicked()
+                            && !craft::ui::runtime::measure::active(ui.ctx())
+                        {
+                            self.cancel_pending_pick();
+                        }
+                    }
+                    if !self.disable_all_ai {
+                        ui.separator();
+                        self.ai_status_pill(ui);
+                    }
                     if viewing || opened || browsing {
                         ui.separator();
                     }
@@ -9624,16 +10511,6 @@ impl Desktop {
                     }
                 });
             });
-    }
-
-    fn operation_status(&self, ui: &mut Ui) {
-        if self.library_draft.is_none()
-            && let Some(status) = &self.status
-        {
-            Notice::new(status.tone, status.summary.clone())
-                .lines(status.details.iter().cloned())
-                .show(ui);
-        }
     }
 
     fn empty_message(&self) -> &'static str {
@@ -9690,9 +10567,18 @@ impl Desktop {
             .resizable()
             .movable(),
         ];
+        let space_preview = self
+            .shortcuts
+            .binding(ShortcutAction::QuickPreview)
+            .is_plain_space();
         let mut table = Table::new(Word::plain("Library assets"), columns)
             .select(SelectMode::Multi)
             .activate(ActivateOn::DoubleClick)
+            .space(if space_preview {
+                craft::ui::contract::SpaceAction::Preview
+            } else {
+                craft::ui::contract::SpaceAction::Activate
+            })
             .selection(Bind::bound(&mut self.selection))
             .takes_drop(DropKind::new::<DraggedFiles>(DropPlace::Between, |_, _| {
                 true
@@ -9777,6 +10663,7 @@ impl Desktop {
             .inner;
         let mut dropped = None;
         let mut activated = None;
+        let mut previewed = None;
         if self.asset_location_menu(
             ui,
             shown.menu.as_ref().and_then(|request| request.key.asset()),
@@ -9792,6 +10679,7 @@ impl Desktop {
                         .map(|files| files.paths.clone());
                 }
                 CollectionEvent::Activate(entry) => activated = Some(entry),
+                CollectionEvent::Preview(entry) => previewed = Some(entry),
                 _ => {}
             }
         }
@@ -9810,6 +10698,12 @@ impl Desktop {
                     }
                 }
             }
+        } else if idle
+            && let Some(GridEntry::Asset { id, .. }) = previewed
+            && let Some(&at) = self.positions.get(&id)
+        {
+            self.quick_preview_hold_started = Some(std::time::Instant::now());
+            self.open_asset(at, ui.ctx());
         }
     }
 
@@ -10175,35 +11069,63 @@ impl Desktop {
         if !self.idle() || !self.workspace_shortcuts_enabled(ui.ctx()) {
             return;
         }
-        if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::A)) {
+        if self.shortcuts.consume(ShortcutAction::QuickPreview, ui) {
+            let lead = self
+                .selection
+                .lead
+                .and_then(GridEntry::asset)
+                .or_else(|| self.selected_library_asset_ids(None).into_iter().next());
+            if let Some(id) = lead
+                && let Some(&at) = self.positions.get(&id)
+            {
+                self.open_asset(at, ui.ctx());
+            }
+        } else if self.shortcuts.consume(ShortcutAction::SelectAll, ui) {
             self.select_all_library_assets();
-        } else if ui.input_mut(|input| {
-            input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
-                || input.consume_key(Modifiers::COMMAND, Key::Y)
-        }) {
+        } else if self.shortcuts.consume(ShortcutAction::Redo, ui)
+            || ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Y))
+        {
             if self.library_undo.can_redo() {
                 self.redo_library();
             }
-        } else if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Z)) {
+        } else if self.shortcuts.consume(ShortcutAction::Undo, ui) {
             if self.library_undo.can_undo() {
                 self.undo_library();
             }
-        } else if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::C)) {
+        } else if self.shortcuts.consume(ShortcutAction::Copy, ui) {
             let ids = self.selected_library_asset_ids(None);
             if !ids.is_empty() {
                 self.copy_library_assets(ids, None);
             }
-        } else if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::X)) {
+        } else if self.shortcuts.consume(ShortcutAction::Cut, ui) {
             if let Some(cat_id) = self.browse.category() {
                 let ids = self.selected_library_asset_ids(None);
                 if !ids.is_empty() {
                     self.copy_library_assets(ids, Some(cat_id));
                 }
             }
-        } else if ui.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::V)) {
+        } else if self.shortcuts.consume(ShortcutAction::Paste, ui) {
             self.paste_into_library();
-        } else if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Delete)) {
+        } else if self.shortcuts.consume(ShortcutAction::MoveToTrash, ui) {
             self.trash_selected_library_assets();
+        } else if self.shortcuts.consume(ShortcutAction::FocusSearch, ui) {
+            self.focus_library_search = true;
+        } else if self.shortcuts.consume(ShortcutAction::ToggleNavigation, ui) {
+            self.navigation_hidden = !self.navigation_hidden;
+        } else if self.shortcuts.consume(ShortcutAction::ToggleInspector, ui) {
+            self.inspector_hidden = !self.inspector_hidden;
+        } else if self.shortcuts.consume(ShortcutAction::Reshuffle, ui)
+            && let Some(library) = &self.library
+        {
+            let mut next = self.browse.clone();
+            next.order = AssetOrder::Random;
+            next.shuffle = Uuid::new_v4();
+            let path = library.path.clone();
+            let ctx = self.semantic_search_ctx();
+            self.submit(
+                Operation::Find(path, next, ctx, false),
+                Word::plain("Shuffling assets…"),
+            );
         }
     }
 
@@ -10249,18 +11171,18 @@ impl Desktop {
                 let _ =
                     Menu::context(Word::plain("Library actions"), &response).show(ui, |ui, _| {
                         do_paste = MenuItem::new(Word::plain("Paste"))
-                            .shortcut(desktop_clipboard::shortcut_hint("V"))
+                            .shortcut(self.shortcuts.hint(ShortcutAction::Paste))
                             .enabled(can_paste)
                             .show(ui)
                             .ran;
                         Divider::horizontal().show(ui);
                         do_undo = MenuItem::new(undo_label.clone())
-                            .shortcut(desktop_clipboard::shortcut_hint("Z"))
+                            .shortcut(self.shortcuts.hint(ShortcutAction::Undo))
                             .enabled(idle && self.library_undo.can_undo())
                             .show(ui)
                             .ran;
                         do_redo = MenuItem::new(redo_label.clone())
-                            .shortcut(desktop_clipboard::shortcut_shift_hint("Z"))
+                            .shortcut(self.shortcuts.hint(ShortcutAction::Redo))
                             .enabled(idle && self.library_undo.can_redo())
                             .show(ui)
                             .ran;
@@ -10275,14 +11197,8 @@ impl Desktop {
             }
             return;
         }
-        let source = Assets {
-            rows: &self.rows,
-            positions: &self.positions,
-            grid: &self.asset_grid,
-            previews: &self.previews,
-        };
         let justified = self.display == DisplayMode::Justified && self.zoom < self.zoom_limit;
-        let fit_sections = !justified && !source.grid.groups.is_empty();
+        let fit_sections = !justified && !self.asset_grid.groups.is_empty();
         let showing_similar = !self.similar_scores.is_empty();
         let show_caption = self.show_details || showing_similar;
         let caption = if show_caption {
@@ -10299,16 +11215,28 @@ impl Desktop {
         } else {
             pad
         };
+        let content_width =
+            (ui.available_width() - 2.0 * (f32::from(horizontal_pad) + inset)).max(1.0);
+        let style = StyleCx::of_env(ui.ctx(), &env);
+        let surround = Tile::around_picture(&style, caption, show_caption).width();
+        let thumb = env.tokens.size.thumb.card;
+        let max_justified_aspect =
+            justified_max_aspect(content_width, self.zoom as f32 * thumb, surround);
+        let source = Assets {
+            rows: &self.rows,
+            positions: &self.positions,
+            grid: &self.asset_grid,
+            previews: &self.previews,
+            organization: &self.organization,
+            max_justified_aspect,
+        };
         let scale = if fit_sections {
-            let width = (ui.available_width() - 2.0 * (f32::from(horizontal_pad) + inset)).max(1.0);
-            let style = StyleCx::of_env(ui.ctx(), &env);
-            let surround = Tile::around_picture(&style, caption, show_caption).width();
+            let width = content_width;
             let gap = if show_caption {
                 env.tokens.space.gap.stack
             } else {
                 0.0
             };
-            let thumb = env.tokens.size.thumb.card;
             let card = self.zoom as f32 * thumb + surround;
             let columns = ((width + gap) / (card + gap)).floor().max(1.0);
             // The grouped arrangement counts columns again inside its insets.
@@ -10322,8 +11250,17 @@ impl Desktop {
         let zoom = self.zoom_spec(scale);
         let shown_zoom = self.zoom * scale;
         let mut grid_zoom = shown_zoom;
+        let space_preview = self
+            .shortcuts
+            .binding(ShortcutAction::QuickPreview)
+            .is_plain_space();
         let mut grid = TileGrid::new(Word::plain("Files"))
             .activate(ActivateOn::DoubleClick)
+            .space(if space_preview {
+                craft::ui::contract::SpaceAction::Preview
+            } else {
+                craft::ui::contract::SpaceAction::Activate
+            })
             .drag_payload(|drag| Some(DraggedAssets(unique_assets(&drag.keys))))
             .drag_preview(RowPreview::None)
             .takes_drop(DropKind::new::<DraggedFiles>(DropPlace::Between, |_, _| {
@@ -10359,22 +11296,21 @@ impl Desktop {
                         return Tile::new("");
                     };
                     let path = &row.preview_path;
-                    let size = self.previews.dimensions(path);
+                    let dims = asset_dimensions(&self.previews, &self.organization, row);
                     let mut tile = Tile::new(row.asset.display_name.clone()).flat_thumbnail();
                     let match_pct = self
                         .similar_scores
                         .get(&row.asset.id)
                         .map(|&s| (s.clamp(0.0, 1.0) * 100.0).round() as u32);
-                    match (match_pct, self.show_details.then_some(size).flatten()) {
-                        (Some(pct), Some(size)) => {
-                            tile = tile
-                                .detail(format!("{pct}% match · {} × {}", size.width, size.height));
+                    match (match_pct, self.show_details.then_some(dims).flatten()) {
+                        (Some(pct), Some((width, height))) => {
+                            tile = tile.detail(format!("{pct}% match · {width} × {height}"));
                         }
                         (Some(pct), None) => {
                             tile = tile.detail(format!("{pct}% match"));
                         }
-                        (None, Some(size)) => {
-                            tile = tile.detail(format!("{} × {} px", size.width, size.height));
+                        (None, Some((width, height))) => {
+                            tile = tile.detail(format!("{width} × {height} px"));
                         }
                         (None, None) => {}
                     }
@@ -10383,9 +11319,8 @@ impl Desktop {
                             Word::plain("Original unavailable").into(),
                         )));
                     }
-                    let aspect = size.map_or(ThumbAspect::SQUARE, |size| {
-                        ThumbAspect::new(size.width as u16, size.height as u16)
-                    });
+                    let aspect =
+                        dims.map_or(ThumbAspect::SQUARE, |(w, h)| thumb_aspect_from_size(w, h));
                     let is_selected = selected.contains(key);
                     let previews = &self.previews;
                     tile.thumb(aspect, move |cx, rect| {
@@ -10422,7 +11357,8 @@ impl Desktop {
                     .events
                     .into_iter()
                     .find_map(|event| match event {
-                        CollectionEvent::Activate(key) => key.asset(),
+                        CollectionEvent::Activate(key) => key.asset().map(|id| (id, false)),
+                        CollectionEvent::Preview(key) => key.asset().map(|id| (id, true)),
                         _ => None,
                     });
                 let menu = shown.response.menu.and_then(|request| request.key.asset());
@@ -10452,8 +11388,10 @@ impl Desktop {
             self.refresh_grid();
             ui.ctx().request_repaint();
         } else if self.idle()
-            && let Some(at) = opened.and_then(|id| self.positions.get(&id).copied())
+            && let Some((id, from_preview)) = opened
+            && let Some(&at) = self.positions.get(&id)
         {
+            self.quick_preview_hold_started = from_preview.then(std::time::Instant::now);
             self.open_asset(at, ui.ctx());
         }
     }
@@ -10532,11 +11470,13 @@ impl Desktop {
                 .show(ui)
                 .ran;
             if !trashed {
-                find_similar = MenuItem::new(Word::plain("Find visually similar"))
-                    .icon(IconSpec::svg(IconId::new("search")))
-                    .enabled(idle)
-                    .show(ui)
-                    .ran;
+                if !self.disable_all_ai {
+                    find_similar = MenuItem::new(Word::plain("Find visually similar"))
+                        .icon(IconSpec::svg(IconId::new("search")))
+                        .enabled(idle)
+                        .show(ui)
+                        .ran;
+                }
                 if !matching_ext_actions.is_empty() {
                     Menu::submenu_row(ui, Word::plain("Extensions"), |ui, _| {
                         for (ext, act) in &matching_ext_actions {
@@ -11062,6 +12002,7 @@ impl ShellApp for Desktop {
     }
 
     fn close_requested(&mut self) -> CloseDecision {
+        self.cancel_pending_pick();
         self.background_jobs.stop_all();
         self.watch_runtime.stop_watchers();
         if self.viewer.saving_comment()
@@ -11082,10 +12023,190 @@ impl ShellApp for Desktop {
     }
 
     fn ui(&mut self, ui: &mut Ui) {
-        self.previews.begin_frame(ui.ctx());
+        self.ui_with_frame_impl(ui, None);
+    }
+}
+
+impl desktop_shell::FrameShellApp for Desktop {
+    fn raw_input_hook(
+        &mut self,
+        ctx: &craft::egui::Context,
+        raw_input: &mut craft::egui::RawInput,
+    ) {
+        if self
+            .drag_out_staging
+            .apply_wayland_self_drag_raw_input(ctx, raw_input)
+        {
+            drag::cancel(ctx, craft::behavior::CancelReason::HostChanged);
+        }
         let opened = !self.browsing_files && self.library.is_some();
         let file_viewing = self.browsing_files && self.files.open_file.is_some();
         let viewing = file_viewing || (opened && self.viewed_position().is_some());
+        let quick_binding = self.shortcuts.binding(ShortcutAction::QuickPreview);
+        if !self.any_modal_open()
+            && let Some(key) = quick_binding.to_egui_key()
+            && handle_quick_preview_raw_input(
+                raw_input,
+                key,
+                quick_binding.is_plain_space(),
+                self.quick_preview_mode,
+                viewing,
+                self.viewer.accepts_quick_preview_close(ctx, true),
+                &mut self.quick_preview_hold_started,
+                std::time::Instant::now(),
+            )
+        {
+            self.pending_quick_preview_close = true;
+        }
+    }
+
+    fn ui_with_frame(&mut self, ui: &mut Ui, frame: Option<&eframe::Frame>) {
+        self.ui_with_frame_impl(ui, frame);
+    }
+}
+
+const QUICK_PREVIEW_HOLD_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(250);
+
+#[allow(clippy::too_many_arguments)]
+fn handle_quick_preview_raw_input(
+    raw_input: &mut craft::egui::RawInput,
+    quick_key: craft::egui::Key,
+    is_plain_space: bool,
+    mode: QuickPreviewMode,
+    viewing: bool,
+    accepts_plain_space_close: bool,
+    hold_started: &mut Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    if let Some(started) = *hold_started {
+        let has_press = raw_input.events.iter().any(|event| {
+            matches!(
+                event,
+                craft::egui::Event::Key {
+                    key,
+                    pressed: true,
+                    ..
+                } if *key == quick_key
+            )
+        });
+        let has_release = raw_input.events.iter().any(|event| {
+            matches!(
+                event,
+                craft::egui::Event::Key {
+                    key,
+                    pressed: false,
+                    ..
+                } if *key == quick_key
+            )
+        });
+        // Strip every key-repeat press (even if the backend reports `repeat: false`) while the
+        // shortcut key is being held so repeats cannot toggle playback or close/re-open the viewer.
+        // If a backend emits a release+press pair in the same frame for auto-repeat, treat it as a
+        // repeat rather than a real release.
+        let mut stripped_press = false;
+        raw_input.events.retain(|event| match event {
+            craft::egui::Event::Key {
+                key, pressed: true, ..
+            } if *key == quick_key => {
+                stripped_press = true;
+                false
+            }
+            craft::egui::Event::Key {
+                key,
+                pressed: false,
+                ..
+            } if *key == quick_key && has_press => false,
+            craft::egui::Event::Text(text) if stripped_press && is_plain_space && text == " " => {
+                false
+            }
+            _ => true,
+        });
+        if has_release && !has_press {
+            *hold_started = None;
+            return match mode {
+                QuickPreviewMode::Toggle => false,
+                QuickPreviewMode::Hold => true,
+                QuickPreviewMode::Hybrid => {
+                    now.saturating_duration_since(started) >= QUICK_PREVIEW_HOLD_THRESHOLD
+                }
+            };
+        }
+        return false;
+    }
+
+    if viewing && is_plain_space && accepts_plain_space_close {
+        return consume_plain_space_raw_input(raw_input);
+    }
+
+    false
+}
+
+fn consume_plain_space_raw_input(raw_input: &mut craft::egui::RawInput) -> bool {
+    let mut consumed = false;
+    raw_input.events.retain(|event| match event {
+        craft::egui::Event::Key {
+            key: craft::egui::Key::Space,
+            pressed: true,
+            repeat: false,
+            modifiers,
+            ..
+        } if !modifiers.any() => {
+            consumed = true;
+            false
+        }
+        craft::egui::Event::Text(text) if consumed && text == " " => false,
+        _ => true,
+    });
+    consumed
+}
+
+impl Desktop {
+    fn ui_with_frame_impl(&mut self, ui: &mut Ui, frame: Option<&eframe::Frame>) {
+        self.previews.begin_frame(ui.ctx());
+        let opened = !self.browsing_files && self.library.is_some();
+        let file_viewing = self.browsing_files && self.files.open_file.is_some();
+        let mut viewing = file_viewing || (opened && self.viewed_position().is_some());
+        // Consume Quick Preview (`Spacebar` by default) before toolbar/sidebar/grid widgets run
+        // so focused chrome buttons or collection rows cannot steal Space and shift focus instead
+        // of opening the selected asset/file.
+        if !viewing && self.workspace_shortcuts_enabled(ui.ctx()) {
+            if self.browsing_files {
+                if self.file_manager_idle()
+                    && !self.files.editing_directory_address
+                    && let Some(index) = self
+                        .files
+                        .file_selection
+                        .lead
+                        .or_else(|| self.files.file_selection.items.first().copied())
+                    && self
+                        .files
+                        .directory
+                        .as_ref()
+                        .and_then(|dir| dir.entries.get(index))
+                        .is_some_and(|entry| !entry.directory)
+                    && self.shortcuts.consume(ShortcutAction::QuickPreview, ui)
+                {
+                    self.quick_preview_hold_started = Some(std::time::Instant::now());
+                    self.open_entry(index);
+                    viewing = true;
+                    ui.ctx().request_repaint();
+                }
+            } else if opened
+                && self.idle()
+                && let Some(id) = self
+                    .selection
+                    .lead
+                    .and_then(GridEntry::asset)
+                    .or_else(|| self.selected_library_asset_ids(None).into_iter().next())
+                && let Some(&at) = self.positions.get(&id)
+                && self.shortcuts.consume(ShortcutAction::QuickPreview, ui)
+            {
+                self.quick_preview_hold_started = Some(std::time::Instant::now());
+                self.open_asset(at, ui.ctx());
+                viewing = true;
+                ui.ctx().request_repaint();
+            }
+        }
         let width = ui.ctx().content_rect().width()
             - sidebar_width(ui, self.navigation_hidden)
             - sidebar_width(ui, self.inspector_hidden);
@@ -11191,7 +12312,9 @@ impl ShellApp for Desktop {
         self.extensions_manager_dialog(ui);
         self.extension_action_dialog(ui);
         self.extension_sources_dialog(ui);
-        self.ocr_download_dialog(ui);
+        if !self.disable_all_ai {
+            self.ocr_download_dialog(ui);
+        }
         self.preferences_dialog(ui);
         self.onboarding_dialog(ui);
         self.library_delete_dialog(ui);
@@ -11215,25 +12338,67 @@ impl ShellApp for Desktop {
         } else if self.closing && self.catalog_idle() {
             ui.ctx().request_repaint();
         }
-        self.panels
-            .pump_with(&mut self.dialogs, None::<&eframe::Frame>);
+        self.panels.pump_with(&mut self.dialogs, frame);
+        self.drag_out_staging.ensure_platform_ready(frame);
+        self.drive_outbound_drag(ui, frame);
         self.paint_drag_preview(ui);
         self.receive_pick(ui.ctx());
         self.dialogs.run(ui);
-        if viewing
-            && !modal_open
-            && let Some(action) = self.viewer.keyboard(ui)
-        {
-            if self.browsing_files {
-                self.file_viewer_action(action);
-            } else {
-                self.viewer_action(action, ui.ctx());
+        if (!viewing && (!self.browsing_files || self.file_manager_idle())) || modal_open {
+            self.pending_quick_preview_close = false;
+            if modal_open {
+                self.quick_preview_hold_started = None;
             }
+        }
+        if viewing && !modal_open {
+            let quick_binding = self.shortcuts.binding(ShortcutAction::QuickPreview);
+            let close_preview = std::mem::take(&mut self.pending_quick_preview_close)
+                || (self.quick_preview_hold_started.is_none()
+                    && self
+                        .viewer
+                        .accepts_quick_preview_close(ui.ctx(), quick_binding.is_plain_space())
+                    && quick_binding.consume(ui));
+            if close_preview {
+                self.quick_preview_hold_started = None;
+                if self.browsing_files {
+                    self.file_viewer_action(ViewerAction::Back);
+                } else {
+                    self.viewer_action(ViewerAction::Back, ui.ctx());
+                }
+            } else if let Some(action) = self.viewer.keyboard(ui) {
+                if matches!(action, ViewerAction::Back) {
+                    self.quick_preview_hold_started = None;
+                }
+                if self.browsing_files {
+                    self.file_viewer_action(action);
+                } else {
+                    self.viewer_action(action, ui.ctx());
+                }
+            }
+        }
+        for status in self.pending_toasts.drain(..) {
+            toast::post(
+                ui.ctx(),
+                &WindowKey::main(),
+                Toast::new(status.summary)
+                    .tone(status.tone)
+                    .lines(status.details),
+            );
         }
         if let Some(message) = self.announcement.take() {
             announce(ui.ctx(), message, Politeness::Polite);
         }
     }
+}
+
+fn startup_path_arg<I>(args: I) -> Option<PathBuf>
+where
+    I: IntoIterator<Item = std::ffi::OsString>,
+{
+    args.into_iter()
+        .skip(1)
+        .find(|arg| !arg.to_str().is_some_and(|s| s.starts_with("-psn_")))
+        .map(PathBuf::from)
 }
 
 fn main() -> eframe::Result {
@@ -11260,7 +12425,7 @@ fn main() -> eframe::Result {
         Defaults::new([1200.0, 760.0], [420.0, 320.0]),
     )
     .frame(frame);
-    let catalog = std::env::args_os().nth(1).map(PathBuf::from);
+    let catalog = startup_path_arg(std::env::args_os());
     desktop_shell::run(spec, move |ctx, render_state| {
         let mut desktop = Desktop::new(ctx);
         desktop.viewer.set_scene_gpu(render_state, ctx);
@@ -11565,6 +12730,7 @@ mod file_workspace_render_tests {
             OnboardingStep::Ready,
         ] {
             let mut dialog = OnboardingDialog::new(
+                desktop.disable_all_ai,
                 desktop.auto_ocr,
                 desktop.semantic_profile,
                 desktop.semantic_perf,
@@ -11592,6 +12758,144 @@ mod file_workspace_render_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn disable_all_ai_hides_ai_chrome_and_restores_opt_in_settings_cleanly() {
+        use craft::egui::{Pos2, RawInput, Rect, vec2};
+        use craft::ui::{runtime::InstallSpec, shell::embed};
+        use desktop_onboarding::OnboardingStep;
+
+        let ctx = Context::default();
+        let spec = InstallSpec::new(
+            Default::default(),
+            Arc::new(craft::window::system::NoWindows),
+        );
+        let fonts = craft::ui::fonts::UiFonts::new(&craft::ui::fonts::I18nScripts);
+        embed::install(&ctx, spec, &fonts).expect("install Craft UI");
+        ctx.enable_accesskit();
+
+        let mut desktop = Desktop::new(&ctx);
+        desktop.onboarding_dialog = None;
+
+        // Configure non-default opt-in AI preferences before disabling AI.
+        let mut custom = desktop.current_global_preferences();
+        custom.auto_ocr = false;
+        custom.semantic_profile = assetcraft::SemanticModelProfile::MaxEmbeddingGemma2;
+        custom.semantic_perf = SemanticPerfProfile::Eco;
+        custom.semantic_compute = assetcraft::ComputeDevicePreference::CpuOnly;
+        custom.semantic_search_mode = assetcraft::SearchMode::Semantic;
+        desktop.apply_global_preferences(None, custom.clone());
+        assert!(desktop.semantic_search_ctx().is_some());
+
+        let render_tree = |desktop: &mut Desktop| {
+            embed::before_input(&ctx, |_| desktop.frame_input());
+            let mut output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1050.0, 800.0))),
+                    ..Default::default()
+                },
+                |ui| ShellApp::ui(desktop, ui),
+            );
+            output.textures_delta.clear();
+            let mut errors = Vec::new();
+            for shape in &output.shapes {
+                collect_widget_id_errors(&shape.shape, &mut errors);
+            }
+            assert!(errors.is_empty(), "widget id errors: {errors:?}");
+            output.platform_output.accesskit_update.unwrap()
+        };
+        let has_label_prefix = |tree: &craft::egui::accesskit::TreeUpdate, prefix: &str| {
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.label().is_some_and(|name| name.starts_with(prefix)))
+        };
+
+        // Baseline: AI pill is visible.
+        let before = render_tree(&mut desktop);
+        assert!(has_label_prefix(&before, "Jobs"));
+        assert!(has_label_prefix(&before, "AI ·"));
+
+        // Enable the master "Disable all AI features" toggle.
+        let baseline = desktop.current_global_preferences();
+        let mut disabled = baseline.clone();
+        disabled.disable_all_ai = true;
+        desktop.apply_global_preferences(Some(&baseline), disabled);
+
+        assert!(desktop.disable_all_ai);
+        assert!(desktop.semantic_search_ctx().is_none());
+        assert_eq!(
+            desktop.displayed_search_mode,
+            assetcraft::SearchMode::Keyword
+        );
+
+        let after_disable = render_tree(&mut desktop);
+        assert!(has_label_prefix(&after_disable, "Jobs"));
+        assert!(
+            !has_label_prefix(&after_disable, "AI ·"),
+            "AI status pill should be hidden when disable_all_ai is true"
+        );
+
+        // Opening Preferences (even targeting "semantic") falls back to General and hides AI pages.
+        desktop.preferences_dialog = Some(PreferencesDialog::open(
+            desktop.current_global_preferences(),
+            Some("semantic"),
+        ));
+        let prefs_tree = render_tree(&mut desktop);
+        assert!(!has_label_prefix(&prefs_tree, "Local OCR"));
+        assert!(!has_label_prefix(&prefs_tree, "Semantic AI"));
+        assert!(has_label_prefix(&prefs_tree, "Disable all AI features"));
+        desktop.preferences_dialog = None;
+
+        // Onboarding skips LocalAi step cleanly when AI is disabled.
+        for step in [
+            OnboardingStep::Appearance,
+            OnboardingStep::LocalAi,
+            OnboardingStep::Ready,
+        ] {
+            let mut dialog = OnboardingDialog::new(
+                desktop.disable_all_ai,
+                desktop.auto_ocr,
+                desktop.semantic_profile,
+                desktop.semantic_perf,
+                desktop.semantic_compute,
+            );
+            dialog.step = step;
+            desktop.onboarding_dialog = Some(dialog);
+            let tree = render_tree(&mut desktop);
+            assert!(!has_label_prefix(&tree, "Local AI & OCR"));
+        }
+        desktop.onboarding_dialog = None;
+
+        // Toggle AI back on and verify previous opt-in settings and UI controls are restored.
+        let prev = desktop.current_global_preferences();
+        let mut reenabled = prev.clone();
+        reenabled.disable_all_ai = false;
+        desktop.apply_global_preferences(Some(&prev), reenabled);
+
+        assert!(!desktop.disable_all_ai);
+        assert!(!desktop.auto_ocr);
+        assert_eq!(
+            desktop.semantic_profile,
+            assetcraft::SemanticModelProfile::MaxEmbeddingGemma2
+        );
+        assert_eq!(desktop.semantic_perf, SemanticPerfProfile::Eco);
+        assert_eq!(
+            desktop.semantic_compute,
+            assetcraft::ComputeDevicePreference::CpuOnly
+        );
+        assert_eq!(
+            desktop.semantic_search_mode,
+            assetcraft::SearchMode::Semantic
+        );
+        assert_eq!(
+            desktop.displayed_search_mode,
+            assetcraft::SearchMode::Semantic
+        );
+        assert!(desktop.semantic_search_ctx().is_some());
+
+        let restored = render_tree(&mut desktop);
+        assert!(has_label_prefix(&restored, "AI ·"));
     }
 
     #[test]
@@ -12098,6 +13402,7 @@ mod clipboard_shortcuts_undo_tests {
                 name: "Inbox".to_owned(),
                 parent: None,
                 appearance: Appearance::default(),
+                sort_order: 0,
             };
             let created = block_on(Operation::CreateCategory(catalog_path.clone(), cat).run(None));
             desktop.apply_work(created, None, None);
@@ -12241,6 +13546,7 @@ mod clipboard_shortcuts_undo_tests {
                 name: "Favs".to_owned(),
                 parent: None,
                 appearance: Appearance::default(),
+                sort_order: 0,
             };
             let created = block_on(Operation::CreateCategory(catalog_path.clone(), cat).run(None));
             desktop.apply_work(created, None, None);
@@ -12479,5 +13785,340 @@ mod clipboard_shortcuts_undo_tests {
         desktop.apply_work(redo_rename, None, None);
         assert!(beta.is_file());
         assert!(!file.exists());
+    }
+
+    #[test]
+    fn startup_path_arg_skips_macos_launch_services_psn() {
+        let only_psn = [
+            std::ffi::OsString::from("assetcraft-desktop"),
+            std::ffi::OsString::from("-psn_0_123456"),
+        ];
+        assert_eq!(startup_path_arg(only_psn), None);
+
+        let psn_then_path = [
+            std::ffi::OsString::from("assetcraft-desktop"),
+            std::ffi::OsString::from("-psn_0_123456"),
+            std::ffi::OsString::from("/tmp/Studio.assetcraft"),
+        ];
+        assert_eq!(
+            startup_path_arg(psn_then_path),
+            Some(PathBuf::from("/tmp/Studio.assetcraft"))
+        );
+    }
+
+    #[test]
+    fn new_folder_operation_creates_directory_and_pushes_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut desktop = new_test_desktop(&ctx);
+
+        let created = block_on(
+            Operation::EditDisk(
+                dir.path().to_path_buf(),
+                FileEdit::NewFolder("New Folder".to_owned()),
+            )
+            .run(None),
+        );
+        desktop.apply_work(created, None, None);
+        let folder = dir.path().join("New Folder");
+        assert!(folder.is_dir());
+        assert!(desktop.file_undo.can_undo());
+        assert!(desktop.file_manager_idle());
+    }
+
+    #[test]
+    fn cancel_pending_pick_restores_idle_state() {
+        let ctx = Context::default();
+        let mut desktop = new_test_desktop(&ctx);
+
+        assert!(desktop.file_manager_idle());
+        desktop.pick(
+            Pick::CreateLocation,
+            PickRequest::folder("test-folder").title("Choose folder"),
+        );
+        assert!(desktop.pending_pick.is_some());
+        assert!(!desktop.file_manager_idle());
+
+        desktop.cancel_pending_pick();
+        assert!(desktop.pending_pick.is_none());
+        assert!(desktop.file_manager_idle());
+    }
+
+    #[test]
+    fn justified_aspect_helpers_clamp_extremes_and_handle_large_dimensions() {
+        // Ultra-wide panorama on a narrow viewport must not overflow content width.
+        let max_a = justified_max_aspect(400.0, 200.0, 16.0);
+        assert!((max_a - 1.92).abs() < 0.01);
+        let wide = clamped_justified_aspect(10000, 500, max_a);
+        assert!((wide - max_a).abs() < 1e-4);
+
+        // Ultra-tall sprite strip is clamped to MIN_JUSTIFIED_ASPECT so row height stays bounded.
+        let tall = clamped_justified_aspect(100, 5000, MAX_JUSTIFIED_ASPECT);
+        assert!((tall - MIN_JUSTIFIED_ASPECT).abs() < 1e-4);
+
+        // Zero dimensions fall back safely to square.
+        assert_eq!(clamped_justified_aspect(0, 100, MAX_JUSTIFIED_ASPECT), 1.0);
+        assert_eq!(thumb_aspect_from_size(0, 100), ThumbAspect::SQUARE);
+
+        // Huge dimensions > u16::MAX scale down proportionally without u16 wraparound.
+        let big = thumb_aspect_from_size(80_000, 40_000);
+        assert_eq!(big, ThumbAspect::new(4096, 2048));
+    }
+
+    #[test]
+    fn resolve_category_drop_reorders_reparents_and_blocks_cycles() {
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let c = Uuid::new_v4();
+        let categories = vec![
+            Category {
+                id: a,
+                parent: None,
+                name: "A".to_owned(),
+                appearance: Appearance::default(),
+                sort_order: 0,
+            },
+            Category {
+                id: b,
+                parent: Some(a),
+                name: "B".to_owned(),
+                appearance: Appearance::default(),
+                sort_order: 0,
+            },
+            Category {
+                id: c,
+                parent: None,
+                name: "C".to_owned(),
+                appearance: Appearance::default(),
+                sort_order: 1,
+            },
+        ];
+        let tree_rows = vec![(a, None), (b, Some(a)), (c, None)];
+        let mut open = OpenSet::default();
+        open.set(&a, true);
+
+        // Dropping A onto its child B is rejected (cycle).
+        assert_eq!(
+            resolve_category_reorder(&categories, &tree_rows, &open, a, Some(b), 1),
+            None
+        );
+        // Dropping C into open A places C under A at index 1 (after B).
+        assert_eq!(
+            resolve_category_reorder(&categories, &tree_rows, &open, c, Some(a), 2),
+            Some((Some(a), 1))
+        );
+        // Dropping C into leaf subcategory B nests C as a subcategory of subcategory!
+        assert_eq!(
+            resolve_category_reorder(&categories, &tree_rows, &open, c, Some(b), 2),
+            Some((Some(b), 0))
+        );
+        // Dropping C before A reorders C to root index 0.
+        assert_eq!(
+            resolve_category_reorder(&categories, &tree_rows, &open, c, None, 0),
+            Some((None, 0))
+        );
+        // Dropping nested B to top-level after C promotes B to root index 2.
+        assert_eq!(
+            resolve_category_reorder(&categories, &tree_rows, &open, b, None, 2),
+            Some((None, 2))
+        );
+    }
+
+    #[test]
+    fn consume_plain_space_raw_input_strips_plain_space_and_preserves_modified_or_other_keys() {
+        let mut raw = craft::egui::RawInput {
+            events: vec![
+                craft::egui::Event::Key {
+                    key: craft::egui::Key::Space,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: craft::egui::Modifiers::NONE,
+                },
+                craft::egui::Event::Text(" ".to_owned()),
+                craft::egui::Event::Key {
+                    key: craft::egui::Key::A,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: craft::egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(consume_plain_space_raw_input(&mut raw));
+        assert_eq!(raw.events.len(), 1);
+        assert!(matches!(
+            raw.events[0],
+            craft::egui::Event::Key {
+                key: craft::egui::Key::A,
+                ..
+            }
+        ));
+
+        let mut modified = craft::egui::RawInput {
+            events: vec![craft::egui::Event::Key {
+                key: craft::egui::Key::Space,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: craft::egui::Modifiers::CTRL,
+            }],
+            ..Default::default()
+        };
+        assert!(!consume_plain_space_raw_input(&mut modified));
+        assert_eq!(modified.events.len(), 1);
+    }
+
+    #[test]
+    fn quick_preview_modes_support_hybrid_toggle_and_hold() {
+        let t0 = std::time::Instant::now();
+        let make_release = || craft::egui::RawInput {
+            events: vec![craft::egui::Event::Key {
+                key: craft::egui::Key::Space,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: craft::egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+
+        // Hybrid: quick tap release (< 250ms) stays open and clears hold tracking.
+        let mut hold = Some(t0);
+        assert!(!handle_quick_preview_raw_input(
+            &mut make_release(),
+            craft::egui::Key::Space,
+            true,
+            QuickPreviewMode::Hybrid,
+            true,
+            true,
+            &mut hold,
+            t0 + std::time::Duration::from_millis(120),
+        ));
+        assert!(hold.is_none());
+
+        // Subsequent tap when hold is None closes preview if accepts_plain_space_close is true.
+        let mut tap_close = craft::egui::RawInput {
+            events: vec![craft::egui::Event::Key {
+                key: craft::egui::Key::Space,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: craft::egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        assert!(handle_quick_preview_raw_input(
+            &mut tap_close,
+            craft::egui::Key::Space,
+            true,
+            QuickPreviewMode::Hybrid,
+            true,
+            true,
+            &mut hold,
+            t0 + std::time::Duration::from_millis(500),
+        ));
+
+        // Hybrid hold (>= 250ms): auto-repeat is stripped while held (even if repeat=false or
+        // emitted as a release+press pair), and standalone release closes even on video.
+        let mut hold = Some(t0);
+        let mut repeat_while_held = craft::egui::RawInput {
+            events: vec![
+                craft::egui::Event::Key {
+                    key: craft::egui::Key::Space,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: craft::egui::Modifiers::NONE,
+                },
+                craft::egui::Event::Text(" ".to_owned()),
+            ],
+            ..Default::default()
+        };
+        assert!(!handle_quick_preview_raw_input(
+            &mut repeat_while_held,
+            craft::egui::Key::Space,
+            true,
+            QuickPreviewMode::Hybrid,
+            true,
+            false,
+            &mut hold,
+            t0 + std::time::Duration::from_millis(300),
+        ));
+        assert!(repeat_while_held.events.is_empty());
+        assert!(hold.is_some());
+
+        let mut release_press_pair = craft::egui::RawInput {
+            events: vec![
+                craft::egui::Event::Key {
+                    key: craft::egui::Key::Space,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: craft::egui::Modifiers::NONE,
+                },
+                craft::egui::Event::Key {
+                    key: craft::egui::Key::Space,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: true,
+                    modifiers: craft::egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(!handle_quick_preview_raw_input(
+            &mut release_press_pair,
+            craft::egui::Key::Space,
+            true,
+            QuickPreviewMode::Hybrid,
+            true,
+            true,
+            &mut hold,
+            t0 + std::time::Duration::from_millis(320),
+        ));
+        assert!(release_press_pair.events.is_empty());
+        assert!(hold.is_some());
+
+        assert!(handle_quick_preview_raw_input(
+            &mut make_release(),
+            craft::egui::Key::Space,
+            true,
+            QuickPreviewMode::Hybrid,
+            true,
+            false,
+            &mut hold,
+            t0 + std::time::Duration::from_millis(350),
+        ));
+        assert!(hold.is_none());
+
+        // Toggle mode: never closes on release even after a long hold.
+        let mut hold = Some(t0);
+        assert!(!handle_quick_preview_raw_input(
+            &mut make_release(),
+            craft::egui::Key::Space,
+            true,
+            QuickPreviewMode::Toggle,
+            true,
+            true,
+            &mut hold,
+            t0 + std::time::Duration::from_millis(600),
+        ));
+        assert!(hold.is_none());
+
+        // Hold mode: closes immediately on release even for a short tap.
+        let mut hold = Some(t0);
+        assert!(handle_quick_preview_raw_input(
+            &mut make_release(),
+            craft::egui::Key::Space,
+            true,
+            QuickPreviewMode::Hold,
+            true,
+            false,
+            &mut hold,
+            t0 + std::time::Duration::from_millis(80),
+        ));
+        assert!(hold.is_none());
     }
 }

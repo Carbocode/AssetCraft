@@ -25,17 +25,27 @@ use craft::ui::runtime::env::{Env, RootEnv, Word};
 
 use super::desktop_recents::{self, StartupBehavior};
 use super::desktop_semantic::SemanticPerfProfile;
+use super::desktop_shortcuts::{
+    CaptureResult, KeyBinding, QuickPreviewMode, ShortcutAction, ShortcutMap,
+};
+use super::desktop_subtitles::{
+    SubtitleBackground, SubtitleColor, SubtitleFontSize, SubtitlePosition, SubtitlePreferences,
+};
 
 /// Global preferences edited in the Preferences window.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct GlobalPreferences {
     pub(super) startup_behavior: StartupBehavior,
     pub(super) hover_preview: bool,
+    pub(super) disable_all_ai: bool,
     pub(super) auto_ocr: bool,
     pub(super) semantic_profile: SemanticModelProfile,
     pub(super) semantic_perf: SemanticPerfProfile,
     pub(super) semantic_compute: ComputeDevicePreference,
     pub(super) semantic_search_mode: SearchMode,
+    pub(super) shortcuts: ShortcutMap,
+    pub(super) quick_preview_mode: QuickPreviewMode,
+    pub(super) subtitles: SubtitlePreferences,
 }
 
 impl Default for GlobalPreferences {
@@ -43,11 +53,15 @@ impl Default for GlobalPreferences {
         Self {
             startup_behavior: StartupBehavior::FileBrowser,
             hover_preview: true,
+            disable_all_ai: false,
             auto_ocr: true,
             semantic_profile: SemanticModelProfile::CompactSiglip2,
             semantic_perf: SemanticPerfProfile::Balanced,
             semantic_compute: ComputeDevicePreference::Auto,
             semantic_search_mode: SearchMode::Hybrid,
+            shortcuts: ShortcutMap::default(),
+            quick_preview_mode: QuickPreviewMode::default(),
+            subtitles: SubtitlePreferences::default(),
         }
     }
 }
@@ -168,13 +182,18 @@ pub(super) struct PreferencesDialog {
     saved: GlobalPreferences,
     draft: GlobalPreferences,
     appearance_draft: SelectionChange,
+    recording_shortcut: Option<ShortcutAction>,
 }
 
 impl PreferencesDialog {
     pub(super) fn open(saved: GlobalPreferences, initial_page: Option<&str>) -> Self {
         let mut state = PreferencesState::default();
         if let Some(page) = initial_page {
-            state.selected = page.to_owned();
+            if saved.disable_all_ai && matches!(page, "ocr" | "semantic") {
+                state.selected = "general".to_owned();
+            } else {
+                state.selected = page.to_owned();
+            }
         } else {
             state.selected = "appearance".to_owned();
         }
@@ -183,6 +202,7 @@ impl PreferencesDialog {
             draft: saved.clone(),
             saved,
             appearance_draft: SelectionChange::default(),
+            recording_shortcut: None,
         }
     }
 
@@ -199,11 +219,17 @@ impl PreferencesDialog {
         }
         sync_field!(startup_behavior);
         sync_field!(hover_preview);
+        sync_field!(disable_all_ai);
         sync_field!(auto_ocr);
         sync_field!(semantic_profile);
         sync_field!(semantic_perf);
         sync_field!(semantic_compute);
         sync_field!(semantic_search_mode);
+        sync_field!(shortcuts);
+        sync_field!(subtitles);
+        if self.draft.disable_all_ai && matches!(self.state.selected.as_str(), "ocr" | "semantic") {
+            self.state.selected = "general".to_owned();
+        }
     }
 
     pub(super) fn show(
@@ -214,12 +240,14 @@ impl PreferencesDialog {
     ) -> PreferencesDialogOutcome {
         let mut draft = self.draft.clone();
         let mut appearance_draft = self.appearance_draft.clone();
+        let mut recording_shortcut = self.recording_shortcut;
         let suite_view = theme_state.view();
         let favorites = theme_state.favorites().to_vec();
         let mut model = PreferencesSessionModel {
             saved: &mut self.saved,
             draft: &mut draft,
             appearance_draft: &mut appearance_draft,
+            recording_shortcut: &mut recording_shortcut,
             suite_view: &suite_view,
             favorites: &favorites,
             info,
@@ -237,6 +265,10 @@ impl PreferencesDialog {
         let committed_appearance = model.committed_appearance.take();
         self.draft = draft;
         self.appearance_draft = appearance_draft;
+        self.recording_shortcut = recording_shortcut;
+        if self.draft.disable_all_ai && matches!(self.state.selected.as_str(), "ocr" | "semantic") {
+            self.state.selected = "general".to_owned();
+        }
 
         if let Some(fav_id) = toggled_favorite {
             theme_state.toggle_favorite(&fav_id);
@@ -263,6 +295,7 @@ struct PreferencesSessionModel<'a> {
     saved: &'a mut GlobalPreferences,
     draft: &'a mut GlobalPreferences,
     appearance_draft: &'a mut SelectionChange,
+    recording_shortcut: &'a mut Option<ShortcutAction>,
     suite_view: &'a SuiteView,
     favorites: &'a [ThemeId],
     info: &'a PreferencesContextInfo,
@@ -350,6 +383,38 @@ impl PreferencesSessionModel<'_> {
             MotionChoice::Full => "full",
             MotionChoice::Reduced => "reduced",
             _ => "system",
+        }
+    }
+
+    fn subtitle_font_size_id(size: SubtitleFontSize) -> &'static str {
+        match size {
+            SubtitleFontSize::Small => "small",
+            SubtitleFontSize::Medium => "medium",
+            SubtitleFontSize::Large => "large",
+            SubtitleFontSize::ExtraLarge => "extra_large",
+        }
+    }
+
+    fn subtitle_position_id(pos: SubtitlePosition) -> &'static str {
+        match pos {
+            SubtitlePosition::Bottom => "bottom",
+            SubtitlePosition::Top => "top",
+        }
+    }
+
+    fn subtitle_background_id(bg: SubtitleBackground) -> &'static str {
+        match bg {
+            SubtitleBackground::SemiTransparent => "semi_transparent",
+            SubtitleBackground::Solid => "solid",
+            SubtitleBackground::OutlineOnly => "outline_only",
+        }
+    }
+
+    fn subtitle_color_id(color: SubtitleColor) -> &'static str {
+        match color {
+            SubtitleColor::White => "white",
+            SubtitleColor::Yellow => "yellow",
+            SubtitleColor::Cyan => "cyan",
         }
     }
 
@@ -559,11 +624,77 @@ impl PreferencesModel for PreferencesSessionModel<'_> {
                 )
                 .keywords("hover scrub preview thumbnail video gif animation")
                 .help("Scrub video frames and preview animations when hovering over library thumbnails."),
+                RowSpec::new(
+                    "general.disable_all_ai",
+                    "Disable all AI features",
+                    RowKind::Bool(self.draft.disable_all_ai),
+                )
+                .keywords("ai disable turn off hide ocr semantic embeddings similar tags local models")
+                .help("Hide all AI controls, semantic search modes, OCR triggers, tag suggestions, and AI onboarding prompts. Core browsing, keyword (FTS5) search, color search, and external MCP stay unaffected, and existing indexed data is kept if you re-enable AI later."),
                 RowSpec::new("general.onboarding", "Welcome setup", RowKind::Custom)
                     .keywords("onboarding welcome wizard setup first launch"),
+                RowSpec::new(
+                    "general.subtitles.auto_load",
+                    "Auto-load sidecar subtitles",
+                    RowKind::Bool(self.draft.subtitles.auto_load),
+                )
+                .keywords("subtitles captions srt vtt sidecar auto load video")
+                .help("Automatically enable matching .srt or .vtt sidecar subtitles when opening a video."),
+                RowSpec::new(
+                    "general.subtitles.font_size",
+                    "Subtitle font size",
+                    RowKind::choice(
+                        Self::subtitle_font_size_id(self.draft.subtitles.font_size),
+                        vec![
+                            Entry::new("small", Word::plain("Small")),
+                            Entry::new("medium", Word::plain("Medium")),
+                            Entry::new("large", Word::plain("Large")),
+                            Entry::new("extra_large", Word::plain("Extra Large")),
+                        ],
+                    ),
+                )
+                .keywords("subtitles captions font size scale text video"),
+                RowSpec::new(
+                    "general.subtitles.position",
+                    "Subtitle position",
+                    RowKind::choice(
+                        Self::subtitle_position_id(self.draft.subtitles.position),
+                        vec![
+                            Entry::new("bottom", Word::plain("Bottom")),
+                            Entry::new("top", Word::plain("Top")),
+                        ],
+                    ),
+                )
+                .keywords("subtitles captions position bottom top video"),
+                RowSpec::new(
+                    "general.subtitles.background",
+                    "Subtitle background",
+                    RowKind::choice(
+                        Self::subtitle_background_id(self.draft.subtitles.background),
+                        vec![
+                            Entry::new("semi_transparent", Word::plain("Semi-transparent")),
+                            Entry::new("solid", Word::plain("Solid")),
+                            Entry::new("outline_only", Word::plain("Outline only")),
+                        ],
+                    ),
+                )
+                .keywords("subtitles captions background pill box outline video"),
+                RowSpec::new(
+                    "general.subtitles.color",
+                    "Subtitle text color",
+                    RowKind::choice(
+                        Self::subtitle_color_id(self.draft.subtitles.color),
+                        vec![
+                            Entry::new("white", Word::plain("White")),
+                            Entry::new("yellow", Word::plain("Yellow")),
+                            Entry::new("cyan", Word::plain("Cyan")),
+                        ],
+                    ),
+                )
+                .keywords("subtitles captions color white yellow cyan text video"),
             ],
         )
-        .keywords("general startup browsing hover preview onboarding");
+        .keywords("general startup browsing hover preview ai disable onboarding subtitles captions");
 
         let ocr_page = PageSpec::new(
             "ocr",
@@ -647,7 +778,49 @@ impl PreferencesModel for PreferencesSessionModel<'_> {
         )
         .keywords("semantic ai embeddings search similar tags gpu");
 
-        vec![
+        let mut shortcut_rows: Vec<RowSpec<'_>> = ShortcutAction::ALL
+            .iter()
+            .map(|&action| {
+                RowSpec::new(action.pref_key(), action.label(), RowKind::Custom)
+                    .keywords(action.keywords())
+            })
+            .collect();
+        shortcut_rows.push(
+            RowSpec::new("shortcuts.reset_all", "Reset shortcuts", RowKind::Custom)
+                .keywords("reset default restore keyboard shortcuts"),
+        );
+        let quick_preview_mode_id = match self.draft.quick_preview_mode {
+            QuickPreviewMode::Hybrid => "hybrid",
+            QuickPreviewMode::Toggle => "toggle",
+            QuickPreviewMode::Hold => "hold",
+        };
+        let shortcuts_page = PageSpec::new("shortcuts", "Keyboard Shortcuts", vec![])
+            .keywords("keyboard shortcuts hotkeys keybindings space quick preview hold toggle hybrid")
+            .group(GroupSpec::new(
+                Some("Quick Preview"),
+                vec![
+                    RowSpec::new(
+                        "shortcuts.quick_preview_mode",
+                        "Quick Preview behavior",
+                        RowKind::choice(
+                            quick_preview_mode_id,
+                            vec![
+                                Entry::new("hybrid", Word::plain("Hybrid (tap or hold)")),
+                                Entry::new("toggle", Word::plain("Toggle (press to open / close)")),
+                                Entry::new("hold", Word::plain("Hold (release to close)")),
+                            ],
+                        ),
+                    )
+                    .keywords("quick preview spacebar hold toggle hybrid tap release")
+                    .help("Choose whether Quick Preview toggles on tap, closes when you release the key (hold), or supports both automatically (hybrid)."),
+                ],
+            ))
+            .group(GroupSpec::new(
+                Some("Workspace & Browsing Shortcuts"),
+                shortcut_rows,
+            ));
+
+        let mut pages = vec![
             appearance_page,
             PageSpec::new("general", "General", vec![])
                 .keywords(general_page.keywords)
@@ -655,19 +828,27 @@ impl PreferencesModel for PreferencesSessionModel<'_> {
                     Some("Workspace & Browsing"),
                     general_page.groups[0].rows.clone(),
                 )),
-            PageSpec::new("ocr", "Local OCR", vec![])
-                .keywords(ocr_page.keywords)
-                .group(GroupSpec::new(
-                    Some("Local Text Extraction"),
-                    ocr_page.groups[0].rows.clone(),
-                )),
-            PageSpec::new("semantic", "Semantic AI", vec![])
-                .keywords(semantic_page.keywords)
-                .group(GroupSpec::new(
-                    Some("Multimodal Semantic Search"),
-                    semantic_page.groups[0].rows.clone(),
-                )),
-        ]
+            shortcuts_page,
+        ];
+        if !self.draft.disable_all_ai {
+            pages.push(
+                PageSpec::new("ocr", "Local OCR", vec![])
+                    .keywords(ocr_page.keywords)
+                    .group(GroupSpec::new(
+                        Some("Local Text Extraction"),
+                        ocr_page.groups[0].rows.clone(),
+                    )),
+            );
+            pages.push(
+                PageSpec::new("semantic", "Semantic AI", vec![])
+                    .keywords(semantic_page.keywords)
+                    .group(GroupSpec::new(
+                        Some("Multimodal Semantic Search"),
+                        semantic_page.groups[0].rows.clone(),
+                    )),
+            );
+        }
+        pages
     }
 
     fn set(&mut self, key: &str, value: PrefValue) {
@@ -715,6 +896,47 @@ impl PreferencesModel for PreferencesSessionModel<'_> {
             }
             ("general.hover_preview", PrefValue::Bool(enabled)) => {
                 self.draft.hover_preview = enabled;
+            }
+            ("general.disable_all_ai", PrefValue::Bool(disabled)) => {
+                self.draft.disable_all_ai = disabled;
+            }
+            ("general.subtitles.auto_load", PrefValue::Bool(enabled)) => {
+                self.draft.subtitles.auto_load = enabled;
+            }
+            ("general.subtitles.font_size", PrefValue::Choice(choice)) => {
+                self.draft.subtitles.font_size = match choice.as_str() {
+                    "small" => SubtitleFontSize::Small,
+                    "large" => SubtitleFontSize::Large,
+                    "extra_large" => SubtitleFontSize::ExtraLarge,
+                    _ => SubtitleFontSize::Medium,
+                };
+            }
+            ("general.subtitles.position", PrefValue::Choice(choice)) => {
+                self.draft.subtitles.position = match choice.as_str() {
+                    "top" => SubtitlePosition::Top,
+                    _ => SubtitlePosition::Bottom,
+                };
+            }
+            ("general.subtitles.background", PrefValue::Choice(choice)) => {
+                self.draft.subtitles.background = match choice.as_str() {
+                    "solid" => SubtitleBackground::Solid,
+                    "outline_only" => SubtitleBackground::OutlineOnly,
+                    _ => SubtitleBackground::SemiTransparent,
+                };
+            }
+            ("general.subtitles.color", PrefValue::Choice(choice)) => {
+                self.draft.subtitles.color = match choice.as_str() {
+                    "yellow" => SubtitleColor::Yellow,
+                    "cyan" => SubtitleColor::Cyan,
+                    _ => SubtitleColor::White,
+                };
+            }
+            ("shortcuts.quick_preview_mode", PrefValue::Choice(choice)) => {
+                self.draft.quick_preview_mode = match choice.as_str() {
+                    "toggle" => QuickPreviewMode::Toggle,
+                    "hold" => QuickPreviewMode::Hold,
+                    _ => QuickPreviewMode::Hybrid,
+                };
             }
             ("ocr.auto_ocr", PrefValue::Bool(enabled)) => {
                 self.draft.auto_ocr = enabled;
@@ -765,13 +987,16 @@ impl PreferencesModel for PreferencesSessionModel<'_> {
                 return self.show_theme_chips(ui, true);
             }
             "general.onboarding" => {
+                let caption = if self.draft.disable_all_ai {
+                    "Re-open the first-launch assistant to review appearance."
+                } else {
+                    "Re-open the first-launch assistant to review appearance and local AI models."
+                };
                 ui.vertical(|ui| {
-                    Text::new(Word::plain(
-                        "Re-open the first-launch assistant to review appearance and local AI models.",
-                    ))
-                    .role(TypeRole::Caption)
-                    .shade(Shade::Muted)
-                    .show(ui);
+                    Text::new(Word::plain(caption))
+                        .role(TypeRole::Caption)
+                        .shade(Shade::Muted)
+                        .show(ui);
                     ui.add_space(gap);
                     if Button::new(Word::plain("Run welcome setup…"))
                         .id_salt("prefs-run-onboarding")
@@ -964,6 +1189,79 @@ impl PreferencesModel for PreferencesSessionModel<'_> {
                     }
                 });
             }
+            "shortcuts.reset_all" => {
+                let mut reset_clicked = false;
+                ui.horizontal_wrapped(|ui| {
+                    if Button::new(Word::plain("Reset all shortcuts to defaults"))
+                        .id_salt("prefs-reset-all-shortcuts")
+                        .enabled(self.draft.shortcuts.any_customized())
+                        .show(ui)
+                        .clicked()
+                    {
+                        self.draft.shortcuts.reset_all();
+                        *self.recording_shortcut = None;
+                        reset_clicked = true;
+                    }
+                });
+                return reset_clicked;
+            }
+            key if ShortcutAction::from_pref_key(key).is_some() => {
+                if let Some(action) = ShortcutAction::from_pref_key(key) {
+                    let is_recording = *self.recording_shortcut == Some(action);
+                    let mut changed = false;
+                    if is_recording {
+                        match KeyBinding::capture_from_ui(ui) {
+                            CaptureResult::Captured(binding) => {
+                                self.draft.shortcuts.set(action, binding);
+                                *self.recording_shortcut = None;
+                                changed = true;
+                            }
+                            CaptureResult::Cancelled => {
+                                *self.recording_shortcut = None;
+                            }
+                            CaptureResult::None => {}
+                        }
+                    }
+                    let binding = self.draft.shortcuts.binding(action);
+                    let conflict = self.draft.shortcuts.conflict(action, &binding);
+                    ui.vertical(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let label = if is_recording {
+                                "Press keys… (Esc to cancel)".to_owned()
+                            } else {
+                                binding.display_label()
+                            };
+                            if Button::new(label)
+                                .id_salt(("prefs-shortcut-capture", key))
+                                .show(ui)
+                                .clicked()
+                            {
+                                *self.recording_shortcut =
+                                    if is_recording { None } else { Some(action) };
+                            }
+                            if !self.draft.shortcuts.is_default(action)
+                                && Button::new(Word::plain("Reset"))
+                                    .id_salt(("prefs-shortcut-reset", key))
+                                    .show(ui)
+                                    .clicked()
+                            {
+                                self.draft.shortcuts.reset(action);
+                                if is_recording {
+                                    *self.recording_shortcut = None;
+                                }
+                                changed = true;
+                            }
+                        });
+                        if let Some(other) = conflict {
+                            Text::new(format!("Conflicts with {}", other.label()))
+                                .role(TypeRole::Caption)
+                                .tone(Tone::Warn)
+                                .show(ui);
+                        }
+                    });
+                    return changed;
+                }
+            }
             _ => {}
         }
         false
@@ -986,6 +1284,12 @@ impl PreferencesModel for PreferencesSessionModel<'_> {
             "general" => {
                 self.draft.startup_behavior = defaults.startup_behavior;
                 self.draft.hover_preview = defaults.hover_preview;
+                self.draft.disable_all_ai = defaults.disable_all_ai;
+                self.draft.subtitles = defaults.subtitles;
+            }
+            "shortcuts" => {
+                self.draft.shortcuts.reset_all();
+                *self.recording_shortcut = None;
             }
             "ocr" => {
                 self.draft.auto_ocr = defaults.auto_ocr;
@@ -1021,5 +1325,6 @@ impl PreferencesDraft for PreferencesSessionModel<'_> {
     fn cancel(&mut self) {
         *self.draft = self.saved.clone();
         *self.appearance_draft = SelectionChange::default();
+        *self.recording_shortcut = None;
     }
 }

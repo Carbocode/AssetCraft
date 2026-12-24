@@ -78,7 +78,7 @@ Verify the Astro build completes with **0 warnings** (route conflicts usually me
      - `macos-15` (`macos-x86_64`, cross-compiled in a **separate parallel job** on Apple Silicon and verified with `lipo -archs`)
      - `windows-2025` (`windows-x86_64`, static CRT `+crt-static`)
      - `windows-11-arm` (`windows-aarch64`, static CRT `+crt-static`)
-   - **`build-installers`** (all 6 targets): builds and verifies `.deb`, `.rpm`, `.pkg.tar.zst` (Arch), `.dmg`, and `.msi` installers.
+   - **`build-installers`** (all 6 targets): builds and verifies `.deb`, `.rpm`, `.AppImage`, `.pkg.tar.zst` (Arch), `.dmg`, and `.msi` installers.
    - **`publish-release`**: creates the GitHub Release `vX.Y.Z` with both legacy unversioned archives and ArtCraft Launcher–compatible versioned archives/installers, plus `SHA256SUMS.txt` and `SHA256SUMS`.
 
 ### Critical Workflow Constraints (Do Not Break)
@@ -94,8 +94,8 @@ ArtCraft Launcher (`storytold/craft-launcher`) discovers AssetCraft releases dir
 `publish-release` in `.github/workflows/release-preview.yml` enforces these automatically:
 - **Checksum file must be named `SHA256SUMS.txt`** (`craft-launcher` looks specifically for `SHA256SUMS.txt`, while `SHA256SUMS` is also published for `site/src/data/release.json`).
 - **Asset filename format:** `<app>-<version>-<token>[-portable].<ext>`
-  - Linux x86_64: `assetcraft-X.Y.Z-linux-x86_64.{tar.gz,deb,rpm,pkg.tar.zst}`
-  - Linux ARM64: `assetcraft-X.Y.Z-linux-aarch64.{tar.gz,deb,rpm}`
+  - Linux x86_64: `assetcraft-X.Y.Z-linux-x86_64.{tar.gz,deb,rpm,AppImage,pkg.tar.zst}`
+  - Linux ARM64: `assetcraft-X.Y.Z-linux-aarch64.{tar.gz,deb,rpm,AppImage}`
   - Windows x64: `assetcraft-X.Y.Z-windows-x64.msi`, `assetcraft-X.Y.Z-windows-x64-portable.zip` (token is `windows-x64`, not `windows-x86_64`)
   - Windows ARM64: `assetcraft-X.Y.Z-windows-arm64.msi`, `assetcraft-X.Y.Z-windows-arm64-portable.zip` (token is `windows-arm64`, not `windows-aarch64`)
   - macOS: `assetcraft-X.Y.Z-macos-{aarch64,x86_64}.dmg`

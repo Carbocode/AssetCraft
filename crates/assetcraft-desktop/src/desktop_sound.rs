@@ -52,14 +52,21 @@ impl Sound {
         }
     }
 
-    pub fn start(&mut self, path: PathBuf, format: Format, position: i64, offset: i64) {
+    pub fn start(
+        &mut self,
+        path: PathBuf,
+        format: Format,
+        position: i64,
+        offset: i64,
+        audio_track: Option<usize>,
+    ) {
         self.stop();
         let key = self.key;
         let started = Arc::clone(&self.started);
         let wake = self.wake.clone();
         let volume = Arc::clone(&self.volume);
         self.jobs.submit(key, Priority::VISIBLE, move |cancel| {
-            let source = PcmSource::open(&path, format, position, offset, cancel)?;
+            let source = PcmSource::open(&path, format, position, offset, audio_track, cancel)?;
             let device = output::Device::open()?;
             let mut pcm = ResampledPcm::new(source, device.rate(), device.channels());
             device.play(
@@ -124,9 +131,10 @@ impl PcmSource {
         format: Format,
         position: i64,
         offset: i64,
+        audio_track: Option<usize>,
         cancel: &Cancel,
     ) -> Result<Self, String> {
-        let mut reader = AudioReader::open(path, format, cancel)?;
+        let mut reader = AudioReader::open(path, format, audio_track, cancel)?;
         let (rate, channels, _) = reader.info();
         if channels == 0 || channels > 8 || !(8_000..=192_000).contains(&rate) {
             return Err("Audio channel count or sample rate is outside the playback range".into());
@@ -279,7 +287,12 @@ enum AudioReader {
 }
 
 impl AudioReader {
-    fn open(path: &Path, format: Format, cancel: &Cancel) -> Result<Self, String> {
+    fn open(
+        path: &Path,
+        format: Format,
+        audio_track: Option<usize>,
+        cancel: &Cancel,
+    ) -> Result<Self, String> {
         let file = local_file::open_read(path).map_err(|e| e.to_string())?;
         let metadata = file.metadata().map_err(|e| e.to_string())?;
         if !metadata.is_file() {
@@ -289,8 +302,11 @@ impl AudioReader {
             format,
             Format::Mp4 | Format::Mov | Format::Mkv | Format::WebM | Format::Avi | Format::Mxf
         ) {
-            return Ok(Self::Movie(Box::new(MovieAudio::open(
-                file, format, cancel,
+            return Ok(Self::Movie(Box::new(MovieAudio::open_track(
+                file,
+                format,
+                audio_track,
+                cancel,
             )?)));
         }
         if metadata.len() > crate::desktop_video::AUDIO_FALLBACK_MAX_BYTES {
@@ -381,7 +397,7 @@ impl AudioReader {
 }
 
 pub fn duration(path: &Path, format: Format, cancel: &Cancel) -> Result<i64, String> {
-    let reader = AudioReader::open(path, format, cancel)?;
+    let reader = AudioReader::open(path, format, None, cancel)?;
     let (rate, _, frames) = reader.info();
     frames
         .filter(|_| rate > 0)

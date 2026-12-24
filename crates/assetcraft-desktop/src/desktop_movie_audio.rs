@@ -2,11 +2,159 @@
 use assetcraft::Format;
 use craft::audio::{LOOKAHEAD_PACKETS, TrackDecoder};
 use craft::host::queue::Cancel;
-use craft::media::{ByteSource, ReadSeekSource, avi, isobmff, matroska, mxf};
+use craft::media::{ByteSource, CodecId, ReadSeekSource, avi, isobmff, matroska, mxf};
 use std::fs::File;
 
 const MAX_PACKET_BYTES: u32 = 16 << 20;
 const MAX_PREROLL_PACKETS: usize = 512;
+
+/// Metadata describing a playable audio track inside a video container.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioTrackInfo {
+    /// Index of the audio track in the container's track or stream list.
+    pub container_index: usize,
+    /// 1-based ordinal among playable audio tracks in the file.
+    pub ordinal: usize,
+    /// Optional human-readable track title.
+    pub title: Option<String>,
+    /// Optional normalized language code (BCP-47 or ISO 639-2).
+    pub language: Option<String>,
+    /// Human-readable audio codec name (e.g. "AAC", "Opus").
+    pub codec: &'static str,
+    /// Optional channel count reported by the container.
+    pub channels: Option<u16>,
+    /// Start offset in nanoseconds relative to the video timeline.
+    pub offset_ns: i64,
+    /// Whether the container flags this track as default/enabled.
+    pub is_default: bool,
+}
+
+impl AudioTrackInfo {
+    /// Human-readable label for the video player's audio track selector menu.
+    pub fn display_label(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(title) = self.title.as_deref().filter(|s| !s.is_empty()) {
+            parts.push(title.to_owned());
+        }
+        if let Some(lang) = self.language.as_deref() {
+            let lang_text = match language_display_name(lang) {
+                Some(name) => format!("{name} ({lang})"),
+                None => lang.to_owned(),
+            };
+            let duplicate = self.title.as_deref().is_some_and(|title| {
+                title.eq_ignore_ascii_case(lang)
+                    || language_display_name(lang).is_some_and(|n| title.eq_ignore_ascii_case(n))
+            });
+            if !duplicate {
+                parts.push(lang_text);
+            }
+        }
+        let mut detail = self.codec.to_owned();
+        if let Some(ch) = self.channels.filter(|&c| c > 0) {
+            let ch_label = match ch {
+                1 => String::from("Mono"),
+                2 => String::from("Stereo"),
+                6 => String::from("5.1"),
+                8 => String::from("7.1"),
+                n => format!("{n} ch"),
+            };
+            detail.push_str(" · ");
+            detail.push_str(&ch_label);
+        }
+        if parts.is_empty() {
+            format!("Track {} — {detail}", self.ordinal)
+        } else {
+            format!("Track {}: {} — {detail}", self.ordinal, parts.join(" · "))
+        }
+    }
+}
+
+pub(crate) fn is_supported_audio_codec(codec: CodecId) -> bool {
+    matches!(
+        codec,
+        CodecId::Aac
+            | CodecId::Opus
+            | CodecId::Alac
+            | CodecId::Mp3
+            | CodecId::Pcm
+            | CodecId::Flac
+            | CodecId::Vorbis
+    )
+}
+
+pub(crate) fn normalize_language(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('\0');
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("und")
+        || trimmed.eq_ignore_ascii_case("unknown")
+        || trimmed.eq_ignore_ascii_case("zxx")
+        || trimmed.eq_ignore_ascii_case("none")
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+pub(crate) fn normalize_mp4_handler_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('\0');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "soundhandler"
+            | "core media audio"
+            | "apple sound media handler"
+            | "sound media handler"
+            | "audiohandler"
+    ) || lower.starts_with("isomedia ")
+        || lower.starts_with("gpac ")
+        || lower.starts_with("bento4 ")
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+pub(crate) fn language_display_name(code: &str) -> Option<&'static str> {
+    let primary = code
+        .split(['-', '_'])
+        .next()
+        .unwrap_or(code)
+        .to_ascii_lowercase();
+    match primary.as_str() {
+        "en" | "eng" => Some("English"),
+        "ja" | "jpn" => Some("Japanese"),
+        "es" | "spa" => Some("Spanish"),
+        "fr" | "fra" | "fre" => Some("French"),
+        "de" | "deu" | "ger" => Some("German"),
+        "it" | "ita" => Some("Italian"),
+        "pt" | "por" => Some("Portuguese"),
+        "zh" | "zho" | "chi" => Some("Chinese"),
+        "ko" | "kor" => Some("Korean"),
+        "ru" | "rus" => Some("Russian"),
+        "ar" | "ara" => Some("Arabic"),
+        "hi" | "hin" => Some("Hindi"),
+        "nl" | "nld" | "dut" => Some("Dutch"),
+        "pl" | "pol" => Some("Polish"),
+        "sv" | "swe" => Some("Swedish"),
+        "tr" | "tur" => Some("Turkish"),
+        "uk" | "ukr" => Some("Ukrainian"),
+        "vi" | "vie" => Some("Vietnamese"),
+        "th" | "tha" => Some("Thai"),
+        "cs" | "ces" | "cze" => Some("Czech"),
+        "da" | "dan" => Some("Danish"),
+        "fi" | "fin" => Some("Finnish"),
+        "el" | "ell" | "gre" => Some("Greek"),
+        "he" | "heb" => Some("Hebrew"),
+        "hu" | "hun" => Some("Hungarian"),
+        "id" | "ind" => Some("Indonesian"),
+        "no" | "nor" | "nob" | "nno" => Some("Norwegian"),
+        "ro" | "ron" | "rum" => Some("Romanian"),
+        _ => None,
+    }
+}
 
 enum AudioContainer {
     Mp4(isobmff::Mp4File),
@@ -36,7 +184,12 @@ struct OpenedAudio {
 }
 
 impl MovieAudio {
-    pub(super) fn open(file: File, format: Format, cancel: &Cancel) -> Result<Self, String> {
+    pub(super) fn open_track(
+        file: File,
+        format: Format,
+        track_index: Option<usize>,
+        cancel: &Cancel,
+    ) -> Result<Self, String> {
         let OpenedAudio {
             container,
             source,
@@ -44,10 +197,10 @@ impl MovieAudio {
             params,
             count,
         } = match format {
-            Format::Mp4 | Format::Mov => Self::open_mp4(file, cancel)?,
-            Format::Mkv | Format::WebM => Self::open_mkv(file)?,
-            Format::Avi => Self::open_avi(file)?,
-            Format::Mxf => Self::open_mxf(file)?,
+            Format::Mp4 | Format::Mov => Self::open_mp4(file, track_index, cancel)?,
+            Format::Mkv | Format::WebM => Self::open_mkv(file, track_index)?,
+            Format::Avi => Self::open_avi(file, track_index)?,
+            Format::Mxf => Self::open_mxf(file, track_index)?,
             _ => return Err(String::from("Unsupported streaming audio container")),
         };
         let mut lookahead = Vec::with_capacity(count.min(LOOKAHEAD_PACKETS));
@@ -195,13 +348,28 @@ impl MovieAudio {
         Ok(reader)
     }
 
-    fn open_mp4(file: File, cancel: &Cancel) -> Result<OpenedAudio, String> {
+    fn open_mp4(
+        file: File,
+        track_index: Option<usize>,
+        cancel: &Cancel,
+    ) -> Result<OpenedAudio, String> {
         let movie = crate::desktop_video::open_movie(&file, cancel)
             .map_err(|error| format!("Could not read the audio index: {error:?}"))?;
         let source = ReadSeekSource::new(file).map_err(|error| error.to_string())?;
-        let track = movie
-            .track_of_kind(isobmff::TrackKind::Audio)
-            .ok_or_else(|| String::from("No audio track"))?;
+        let track = match track_index {
+            Some(index)
+                if movie
+                    .tracks
+                    .get(index)
+                    .is_some_and(|t| t.kind == isobmff::TrackKind::Audio) =>
+            {
+                index
+            }
+            Some(_) => return Err(String::from("Selected audio track is unavailable")),
+            None => movie
+                .track_of_kind(isobmff::TrackKind::Audio)
+                .ok_or_else(|| String::from("No audio track"))?,
+        };
         let audio = &movie.tracks[track];
         if audio.samples.is_empty()
             || audio.timescale == 0
@@ -229,7 +397,7 @@ impl MovieAudio {
         })
     }
 
-    fn open_mkv(file: File) -> Result<OpenedAudio, String> {
+    fn open_mkv(file: File, track_index: Option<usize>) -> Result<OpenedAudio, String> {
         let source = ReadSeekSource::new(file).map_err(|error| error.to_string())?;
         let movie = matroska::open_with(
             &source,
@@ -242,9 +410,20 @@ impl MovieAudio {
         if !movie.indexed {
             return Err(String::from("Matroska audio index is unavailable"));
         }
-        let track = movie
-            .track_of_kind(matroska::TrackKind::Audio)
-            .ok_or_else(|| String::from("No audio track"))?;
+        let track = match track_index {
+            Some(index)
+                if movie
+                    .tracks
+                    .get(index)
+                    .is_some_and(|t| t.kind == matroska::TrackKind::Audio) =>
+            {
+                index
+            }
+            Some(_) => return Err(String::from("Selected audio track is unavailable")),
+            None => movie
+                .track_of_kind(matroska::TrackKind::Audio)
+                .ok_or_else(|| String::from("No audio track"))?,
+        };
         let audio = &movie.tracks[track];
         if !audio.frames_readable() || audio.samples.is_empty() {
             return Err(String::from("No readable audio packets"));
@@ -260,14 +439,25 @@ impl MovieAudio {
         })
     }
 
-    fn open_avi(file: File) -> Result<OpenedAudio, String> {
+    fn open_avi(file: File, track_index: Option<usize>) -> Result<OpenedAudio, String> {
         let source = ReadSeekSource::new(file).map_err(|error| error.to_string())?;
         let movie = avi::open(&source).map_err(|error| error.to_string())?;
-        let track = movie
-            .streams
-            .iter()
-            .position(|stream| stream.kind == avi::StreamKind::Audio)
-            .ok_or_else(|| String::from("No audio track"))?;
+        let track = match track_index {
+            Some(index)
+                if movie
+                    .streams
+                    .get(index)
+                    .is_some_and(|stream| stream.kind == avi::StreamKind::Audio) =>
+            {
+                index
+            }
+            Some(_) => return Err(String::from("Selected audio track is unavailable")),
+            None => movie
+                .streams
+                .iter()
+                .position(|stream| stream.kind == avi::StreamKind::Audio)
+                .ok_or_else(|| String::from("No audio track"))?,
+        };
         let audio = &movie.streams[track];
         if audio.chunks.is_empty() {
             return Err(String::from("No audio packets"));
@@ -283,12 +473,23 @@ impl MovieAudio {
         })
     }
 
-    fn open_mxf(file: File) -> Result<OpenedAudio, String> {
+    fn open_mxf(file: File, track_index: Option<usize>) -> Result<OpenedAudio, String> {
         let source = ReadSeekSource::new(file).map_err(|error| error.to_string())?;
         let movie = mxf::open(&source).map_err(|error| error.to_string())?;
-        let track = movie
-            .track_of_kind(mxf::TrackKind::Sound)
-            .ok_or_else(|| String::from("No audio track"))?;
+        let track = match track_index {
+            Some(index)
+                if movie
+                    .tracks
+                    .get(index)
+                    .is_some_and(|t| t.kind == mxf::TrackKind::Sound) =>
+            {
+                index
+            }
+            Some(_) => return Err(String::from("Selected audio track is unavailable")),
+            None => movie
+                .track_of_kind(mxf::TrackKind::Sound)
+                .ok_or_else(|| String::from("No audio track"))?,
+        };
         let audio = &movie.tracks[track];
         if audio.samples.is_empty() {
             return Err(String::from("No audio packets"));
@@ -406,7 +607,7 @@ mod tests {
             tmp.write_all(b"not a valid media container").unwrap();
             let file = File::open(tmp.path()).unwrap();
             assert!(
-                MovieAudio::open(file, format, &cancel).is_err(),
+                MovieAudio::open_track(file, format, None, &cancel).is_err(),
                 "expected error for corrupt {format:?}"
             );
         }

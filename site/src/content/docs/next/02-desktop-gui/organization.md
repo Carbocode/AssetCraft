@@ -28,17 +28,20 @@ At startup, AssetCraft checks the catalog files of recent libraries. If any are 
 - Drag selected items from the **File Browser grid** onto folders to move/copy them, or onto the **Library** section in the sidebar to import them.
 - **Platform capability note (external OS drag-out):** Native OS-level outbound drag-and-drop to external applications (Finder, Explorer, Nautilus, PhotoCraft, Blender) is not yet exposed by `craft::ui::runtime::drag` (`craft-libs` currently provides in-process/cross-viewport drag and inbound OS file drops only, and AssetCraft keeps zero `unsafe` UI platform bindings). Use drag-to-Places/File system, **Reveal in File Manager**, or **Open** for external app handoff until `craft-libs` exposes a safe outbound OS drag API.
 
-## Layouts & Category Trees
+## Layouts, Sorting & Category Trees
 
-- Switch between **Justified**, **Grid**, and **List** layouts from the **View** dropdown in the top bar.
+- Switch between **Justified**, **Grid**, and **List** layouts from the **View** dropdown in the top bar. **Justified** view preserves each asset's aspect ratio (using catalog metadata immediately and decoded thumbnail dimensions when ready) while clamping extreme ratios so wide panoramas and tall strips never overflow or distort.
+- Open the **Sort** menu in the top bar to sort by **Default order**, **Name A–Z**, **Name Z–A**, **Newest added**, **Oldest added**, or **Random / Shuffle** (with a **Reshuffle** action and shortcut to generate a fresh shuffle order in any view).
 - Use the bottom zoom slider (or smaller/larger grid buttons) to resize thumbnails smoothly, and toggle captions on or off.
 - **Animated Grid Hover Preview:** Hovering an animated GIF, WebP, PNG, Lottie, dotLottie, or video tile in a Linked library, Managed library, or File Browser grid plays a lightweight, memory- and frame-rate-bounded preview directly inside the tile and stops immediately when the pointer leaves. For animated images, Desktop samples up to 24 frames across the full animation, with a maximum edge of 256 pixels and an 8 MiB preview budget. Toggle **Animated hover previews** in **Preferences → General** (`Ctrl/Cmd + ,`) or the Library actions menu to disable or re-enable this behavior (enabled by default).
+- **Drag-and-drop category reordering & reparenting:** Drag any category in the sidebar between rows to reorder it (or drag past the bottom to move it to the top level), or drop it directly onto another category to nest it as a subcategory. Category moves persist in the catalog and support **Undo / Redo** (`Ctrl/Cmd + Z` / `Ctrl/Cmd + Shift + Z`) in both Linked and Managed libraries. You can also right-click a nested category and choose **Move to top level**.
+- **Recursive category item counts:** Parent categories display the total count of unique non-trashed assets across themselves and all nested descendant subcategories (assets assigned to both a parent and a child are counted once).
 - **Nested category sections:** Opening a parent category displays its direct assets followed by ordered collapsible sections for each descendant category. Click a section header to collapse/expand a branch, or toggle **Hide subcategories** in the bottom status bar (next to the thumbnail details toggle) to view only direct items.
 - Selecting a category in the sidebar while inside an asset viewer closes the viewer and opens that category immediately.
 
 ## Tags: Colors, Hierarchy & Aliases
 
-- Add or remove tags directly in the right-hand **Inspector** (multiple tags can be added in one action).
+- Add or remove tags directly in the right-hand **Inspector** (multiple tags can be added in one action). Click **Add tag** and check tags to select them. The **Selected** pills stay visible as you filter. Click a pill’s × to remove it from the selection. Press **Enter** on an exact match to apply it with your selection. For a new name, press **Enter** or click **Create & add** to create and apply it with your selection.
 - Open **All Tags** (or the **Tag Manager**) to:
   - Assign custom **accent colors** (rendered as swatches in the Tag Manager and Inspector chips).
   - Organize tags into a **parent/child hierarchy** (filtering by a parent tag automatically includes child tags).
@@ -58,19 +61,24 @@ The right-hand **Inspector** shows file properties (format, dimensions, file siz
 - **Point Comments (Image Viewer):** Switch on **Add point comment** in the image viewer toolbar, click any point on the image, and save your note. Numbered bubbles track creation order, can be clicked to edit/delete, and can be dragged to reposition. Coordinates are stored normalized (`0.0` to `1.0`) from the top-left corner.
 - **Timed Comments (Video & Audio Viewers):** Click **Add timed comment** in the video or audio viewer toolbar (or **Add** in the Inspector's **Timed comments** section) to capture the current playback timestamp (`MM:SS` / `HH:MM:SS`). Numbered markers appear directly along the scrub bar and in the Inspector list; clicking any marker or timestamp seeks immediately to that moment and opens the comment popup to read, edit, or delete.
 
-## Unified Keyboard Shortcuts, Clipboard & Undo/Redo
+## Unified Keyboard Shortcuts, Quick Preview, Clipboard & Undo/Redo
 
-AssetCraft provides a unified shortcut and clipboard workflow across both **Linked** and **Managed** libraries:
+AssetCraft provides a unified, customizable shortcut and clipboard workflow across both **Linked** and **Managed** libraries (and the File Browser). Customize or reset any binding in **Preferences → Keyboard Shortcuts** (`Ctrl/Cmd + ,`):
 
-| Shortcut | Action |
+| Default Shortcut | Action |
 | --- | --- |
+| `Space` | **Quick Preview** — open the selected asset or file in the viewer. Configurable in **Preferences → Keyboard Shortcuts → Quick Preview behavior** between **Hybrid** (default: quick tap stays open until pressed again / `Esc`, holding closes on release), **Toggle** (press to open/close), and **Hold** (closes immediately on key release). When kept open on video/audio, `Space` continues to toggle playback and `Esc` closes the viewer |
 | `Ctrl/Cmd + A` | Select all visible assets in the current view |
 | `Ctrl/Cmd + C` | Copy selected assets to the OS clipboard (paste into File Browser or external OS apps; Managed assets materialize cleanly) |
 | `Ctrl/Cmd + X` | Cut selected assets from the current category to move them into another category |
 | `Ctrl/Cmd + V` | Paste files or raw images from the OS clipboard into the active library (or move cut assets into the selected category) |
-| `Ctrl/Cmd + Z` | Undo the last catalog edit (favorite, rating, tags, categories, notes, source URL, or Trash/Restore) |
+| `Ctrl/Cmd + Z` | Undo the last catalog edit (favorite, rating, tags, categories, category moves, notes, source URL, or Trash/Restore) |
 | `Ctrl/Cmd + Shift + Z` / `Ctrl + Y` | Redo the last undone catalog edit |
 | `Delete` | Move selected assets to reversible Library Trash |
+| `Ctrl/Cmd + F` | Focus the search bar |
+| `Ctrl/Cmd + B` | Toggle the Navigation sidebar |
+| `Ctrl/Cmd + I` | Toggle the Inspector sidebar |
+| `Ctrl/Cmd + Shift + R` | Switch to **Random / Shuffle** sort and reshuffle |
 
 The Library Undo/Redo stack is independent from the File Browser Undo/Redo stack and automatically resets when switching libraries.
 
